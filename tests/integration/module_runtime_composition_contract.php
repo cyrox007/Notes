@@ -160,10 +160,20 @@ foreach ($expected as $moduleId) {
     runtimeCompositionAssert(isset($assetRoots[$moduleId]) === ($active && $hasAssets), "asset ownership drifted for {$moduleId}");
 }
 
+// Резервные копии принадлежат модулю администрирования, а не общему загрузчику.
+$adminActive = in_array('admin', $composition, true);
+foreach ([
+    'App\\Controllers\\Admin\\AdminBackupController',
+    'App\\Services\\AdminBackupService',
+    'App\\Services\\AdminBackupFiles',
+] as $backupClass) {
+    runtimeCompositionAssert(RuntimeAutoloader::resolve($root, $backupClass) === null, "Класс {$backupClass} вышел за границы модуля");
+    runtimeCompositionAssert(class_exists($backupClass, false) === $adminActive, "Нарушена загрузка класса {$backupClass}");
+}
+
 $router = Router::getInstance();
 $runtime->registerRoutes($router);
 $reflection = new ReflectionProperty($router, 'routes');
-$reflection->setAccessible(true);
 $routes = $reflection->getValue($router);
 runtimeCompositionAssert(is_array($routes), 'router route table is unavailable');
 if ($composition === []) {
