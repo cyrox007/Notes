@@ -3,6 +3,9 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../core/UpdatePath.php';
+require_once __DIR__ . '/../core/ModuleManifest.php';
+require_once __DIR__ . '/../core/DatabaseOwnership.php';
+require_once __DIR__ . '/../core/MigrationManifest.php';
 
 use Core\UpdatePath;
 
@@ -63,6 +66,32 @@ function sourceRuntimeInputs(string $source, array $pins, string $composition): 
     return $actual;
 }
 
+/**
+ * Пока не принята смена состава при переходе с 1.2, проверяем тот же набор
+ * модулей и исторических миграций в выбранном пакете 1.3. PHP кандидата
+ * не выполняется; проверка предшествует созданию файла результата.
+ */
+function sourceRuntimeAssertTarget(string $source, string $candidate, array $pins): void
+{
+    $sourceOwnership = Core\DatabaseOwnership::fromPackageRoot($source);
+    $targetOwnership = Core\DatabaseOwnership::fromPackageRoot($candidate);
+    if ($sourceOwnership->moduleIds() !== $targetOwnership->moduleIds()) {
+        throw new RuntimeException('Состав исходных и целевых модулей различается; требуется отдельный переход.');
+    }
+
+    $sourceNames = (new Core\MigrationManifest($source))->names();
+    $targetNames = (new Core\MigrationManifest($candidate))->names();
+    if ($sourceNames !== array_slice($targetNames, 0, count($sourceNames))
+        || $sourceOwnership->migrationNamesInCanonicalOrder($sourceNames)
+            !== array_values(array_intersect($targetOwnership->migrationNamesInCanonicalOrder($targetNames), $sourceNames))) {
+        throw new RuntimeException('Исторический состав или порядок миграций целевого пакета отличается от r2.');
+    }
+    foreach ($sourceNames as $name) {
+        $path = 'database/migrations/' . $name;
+        sourceRuntimePinnedBytes($candidate, $path, $pins[$path] ?? '');
+    }
+}
+
 function sourceRuntimeDefinitions(array $definitions, array $inputs): array
 {
     // Воспроизводим правила DatabasePrefix опубликованной r2, но записываем
@@ -97,25 +126,30 @@ if (PHP_SAPI !== 'cli') {
     exit(1);
 }
 try {
-    $options = getopt('', ['source-root:', 'output:', 'composition:', 'help'], $end);
+    $options = getopt('', ['source-root:', 'target-root:', 'output:', 'composition:', 'help'], $end);
     if (isset($options['help'])) {
         echo "Подготовка автономного исполнителя опубликованной r2 для перехода на 1.3.\n"
-            . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ [--composition=full|without-defects]\n"
+            . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ [--composition=full|without-defects] [--target-root=КАТАЛОГ_КАНДИДАТА]\n"
             . "Команда только формирует отдельный файл; исходная установка не меняется.\n";
         exit(0);
     }
     $source = realpath((string) ($options['source-root'] ?? ''));
     $output = $options['output'] ?? null;
-    $target = dirname(__DIR__);
+    $target = UpdatePath::normalize(dirname(__DIR__));
+    $candidate = realpath((string) ($options['target-root'] ?? $target));
     if ($end !== $argc || !is_string($source) || !is_dir($source) || !is_string($output)
+        || !is_string($candidate) || !is_dir($candidate)
         || !UpdatePath::isAbsolute($output) || basename($output) !== 'DatabaseIdentifiers.php') {
         throw new RuntimeException('Укажите отдельный каталог исходной r2 и новый абсолютный путь DatabaseIdentifiers.php.');
     }
     $source = UpdatePath::normalize($source);
+    $candidate = UpdatePath::normalize($candidate);
     $parent = realpath(dirname($output));
     if (!is_string($parent) || !is_dir($parent)
         || UpdatePath::inside($source, $target) || UpdatePath::inside($target, $source)
-        || UpdatePath::inside($parent, $source) || UpdatePath::inside($parent, $target)) {
+        || UpdatePath::inside($source, $candidate) || UpdatePath::inside($candidate, $source)
+        || UpdatePath::inside($parent, $source) || UpdatePath::inside($parent, $target)
+        || UpdatePath::inside($parent, $candidate)) {
         throw new RuntimeException('Исходная установка и каталог результата должны быть изолированы от дерева 1.3.');
     }
     $output = UpdatePath::normalize($parent) . '/DatabaseIdentifiers.php';
@@ -140,6 +174,7 @@ try {
         throw new RuntimeException('Неизвестная композиция исходного пакета.');
     }
     $inputs = sourceRuntimeInputs($source, $pins, $composition);
+    sourceRuntimeAssertTarget($source, $candidate, $pins);
     // Читается только известный статический PHP-массив с проверенным Git SHA.
     $definitions = require $source . '/core/DatabaseIdentifiers.php';
     $definitions = sourceRuntimeDefinitions($definitions, $inputs);
