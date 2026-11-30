@@ -1,12 +1,10 @@
-name: Админка — резервные копии и восстановление MySQL
+name: 1.3 — админка: резервные копии и восстановление MySQL
 
 on:
   pull_request:
-    branches: ['1.2', 'patch/1.2-feedback-20261114']
-    paths:
-      - 'modules/admin/**'
-      - 'tests/integration/admin_backup_12.php'
-      - '.github/workflows/admin-backup-restore-12.yml'
+    branches: ['1.3']
+  push:
+    branches: ['1.3']
   workflow_dispatch:
 
 permissions:
@@ -42,10 +40,10 @@ jobs:
     steps:
       - name: Получить исходники
         uses: actions/checkout@v4
-      - name: Подготовить PHP 8.3
+      - name: Подготовить PHP 8.4
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.4'
           extensions: mysqli, pdo_mysql, sodium, mbstring, fileinfo, gd
           coverage: none
       - name: Проверить синтаксис изменений
@@ -59,7 +57,7 @@ jobs:
           php -l tests/integration/native_admin_contract.php
           php tests/integration/native_admin_contract.php
           node --check modules/admin/assets/admin-settings-nav.js
-      - name: Проверить создание, повреждение и восстановление
+      - name: Проверить создание, повреждение, конкуренцию, защитный снимок и повторное восстановление
         env:
           DBHOST: 127.0.0.1
           DBPORT: '3306'
