@@ -1,0 +1,201 @@
+<?php
+
+declare(strict_types=1);
+
+use Core\DatabaseOwnership;
+use Core\InstallerDatabaseService;
+use Core\MigrationManifest;
+use Core\PrefixMysqli;
+use Core\UpdateDatabaseMigrator;
+use Core\UpdateMigrationPreflight;
+use Core\UpdateMigrationPostcheck;
+
+function checkUpgrade(bool $condition, string $message): void
+{
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+function expectBlocked(callable $call, string $message): void
+{
+    try {
+        $call();
+    } catch (RuntimeException $error) {
+        checkUpgrade(str_contains($error->getMessage(), 'неполный журнал исторических миграций'), $message . ': ' . $error->getMessage());
+        return;
+    }
+    throw new RuntimeException($message . ': опасный запуск разрешён');
+}
+
+function runCli(string $root, bool $statusOnly): array
+{
+    $command = [PHP_BINARY, $root . '/bin/migrate.php', '--baseline-version-code=12000'];
+    if ($statusOnly) {
+        $command[] = '--status';
+    }
+    $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root);
+    checkUpgrade(is_resource($process), 'Не удалось запустить CLI миграций');
+    fclose($pipes[0]);
+    $output = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    $error = stream_get_contents($pipes[2]);
+    fclose($pipes[2]);
+    return [proc_close($process), $output . $error];
+}
+
+/** Снимок маленькой одноразовой базы: структура и все строки, без вывода содержимого. */
+function snapshotDatabase(mysqli $raw): array
+{
+    $snapshot = [];
+    $tables = $raw->query('SHOW TABLES');
+    while ($row = $tables->fetch_row()) {
+        $name = $row[0];
+        checkUpgrade(preg_match('/^[a-zA-Z0-9_]+$/D', $name) === 1, 'Неожиданное имя таблицы');
+        $definition = $raw->query('SHOW CREATE TABLE ' . chr(96) . $name . chr(96))->fetch_row()[1];
+        $result = $raw->query('SELECT * FROM ' . chr(96) . $name . chr(96));
+        $rows = [];
+        while ($record = $result->fetch_assoc()) {
+            $rows[] = serialize($record);
+        }
+        sort($rows, SORT_STRING);
+        $snapshot[$name] = hash('sha256', serialize([$definition, $rows]));
+    }
+    ksort($snapshot);
+    return $snapshot;
+}
+
+$root = dirname(__DIR__, 2);
+$source = realpath((string) getenv('UPGRADE_SOURCE_ROOT'));
+$phase = $argv[1] ?? '';
+$dbName = (string) getenv('DBNAME');
+$host = (string) getenv('DBHOST');
+$prefix = (string) getenv('DBPREFIX');
+$storage = (string) getenv('UPGRADE_TEST_STORAGE');
+checkUpgrade(PHP_VERSION_ID >= 80400 && getenv('CI') === 'true', 'Испытание разрешено только в CI на PHP 8.4+');
+checkUpgrade($dbName === 'workspace_upgrade_13_test' && $host === '127.0.0.1', 'Требуется отдельная одноразовая локальная БД');
+checkUpgrade(in_array($prefix, ['', 'nt13_'], true), 'Неизвестный тестовый DBPREFIX');
+checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'verify'], true), 'Не задан опубликованный источник или режим');
+checkUpgrade($storage !== '' && is_dir(dirname($storage)) && !is_link($storage), 'Не задан отдельный каталог испытания');
+
+$runtime = $phase === 'prepare' ? $source : $root;
+require_once $runtime . '/core/ModuleManifest.php';
+require_once $runtime . '/core/DatabaseOwnership.php';
+require_once $runtime . '/core/InstallerDatabaseService.php';
+require_once $runtime . '/core/MigrationManifest.php';
+require_once $runtime . '/core/UpdateDatabaseMigrator.php';
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+$user = (string) getenv('DBUSER');
+$password = (string) getenv('DBPASS');
+$port = (int) getenv('DBPORT');
+$raw = new mysqli($host, $user, $password, $dbName, $port);
+$raw->set_charset('utf8mb4');
+
+$sourceOwnership = DatabaseOwnership::fromPackageRoot($source);
+$sourceManifest = new MigrationManifest($source);
+$names = $sourceManifest->names();
+$sourceSelected = $sourceOwnership->migrationNamesInCanonicalOrder($names);
+checkUpgrade(count($names) === 71 && count($sourceOwnership->moduleIds()) === 9, 'Неверная исходная схема r2');
+
+if ($phase === 'prepare') {
+    checkUpgrade($raw->query('SHOW TABLES')->num_rows === 0, 'Тестовая БД должна быть пустой');
+    if ($prefix !== '') {
+        $raw->query('CREATE TABLE users (id INT PRIMARY KEY, marker VARCHAR(40) NOT NULL)');
+        $raw->query("INSERT INTO users VALUES (1, 'Чужая таблица')");
+    }
+    $schemas = array_map(static fn (string $file): string => $source . '/' . $file, $sourceOwnership->schemaFiles());
+    (new InstallerDatabaseService())->importSchemas($host, $port, $dbName, $user, $password, $schemas);
+    $db = new PrefixMysqli($host, $user, $password, $dbName, $port);
+    $db->set_charset('utf8mb4');
+    $db->query("INSERT INTO users (uid,username,email,password_hash,firstname,lastname) VALUES ('00000000-0000-4000-8000-000000001300','upgrade_13','upgrade13@example.test','fixture','Проверка','Сохранено')");
+    $id = (int) $db->insert_id;
+    $db->query("INSERT INTO notes (uid,user_id,notename,content,is_encrypted) VALUES ('upgrade13-note',{$id},'Заметка','Контрольные данные',0)");
+    $db->query("INSERT INTO tasks (uid,user_id,title,description) VALUES ('00000000000000000000000000001300',{$id},'Задача','Сохранено')");
+    $db->query("INSERT INTO user_files (uid,user_id,name,type,mime_type,size,path,extension) VALUES ('upgrade13-file',{$id},'probe.txt','file','text/plain',9,'file_manager/probe.txt','txt')");
+    $db->query("INSERT INTO calendar_events (uid,owner_user_id,title,starts_at_utc) VALUES ('00000000-0000-4000-8000-000000001301',{$id},'Событие','2026-11-30 10:00:00')");
+    $db->query("INSERT INTO dialogs (uid,type,name,created_by) VALUES ('00000000-0000-4000-8000-000000001302','saved','Диалог',{$id})");
+    $dialog = (int) $db->insert_id;
+    $db->query("INSERT INTO user_to_dialogs (dialog_id,user_id,role) VALUES ({$dialog},{$id},'owner')");
+    $db->query("INSERT INTO messages (uid,dialog_id,from_user_id,message,message_type,message_status) VALUES ('00000000-0000-4000-8000-000000001303',{$dialog},{$id},'Сохранено','text','sent')");
+    $db->query("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state) VALUES ('calendar','1.1.0',REPEAT('a',64),'disabled','disabled') ON DUPLICATE KEY UPDATE configured_state='disabled',effective_state='disabled'");
+    checkUpgrade(!is_dir($storage) && mkdir($storage . '/file_manager', 0700, true), 'Не удалось создать изолированное хранилище');
+    checkUpgrade(file_put_contents($storage . '/file_manager/probe.txt', 'sentinel!') === 9, 'Не удалось записать файл');
+    echo 'Создана схема опубликованного r2 и контрольные данные. Журнал не подменяется.' . PHP_EOL;
+    exit(0);
+}
+
+require_once $root . '/core/UpdateMigrationPreflight.php';
+require_once $root . '/core/UpdateMigrationPostcheck.php';
+$targetManifest = new MigrationManifest($root);
+$targetOwnership = DatabaseOwnership::fromPackageRoot($root);
+checkUpgrade($names === $targetManifest->names(), 'Появились новые SQL-миграции: расширьте данный сценарий');
+checkUpgrade($sourceSelected === $targetOwnership->migrationNamesInCanonicalOrder($names), 'Изменился состав миграций модулей');
+checkUpgrade($sourceOwnership->tables() === $targetOwnership->tables(), 'Изменился состав таблиц');
+checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
+foreach ($names as $name) {
+    checkUpgrade(hash_equals(hash('sha256', $sourceManifest->readMigration($name)), hash('sha256', $targetManifest->readMigration($name))), 'Изменена историческая миграция: ' . $name);
+}
+foreach ($sourceOwnership->schemaFiles() as $file) {
+    checkUpgrade(hash_file('sha256', $source . '/' . $file) === hash_file('sha256', $root . '/' . $file), 'Изменена исходная схема: ' . $file);
+}
+$db = new PrefixMysqli($host, $user, $password, $dbName, $port);
+$db->set_charset('utf8mb4');
+$runner = new UpdateDatabaseMigrator($root);
+$preflight = new UpdateMigrationPreflight($root, $source);
+$ledger = $db->namespace->name('schema_migrations');
+$initial = snapshotDatabase($raw);
+checkUpgrade(!isset($initial[$ledger]), 'Исходная чистая схема неожиданно содержит журнал');
+foreach ($sourceOwnership->tables() as $table) {
+    checkUpgrade(isset($initial[$db->namespace->name($table)]), 'Отсутствует исходная таблица: ' . $table);
+}
+$filePath = $storage . '/file_manager/probe.txt';
+$fileHash = hash_file('sha256', $filePath);
+checkUpgrade($fileHash === hash('sha256', 'sentinel!'), 'Отсутствует контрольный файл');
+
+// Без журнала или при неполном журнале нельзя повторно выполнять старые SQL.
+$assertBlocked = static function () use ($preflight, $db, $runner, $root): void {
+    expectBlocked(static fn () => $preflight->check($db, 12000), 'Предварительная проверка');
+    expectBlocked(static fn () => $runner->run(true, 12000), 'Проверка состояния');
+    expectBlocked(static fn () => $runner->run(false, 12000), 'Мигратор');
+    [$code, $output] = runCli($root, false);
+    checkUpgrade($code !== 0 && str_contains($output, 'неполный журнал исторических миграций'), 'CLI не остановил опасное обновление: ' . $output);
+};
+$assertBlocked();
+checkUpgrade(snapshotDatabase($raw) === $initial, 'Отказ без журнала изменил исходную БД');
+
+// Исключительно тестовая имитация журнала ранее обновлённой установки.
+$raw->query('CREATE TABLE ' . chr(96) . $ledger . chr(96) . ' (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, migration VARCHAR(190) NOT NULL UNIQUE, checksum CHAR(64) NOT NULL, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+$stmt = $db->prepare('INSERT INTO schema_migrations (migration,checksum) VALUES (?,?)');
+foreach ($sourceSelected as $index => $name) {
+    $checksum = hash('sha256', $sourceManifest->readMigration($name));
+    $stmt->bind_param('ss', $name, $checksum);
+    $stmt->execute();
+    if ($index === 0) {
+        $partial = snapshotDatabase($raw);
+        $assertBlocked();
+        checkUpgrade(snapshotDatabase($raw) === $partial, 'Отказ при неполном журнале изменил БД');
+    }
+}
+$stmt->close();
+$tracked = snapshotDatabase($raw);
+$withoutLedger = $tracked;
+unset($withoutLedger[$ledger]);
+checkUpgrade($initial === $withoutLedger, 'Подготовка контрольного журнала изменила данные');
+
+$checked = $preflight->check($db, 12000);
+checkUpgrade($checked['ledger_present'] && $checked['pending'] === 0, 'Предварительная проверка не подтвердила неизменный SQL');
+for ($i = 0; $i < 2; $i++) {
+    $applied = $runner->run(false, 12000);
+    checkUpgrade($applied['applied'] === 0 && $applied['pending'] === 0, 'Повторное применение изменило исторический набор');
+    UpdateMigrationPostcheck::assertComplete($runner->run(true, 12000)['stdout']);
+    [$code, $output] = runCli($root, false);
+    checkUpgrade($code === 0, 'CLI миграций: ' . $output);
+    [$code, $output] = runCli($root, true);
+    checkUpgrade($code === 0, 'CLI проверки: ' . $output);
+    UpdateMigrationPostcheck::assertComplete($output);
+    checkUpgrade(snapshotDatabase($raw) === $tracked, 'Изменилась структура или содержимое исходных таблиц/журнала');
+    checkUpgrade(hash_file('sha256', $filePath) === $fileHash, 'Изменился контрольный файл');
+}
+echo 'Подтверждены неизменность ' . count($names) . ' SQL-файлов, ' . count($sourceOwnership->moduleIds())
+    . ' модулей, отказ неполного журнала и повторный запуск без изменения '
+    . count($tracked) . ' таблиц и файла; DBPREFIX=' . ($prefix === '' ? 'пустой' : $prefix) . PHP_EOL;
