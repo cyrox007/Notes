@@ -75,3 +75,11 @@ jobs:
             php -d error_reporting=32767 ("tests/integration/" + $test)
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          # Проверяем, что классы резервирования не загружаются при отключении admin.
+          $env:MODULE_EXCLUDE = 'admin'
+          php -d error_reporting=32767 tests/integration/module_runtime_composition_contract.php
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MODULE_EXCLUDE = 'core-only'
+          php -d error_reporting=32767 tests/integration/module_runtime_composition_contract.php
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:MODULE_EXCLUDE
