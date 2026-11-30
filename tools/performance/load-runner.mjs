@@ -25,11 +25,13 @@ if (!credentialPath || !fs.existsSync(credentialPath)) {
 
 const credentials = loadCredentials(credentialPath);
 const settings = resolveSettings(profile, mode, args);
-if (mode === 'full') {
+if (mode === 'full' || mode === 'baseline') {
   if (process.env.PERF_FIXTURE_CONFIRM !== 'WORKSPACE_PERFORMANCE_ONLY'
       || process.env.PERF_ISOLATED_STAND !== '1') {
-    fail('Полный тест разрешён только на явно подтверждённом изолированном стенде.');
+    fail('Нагрузочный тест разрешён только на явно подтверждённом изолированном стенде.');
   }
+}
+if (mode === 'full') {
   if (settings.nominalUsers < 1000 || settings.peakUsers < 1200
       || settings.rampSeconds < 300 || settings.steadySeconds < 1800
       || settings.soakSeconds < 7200 || settings.peakSeconds < 300
@@ -964,8 +966,8 @@ function chooseOperation(operations) {
 }
 
 function resolveSettings(source, selectedMode, cli) {
-  if (!['full', 'smoke'].includes(selectedMode)) fail('PERF_MODE должен быть full или smoke.');
-  if (selectedMode === 'smoke') {
+  if (!['full', 'smoke', 'baseline'].includes(selectedMode)) fail('PERF_MODE должен быть full, baseline или smoke.');
+  if (selectedMode !== 'full') {
     const users = positiveInt(cli.users || process.env.PERF_USERS || 20, 'users');
     return {
       nominalUsers: users,
@@ -976,8 +978,8 @@ function resolveSettings(source, selectedMode, cli) {
       soakSeconds: 0,
       peakSeconds: 0,
       recoverySeconds: 0,
-      thinkMinMs: 100,
-      thinkMaxMs: 500,
+      thinkMinMs: selectedMode === 'baseline' ? source.think_time_ms.min : 100,
+      thinkMaxMs: selectedMode === 'baseline' ? source.think_time_ms.max : 500,
       requestTimeoutMs: source.request_timeout_ms,
     };
   }
