@@ -49,6 +49,7 @@ echo 'Идентичность 1.3, барьер публикации и сов�
 // Проверяем состав замороженного исполнителя в отдельном процессе,
 // без случайной загрузки описаний БД из полного исходного дерева.
 require_once $root . '/core/UpdateExternalRuntime.php';
+require_once $root . '/core/ModuleManifest.php';
 require_once $root . '/core/DatabaseOwnership.php';
 require_once $root . '/core/MigrationManifest.php';
 $sourceOwnership = Core\DatabaseOwnership::fromPackageRoot($root);
@@ -85,6 +86,7 @@ try {
     }
     $probe = <<<'PHP'
 require $argv[1] . '/core/DatabasePrefix.php';
+require $argv[1] . '/core/ModuleManifest.php';
 require $argv[1] . '/core/DatabaseOwnership.php';
 $expected = json_decode($argv[2], true, 16, JSON_THROW_ON_ERROR);
 foreach (['', 'nt13_'] as $prefix) {
