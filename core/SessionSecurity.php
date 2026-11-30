@@ -157,6 +157,13 @@ final class SessionSecurity
 
     private static function setIni(string $key, string $value): void
     {
+        // Не меняем уже установленные параметры; в PHP 8.4 часть настроек
+        // сессии устарела. При небезопасной конфигурации сохраняем прежнюю
+        // обязательную установку защитного значения и проверку отказа.
+        $current = ini_get($key);
+        if ($current === $value || ($value === '0' && $current === '')) {
+            return;
+        }
         if (ini_set($key, $value) === false) {
             throw new RuntimeException("Unable to configure PHP session setting: {$key}");
         }

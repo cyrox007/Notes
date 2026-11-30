@@ -145,7 +145,7 @@ final class WebPushCrypto
             throw new RuntimeException('Web Push: не удалось получить временный ключ');
         }
         $senderPublic = self::point($ephemeral);
-        $shared = openssl_pkey_derive($receiver, $ephemeral, 32);
+        $shared = openssl_pkey_derive($receiver, $ephemeral);
         if (!is_string($shared) || strlen($shared) !== 32) {
             throw new RuntimeException('Web Push: ошибка согласования ECDH');
         }

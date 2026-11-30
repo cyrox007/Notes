@@ -33,7 +33,7 @@ try {
     avatarProcessorAssert($image instanceof GdImage, 'Не удалось создать тестовое изображение');
     imagefill($image, 0, 0, imagecolorallocate($image, 40, 100, 180));
     avatarProcessorAssert(imagepng($image, $source), 'Не удалось записать исходное PNG');
-    imagedestroy($image);
+    unset($image);
 
     putenv('PROFILE_AVATAR_MAX_PIXELS=1000');
     $pixelLimitRejected = false;
