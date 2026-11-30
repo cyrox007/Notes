@@ -26,7 +26,18 @@ try {
             await page.locator('[data-wp-list]').evaluate(el => { el.innerHTML = '<p>За последний месяц черновиков нет.</p>'; el.removeAttribute('aria-busy'); });
             assert(Math.abs((await registry.boundingBox()).height - before.height) < 1, 'Empty response must not shift the registry');
         }
-        const details = page.locator('details').first();
+        if (actualWorkPermits) {
+            assert.equal(await page.locator('[data-wp-admin]').isVisible(), false, 'Справочники скрыты в разделе документов');
+            const references = JSON.parse(execFileSync(process.env.E2E_PHP_BINARY || 'php', ['tests/fixtures/work-permits-layout.php', 'work-permits', 'references'], { encoding: 'utf8' })).content;
+            await page.evaluate(html => {
+                window.wspace.page.dispose();
+                document.body.innerHTML = html;
+                window.wspace.page.initialize();
+            }, references);
+            assert.equal(await page.locator('[data-wp-personal]').isVisible(), false, 'Документы скрыты в разделе справочников');
+            assert.equal(await page.locator('[data-wp-admin]').isVisible(), true);
+        }
+        const details = actualWorkPermits ? page.locator('[data-wp-admin]') : page.locator('details').first();
         const summary = details.locator('summary').first();
         assert.equal(await summary.evaluate(el => getComputedStyle(el, '::after').content), '""', 'Chevron must not be a text glyph');
         const height = () => details.evaluate(el => el.getBoundingClientRect().height);
@@ -50,7 +61,7 @@ try {
         await summary.click();
         await page.waitForTimeout(45);
         await summary.click();
-        await page.waitForFunction(() => document.querySelector('details').getAnimations().length === 0);
+        await details.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
         assert.equal(await details.getAttribute('open'), null, 'Fast reversal must finish closed');
         const action = actualWorkPermits ? page.locator('.wp-journal__shortcuts a').first() : page.locator('button');
         await action.hover();
@@ -65,7 +76,7 @@ try {
         assert.equal(await details.getAttribute('open'), '', 'AJAX reinitialization must not duplicate listeners');
         assert.deepEqual(errors, []);
         if (actualWorkPermits) {
-            await page.locator('details').nth(1).evaluate(el => { el.open = true; });
+            await page.locator('[data-wp-template-admin]').evaluate(el => { el.open = true; });
             const copy = page.locator('[data-wp-copy-job]');
             assert.equal(await copy.evaluate(el => el.closest('label')), null, 'Action must not belong to the textarea label');
             await copy.hover();

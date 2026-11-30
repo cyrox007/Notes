@@ -74,8 +74,23 @@ ob_start();
             <div class="file-manager__grid">
                 <?php foreach ($items as $item): ?>
                     <?php if (!is_array($item)) { continue; } ?>
-                    <div class="file-manager__item">
-                        <div class="file-manager__item-icon"><i class="fa <?= ($item['type'] ?? '') === 'folder' ? 'fa-folder' : 'fa-file-o' ?>" aria-hidden="true"></i></div>
+                    <?php
+                    $extension = strtolower(pathinfo((string) ($item['name'] ?? ''), PATHINFO_EXTENSION));
+                    $fileIcon = match ($extension) {
+                        'pdf' => 'fa-file-pdf-o',
+                        'doc', 'docx', 'odt' => 'fa-file-word-o',
+                        'xls', 'xlsx', 'csv', 'ods' => 'fa-file-excel-o',
+                        'ppt', 'pptx', 'odp' => 'fa-file-powerpoint-o',
+                        'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg' => 'fa-file-image-o',
+                        'zip', 'rar', '7z', 'gz', 'tar' => 'fa-file-archive-o',
+                        'mp3', 'ogg', 'wav', 'flac' => 'fa-file-audio-o',
+                        'mp4', 'webm', 'avi', 'mov' => 'fa-file-video-o',
+                        'txt', 'md', 'log' => 'fa-file-text-o',
+                        default => 'fa-file-o',
+                    };
+                    ?>
+                    <div class="file-manager__item" data-type="<?= ($item['type'] ?? '') === 'folder' ? 'folder' : 'file' ?>" data-extension="<?= $view->e($extension) ?>">
+                        <div class="file-manager__item-icon"><i class="fa <?= ($item['type'] ?? '') === 'folder' ? 'fa-folder' : $fileIcon ?>" aria-hidden="true"></i></div>
                         <div class="file-manager__item-name">
                             <?php if (($item['type'] ?? '') === 'folder'): ?>
                                 <a href="<?= $view->e($folderLink((int) $item['id'])) ?>"><?= $view->e($item['name']) ?></a>
@@ -92,6 +107,11 @@ ob_start();
                                 <?= !empty($item['inherit_acl']) ? 'Наследует права' : 'Собственные правила' ?>
                             <?php endif; ?>
                         </div>
+                        <button type="button" class="ui-button ui-button--secondary filespace-properties-trigger" data-filespace-properties="filespace-object-<?= (int) $item['id'] ?>">Свойства и настройки</button>
+                        <dialog class="filespace-properties ui-form" id="filespace-object-<?= (int) $item['id'] ?>" aria-labelledby="filespace-title-<?= (int) $item['id'] ?>">
+                            <div class="filespace-properties__header"><h2 id="filespace-title-<?= (int) $item['id'] ?>"><?= $view->e($item['name']) ?></h2><button type="button" class="ui-button ui-button--secondary" data-filespace-close>Закрыть</button></div>
+                            <p><?= ($item['type'] ?? '') === 'folder' ? 'Папка' : 'Файл' ?> · <?= !empty($item['inherit_acl']) ? 'Наследует права' : 'Собственные правила' ?></p>
+                            <?php if (($item['type'] ?? '') === 'folder'): ?><a class="ui-button ui-button--secondary" href="<?= $view->e($folderLink((int) $item['id'])) ?>#filespace-permissions">Настроить права папки</a><?php endif; ?>
                         <?php $objectAction = $view->route('files_global_object_mutate', ['nodeId' => (int) $item['id']]); ?>
                         <?php if (!empty($item['can_rename'])): ?>
                             <form method="post" action="<?= $view->e($objectAction) ?>" data-filespace-action>
@@ -149,6 +169,7 @@ ob_start();
                                 <button type="submit" class="file-manager__btn file-manager__btn--secondary ui-button ui-button--primary">В корзину</button>
                             </form>
                         <?php endif; ?>
+                        </dialog>
                     </div>
                 <?php endforeach; ?>
             </div>
@@ -192,8 +213,8 @@ ob_start();
                 <input type="hidden" name="parent_id" value="<?= $folderId === null ? '' : (int) $folderId ?>">
                 <input type="hidden" name="expected_version" value="<?= $folderVersion ?>">
                 <input type="hidden" name="command_id" value="<?= $view->e($command()) ?>">
-                <label for="filespace-folder-name">Название</label>
-                <input id="filespace-folder-name" name="name" type="text" maxlength="255" required>
+                <label for="filespace-folder-name">Название
+                <input id="filespace-folder-name" name="name" type="text" maxlength="255" required></label>
                 <button class="file-manager__btn file-manager__btn--primary ui-button ui-button--primary" type="submit">Создать</button>
             </form>
         </section>

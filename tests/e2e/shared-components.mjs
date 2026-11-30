@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const browser = await chromium.launch({headless:true,...(process.env.E2E_CHROMIUM_PATH ? {executablePath:process.env.E2E_CHROMIUM_PATH} : {})});
 try {
- for (const module of ['work-permits','defects','spaces','admin-spaces']) {
-  const fixture=JSON.parse(execFileSync(process.env.E2E_PHP_BINARY||'php',['tests/fixtures/work-permits-layout.php',module],{encoding:'utf8'}));
+ for (const [module, section] of [['work-permits','documents'],['work-permits','journal'],['work-permits','references'],['defects',''],['spaces',''],['admin-spaces','']]) {
+  const fixture=JSON.parse(execFileSync(process.env.E2E_PHP_BINARY||'php',['tests/fixtures/work-permits-layout.php',module,section],{encoding:'utf8'}));
   for(const width of [1440,390]) for(const theme of ['light','dark']) {
    const page=await browser.newPage({viewport:{width,height:1000}});
    const errors=[];page.on('pageerror',e=>errors.push(e.message));
@@ -40,7 +40,7 @@ try {
    const bad=await page.locator('.ui-form input:not([type=hidden]):visible,.ui-form select:visible').evaluateAll(nodes=>nodes.filter(el=>!['checkbox','radio','file'].includes(el.type)&&!el.multiple).filter(el=>el.getBoundingClientRect().height>42).map(el=>el.name));
    assert.deepEqual(bad,[],`${module} stretched controls at ${width}px`);
    assert.deepEqual(errors,[]);
-   if(process.env.E2E_SCREENSHOT_DIR){mkdirSync(process.env.E2E_SCREENSHOT_DIR,{recursive:true});await page.screenshot({path:resolve(process.env.E2E_SCREENSHOT_DIR,`${module}-${theme}-${width}.png`),fullPage:true});}
+   if(process.env.E2E_SCREENSHOT_DIR){mkdirSync(process.env.E2E_SCREENSHOT_DIR,{recursive:true});await page.screenshot({path:resolve(process.env.E2E_SCREENSHOT_DIR,`${module}-${section}-${theme}-${width}.png`),fullPage:true});}
    await page.close();
   }
  }
