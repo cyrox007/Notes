@@ -151,7 +151,7 @@ const server = http.createServer(async (req, res) => {
     const body = new URLSearchParams(await readBody(req));
     const version = Number(body.get('expected_version'));
     const status = body.get('status');
-    if (!/^perf-task-[0-9]+-[0-9]+$/.test(body.get('command_id') || '')
+    if (!/^perf-task-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.get('command_id') || '')
         || !['in_progress', 'review'].includes(status)) {
       errors.push('Неверная изменяющая команда Tasks');
       res.writeHead(422).end();

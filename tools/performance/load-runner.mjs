@@ -331,7 +331,7 @@ async function taskStatusChange(vu, op) {
   const nextStatus = task.status === 'in_progress' ? 'review' : 'in_progress';
   const body = new URLSearchParams({
     expected_version: String(task.version),
-    command_id: 'perf-task-' + vu.id + '-' + (++globalSequence),
+    command_id: 'perf-task-' + randomUUID(),
     status: nextStatus,
     csrf_token: vu.csrfToken,
   }).toString();
