@@ -254,6 +254,16 @@ const server = http.createServer(async (req, res) => {
     res.end('<input name="csrf_token" value="' + state.csrf + '">');
     return;
   }
+  if (req.method === 'DELETE' && pathname.startsWith('/api/calendar/events/')) {
+    if (req.headers['content-type'] || (await readBody(req)).length > 0) {
+      errors.push('Удаление события Calendar отправило JSON-заголовок или тело');
+      res.writeHead(400).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok' }));
+    return;
+  }
   if (req.method === 'POST' && pathname === '/api/calendar/events/') {
     res.writeHead(201, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ event: { uid: 'event-' + Date.now() } }));

@@ -505,10 +505,17 @@ async function calendarUpdate(vu, op) {
 async function calendarDelete(vu, op) {
   if (!vu.csrfToken || vu.calendarUids.length === 0) return calendarReadFallback(vu, op);
   const index = randomInt(0, vu.calendarUids.length - 1);
-  const [uid] = vu.calendarUids.splice(index, 1);
-  return measuredRequest(vu, op, 'DELETE', `/api/calendar/events/${encodeURIComponent(uid)}`, {
-    headers: jsonHeaders(vu),
+  const uid = vu.calendarUids[index];
+  const response = await measuredRequest(vu, op, 'DELETE', `/api/calendar/events/${encodeURIComponent(uid)}`, {
+    headers: { Accept: 'application/json', 'X-CSRF-Token': vu.csrfToken },
+    captureBody: true,
+    expectedStatus: 200,
+    validateBody: body => safeJson(body)?.status === 'ok',
   });
+  if (response.status === 200 && safeJson(response.body)?.status === 'ok') {
+    vu.calendarUids.splice(index, 1);
+  }
+  return response;
 }
 
 async function calendarReadFallback(vu, op) {
