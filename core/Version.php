@@ -10,11 +10,11 @@ namespace Core;
 
 class Version
 {
-    public const VERSION = '1.2.0-rc.1';
+    public const VERSION = '1.3.0-alpha.1';
     public const PRODUCT_NAME = 'Workspace Organizer';
-    public const STATUS = 'rc';
-    public const VERSION_CODE = 12000;
-    public const RELEASE_DATE = '2026-11-09';
+    public const STATUS = 'alpha';
+    public const VERSION_CODE = 13000;
+    public const RELEASE_DATE = '2026-11-30';
 
     public static function getFullVersion(): string
     {

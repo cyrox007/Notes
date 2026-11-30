@@ -2,6 +2,10 @@
 
 declare(strict_types=1);
 
+if (PHP_VERSION_ID < 80400) {
+    throw new RuntimeException('Для ядра Notes 1.3 требуется PHP 8.4 или новее.');
+}
+
 // Загрузка окружения и инфраструктура являются внутренними. Запуск не должен
 // зависеть от Composer/vendor, чтобы приложение стартовало прямо из релизного пакета.
 $requireCoreBootstrapFile = static function (string $path, string $error): void {

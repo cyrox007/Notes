@@ -15,7 +15,7 @@ use Throwable;
  */
 final class CliRuntime
 {
-    private const string MINIMUM_PHP_VERSION = '8.3.0';
+    private const string MINIMUM_PHP_VERSION = '8.4.0';
 
     public static function projectRoot(): string
     {
@@ -36,7 +36,7 @@ final class CliRuntime
         fwrite(
             STDERR,
             sprintf(
-                "Для команд Workspace Organizer 1.2 требуется PHP %s или новее; запущен PHP %s.\n",
+                "Для команд Workspace Organizer 1.3 требуется PHP %s или новее; запущен PHP %s.\n",
                 self::MINIMUM_PHP_VERSION,
                 PHP_VERSION
             )
@@ -61,7 +61,7 @@ final class CliRuntime
         fwrite(
             STDERR,
             sprintf(
-                "Для служебных команд Workspace Organizer 1.2 требуется PHP %s или новее; запущен PHP %s.\n",
+                "Для служебных команд Workspace Organizer 1.3 требуется PHP %s или новее; запущен PHP %s.\n",
                 self::MINIMUM_PHP_VERSION,
                 PHP_VERSION
             )

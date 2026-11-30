@@ -61,8 +61,8 @@ recordHealth(
     $checks,
     $failed,
     'php_version',
-    version_compare(PHP_VERSION, '8.3.0', '>='),
-    PHP_VERSION . ' (технический минимум линии 1.2 — PHP 8.3)'
+    version_compare(PHP_VERSION, '8.4.0', '>='),
+    PHP_VERSION . ' (технический минимум линии 1.3 — PHP 8.4)'
 );
 foreach (['mysqli', 'pdo_mysql', 'mbstring', 'sodium', 'openssl', 'zlib', 'fileinfo', 'gd'] as $extension) {
     recordHealth($checks, $failed, 'extension_' . $extension, extension_loaded($extension));
