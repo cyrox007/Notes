@@ -86,6 +86,7 @@ jobs:
           fi
           php candidate/tests/integration/upgrade_12000_to_13000_baseline.php prepare
           php candidate/tests/integration/upgrade_12000_to_13000_baseline.php backup
+          php candidate/tests/integration/upgrade_12000_to_13000_baseline.php restore
           cp "$UPGRADE_TEST_STORAGE/file_manager/probe.txt" "$UPGRADE_BACKUP_STORAGE"
           php candidate/tests/integration/upgrade_12000_to_13000_baseline.php verify
           # Предварительная проверка именно неизменённого обновлятора опубликованной 1.2.

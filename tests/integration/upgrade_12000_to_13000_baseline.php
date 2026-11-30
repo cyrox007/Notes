@@ -79,7 +79,7 @@ function snapshotDatabase(mysqli $raw): array
             $rows[] = serialize($record);
         }
         sort($rows, SORT_STRING);
-        $snapshot[$name] = hash('sha256', serialize([$definition, $rows]));
+        $snapshot[$name] = ['schema' => hash('sha256', $definition), 'rows' => hash('sha256', serialize($rows))];
     }
     ksort($snapshot);
     return $snapshot;
@@ -95,10 +95,10 @@ $storage = (string) getenv('UPGRADE_TEST_STORAGE');
 checkUpgrade(PHP_VERSION_ID >= 80400 && getenv('CI') === 'true', 'Испытание разрешено только в CI на PHP 8.4+');
 checkUpgrade($dbName === 'workspace_upgrade_13_test' && $host === '127.0.0.1', 'Требуется отдельная одноразовая локальная БД');
 checkUpgrade(in_array($prefix, ['', 'nt13_'], true), 'Неизвестный тестовый DBPREFIX');
-checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'backup', 'verify'], true), 'Не задан опубликованный источник или режим');
+checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'backup', 'restore', 'verify'], true), 'Не задан опубликованный источник или режим');
 checkUpgrade($storage !== '' && is_dir(dirname($storage)) && !is_link($storage), 'Не задан отдельный каталог испытания');
 
-$runtime = $phase === 'verify' ? $root : $source;
+$runtime = in_array($phase, ['restore', 'verify'], true) ? $root : $source;
 require_once $runtime . '/core/ModuleManifest.php';
 require_once $runtime . '/core/DatabaseOwnership.php';
 require_once $runtime . '/core/InstallerDatabaseService.php';
@@ -148,7 +148,6 @@ if ($phase === 'prepare') {
 if ($phase === 'backup') {
     // Реальные службы опубликованной 1.2; восстановление только в отдельную БД.
     require_once $source . '/core/UpdateBackupManager.php';
-    require_once $source . '/core/UpdateDatabaseRestorer.php';
     $backupFile = (string) getenv('UPGRADE_BACKUP_FILE');
     $backupRoot = dirname(dirname($backupFile));
     $transaction = basename(dirname($backupFile));
@@ -162,6 +161,19 @@ if ($phase === 'backup') {
     $verified = $manager->verify($backup['backup_dir'], $transaction);
     checkUpgrade(hash_equals($verified['database']['sha256'], (string) hash_file('sha256', $backupFile)),
         'Не подтверждена контрольная сумма штатной копии');
+    echo 'Штатная копия опубликованной 1.2 создана и проверена.' . PHP_EOL;
+    exit(0);
+}
+
+if ($phase === 'restore') {
+    // Копию создал неизменённый исходный runtime; проверяем её восстановление
+    // отдельно целевыми службами 1.3, не изменяя исходный пакет.
+    require_once $root . '/core/UpdateBackupManager.php';
+    require_once $root . '/core/UpdateDatabaseRestorer.php';
+    $backupFile = (string) getenv('UPGRADE_BACKUP_FILE');
+    $transaction = basename(dirname($backupFile));
+    $manager = new \Core\UpdateBackupManager(dirname(dirname($backupFile)), $source);
+    $verified = $manager->verify(dirname($backupFile), $transaction);
     $restoreName = 'workspace_upgrade_13_restore';
     $foreign = new mysqli($host, $user, $password, $restoreName, $port);
     $foreign->set_charset('utf8mb4');
@@ -223,7 +235,28 @@ checkUpgrade(snapshotDatabase($raw) === $initial, 'Отказ без журна�
 // Проверенная копия исходной БД и файла создаётся отдельным шагом CI.
 $restored = new mysqli($host, $user, $password, 'workspace_upgrade_13_restore', $port);
 $restored->set_charset('utf8mb4');
-checkUpgrade(snapshotDatabase($restored) === $initial, 'Копия БД не восстановлена побайтно по контрольному снимку');
+$restoredSnapshot = snapshotDatabase($restored);
+if ($restoredSnapshot !== $initial) {
+    $changed = [];
+    foreach (array_unique([...array_keys($initial), ...array_keys($restoredSnapshot)]) as $name) {
+        if (!isset($initial[$name], $restoredSnapshot[$name])) {
+            $changed[] = $name . ': отсутствует';
+            continue;
+        }
+        foreach (['schema', 'rows'] as $part) {
+            if ($initial[$name][$part] !== $restoredSnapshot[$name][$part]) {
+                $changed[] = $name . ': ' . $part;
+            }
+        }
+        // Только синтетическая схема стенда, без вывода строк/секретов.
+        if ($initial[$name]['schema'] !== $restoredSnapshot[$name]['schema']) {
+            $quoted = chr(96) . $name . chr(96);
+            echo 'До: ' . $raw->query('SHOW CREATE TABLE ' . $quoted)->fetch_row()[1] . PHP_EOL;
+            echo 'После: ' . $restored->query('SHOW CREATE TABLE ' . $quoted)->fetch_row()[1] . PHP_EOL;
+        }
+    }
+    throw new RuntimeException('Копия БД отличается: ' . implode(', ', $changed));
+}
 $restored->close();
 checkUpgrade(hash_file('sha256', (string) getenv('UPGRADE_BACKUP_STORAGE')) === $fileHash, 'Не сохранена копия файла');
 
