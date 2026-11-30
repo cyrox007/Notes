@@ -93,11 +93,44 @@ final class MigrationBaseline
 
         $sourceVersionCode = (int) ($journal['installed_version_code'] ?? 0);
         if ($sourceVersionCode < 1
-            || !array_key_exists($sourceVersionCode, self::LAST_MIGRATION_BY_VERSION)) {
+            || ($sourceVersionCode !== 12000 && !array_key_exists($sourceVersionCode, self::LAST_MIGRATION_BY_VERSION))) {
             return null;
         }
 
         return $sourceVersionCode;
+    }
+
+    /**
+     * Для исходной 1.2 не подменяем отсутствующий журнал догадкой по версии.
+     * До отдельной сверки схемы и состава модулей старые SQL не запускаются.
+     *
+     * @param list<string> $canonical
+     * @param list<string> $selected
+     * @param array<string,mixed> $applied
+     */
+    public static function assertTrackedSource12000(
+        ?int $sourceVersionCode,
+        array $canonical,
+        array $selected,
+        array $applied
+    ): void {
+        if ($sourceVersionCode !== 12000) {
+            return;
+        }
+
+        $last = array_search('20261029_defects_archive.sql', $canonical, true);
+        if ($last === false) {
+            throw new RuntimeException('В целевом пакете отсутствует граница опубликованных миграций 1.2.');
+        }
+
+        $historical = array_intersect(array_slice($canonical, 0, $last + 1), $selected);
+        $missing = array_diff($historical, array_keys($applied));
+        if ($missing !== []) {
+            throw new RuntimeException(
+                'Переход с 1.2 остановлен: неполный журнал исторических миграций ('
+                . count($missing) . '). Требуется сверка исходной схемы и состава модулей.'
+            );
+        }
     }
 
     private static function normalizePath(string $path): string

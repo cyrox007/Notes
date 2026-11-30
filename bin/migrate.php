@@ -271,6 +271,8 @@ try {
         );
     }
 
+    \\Core\\MigrationBaseline::assertTrackedSource12000($baselineVersionCode, $canonical, $manifest, $applied);
+
     if (!$ledgerPresent && is_int($baselineVersionCode) && $baselineVersionCode > 0) {
         $baseline = \Core\MigrationBaseline::appliedNames($canonical, $baselineVersionCode);
         foreach ($baseline as $filename) {
