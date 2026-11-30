@@ -73,13 +73,38 @@ function snapshotDatabase(mysqli $raw): array
         $name = $row[0];
         checkUpgrade(preg_match('/^[a-zA-Z0-9_]+$/D', $name) === 1, 'Неожиданное имя таблицы');
         $definition = $raw->query('SHOW CREATE TABLE ' . chr(96) . $name . chr(96))->fetch_row()[1];
+        // MySQL может вывести тот же COLLATE с явным CHARACTER SET после
+        // повторного CREATE. Проверяем реальные метаданные каждого столбца,
+        // а из DDL убираем только эту избыточную запись.
+        $stmt = $raw->prepare('SELECT COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, CHARACTER_SET_NAME, COLLATION_NAME, GENERATION_EXPRESSION, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY ORDINAL_POSITION');
+        $stmt->bind_param('s', $name);
+        $stmt->execute();
+        $columns = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+        $stmt->close();
+        $ddl = explode("\n", $definition);
+        foreach ($columns as $column) {
+            if ($column['CHARACTER_SET_NAME'] === null || $column['COLLATION_NAME'] === null) {
+                continue;
+            }
+            $start = '  ' . chr(96) . $column['COLUMN_NAME'] . chr(96) . ' ';
+            $pattern = '/ CHARACTER SET ' . preg_quote($column['CHARACTER_SET_NAME'], '/')
+                . '(?= COLLATE ' . preg_quote($column['COLLATION_NAME'], '/') . '(?:[ ,]|$))/';
+            foreach ($ddl as &$line) {
+                if (str_starts_with($line, $start)) {
+                    $line = preg_replace($pattern, '', $line, 1);
+                    break;
+                }
+            }
+            unset($line);
+        }
+        $definition = implode("\n", $ddl);
         $result = $raw->query('SELECT * FROM ' . chr(96) . $name . chr(96));
         $rows = [];
         while ($record = $result->fetch_assoc()) {
             $rows[] = serialize($record);
         }
         sort($rows, SORT_STRING);
-        $snapshot[$name] = ['schema' => hash('sha256', $definition), 'rows' => hash('sha256', serialize($rows))];
+        $snapshot[$name] = ['schema' => hash('sha256', serialize([$definition, $columns])), 'rows' => hash('sha256', serialize($rows))];
     }
     ksort($snapshot);
     return $snapshot;
@@ -248,15 +273,13 @@ if ($restoredSnapshot !== $initial) {
                 $changed[] = $name . ': ' . $part;
             }
         }
-        // Только синтетическая схема стенда, без вывода строк/секретов.
-        if ($initial[$name]['schema'] !== $restoredSnapshot[$name]['schema']) {
-            $quoted = chr(96) . $name . chr(96);
-            echo 'До: ' . $raw->query('SHOW CREATE TABLE ' . $quoted)->fetch_row()[1] . PHP_EOL;
-            echo 'После: ' . $restored->query('SHOW CREATE TABLE ' . $quoted)->fetch_row()[1] . PHP_EOL;
-        }
+
     }
     throw new RuntimeException('Копия БД отличается: ' . implode(', ', $changed));
 }
+$triggerQuery = 'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_ORDER, ACTION_TIMING, ACTION_STATEMENT, SQL_MODE, DEFINER, CHARACTER_SET_CLIENT, COLLATION_CONNECTION, DATABASE_COLLATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME';
+checkUpgrade($raw->query($triggerQuery)->fetch_all(MYSQLI_ASSOC) === $restored->query($triggerQuery)->fetch_all(MYSQLI_ASSOC),
+    'Копия не сохранила определения триггеров');
 $restored->close();
 checkUpgrade(hash_file('sha256', (string) getenv('UPGRADE_BACKUP_STORAGE')) === $fileHash, 'Не сохранена копия файла');
 
