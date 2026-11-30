@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services;
 
 require_once __DIR__ . '/AdminBackupFiles.php';
+require_once __DIR__ . '/AdminRestoreRecovery.php';
 require_once dirname(__DIR__, 3) . '/core/UpdateBackupManager.php';
 require_once dirname(__DIR__, 3) . '/core/UpdateDatabaseRestorer.php';
 require_once dirname(__DIR__, 3) . '/core/PrivateStorageResolver.php';
@@ -30,6 +31,7 @@ final class AdminBackupService
     private string $backupRoot;
     private UpdateBackupManager $manager;
     private AdminBackupFiles $files;
+    private AdminRestoreRecovery $recovery;
     private ?AdminBackupFiles $legacyFiles = null;
 
     public function __construct(?string $applicationRoot = null, ?string $privateRoot = null)
@@ -51,6 +53,7 @@ final class AdminBackupService
         $this->backupRoot = $this->privateRoot . '/admin-backups';
         $this->manager = new UpdateBackupManager($this->backupRoot, $app, [$private]);
         $this->files = new AdminBackupFiles($this->privateRoot);
+        $this->recovery = new AdminRestoreRecovery($this->backupRoot);
         $legacyRoot = $this->applicationRoot . '/uploads';
         if (is_link($legacyRoot)) {
             throw new RuntimeException('Публичный каталог старых вложений не может быть ссылкой');
@@ -135,6 +138,41 @@ final class AdminBackupService
      */
     public function restore(string $id): array
     {
+        return $this->recovery->locked(fn (): array => $this->restoreLocked($id));
+    }
+
+    /**
+     * Возврат только к защитному снимку активной прерванной операции.
+     * Проверка совпадения текущей схемы здесь невозможна: она могла быть
+     * частично удалена. Целостность, версия, привязка БД и префикс обязательны.
+     */
+    public function recoverInterrupted(string $transaction): array
+    {
+        if (PHP_SAPI !== 'cli') {
+            throw new RuntimeException('Аварийное восстановление доступно только из консоли');
+        }
+        return $this->recovery->locked(function () use ($transaction): array {
+            $maintenance = $this->maintenance();
+            $state = $maintenance->state();
+            if (!$state['active'] || !$state['valid'] || $state['transaction_id'] !== $transaction) {
+                throw new RuntimeException('Нет совпадающей активной операции восстановления');
+            }
+            $id = $this->recovery->safetyId($transaction);
+            $safe = $this->verify($id);
+            if ((int) $safe['manifest']['version_code'] !== Version::VERSION_CODE
+                || (string) $safe['manifest']['version'] !== Version::VERSION) {
+                throw new RuntimeException('Версия защитной копии не совпадает с установленной');
+            }
+            // В случае любого сбоя маркер и журнал сохраняются для повтора.
+            $this->restoreSafety($safe);
+            $maintenance->leave($transaction);
+            $this->recovery->forget($transaction);
+            return ['safety_id' => $id];
+        });
+    }
+
+    private function restoreLocked(string $id): array
+    {
         $source = $this->verify($id);
         $this->assertCompatible($source);
         $transaction = 'restore-' . bin2hex(random_bytes(10));
@@ -168,6 +206,7 @@ final class AdminBackupService
             }
 
             // С этого места вмешательство в рабочую БД возможно.
+            $this->recovery->record($transaction, $safety['id']);
             $changed = true;
             $this->restoreDatabase($source);
             $this->files->applyPrepared(
@@ -190,28 +229,7 @@ final class AdminBackupService
                 $recovered = false;
                 try {
                     $safe = $this->verify($safety['id']);
-                    $this->restoreDatabase($safe);
-                    $fallback = $this->files->prepareRestore(
-                        $this->backupRoot . '/' . $safety['id'] . '/private',
-                        $safe['manifest']['files'],
-                        bin2hex(random_bytes(8))
-                    );
-                    $this->files->applyPrepared(
-                        $fallback,
-                        $safe['manifest']['files'],
-                        bin2hex(random_bytes(8))
-                    );
-                    if ($this->legacyFiles !== null) {
-                        $legacyFallback = $this->legacyFiles->prepareRestore(
-                            $this->backupRoot . '/' . $safety['id'] . '/legacy-uploads',
-                            $safe['manifest']['legacy_files'],
-                            bin2hex(random_bytes(8))
-                        );
-                        $this->legacyFiles->applyPrepared(
-                            $legacyFallback, $safe['manifest']['legacy_files'],
-                            bin2hex(random_bytes(8))
-                        );
-                    }
+                    $this->restoreSafety($safe);
                     $recovered = true;
                 } catch (Throwable $rollbackError) {
                     error_log('Критическая ошибка отката резервной копии: ' . $rollbackError->getMessage());
@@ -233,7 +251,37 @@ final class AdminBackupService
             }
             if ($recovered) {
                 $maintenance->leave($transaction);
+                $this->recovery->forget($transaction);
             }
+        }
+    }
+
+    /** @param array<string,mixed> $safe */
+    private function restoreSafety(array $safe): void
+    {
+        $id = $safe['id'];
+        $stage = $this->files->prepareRestore(
+            $this->backupRoot . '/' . $id . '/private',
+            $safe['manifest']['files'],
+            bin2hex(random_bytes(8))
+        );
+        $legacy = null;
+        try {
+            if ($this->legacyFiles !== null) {
+                $legacy = $this->legacyFiles->prepareRestore(
+                    $this->backupRoot . '/' . $id . '/legacy-uploads',
+                    $safe['manifest']['legacy_files'],
+                    bin2hex(random_bytes(8))
+                );
+            }
+            $this->restoreDatabase($safe);
+            $this->files->applyPrepared($stage, $safe['manifest']['files'], bin2hex(random_bytes(8)));
+            if ($legacy !== null && $this->legacyFiles !== null) {
+                $this->legacyFiles->applyPrepared($legacy, $safe['manifest']['legacy_files'], bin2hex(random_bytes(8)));
+            }
+        } finally {
+            if (is_dir($stage)) UpdatePath::removeTree($stage);
+            if ($legacy !== null && is_dir($legacy)) UpdatePath::removeTree($legacy);
         }
     }
 

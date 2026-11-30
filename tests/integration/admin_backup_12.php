@@ -177,6 +177,31 @@ try {
         || ($prefix !== '' && (int) $db->query('SELECT id FROM foreign_unrelated')->fetch_row()[0] !== 55)) {
         throw new RuntimeException('Повторное восстановление изменило версию, чужие данные или не вернуло исходное состояние');
     }
+    // Моделируем частично изменённую БД после прерывания процесса:
+    // журнал защитной точки записан, активный маркер оставлен, рабочая таблица исчезла.
+    $transaction = 'restore-' . bin2hex(random_bytes(10));
+    $journal = new App\Services\AdminRestoreRecovery($private . '/admin-backups');
+    $maintenance->enter($transaction, 'Стенд прерванного восстановления');
+    $journal->record($transaction, $result['safety_id']);
+    backupReject(fn () => $service->recoverInterrupted('restore-' . str_repeat('0', 20)), 'Нет совпадающей');
+    $journal->locked(function () use ($service, $transaction): void {
+        backupReject(fn () => $service->recoverInterrupted($transaction), 'Другое восстановление ещё выполняется');
+    });
+    $db->query("DROP TABLE {$quoted}");
+    file_put_contents($private . '/user-data/document.txt', 'Неполное восстановление');
+    $recovered = $service->recoverInterrupted($transaction);
+    if ($recovered['safety_id'] !== $result['safety_id']
+        || $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
+        || file_get_contents($private . '/user-data/document.txt') !== $beforeFile
+        || file_get_contents($private . '/user-data/extra.txt') !== 'Лишний файл'
+        || file_get_contents($legacyDirectory . '/avatar.jpg') !== 'изменённый старый аватар'
+        || $maintenance->state()['active']
+        || hash_file('sha256', $root . '/core/Version.php') !== $versionHash
+        || ($prefix !== '' && (int) $db->query('SELECT id FROM foreign_unrelated')->fetch_row()[0] !== 55)) {
+        throw new RuntimeException('Аварийный возврат не восстановил защитный снимок');
+    }
+    backupReject(fn () => $service->recoverInterrupted($transaction), 'Нет совпадающей');
+    echo 'Подтверждён аварийный возврат защитного снимка после частичного изменения БД.' . PHP_EOL;
     echo 'Подтверждены отказ повреждения, конкурирующая операция, возврат защитного снимка и повтор без смены версии.' . PHP_EOL;
     echo "[OK] Резервная копия, повреждение, восстановление MySQL и файлов; префикс: "
         . ($prefix === '' ? 'нет' : $prefix) . "\n";
