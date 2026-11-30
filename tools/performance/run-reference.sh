@@ -82,16 +82,12 @@ node tools/performance/load-runner.mjs \
 RUNNER_STATUS=$?
 set -e
 
-if kill -0 "$METRICS_PID" 2>/dev/null; then
-  wait "$METRICS_PID" || METRICS_STATUS=$?
-else
-  METRICS_STATUS=0
-fi
-METRICS_STATUS="${METRICS_STATUS:-0}"
+METRICS_STATUS=0
+wait "$METRICS_PID" || METRICS_STATUS=$?
 trap - EXIT INT TERM
 
 {
-  echo "Workspace Organizer 1.2 — эталонный нагрузочный прогон"
+  php -r 'require "core/Version.php"; echo "Workspace Organizer ", Core\Version::VERSION, " — эталонный нагрузочный прогон\n";'
   echo "commit=$COMMIT_SHA"
   echo "environment=$PERF_ENVIRONMENT_NAME"
   echo "started_profile_seconds=$TOTAL_SECONDS"
