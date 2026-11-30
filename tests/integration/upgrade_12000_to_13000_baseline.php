@@ -278,20 +278,16 @@ if ($restoredSnapshot !== $initial) {
     throw new RuntimeException('Копия БД отличается: ' . implode(', ', $changed));
 }
 $triggerQuery = 'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_ORDER, ACTION_TIMING, ACTION_STATEMENT, SQL_MODE, DEFINER, CHARACTER_SET_CLIENT, COLLATION_CONNECTION, DATABASE_COLLATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME';
-$originalTriggers = $raw->query($triggerQuery)->fetch_all(MYSQLI_ASSOC);
-$restoredTriggers = $restored->query($triggerQuery)->fetch_all(MYSQLI_ASSOC);
-if ($originalTriggers !== $restoredTriggers) {
-    // Только синтетическая схема испытания; ни строки БД, ни ключи не выводятся.
-    foreach ($originalTriggers as $index => $trigger) {
-        foreach ($trigger as $key => $value) {
-            if (($restoredTriggers[$index][$key] ?? null) !== $value) {
-                echo $trigger['TRIGGER_NAME'] . ' / ' . $key . ': '
-                    . json_encode([$value, $restoredTriggers[$index][$key] ?? null], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
-            }
-        }
+$readTriggers = static function (mysqli $db) use ($triggerQuery): array {
+    $rows = $db->query($triggerQuery)->fetch_all(MYSQLI_ASSOC);
+    foreach ($rows as &$row) {
+        // Удаляем только внешний SQL-разделитель; тело и метаданные неизменны.
+        $row['ACTION_STATEMENT'] = preg_replace('/;\s*$/D', '', rtrim($row['ACTION_STATEMENT']));
     }
-    throw new RuntimeException('Копия не сохранила определения триггеров');
-}
+    unset($row);
+    return $rows;
+};
+checkUpgrade($readTriggers($raw) === $readTriggers($restored), 'Копия не сохранила определения триггеров');
 $restored->close();
 checkUpgrade(hash_file('sha256', (string) getenv('UPGRADE_BACKUP_STORAGE')) === $fileHash, 'Не сохранена копия файла');
 

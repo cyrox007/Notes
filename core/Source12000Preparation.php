@@ -141,6 +141,8 @@ final class Source12000Preparation
         $result = $db->query('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_ORDER, ACTION_TIMING, ACTION_STATEMENT, SQL_MODE, DEFINER, CHARACTER_SET_CLIENT, COLLATION_CONNECTION, DATABASE_COLLATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME');
         while ($row = $result->fetch_assoc()) {
             if ($this->scoped($row['TRIGGER_NAME']) || in_array($row['EVENT_OBJECT_TABLE'], [...$this->tables, $ledger], true)) {
+                // MySQL может убрать внешний разделитель после повторного CREATE.
+                $row['ACTION_STATEMENT'] = preg_replace('/;\s*$/D', '', rtrim($row['ACTION_STATEMENT']));
                 $triggers[$row['TRIGGER_NAME']] = $row;
             }
         }
