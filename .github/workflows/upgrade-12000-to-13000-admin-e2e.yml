@@ -17,10 +17,16 @@ jobs:
         prefix: ['', 'nt13_']
         history: ['clean', 'migrated']
         composition: ['full', 'without-defects']
+        transition: ['same', 'add']
         database:
           - {name: 'MySQL 8.4', image: 'mysql:8.4', health: 'mysqladmin ping -h 127.0.0.1 -uroot -proot'}
           - {name: 'MariaDB 10.11', image: 'mariadb:10.11', health: 'healthcheck.sh --connect --innodb_initialized'}
-    name: ${{ matrix.database.name }} / DBPREFIX=${{ matrix.prefix }} / ${{ matrix.history }} / ${{ matrix.composition }}
+        exclude:
+          - transition: add
+            history: migrated
+          - transition: add
+            composition: without-defects
+    name: ${{ matrix.database.name }} / DBPREFIX=${{ matrix.prefix }} / ${{ matrix.history }} / ${{ matrix.composition }} / ${{ matrix.transition }}
     services:
       mysql:
         image: ${{ matrix.database.image }}
@@ -45,6 +51,7 @@ jobs:
       DBPREFIX: ${{ matrix.prefix }}
       UPGRADE_HISTORY: ${{ matrix.history }}
       UPGRADE_COMPOSITION: ${{ matrix.composition }}
+      UPGRADE_TRANSITION: ${{ matrix.transition }}
       UPGRADE_SOURCE_ROOT: /tmp/workspace-1200-1300/source
       UPGRADE_TEST_STORAGE: /tmp/workspace-1200-1300/probe-storage
       UPGRADE_BACKUP_FILE: /tmp/workspace-1200-1300/source-backups/prepare-upgrade-12000/database.sql
@@ -300,10 +307,26 @@ jobs:
 
           # Проверяем фактическое дерево кандидата, которое сейчас будет подписано.
           mkdir "$DRILL/runtime-for-candidate"
-          php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
-            --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" \
-            --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
-          cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+          if [[ "$UPGRADE_TRANSITION" == add ]]; then
+            php tests/support/prepare_composition_probe_candidate.php "$TARGET"
+            php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
+              --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" --bridge \
+              --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            # Старый исполнитель резервирует только исходный состав.
+            cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            for name in UpdateMigrationPreflight.php PrefixMysqli.php; do
+              php -l "$DRILL/runtime-for-candidate/$name"
+              cmp "$UPGRADE_SOURCE_ROOT/core/$name" "$LIVE/core/$name"
+              install -m 644 "$DRILL/runtime-for-candidate/$name" "$LIVE/core/$name"
+            done
+            # Независимый процесс с классами именно подготовленной r2.
+            php tests/support/verify_composition_bridge.php "$TARGET"
+          else
+            php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
+              --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" \
+              --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+          fi
 
           cd "$DRILL"
           zip -qr "$DRILL/workspace-organizer-v1.3.0-alpha.1.zip" "$(basename "$TARGET")"
@@ -327,7 +350,7 @@ jobs:
             if (($manifest["min_source_version_code"]??0)!==12000) exit(1);
           ' "$DRILL/release-13000.json"
 
-          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
+          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/core/UpdateMigrationPreflight.php" "$LIVE/core/PrefixMysqli.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
           sha256sum "$LIVE/.env" > "$DRILL/environment.sha256"
           rm -f "$PRIVATE_KEY"
           test ! -e "$PRIVATE_KEY"
