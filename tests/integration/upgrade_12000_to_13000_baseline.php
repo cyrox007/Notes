@@ -95,10 +95,10 @@ $storage = (string) getenv('UPGRADE_TEST_STORAGE');
 checkUpgrade(PHP_VERSION_ID >= 80400 && getenv('CI') === 'true', 'Испытание разрешено только в CI на PHP 8.4+');
 checkUpgrade($dbName === 'workspace_upgrade_13_test' && $host === '127.0.0.1', 'Требуется отдельная одноразовая локальная БД');
 checkUpgrade(in_array($prefix, ['', 'nt13_'], true), 'Неизвестный тестовый DBPREFIX');
-checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'verify'], true), 'Не задан опубликованный источник или режим');
+checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'backup', 'verify'], true), 'Не задан опубликованный источник или режим');
 checkUpgrade($storage !== '' && is_dir(dirname($storage)) && !is_link($storage), 'Не задан отдельный каталог испытания');
 
-$runtime = $phase === 'prepare' ? $source : $root;
+$runtime = $phase === 'verify' ? $root : $source;
 require_once $runtime . '/core/ModuleManifest.php';
 require_once $runtime . '/core/DatabaseOwnership.php';
 require_once $runtime . '/core/InstallerDatabaseService.php';
@@ -142,6 +142,42 @@ if ($phase === 'prepare') {
     checkUpgrade(!is_dir($storage) && mkdir($storage . '/file_manager', 0700, true), 'Не удалось создать изолированное хранилище');
     checkUpgrade(file_put_contents($storage . '/file_manager/probe.txt', 'sentinel!') === 9, 'Не удалось записать файл');
     echo 'Создана схема опубликованного r2 и контрольные данные. Журнал не подменяется.' . PHP_EOL;
+    exit(0);
+}
+
+if ($phase === 'backup') {
+    // Реальные службы опубликованной 1.2; восстановление только в отдельную БД.
+    require_once $source . '/core/UpdateBackupManager.php';
+    require_once $source . '/core/UpdateDatabaseRestorer.php';
+    $backupFile = (string) getenv('UPGRADE_BACKUP_FILE');
+    $backupRoot = dirname(dirname($backupFile));
+    $transaction = basename(dirname($backupFile));
+    checkUpgrade($transaction === 'prepare-upgrade-12000' && basename($backupFile) === 'database.sql',
+        'Не задан отдельный путь штатной копии');
+    $db = new PrefixMysqli($host, $user, $password, $dbName, $port);
+    $db->set_charset('utf8mb4');
+    $manager = new \Core\UpdateBackupManager($backupRoot, $source);
+    $backup = $manager->create($transaction, $db);
+    $db->close();
+    $verified = $manager->verify($backup['backup_dir'], $transaction);
+    checkUpgrade(hash_equals($verified['database']['sha256'], (string) hash_file('sha256', $backupFile)),
+        'Не подтверждена контрольная сумма штатной копии');
+    $restoreName = 'workspace_upgrade_13_restore';
+    $foreign = new mysqli($host, $user, $password, $restoreName, $port);
+    $foreign->set_charset('utf8mb4');
+    checkUpgrade($foreign->query('SHOW FULL TABLES')->num_rows === 0, 'База восстановления не пустая');
+    if ($prefix !== '') {
+        // Штатная копия не содержит чужой таблицы. На стенде воспроизводим
+        // постороннюю установку и проверяем, что восстановление её не тронет.
+        $foreign->query('CREATE TABLE users (id INT PRIMARY KEY, marker VARCHAR(40) NOT NULL)');
+        $foreign->query("INSERT INTO users VALUES (1, 'Чужая таблица')");
+    }
+    $foreign->close();
+    $restored = new PrefixMysqli($host, $user, $password, $restoreName, $port);
+    $restored->set_charset('utf8mb4');
+    (new \Core\UpdateDatabaseRestorer())->restore($restored, $verified['backup_dir'], $verified['database']);
+    $restored->close();
+    echo 'Штатная копия опубликованной 1.2 создана, проверена и восстановлена отдельно.' . PHP_EOL;
     exit(0);
 }
 
