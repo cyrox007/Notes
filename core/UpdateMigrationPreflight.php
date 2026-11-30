@@ -11,6 +11,7 @@ require_once __DIR__ . '/MigrationManifest.php';
 require_once __DIR__ . '/ModuleManifest.php';
 require_once __DIR__ . '/DatabaseOwnership.php';
 require_once __DIR__ . '/MigrationBaseline.php';
+require_once __DIR__ . '/UpdateModuleComposition.php';
 
 /**
  * Read-only migration preflight for a verified release candidate.
@@ -24,12 +25,16 @@ final class UpdateMigrationPreflight
     private MigrationManifest $manifest;
     private ?DatabaseOwnership $ownership = null;
     private ?MigrationManifest $sourceManifest = null;
+    private ?DatabaseOwnership $sourceOwnership = null;
 
     public function __construct(string $releaseRoot, ?string $sourceRoot = null)
     {
         $this->manifest = new MigrationManifest($releaseRoot);
         if ($sourceRoot !== null && is_file(rtrim($sourceRoot, '/\\') . '/database/migrations/manifest.json')) {
             $this->sourceManifest = new MigrationManifest($sourceRoot);
+            if (is_dir(rtrim($sourceRoot, '/\\') . '/modules')) {
+                $this->sourceOwnership = DatabaseOwnership::fromPackageRoot($sourceRoot);
+            }
         }
         if (is_dir(rtrim($releaseRoot, '/\\') . '/modules')) {
             $this->ownership = DatabaseOwnership::fromPackageRoot($releaseRoot);
@@ -129,6 +134,19 @@ final class UpdateMigrationPreflight
             }
         }
 
+        $composition = ['added' => [], 'new_tables' => [], 'new_migrations' => []];
+        if ($this->sourceOwnership !== null && $this->sourceManifest !== null && $this->ownership !== null) {
+            $composition = UpdateModuleComposition::check(
+                $db,
+                $this->sourceOwnership,
+                $this->ownership,
+                $this->sourceOwnership->migrationNamesInCanonicalOrder($this->sourceManifest->names()),
+                $files,
+                $applied,
+                $ledgerPresent
+            );
+        }
+
         MigrationBaseline::assertTrackedSource12000($baselineVersionCode, $canonicalFiles, $files, $applied);
 
         $pending = [];
@@ -147,6 +165,7 @@ final class UpdateMigrationPreflight
         return [
             'status' => 'ok',
             'database_tables' => $this->ownership?->tables() ?? [],
+            'module_composition' => $composition,
             'database_routines' => array_keys($targetRoutines),
             'ledger_present' => $ledgerPresent,
             // Published Beta4 predates a reliable ledger for installer-created

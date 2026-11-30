@@ -479,6 +479,7 @@ final class UpdateApplyCommand
                 'migration_preflight_sha256' => $migrationPreflight['sha256'],
                 'database_tables' => $migrationPreflight['database_tables'],
                 'database_routines' => $migrationPreflight['database_routines'],
+                'module_composition' => $migrationPreflight['module_composition'],
                 'migration_manifest_sha256' => $migrationPreflight['manifest_sha256'],
                 'migration_ledger_present' => $migrationPreflight['ledger_present'],
                 'migration_pending' => $migrationPreflight['pending'],
@@ -1173,6 +1174,7 @@ final class UpdateApplyCommand
             'manifest_sha256' => (string) $result['manifest_sha256'],
             'database_tables' => $result['database_tables'],
             'database_routines' => $result['database_routines'],
+            'module_composition' => $result['module_composition'],
             'ledger_present' => (bool) $result['ledger_present'],
             'pending' => (int) $result['pending'],
         ];

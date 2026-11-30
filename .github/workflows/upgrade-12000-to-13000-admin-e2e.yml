@@ -16,10 +16,20 @@ jobs:
       matrix:
         prefix: ['', 'nt13_']
         history: ['clean', 'migrated']
-    name: MySQL 8.4 / DBPREFIX=${{ matrix.prefix }} / ${{ matrix.history }}
+        composition: ['full', 'without-defects']
+        transition: ['same', 'add']
+        database:
+          - {name: 'MySQL 8.4', image: 'mysql:8.4', health: 'mysqladmin ping -h 127.0.0.1 -uroot -proot'}
+          - {name: 'MariaDB 10.11', image: 'mariadb:10.11', health: 'healthcheck.sh --connect --innodb_initialized'}
+        exclude:
+          - transition: add
+            history: migrated
+          - transition: add
+            composition: without-defects
+    name: ${{ matrix.database.name }} / DBPREFIX=${{ matrix.prefix }} / ${{ matrix.history }} / ${{ matrix.composition }} / ${{ matrix.transition }}
     services:
       mysql:
-        image: mysql:8.4
+        image: ${{ matrix.database.image }}
         env:
           MYSQL_ROOT_PASSWORD: root
           MYSQL_DATABASE: workspace_upgrade_13_test
@@ -28,7 +38,7 @@ jobs:
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-cmd="${{ matrix.database.health }}"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
@@ -40,6 +50,8 @@ jobs:
       DBPASS: workspace
       DBPREFIX: ${{ matrix.prefix }}
       UPGRADE_HISTORY: ${{ matrix.history }}
+      UPGRADE_COMPOSITION: ${{ matrix.composition }}
+      UPGRADE_TRANSITION: ${{ matrix.transition }}
       UPGRADE_SOURCE_ROOT: /tmp/workspace-1200-1300/source
       UPGRADE_TEST_STORAGE: /tmp/workspace-1200-1300/probe-storage
       UPGRADE_BACKUP_FILE: /tmp/workspace-1200-1300/source-backups/prepare-upgrade-12000/database.sql
@@ -56,7 +68,7 @@ jobs:
       E2E_UPDATE_ENTRY: admin
       E2E_REQUIRE_EXTERNAL: '1'
       E2E_EXPECT_BACKUP_TABLES_FILE: /tmp/workspace-1200-1300/expected-backup-tables.json
-      E2E_ENABLE_DEFECTS: '1'
+      E2E_ENABLE_DEFECTS: ${{ matrix.composition == 'full' && '1' || '0' }}
       E2E_ENABLE_WORK_PERMITS: '1'
     steps:
       - name: Получить исходники
@@ -101,6 +113,10 @@ jobs:
             mysql --protocol=tcp -h127.0.0.1 -uroot -e "CREATE DATABASE workspace_upgrade_13_ref_${suffix}; GRANT ALL ON workspace_upgrade_13_ref_${suffix}.* TO 'workspace'@'%';"
           done
           mysql --protocol=tcp -h127.0.0.1 -uroot -e "CREATE DATABASE workspace_upgrade_13_restore; GRANT ALL ON workspace_upgrade_13_restore.* TO 'workspace'@'%';"
+          if [[ "$UPGRADE_COMPOSITION" == without-defects ]]; then
+            # Удаляем модуль только из двух одноразовых деревьев этого задания.
+            rm -rf "$SOURCE/modules/defects" "$GITHUB_WORKSPACE/modules/defects"
+          fi
           if [[ "$UPGRADE_HISTORY" == clean ]]; then
             php tests/integration/upgrade_12000_to_13000_baseline.php prepare
             php tests/integration/upgrade_12000_to_13000_baseline.php backup
@@ -169,16 +185,76 @@ jobs:
           LIVE="$E2E_APP_ROOT"
           mkdir "$DRILL/runtime-preparation" "$DRILL/runtime-repeat"
           sha256sum "$SOURCE/core/DatabaseIdentifiers.php" > "$DRILL/published-identifiers.sha256"
-          php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+          php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" --composition="$UPGRADE_COMPOSITION" \
             --output="$DRILL/runtime-preparation/DatabaseIdentifiers.php"
-          php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+          php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" --composition="$UPGRADE_COMPOSITION" \
             --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"
           cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-repeat/DatabaseIdentifiers.php"
-          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" --composition="$UPGRADE_COMPOSITION" \
             --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"; then
             echo 'Повторная команда перезаписала файл результата' >&2
             exit 1
           fi
+          mkdir "$DRILL/runtime-wrong-composition"
+          OTHER=without-defects
+          if [[ "$UPGRADE_COMPOSITION" == without-defects ]]; then OTHER=full; fi
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" --composition="$OTHER" \
+            --output="$DRILL/runtime-wrong-composition/DatabaseIdentifiers.php"; then
+            echo 'Принята неверная композиция исходного пакета' >&2
+            exit 1
+          fi
+          test ! -e "$DRILL/runtime-wrong-composition/DatabaseIdentifiers.php"
+          # Подмена состава кандидата проверяется отдельно от выбора исходной композиции.
+          MISMATCH="$DRILL/mismatch-target"
+          mkdir -p "$MISMATCH/core" "$MISMATCH/modules" "$DRILL/runtime-wrong-target"
+          cp "$GITHUB_WORKSPACE/core/Version.php" "$MISMATCH/core/Version.php"
+          cp -a "$GITHUB_WORKSPACE/database" "$MISMATCH/database"
+          for file in "$GITHUB_WORKSPACE"/modules/*/module.json; do
+            id="$(basename "$(dirname "$file")")"
+            mkdir -p "$MISMATCH/modules/$id"
+            cp "$file" "$MISMATCH/modules/$id/module.json"
+          done
+          if [[ "$UPGRADE_COMPOSITION" == full ]]; then
+            rm -rf "$MISMATCH/modules/defects"
+          else
+            mkdir -p "$MISMATCH/modules/defects"
+            git show HEAD:modules/defects/module.json > "$MISMATCH/modules/defects/module.json"
+          fi
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --composition="$UPGRADE_COMPOSITION" --target-root="$MISMATCH" \
+            --output="$DRILL/runtime-wrong-target/DatabaseIdentifiers.php" > "$DRILL/wrong-target.log" 2>&1; then
+            echo 'Разрешена смена состава при подготовке перехода с r2' >&2
+            exit 1
+          fi
+          grep -Fq 'Состав исходных и целевых модулей различается' "$DRILL/wrong-target.log"
+          test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
+          # Возвращаем правильный состав, затем независимо проверяем версию
+          # и изменение одного исторического SQL в копии кандидата.
+          if [[ "$UPGRADE_COMPOSITION" == full ]]; then
+            mkdir -p "$MISMATCH/modules/defects"
+            cp "$SOURCE/modules/defects/module.json" "$MISMATCH/modules/defects/module.json"
+          else
+            rm -rf "$MISMATCH/modules/defects"
+          fi
+          cp "$SOURCE/core/Version.php" "$MISMATCH/core/Version.php"
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --composition="$UPGRADE_COMPOSITION" --target-root="$MISMATCH" \
+            --output="$DRILL/runtime-wrong-target/DatabaseIdentifiers.php" > "$DRILL/wrong-version.log" 2>&1; then
+            echo 'Принята неверная целевая версия' >&2
+            exit 1
+          fi
+          grep -Fq 'Целевой пакет не относится к линии 1.3' "$DRILL/wrong-version.log"
+          test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
+          cp "$GITHUB_WORKSPACE/core/Version.php" "$MISMATCH/core/Version.php"
+          printf '\n-- Контрольное нарушение исторических байтов SQL\n' >> "$MISMATCH/database/migrations/20260913_messenger_v2.sql"
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --composition="$UPGRADE_COMPOSITION" --target-root="$MISMATCH" \
+            --output="$DRILL/runtime-wrong-target/DatabaseIdentifiers.php" > "$DRILL/wrong-sql.log" 2>&1; then
+            echo 'Принят изменённый исторический SQL' >&2
+            exit 1
+          fi
+          grep -Fq 'Файл отличается от опубликованной r2: database/migrations/20260913_messenger_v2.sql' "$DRILL/wrong-sql.log"
+          test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
           sha256sum -c "$DRILL/published-identifiers.sha256"
           php -l "$DRILL/runtime-preparation/DatabaseIdentifiers.php"
           cmp "$SOURCE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
@@ -229,6 +305,29 @@ jobs:
           test "$(php -r "require '$TARGET/core/Version.php'; echo Core\\Version::VERSION;")" = '1.3.0-alpha.1'
           test "$(php -r "require '$TARGET/core/Version.php'; echo Core\\Version::VERSION_CODE;")" = '13000'
 
+          # Проверяем фактическое дерево кандидата, которое сейчас будет подписано.
+          mkdir "$DRILL/runtime-for-candidate"
+          if [[ "$UPGRADE_TRANSITION" == add ]]; then
+            php tests/support/prepare_composition_probe_candidate.php "$TARGET"
+            php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
+              --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" --bridge \
+              --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            # Старый исполнитель резервирует только исходный состав.
+            cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            for name in UpdateMigrationPreflight.php PrefixMysqli.php; do
+              php -l "$DRILL/runtime-for-candidate/$name"
+              cmp "$UPGRADE_SOURCE_ROOT/core/$name" "$LIVE/core/$name"
+              install -m 644 "$DRILL/runtime-for-candidate/$name" "$LIVE/core/$name"
+            done
+            # Независимый процесс с классами именно подготовленной r2.
+            php tests/support/verify_composition_bridge.php "$TARGET"
+          else
+            php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
+              --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" \
+              --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+          fi
+
           cd "$DRILL"
           zip -qr "$DRILL/workspace-organizer-v1.3.0-alpha.1.zip" "$(basename "$TARGET")"
           cd "$GITHUB_WORKSPACE"
@@ -251,7 +350,7 @@ jobs:
             if (($manifest["min_source_version_code"]??0)!==12000) exit(1);
           ' "$DRILL/release-13000.json"
 
-          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
+          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/core/UpdateMigrationPreflight.php" "$LIVE/core/PrefixMysqli.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
           sha256sum "$LIVE/.env" > "$DRILL/environment.sha256"
           rm -f "$PRIVATE_KEY"
           test ! -e "$PRIVATE_KEY"
