@@ -8,6 +8,7 @@ use mysqli;
 use RuntimeException;
 use Throwable;
 
+require_once __DIR__ . '/ModuleManifest.php';
 require_once __DIR__ . '/DatabaseOwnership.php';
 require_once __DIR__ . '/MigrationManifest.php';
 require_once __DIR__ . '/DatabasePrefix.php';
@@ -185,18 +186,19 @@ final class Source12000Preparation
         $stmt->execute();
         $row = $stmt->get_result()->fetch_row();
         $stmt->close();
-        if ($row === null) {
+        if (!is_array($row)) {
             return 'absent';
         }
         if ($row[0] !== 'BASE TABLE') {
             throw new RuntimeException('Журнал миграций не является таблицей.');
         }
         $actual = [];
-        $result = $db->query('SELECT migration,checksum FROM ' . $this->quoted($name) . ' ORDER BY id');
+        $manifest = new MigrationManifest($this->target);
+        $result = $db->query('SELECT migration,checksum,applied_at FROM ' . $this->quoted($name) . ' ORDER BY id LIMIT 72');
         while ($record = $result->fetch_assoc()) {
             $migration = $record['migration'];
             if (isset($actual[$migration]) || !isset($this->migrations[$migration])
-                || !MigrationManifest::matchesChecksum((new MigrationManifest($this->target))->readMigration($migration), $record['checksum'])) {
+                || !MigrationManifest::matchesChecksum($manifest->readMigration($migration), $record['checksum'])) {
                 throw new RuntimeException('Журнал содержит неизвестную, повторную или изменённую миграцию.');
             }
             $actual[$migration] = true;

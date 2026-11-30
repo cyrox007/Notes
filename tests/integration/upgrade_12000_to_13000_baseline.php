@@ -44,6 +44,26 @@ function runCli(string $root, bool $statusOnly): array
     return [proc_close($process), $output . $error];
 }
 
+function runPreparation(string $root, string $source, string $reference, bool $apply, array $extra = []): array
+{
+    $command = [PHP_BINARY, $root . '/bin/prepare-upgrade-12000.php',
+        '--source-root=' . $source, '--source-db=' . getenv('DBNAME'),
+        '--source-prefix=' . (getenv('DBPREFIX') ?: 'none'), '--reference-db=' . $reference];
+    if ($apply) {
+        $backup = (string) getenv('UPGRADE_BACKUP_FILE');
+        $command = [...$command, '--apply', '--confirm-fresh-install', '--confirm-offline',
+            '--confirm-restore-tested', '--backup-file=' . $backup, '--backup-sha256=' . hash_file('sha256', $backup)];
+    }
+    $process = proc_open([...$command, ...$extra], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root);
+    checkUpgrade(is_resource($process), 'Не удалось запустить подготовку журнала');
+    fclose($pipes[0]);
+    $stdout = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    $stderr = stream_get_contents($pipes[2]);
+    fclose($pipes[2]);
+    return [proc_close($process), $stdout, $stderr];
+}
+
 /** Снимок маленькой одноразовой базы: структура и все строки, без вывода содержимого. */
 function snapshotDatabase(mysqli $raw): array
 {
@@ -95,7 +115,8 @@ $sourceOwnership = DatabaseOwnership::fromPackageRoot($source);
 $sourceManifest = new MigrationManifest($source);
 $names = $sourceManifest->names();
 $sourceSelected = $sourceOwnership->migrationNamesInCanonicalOrder($names);
-checkUpgrade(count($names) === 71 && count($sourceOwnership->moduleIds()) === 9, 'Неверная исходная схема r2');
+$expectedModules = getenv('UPGRADE_COMPOSITION') === 'without-defects' ? 8 : 9;
+checkUpgrade(count($names) === 71 && count($sourceOwnership->moduleIds()) === $expectedModules, 'Неверная исходная схема r2');
 
 if ($phase === 'prepare') {
     checkUpgrade($raw->query('SHOW TABLES')->num_rows === 0, 'Тестовая БД должна быть пустой');
@@ -163,24 +184,64 @@ $assertBlocked = static function () use ($preflight, $db, $runner, $root): void 
 $assertBlocked();
 checkUpgrade(snapshotDatabase($raw) === $initial, 'Отказ без журнала изменил исходную БД');
 
-// Исключительно тестовая имитация журнала ранее обновлённой установки.
+// Проверенная копия исходной БД и файла создаётся отдельным шагом CI.
+$restored = new mysqli($host, $user, $password, 'workspace_upgrade_13_restore', $port);
+$restored->set_charset('utf8mb4');
+checkUpgrade(snapshotDatabase($restored) === $initial, 'Копия БД не восстановлена побайтно по контрольному снимку');
+$restored->close();
+checkUpgrade(hash_file('sha256', (string) getenv('UPGRADE_BACKUP_STORAGE')) === $fileHash, 'Не сохранена копия файла');
+
+[$code, $out, $err] = runPreparation($root, $source, 'workspace_upgrade_13_ref_check', false);
+checkUpgrade($code === 0 && (json_decode($out, true)['state'] ?? '') === 'absent', 'Проверка эталона: ' . $err);
+checkUpgrade(snapshotDatabase($raw) === $initial, 'Режим проверки изменил БД');
+
+[$code, , $err] = runPreparation($root, $source, $dbName, true);
+checkUpgrade($code !== 0 && str_contains($err, 'эталон не изолирован'), 'Разрешена исходная БД в качестве эталона');
+
+[$code, , $err] = runPreparation($root, $source, 'workspace_upgrade_13_ref_bad', false, ['--apply']);
+checkUpgrade($code !== 0 && str_contains($err, 'подтвердите'), 'Разрешена запись без подтверждений');
+
+[$code, , $err] = runPreparation($root, $source, 'workspace_upgrade_13_ref_bad', true, ['--backup-sha256=' . str_repeat('0', 64)]);
+checkUpgrade($code !== 0, 'Разрешена неправильная контрольная сумма копии');
+
+$db->query('ALTER TABLE users ADD COLUMN upgrade_fixture_drift INT DEFAULT NULL');
+$drift = snapshotDatabase($raw);
+[$code, , $err] = runPreparation($root, $source, 'workspace_upgrade_13_ref_drift', true);
+checkUpgrade($code !== 0 && str_contains($err, 'Схема отличается'), 'Не заблокировано изменение схемы: ' . $err);
+checkUpgrade(snapshotDatabase($raw) === $drift, 'Отказ при несовпадении схемы изменил БД');
+$db->query('ALTER TABLE users DROP COLUMN upgrade_fixture_drift');
+checkUpgrade(snapshotDatabase($raw) === $initial, 'Не восстановлена контрольная схема');
+
+// В тестовой БД имитируется повреждённый журнал; штатная команда не должна его исправлять.
 $raw->query('CREATE TABLE ' . chr(96) . $ledger . chr(96) . ' (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, migration VARCHAR(190) NOT NULL UNIQUE, checksum CHAR(64) NOT NULL, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+$name = $sourceSelected[0];
+$checksum = hash('sha256', $sourceManifest->readMigration($name));
 $stmt = $db->prepare('INSERT INTO schema_migrations (migration,checksum) VALUES (?,?)');
-foreach ($sourceSelected as $index => $name) {
-    $checksum = hash('sha256', $sourceManifest->readMigration($name));
-    $stmt->bind_param('ss', $name, $checksum);
-    $stmt->execute();
-    if ($index === 0) {
-        $partial = snapshotDatabase($raw);
-        $assertBlocked();
-        checkUpgrade(snapshotDatabase($raw) === $partial, 'Отказ при неполном журнале изменил БД');
-    }
-}
+$stmt->bind_param('ss', $name, $checksum);
+$stmt->execute();
 $stmt->close();
+$partial = snapshotDatabase($raw);
+$assertBlocked();
+[$code, , $err] = runPreparation($root, $source, 'workspace_upgrade_13_ref_partial', true);
+checkUpgrade($code !== 0 && str_contains($err, 'журнал неполон'), 'Разрешено дополнение неполного журнала: ' . $err);
+checkUpgrade(snapshotDatabase($raw) === $partial, 'Отказ изменил неполный журнал');
+// Удаляется только созданный самим испытанием объект одноразовой БД.
+$raw->query('DROP TABLE ' . chr(96) . $ledger . chr(96));
+checkUpgrade(snapshotDatabase($raw) === $initial, 'Не восстановлено исходное состояние стенда');
+
+[$code, $out, $err] = runPreparation($root, $source, 'workspace_upgrade_13_ref_apply', true);
+$prepared = json_decode($out, true);
+checkUpgrade($code === 0 && ($prepared['state'] ?? '') === 'complete'
+    && ($prepared['migrations'] ?? -1) === count($sourceSelected), 'Подготовка журнала: ' . $err);
+$preparedSnapshot = snapshotDatabase($raw);
+[$code, $out, $err] = runPreparation($root, $source, 'workspace_upgrade_13_ref_repeat', true);
+checkUpgrade($code === 0 && (json_decode($out, true)['state'] ?? '') === 'complete', 'Повтор подготовки: ' . $err);
+checkUpgrade(snapshotDatabase($raw) === $preparedSnapshot, 'Повторная подготовка изменила БД');
+
 $tracked = snapshotDatabase($raw);
 $withoutLedger = $tracked;
 unset($withoutLedger[$ledger]);
-checkUpgrade($initial === $withoutLedger, 'Подготовка контрольного журнала изменила данные');
+checkUpgrade($initial === $withoutLedger, 'Подготовка журнала изменила данные');
 
 $checked = $preflight->check($db, 12000);
 checkUpgrade($checked['ledger_present'] && $checked['pending'] === 0, 'Предварительная проверка не подтвердила неизменный SQL');
@@ -197,5 +258,5 @@ for ($i = 0; $i < 2; $i++) {
     checkUpgrade(hash_file('sha256', $filePath) === $fileHash, 'Изменился контрольный файл');
 }
 echo 'Подтверждены неизменность ' . count($names) . ' SQL-файлов, ' . count($sourceOwnership->moduleIds())
-    . ' модулей, отказ неполного журнала и повторный запуск без изменения '
+    . ' модулей, проверка копии, подготовка журнала и повтор без изменения '
     . count($tracked) . ' таблиц и файла; DBPREFIX=' . ($prefix === '' ? 'пустой' : $prefix) . PHP_EOL;
