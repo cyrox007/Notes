@@ -106,7 +106,8 @@ final class CurlNotificationHttpTransport implements NotificationHttpTransport
             $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
             return ['status' => $status, 'body' => $responseBuffer->preview()];
         } finally {
-            curl_close($curl);
+            // PHP освобождает CurlHandle при удалении последней ссылки.
+            unset($curl);
         }
     }
 }

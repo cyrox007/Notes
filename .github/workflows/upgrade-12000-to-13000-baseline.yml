@@ -1,0 +1,93 @@
+name: 1.3 — миграционная совместимость с опубликованной 1.2
+on:
+  pull_request:
+    branches: ['1.3']
+  push:
+    branches: ['1.3']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  migration-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        prefix: ['', 'nt13_']
+        composition: ['full', 'without-defects']
+        database:
+          - {name: 'MySQL 8.4', image: 'mysql:8.4', health: 'mysqladmin ping -h 127.0.0.1 -uroot -proot'}
+          - {name: 'MariaDB 10.11', image: 'mariadb:10.11', health: 'healthcheck.sh --connect --innodb_initialized'}
+    name: ${{ matrix.database.name }} / DBPREFIX=${{ matrix.prefix }} / ${{ matrix.composition }}
+    services:
+      mysql:
+        image: ${{ matrix.database.image }}
+        env:
+          MYSQL_DATABASE: workspace_upgrade_13_test
+          MYSQL_USER: workspace
+          MYSQL_PASSWORD: workspace
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="${{ matrix.database.health }}"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - name: Получить проверяемую версию 1.3
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Получить точный опубликованный r2
+        uses: actions/checkout@v4
+        with:
+          path: published
+          ref: 7c5825a6f8b628196441b5c096495f5c48004d6b
+          persist-credentials: false
+      - name: Подготовить PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mysqli, pdo_mysql, mbstring, sodium
+          coverage: none
+      - name: Подготовить отдельную тестовую БД
+        env:
+          MYSQL_PWD: root
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y default-mysql-client
+          mysql --protocol=tcp -h127.0.0.1 -uroot -e 'SET GLOBAL log_bin_trust_function_creators = 1'
+          for suffix in check bad drift partial apply repeat; do
+            mysql --protocol=tcp -h127.0.0.1 -uroot -e "CREATE DATABASE workspace_upgrade_13_ref_${suffix}; GRANT ALL ON workspace_upgrade_13_ref_${suffix}.* TO 'workspace'@'%';"
+          done
+          mysql --protocol=tcp -h127.0.0.1 -uroot -e "CREATE DATABASE workspace_upgrade_13_restore; GRANT ALL ON workspace_upgrade_13_restore.* TO 'workspace'@'%';"
+      - name: Проверить исходную схему, журнал и повторный запуск
+        shell: bash
+        env:
+          DBHOST: 127.0.0.1
+          DBPORT: '3306'
+          DBNAME: workspace_upgrade_13_test
+          DBUSER: workspace
+          DBPASS: workspace
+          DBPREFIX: ${{ matrix.prefix }}
+          UPGRADE_COMPOSITION: ${{ matrix.composition }}
+          UPGRADE_BACKUP_FILE: ${{ runner.temp }}/notes-upgrade-13-backups/prepare-upgrade-12000/database.sql
+          UPGRADE_BACKUP_STORAGE: ${{ runner.temp }}/notes-upgrade-13-backup.txt
+          UPGRADE_SOURCE_ROOT: ${{ github.workspace }}/published
+          UPGRADE_TEST_STORAGE: ${{ runner.temp }}/notes-upgrade-13-storage
+        run: |
+          set -euo pipefail
+          test "$(git -C published rev-parse HEAD)" = '7c5825a6f8b628196441b5c096495f5c48004d6b'
+          if [[ "$UPGRADE_COMPOSITION" == 'without-defects' ]]; then
+            # Только копии пакетов в одноразовом runner; не трогаем репозиторий.
+            rm -rf published/modules/defects candidate/modules/defects
+          fi
+          php candidate/tests/integration/upgrade_12000_to_13000_baseline.php prepare
+          php candidate/tests/integration/upgrade_12000_to_13000_baseline.php backup
+          php candidate/tests/integration/upgrade_12000_to_13000_baseline.php restore
+          cp "$UPGRADE_TEST_STORAGE/file_manager/probe.txt" "$UPGRADE_BACKUP_STORAGE"
+          php candidate/tests/integration/upgrade_12000_to_13000_baseline.php verify
+          # Предварительная проверка именно неизменённого обновлятора опубликованной 1.2.
+          php -r 'require "published/core/PrefixMysqli.php"; require "published/core/UpdateMigrationPreflight.php"; $db=new \Core\PrefixMysqli(getenv("DBHOST"),getenv("DBUSER"),getenv("DBPASS"),getenv("DBNAME"),(int)getenv("DBPORT")); $db->set_charset("utf8mb4"); $r=(new \Core\UpdateMigrationPreflight("candidate","published"))->check($db,12000); if (!$r["ledger_present"] || $r["pending"] !== 0) exit(1); echo "Исходный обновлятор принял подготовленный журнал без исторических SQL.\n";'

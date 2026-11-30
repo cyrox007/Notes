@@ -441,6 +441,8 @@ final class UpdateDatabaseRestorer
 
         $expectedNames = array_keys($expected);
         sort($expectedNames, SORT_STRING);
+        // Порядок information_schema зависит от правил сортировки сервера.
+        sort($actualNames, SORT_STRING);
         if ($actualNames !== $expectedNames) {
             throw new RuntimeException('Restored database table set does not match rollback snapshot');
         }

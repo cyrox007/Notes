@@ -85,7 +85,8 @@ final class CurlWebPushHttpTransport implements WebPushHttpTransport
             }
             return (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
         } finally {
-            curl_close($curl);
+            // PHP освобождает CurlHandle при удалении последней ссылки.
+            unset($curl);
         }
     }
 }

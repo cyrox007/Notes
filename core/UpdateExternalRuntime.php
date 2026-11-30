@@ -220,7 +220,7 @@ final class UpdateExternalRuntime
     {
         $files = [];
 
-        $pending = self::FILES;
+        $pending = array_merge(self::FILES, $this->databaseIdentifierInputs());
         for ($index = 0; $index < count($pending); ++$index) {
             $relative = $pending[$index];
             if (isset($files[$relative])) continue;
@@ -240,10 +240,12 @@ final class UpdateExternalRuntime
             }
 
             $files[$relative] = ['size' => $size, 'sha256' => $sha];
-            $source = file_get_contents($path);
-            if (!is_string($source)) throw new RuntimeException('Не удалось прочитать runtime: ' . $relative);
-            foreach ($this->literalDependencies($relative, $source) as $dependency) {
-                if (!isset($files[$dependency])) $pending[] = $dependency;
+            if (str_ends_with($relative, '.php')) {
+                $source = file_get_contents($path);
+                if (!is_string($source)) throw new RuntimeException('Не удалось прочитать runtime: ' . $relative);
+                foreach ($this->literalDependencies($relative, $source) as $dependency) {
+                    if (!isset($files[$dependency])) $pending[] = $dependency;
+                }
             }
         }
 
@@ -256,6 +258,44 @@ final class UpdateExternalRuntime
             'source_version_code' => Version::VERSION_CODE,
             'files' => $files,
         ];
+    }
+
+    /**
+     * SQL и описания модулей — такие же зависимости изолированного updater,
+     * как PHP-классы: DatabasePrefix читает их из собственного корня.
+     * Без них резервная копия может охватить только устаревший список таблиц.
+     *
+     * @return list<string>
+     */
+    private function databaseIdentifierInputs(): array
+    {
+        $inputs = ['database/migrations/manifest.json'];
+        foreach (['database/*.sql', 'database/migrations/*.sql', 'modules/*/module.json'] as $pattern) {
+            $paths = glob($this->appRoot . '/' . $pattern);
+            if ($paths === false) {
+                throw new RuntimeException('Не удалось перечислить зависимости схемы БД: ' . $pattern);
+            }
+            foreach ($paths as $path) {
+                $normalized = UpdatePath::normalize($path);
+                $real = realpath($path);
+                if (!is_string($real) || UpdatePath::normalize($real) !== $normalized
+                    || !UpdatePath::inside($normalized, $this->appRoot)
+                    || !is_file($path) || is_link($path)) {
+                    throw new RuntimeException('Небезопасный источник описания схемы БД');
+                }
+                $inputs[] = substr($normalized, strlen($this->appRoot) + 1);
+            }
+        }
+        foreach ($inputs as $relative) {
+            $path = $this->appRoot . '/' . $relative;
+            $real = realpath($path);
+            if (!is_string($real) || UpdatePath::normalize($real) !== UpdatePath::normalize($path)
+                || !is_file($path) || is_link($path)) {
+                throw new RuntimeException('Не найдено безопасное описание схемы БД: ' . $relative);
+            }
+        }
+        sort($inputs, SORT_STRING);
+        return array_values(array_unique($inputs));
     }
 
     /**

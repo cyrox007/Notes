@@ -65,7 +65,7 @@ $senderPublic = substr($encrypted, 21, 65);
 $cipherAndTag = substr($encrypted, 86);
 $body = substr($cipherAndTag, 0, -16);
 $tag = substr($cipherAndTag, -16);
-$shared = openssl_pkey_derive(WebPushCrypto::publicFromBytes($senderPublic), $receiver, 32);
+$shared = openssl_pkey_derive(WebPushCrypto::publicFromBytes($senderPublic), $receiver);
 pushCheck(is_string($shared) && strlen($shared) === 32, 'ECDH не согласован');
 
 // Независимо раскрываем стандартный HKDF RFC 8291 и проверяем GCM-тег.

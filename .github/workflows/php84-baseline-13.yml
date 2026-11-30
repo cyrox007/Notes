@@ -29,7 +29,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: mysqli, pdo_mysql, pdo_sqlite, sqlite3, mbstring, ctype, fileinfo, sodium, openssl, zlib, gd, zip
+          extensions: mysqli, pdo_mysql, pdo_sqlite, sqlite3, mbstring, ctype, fileinfo, sodium, openssl, zlib, gd, zip, curl
           tools: composer:v2
           coverage: none
 
@@ -53,8 +53,34 @@ jobs:
           $files = @(git -c core.quotepath=false ls-files -- '*.php')
           if ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { exit 1 }
           foreach ($file in $files) {
-            php -l $file
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $output = @(php -d error_reporting=32767 -d display_errors=1 -d log_errors=0 -l $file 2>&1)
+            $status = $LASTEXITCODE
+            $output | ForEach-Object { Write-Host $_ }
+            if ($status -ne 0) { exit $status }
+            # В рабочем коде предупреждение компиляции не должно скрываться за успешным php -l.
+            if (($file -match '^(app/|core/|modules/|bin/|ws_server/|index\.php$|install\.php$|core\.php$)') -and ($output -match '(?i)\bdeprecated:')) {
+              Write-Error "Устаревшая конструкция в $file"
+              exit 1
+            }
+          }
+
+      - name: Проверить устаревающие вызовы и целевые функции
+        shell: pwsh
+        run: |
+          php tests/integration/php84_deprecation_inventory_13.php
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = @(
+            'profile_avatar_image_processor_contract.php',
+            'notification_web_push_crypto_12.php',
+            'notification_http_response_limit_12.php',
+            'router_session_security_contract.php'
+          )
+          foreach ($test in $tests) {
+            $output = @(php -d error_reporting=32767 -d display_errors=1 -d log_errors=0 ("tests/integration/" + $test) 2>&1)
+            $status = $LASTEXITCODE
+            $output | ForEach-Object { Write-Host $_ }
+            if ($status -ne 0) { exit $status }
+            if ($output -match '(?i)\bdeprecated:') { Write-Error "Устаревший вызов: $test"; exit 1 }
           }
 
       - name: Проверить платформенные контракты PHP 8.4

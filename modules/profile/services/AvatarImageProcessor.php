@@ -38,7 +38,7 @@ final class AvatarImageProcessor
         $image = $this->load($source, (int) ($info[2] ?? 0));
         $resized = imagecreatetruecolor($size, $size);
         if (!$resized instanceof GdImage) {
-            imagedestroy($image);
+            unset($image);
             throw new RuntimeException('Не удалось подготовить изображение аватара');
         }
 
@@ -61,8 +61,8 @@ final class AvatarImageProcessor
 
             @chmod($target, 0600);
         } finally {
-            imagedestroy($resized);
-            imagedestroy($image);
+            unset($resized);
+            unset($image);
         }
     }
 

@@ -1,0 +1,164 @@
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/../core/UpdatePath.php';
+
+use Core\UpdatePath;
+
+/**
+ * Формирует отдельный реестр SQL-идентификаторов для опубликованной r2.
+ * Не изменяет исходную установку, БД, журнал, внешние исполнители и релизы.
+ */
+function sourceRuntimePinnedBytes(string $source, string $relative, string $expected): string
+{
+    if (!UpdatePath::safeRelative($relative) || preg_match('/^[a-f0-9]{40}$/D', $expected) !== 1) {
+        throw new RuntimeException('Неизвестный исходный файл: ' . $relative);
+    }
+    $path = $source . '/' . $relative;
+    $real = realpath($path);
+    if (!is_string($real) || UpdatePath::normalize($real) !== UpdatePath::normalize($path)
+        || !is_file($path) || is_link($path)) {
+        throw new RuntimeException('Небезопасный исходный файл: ' . $relative);
+    }
+    $bytes = file_get_contents($path);
+    if (!is_string($bytes)) {
+        throw new RuntimeException('Не удалось прочитать исходный файл: ' . $relative);
+    }
+    foreach ([$bytes, str_replace("\r\n", "\n", $bytes)] as $variant) {
+        if (hash_equals($expected, sha1('blob ' . strlen($variant) . "\0" . $variant))) {
+            return $variant;
+        }
+    }
+    throw new RuntimeException('Файл отличается от опубликованной r2: ' . $relative);
+}
+
+function sourceRuntimeInputs(string $source, array $pins): array
+{
+    $actual = [];
+    foreach (['database/*.sql', 'database/migrations/*.sql', 'modules/*/module.json'] as $pattern) {
+        $paths = glob($source . '/' . $pattern);
+        if ($paths === false) {
+            throw new RuntimeException('Не удалось перечислить исходные описания БД.');
+        }
+        foreach ($paths as $path) {
+            $relative = substr(UpdatePath::normalize($path), strlen($source) + 1);
+            $actual[$relative] = sourceRuntimePinnedBytes($source, $relative, $pins[$relative] ?? '');
+        }
+    }
+    $expected = array_filter(array_keys($pins), static fn (string $path): bool =>
+        preg_match('~^database/(?:migrations/)?[^/]+\.sql$|^modules/[^/]+/module\.json$~D', $path) === 1);
+    $names = array_keys($actual);
+    sort($expected, SORT_STRING);
+    sort($names, SORT_STRING);
+    if ($names !== $expected) {
+        throw new RuntimeException('Поддерживается только полная подтверждённая композиция опубликованной r2.');
+    }
+    return $actual;
+}
+
+function sourceRuntimeDefinitions(array $definitions, array $inputs): array
+{
+    // Воспроизводим правила DatabasePrefix опубликованной r2, но записываем
+    // результат явно: автономному исполнителю не нужны файлы живой установки.
+    foreach ($inputs as $path => $bytes) {
+        if (str_ends_with($path, '.sql')) {
+            preg_match_all('/\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?\x60?([a-zA-Z_][a-zA-Z0-9_]*)/i', $bytes, $matches);
+            foreach ($matches[1] as $name) {
+                $definitions['tables'][strtolower($name)] = true;
+            }
+            preg_match_all('/\b(?:CONSTRAINT|TRIGGER|PROCEDURE|FUNCTION)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?\x60?([a-zA-Z_][a-zA-Z0-9_]*)/i', $bytes, $matches);
+            foreach ($matches[1] as $name) {
+                $definitions['objects'][strtolower($name)] = true;
+            }
+        } else {
+            $manifest = json_decode($bytes, true, 32, JSON_THROW_ON_ERROR);
+            foreach ($manifest['database']['tables'] ?? [] as $name) {
+                if (!is_string($name) || preg_match('/^[a-z][a-z0-9_]{0,63}$/D', $name) !== 1) {
+                    throw new RuntimeException('Недопустимый идентификатор таблицы.');
+                }
+                $definitions['tables'][$name] = true;
+            }
+        }
+    }
+    ksort($definitions['tables'], SORT_STRING);
+    ksort($definitions['objects'], SORT_STRING);
+    return $definitions;
+}
+
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit(1);
+}
+try {
+    $options = getopt('', ['source-root:', 'output:', 'help'], $end);
+    if (isset($options['help'])) {
+        echo "Подготовка автономного исполнителя опубликованной r2 для перехода на 1.3.\n"
+            . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ\n"
+            . "Команда только формирует отдельный файл; исходная установка не меняется.\n";
+        exit(0);
+    }
+    $source = realpath((string) ($options['source-root'] ?? ''));
+    $output = $options['output'] ?? null;
+    $target = dirname(__DIR__);
+    if ($end !== $argc || !is_string($source) || !is_dir($source) || !is_string($output)
+        || !UpdatePath::isAbsolute($output) || basename($output) !== 'DatabaseIdentifiers.php') {
+        throw new RuntimeException('Укажите отдельный каталог исходной r2 и новый абсолютный путь DatabaseIdentifiers.php.');
+    }
+    $source = UpdatePath::normalize($source);
+    $parent = realpath(dirname($output));
+    if (!is_string($parent) || !is_dir($parent)
+        || UpdatePath::inside($source, $target) || UpdatePath::inside($target, $source)
+        || UpdatePath::inside($parent, $source) || UpdatePath::inside($parent, $target)) {
+        throw new RuntimeException('Исходная установка и каталог результата должны быть изолированы от дерева 1.3.');
+    }
+    $output = UpdatePath::normalize($parent) . '/DatabaseIdentifiers.php';
+    $baseline = json_decode((string) file_get_contents($target . '/database/baselines/12000-r2.json'), true, 16, JSON_THROW_ON_ERROR);
+    if (($baseline['source_commit'] ?? null) !== '7c5825a6f8b628196441b5c096495f5c48004d6b') {
+        throw new RuntimeException('Неизвестная исходная поставка.');
+    }
+    $pins = $baseline['git_blob_sha1'];
+    foreach ([
+        'core/Version.php' => $pins['core/Version.php'],
+        'database/migrations/manifest.json' => $pins['database/migrations/manifest.json'],
+        'core/DatabaseIdentifiers.php' => '4f35ee727439970218ad8a9cea923a948c9f66a3',
+        'core/DatabasePrefix.php' => 'adbd9a411b8d0fcc84ed17403233a6d51c652cb2',
+        'core/UpdateExternalRuntime.php' => 'f2c2cf1fa875659e74367a986fd20001950be919',
+        'core/UpdateWebTransaction.php' => 'a7117150901ad2e577912397d804f5cd56f828c9',
+        'bin/update_web_entry.php' => 'a71bffb905cc933bef88b5e48bb11c72a60c5c3d',
+    ] as $path => $hash) {
+        sourceRuntimePinnedBytes($source, $path, $hash);
+    }
+    $inputs = sourceRuntimeInputs($source, $pins);
+    // Читается только известный статический PHP-массив с проверенным Git SHA.
+    $definitions = require $source . '/core/DatabaseIdentifiers.php';
+    $definitions = sourceRuntimeDefinitions($definitions, $inputs);
+    $bytes = "<?php\n// Подготовленный реестр опубликованной r2 для перехода на 1.3.\nreturn "
+        . var_export($definitions, true) . ";\n";
+    $umask = umask(0077);
+    $handle = @fopen($output, 'xb');
+    umask($umask);
+    if (!is_resource($handle)) {
+        throw new RuntimeException('Файл результата уже существует или недоступен.');
+    }
+    try {
+        if (fwrite($handle, $bytes) !== strlen($bytes) || !fflush($handle)) {
+            throw new RuntimeException('Не удалось полностью записать реестр.');
+        }
+    } catch (Throwable $error) {
+        fclose($handle);
+        @unlink($output);
+        throw $error;
+    }
+    fclose($handle);
+    if (!hash_equals(hash('sha256', $bytes), (string) hash_file('sha256', $output))) {
+        @unlink($output);
+        throw new RuntimeException('Не совпала контрольная сумма результата.');
+    }
+    echo json_encode(['status' => 'ok', 'tables' => count($definitions['tables']),
+        'objects' => count($definitions['objects']), 'sha256' => hash('sha256', $bytes)],
+        JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
+} catch (Throwable $error) {
+    fwrite(STDERR, 'Подготовка остановлена: ' . $error->getMessage() . PHP_EOL);
+    exit(1);
+}
