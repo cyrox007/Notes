@@ -48,7 +48,12 @@ foreach ([
     preservationAssert($value !== '', "Не задана переменная {$label}");
 }
 
-$pdo = new PDO(
+$connectionClass = PDO::class;
+if ((string) getenv('DBPREFIX') !== '') {
+    require_once dirname(__DIR__, 2) . '/core/PrefixPDO.php';
+    $connectionClass = Core\PrefixPDO::class;
+}
+$pdo = new $connectionClass(
     sprintf(
         'mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4',
         $dbHost,
