@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-PROFILE="${PERF_PROFILE:-$ROOT/tools/performance/profile-1.2.json}"
+PROFILE="${PERF_PROFILE:-$ROOT/tools/performance/profile-1.3.json}"
 OUTPUT_DIR="${PERF_OUTPUT_DIR:-$ROOT/private/performance/run-$(date -u +%Y%m%dT%H%M%SZ)}"
 CONFIRM="${PERF_FIXTURE_CONFIRM:-}"
 

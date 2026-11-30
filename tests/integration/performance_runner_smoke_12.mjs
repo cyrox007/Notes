@@ -33,6 +33,7 @@ let transferSequence = 100000;
 let transferUploads = 0;
 let transferDownloads = 0;
 let transferDeletes = 0;
+const messengerWriters = new Set();
 
 const server = http.createServer(async (req, res) => {
   const cookie = req.headers.cookie || '';
@@ -77,6 +78,26 @@ const server = http.createServer(async (req, res) => {
   if (req.method !== 'GET' && req.headers['x-csrf-token'] !== state.csrf) {
     errors.push('Изменяющая команда без CSRF');
     res.writeHead(403).end();
+    return;
+  }
+  if (req.method === 'POST' && pathname === '/messenger/realtime/action') {
+    const form = new URLSearchParams(await readBody(req));
+    const data = JSON.parse(form.get('data'));
+    const dialog = { uid: 'saved-' + sessionId };
+    let event;
+    if (form.get('action') === 'ForwardSocket:saved') {
+      event = { action: 'saved_dialog', dialog };
+    } else if (form.get('action') === 'MessangerSocket:message_send'
+        && data.dialog_uid === dialog.uid && /^perf-message-\d+-\d+$/.test(data.message)) {
+      messengerWriters.add(sessionId);
+      event = { action: 'send_message', dialog_uid: dialog.uid, message: { uid: data.message } };
+    } else {
+      errors.push('Команда Messenger не привязана к собственному диалогу');
+      res.writeHead(400).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', events: [event] }));
     return;
   }
   if (req.method === 'GET' && pathname === '/api/v1/tasks') {
@@ -342,6 +363,28 @@ try {
   assert.equal(transferReport.acceptance.passed, false);
   assert.deepEqual(errors, []);
 
+  const messengerProfilePath = path.join(temporary, 'messenger-profile.json');
+  const messengerReportPath = path.join(temporary, 'messenger-report.json');
+  const messengerProfile = JSON.parse(fs.readFileSync(
+    path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'
+  ));
+  assert.ok(messengerProfile.operations.some(op => op.name === 'messenger_saved_send' && op.kind === 'write'));
+  messengerProfile.operations = [{ name: 'messenger_saved_send', kind: 'write', weight: 100 }];
+  fs.writeFileSync(messengerProfilePath, JSON.stringify(messengerProfile));
+  const messengerRun = await run([
+    '--mode=smoke',
+    '--profile=' + messengerProfilePath,
+    '--base-url=' + target,
+    '--credentials=' + credentialsFile,
+    '--output=' + messengerReportPath,
+    '--users=3', '--ramp=1', '--steady=3',
+  ], { PERF_MODE: 'smoke' });
+  assert.equal(messengerRun.code, 2, messengerRun.transcript);
+  const messengerReport = JSON.parse(fs.readFileSync(messengerReportPath, 'utf8'));
+  assert.equal(messengerWriters.size, 3, 'Messenger не подтвердил запись тремя независимыми сессиями');
+  assert.equal(messengerReport.requests.errors, 0, messengerRun.transcript);
+  assert.deepEqual(errors, []);
+
   const denied = await run([
     '--mode=full',
     '--profile=tools/performance/profile-1.2.json',
@@ -351,7 +394,7 @@ try {
   ], { PERF_MODE: 'full', PERF_FIXTURE_CONFIRM: '', PERF_ISOLATED_STAND: '' });
   assert.notEqual(denied.code, 0);
   assert.match(denied.transcript, /изолированном стенде/);
-  console.log('Пробный HTTP-прогон, запись Tasks, файловые операции и передача содержимого с очисткой проверены.');
+  console.log('Пробный HTTP-прогон, запись Tasks, файловые операции, передача содержимого с очисткой и отправка Messenger проверены.');
 } finally {
   await new Promise(resolve => server.close(resolve));
   fs.rmSync(temporary, { recursive: true, force: true });

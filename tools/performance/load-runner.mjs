@@ -187,6 +187,8 @@ async function executeOperation(vu, op) {
       return filesTransferCycle(vu, op);
     case 'files_spaces':
       return measuredRequest(vu, op, 'GET', '/files/spaces/global/');
+    case 'messenger_saved_send':
+      return sendSavedMessage(vu, op);
     case 'messenger_page':
       return measuredRequest(vu, op, 'GET', '/messenger/');
     case 'notifications_count':
@@ -208,6 +210,38 @@ async function executeOperation(vu, op) {
     default:
       throw new Error(`Неизвестная операция профиля: ${op.name}`);
   }
+}
+
+async function sendSavedMessage(vu, op) {
+  if (!vu.savedDialogUid) {
+    const result = await messengerAction(vu, { name: 'messenger_saved_dialog', kind: 'read' }, 'ForwardSocket:saved', {},
+      events => events.some(event => event?.action === 'saved_dialog' && typeof event.dialog?.uid === 'string' && event.dialog.uid.length > 0));
+    const response = safeJson(result.body);
+    const events = response?.events;
+    vu.savedDialogUid = result.status === 200 && response?.status === 'ok' && Array.isArray(events)
+      ? events.find(event => event?.action === 'saved_dialog')?.dialog?.uid
+      : null;
+    if (typeof vu.savedDialogUid !== 'string' || !vu.savedDialogUid) return;
+  }
+
+  await messengerAction(vu, op, 'MessangerSocket:message_send', {
+    dialog_uid: vu.savedDialogUid,
+    message: 'perf-message-' + vu.id + '-' + (++globalSequence),
+  }, events => events.some(event =>
+    event?.action === 'send_message' && event.dialog_uid === vu.savedDialogUid
+      && typeof event.message?.uid === 'string' && event.message.uid.length > 0));
+}
+
+function messengerAction(vu, op, action, data, hasAcknowledgement) {
+  return measuredRequest(vu, op, 'POST', '/messenger/realtime/action', {
+    headers: { ...jsonHeaders(vu), 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ action, data: JSON.stringify(data) }).toString(),
+    captureBody: true,
+    validateBody: body => {
+      const response = safeJson(body);
+      return response?.status === 'ok' && Array.isArray(response.events) && hasAcknowledgement(response.events);
+    },
+  });
 }
 
 async function taskStatusChange(vu, op) {
@@ -455,7 +489,8 @@ async function measuredRequest(vu, op, method, requestPath, options = {}) {
     const response = await request(vu, method, requestPath, options);
     const duration = performance.now() - started;
     const validBody = (!options.requireJsonSuccess || safeJson(response.body)?.success === true)
-      && (options.expectedBody === undefined || response.body === options.expectedBody);
+      && (options.expectedBody === undefined || response.body === options.expectedBody)
+      && (!options.validateBody || options.validateBody(response.body));
     const ok = response.status >= 200 && response.status < 400
       && !response.url.pathname.includes('/auth/login') && validBody;
     metrics.record(op.name, op.kind, currentPhase, duration, response.status, ok);
