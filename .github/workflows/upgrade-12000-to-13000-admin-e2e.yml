@@ -1,4 +1,4 @@
-name: 1.3 — подписанное обновление опубликованной 1.2 и откат
+name: 1.3 — подписанное обновление подготовленной r2 и откат
 on:
   pull_request:
     branches: ['1.3']
@@ -159,6 +159,34 @@ jobs:
           php tests/support/admin_update_preservation_probe.php --seed
           php tests/integration/upgrade_12000_signed_fixture.php snapshot
 
+      - name: Подготовить исходный автономный исполнитель r2 без изменения опубликованного дерева
+        shell: bash
+        run: |
+          set -euo pipefail
+          DRILL=/tmp/workspace-1200-1300
+          SOURCE="$UPGRADE_SOURCE_ROOT"
+          LIVE="$E2E_APP_ROOT"
+          mkdir "$DRILL/runtime-preparation" "$DRILL/runtime-repeat"
+          sha256sum "$SOURCE/core/DatabaseIdentifiers.php" > "$DRILL/published-identifiers.sha256"
+          php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --output="$DRILL/runtime-preparation/DatabaseIdentifiers.php"
+          php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"
+          cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-repeat/DatabaseIdentifiers.php"
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"; then
+            echo 'Повторная команда перезаписала файл результата' >&2
+            exit 1
+          fi
+          sha256sum -c "$DRILL/published-identifiers.sha256"
+          php -l "$DRILL/runtime-preparation/DatabaseIdentifiers.php"
+          cmp "$SOURCE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
+          # Только одноразовая установка CI. Реальная установка требует
+          # остановки приложения, проверенной внешней копии и отсутствия активных обновлений.
+          install -m 644 "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
+          cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
+          sha256sum -c "$DRILL/published-identifiers.sha256"
+
       - name: Подготовить подписанный кандидат 1.3.0-alpha.1 (только стенд)
         shell: bash
         run: |
@@ -222,7 +250,7 @@ jobs:
             if (($manifest["min_source_version_code"]??0)!==12000) exit(1);
           ' "$DRILL/release-13000.json"
 
-          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
+          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
           sha256sum "$LIVE/.env" > "$DRILL/environment.sha256"
           rm -f "$PRIVATE_KEY"
           test ! -e "$PRIVATE_KEY"
