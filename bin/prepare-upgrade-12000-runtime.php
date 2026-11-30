@@ -73,6 +73,18 @@ function sourceRuntimeInputs(string $source, array $pins, string $composition): 
  */
 function sourceRuntimeAssertTarget(string $source, string $candidate, array $pins): void
 {
+    $versionPath = $candidate . '/core/Version.php';
+    $real = realpath($versionPath);
+    $size = is_string($real) && is_file($real) ? filesize($real) : false;
+    if (!is_string($real) || UpdatePath::normalize($real) !== UpdatePath::normalize($versionPath)
+        || is_link($versionPath) || !is_int($size) || $size < 1 || $size > 65536) {
+        throw new RuntimeException('Не подтверждён файл версии целевого пакета.');
+    }
+    $version = file_get_contents($versionPath);
+    if (!is_string($version) || preg_match('/public const VERSION_CODE = ([0-9]+);/', $version, $match) !== 1
+        || (int) $match[1] < 13000 || (int) $match[1] >= 14000) {
+        throw new RuntimeException('Целевой пакет не относится к линии 1.3.');
+    }
     $sourceOwnership = Core\DatabaseOwnership::fromPackageRoot($source);
     $targetOwnership = Core\DatabaseOwnership::fromPackageRoot($candidate);
     if ($sourceOwnership->moduleIds() !== $targetOwnership->moduleIds()) {
