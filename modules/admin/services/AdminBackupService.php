@@ -10,8 +10,10 @@ require_once dirname(__DIR__, 3) . '/core/UpdateBackupManager.php';
 require_once dirname(__DIR__, 3) . '/core/UpdateDatabaseRestorer.php';
 require_once dirname(__DIR__, 3) . '/core/PrivateStorageResolver.php';
 require_once dirname(__DIR__, 3) . '/core/Version.php';
+require_once dirname(__DIR__, 3) . '/core/OperatorRequestBarrier.php';
 
 use Core\PrivateStorageResolver;
+use Core\OperatorRequestBarrier;
 use Core\PrefixMysqli;
 use Core\UpdateBackupManager;
 use Core\UpdateDatabaseRestorer;
@@ -96,9 +98,12 @@ final class AdminBackupService
         $id = 'operator-' . gmdate('Ymd-His') . '-' . bin2hex(random_bytes(8));
         $maintenance = $this->maintenance();
         $maintenance->enter($id, 'Создание резервной копии администратором');
+        $lease = null;
         try {
+            $lease = OperatorRequestBarrier::exclusive($maintenance, $id);
             return $this->createInsideMaintenance($id);
         } finally {
+            if ($lease !== null) OperatorRequestBarrier::release($lease);
             $maintenance->leave($id);
         }
     }
@@ -157,14 +162,19 @@ final class AdminBackupService
             if (!$state['active'] || !$state['valid'] || $state['transaction_id'] !== $transaction) {
                 throw new RuntimeException('Нет совпадающей активной операции восстановления');
             }
-            $id = $this->recovery->safetyId($transaction);
-            $safe = $this->verify($id);
-            if ((int) $safe['manifest']['version_code'] !== Version::VERSION_CODE
-                || (string) $safe['manifest']['version'] !== Version::VERSION) {
-                throw new RuntimeException('Версия защитной копии не совпадает с установленной');
+            $lease = OperatorRequestBarrier::exclusive($maintenance, $transaction);
+            try {
+                $id = $this->recovery->safetyId($transaction);
+                $safe = $this->verify($id);
+                if ((int) $safe['manifest']['version_code'] !== Version::VERSION_CODE
+                    || (string) $safe['manifest']['version'] !== Version::VERSION) {
+                    throw new RuntimeException('Версия защитной копии не совпадает с установленной');
+                }
+                // При любом сбое маркер и журнал сохраняются для повтора.
+                $this->restoreSafety($safe);
+            } finally {
+                OperatorRequestBarrier::release($lease);
             }
-            // В случае любого сбоя маркер и журнал сохраняются для повтора.
-            $this->restoreSafety($safe);
             $maintenance->leave($transaction);
             $this->recovery->forget($transaction);
             return ['safety_id' => $id];
@@ -184,8 +194,10 @@ final class AdminBackupService
         $recovered = true;
         $stage = null;
         $legacyStage = null;
+        $lease = null;
         try {
-            // Повторно проверяем источник уже после блокировки изменения данных.
+            $lease = OperatorRequestBarrier::exclusive($maintenance, $transaction);
+            // Повторно проверяем источник уже после завершения активных веб-запросов.
             $source = $this->verify($id);
             $this->assertCompatible($source);
             $safety = $this->createInsideMaintenance(
@@ -249,6 +261,7 @@ final class AdminBackupService
             if ($legacyStage !== null && is_dir($legacyStage)) {
                 UpdatePath::removeTree($legacyStage);
             }
+            if ($lease !== null) OperatorRequestBarrier::release($lease);
             if ($recovered) {
                 $maintenance->leave($transaction);
                 $this->recovery->forget($transaction);

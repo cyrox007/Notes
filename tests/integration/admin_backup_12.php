@@ -104,6 +104,27 @@ try {
     file_put_contents($legacyDirectory . '/avatar.jpg', 'изменённый старый аватар');
 
     $maintenance = new App\Services\MaintenanceModeService($private . '/updates', $root);
+    // Независимый дескриптор имитирует уже выполняющийся HTTP-запрос.
+    $reader = fopen($private . '/updates/.operator-http.lock', 'c');
+    if ($reader === false || !flock($reader, LOCK_SH | LOCK_NB)) {
+        throw new RuntimeException('Не удалось подготовить активный запрос');
+    }
+    $barrierOwner = 'operator-barrier-fixture';
+    $maintenance->enter($barrierOwner, 'Проверка барьера активных запросов');
+    try {
+        backupReject(
+            fn () => \Core\OperatorRequestBarrier::exclusive($maintenance, $barrierOwner, 0),
+            'Активные веб-запросы не завершились'
+        );
+        fclose($reader);
+        $reader = null;
+        $lease = \Core\OperatorRequestBarrier::exclusive($maintenance, $barrierOwner, 0);
+        \Core\OperatorRequestBarrier::release($lease);
+    } finally {
+        if (is_resource($reader)) fclose($reader);
+        $maintenance->leave($barrierOwner);
+    }
+    echo 'Подтверждён отказ при активном запросе и получение исключительной блокировки после его завершения.' . PHP_EOL;
     $beforeCount = count($service->list());
     $beforeRow = $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0];
     $beforeFile = file_get_contents($private . '/user-data/document.txt');
