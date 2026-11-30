@@ -79,6 +79,11 @@ if (preg_match('/^\d+\.\d+(?:\.\d+)?$/', $requiresPhp) !== 1) {
     vendorUpdateFail('requires-php must be a semantic PHP floor such as 8.1.0.');
 }
 
+// Не подписываем пакет новой линии с заниженным требованием PHP.
+if (str_starts_with($version, '1.3.') && version_compare($requiresPhp, '8.4.0', '<')) {
+    vendorUpdateFail('Для пакета Notes 1.3 требуется PHP 8.4 или новее.');
+}
+
 $manifest = [
     'schema' => UpdateManifestVerifier::MANIFEST_SCHEMA,
     'product' => 'workspace-organizer',

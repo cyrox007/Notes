@@ -10,7 +10,7 @@ function runtimeCheck(bool $condition, string $message): void
         return;
     }
 
-    fwrite(STDERR, "Контракт runtime PHP 8.3 нарушен: {$message}\n");
+    fwrite(STDERR, "Контракт runtime PHP 8.4 нарушен: {$message}\n");
     exit(1);
 }
 
@@ -20,42 +20,42 @@ function runtimeRequireMarker(string $root, string $path, string $marker, string
     runtimeCheck(is_string($content) && str_contains($content, $marker), $message);
 }
 
-runtimeCheck(PHP_VERSION_ID >= 80300, 'проверка должна выполняться на PHP 8.3 или новее');
+runtimeCheck(PHP_VERSION_ID >= 80400, 'проверка должна выполняться на PHP 8.4 или новее');
 runtimeRequireMarker(
     $root,
     'composer.json',
-    '"php": ">=8.3"',
-    'Composer должен фиксировать минимум PHP 8.3'
+    '"php": ">=8.4"',
+    'Composer должен фиксировать минимум PHP 8.4'
 );
 runtimeRequireMarker(
     $root,
     'composer.lock',
-    '"php": ">=8.3"',
-    'composer.lock должен совпадать с минимумом PHP 8.3'
+    '"php": ">=8.4"',
+    'composer.lock должен совпадать с минимумом PHP 8.4'
 );
 runtimeRequireMarker(
     $root,
     'core/InstallerEnvironmentService.php',
-    "'PHP 8.3+' => version_compare(PHP_VERSION, '8.3.0', '>=')",
-    'web-установщик должен отклонять PHP ниже 8.3'
+    "'PHP 8.4+' => version_compare(PHP_VERSION, '8.4.0', '>=')",
+    'web-установщик должен отклонять PHP ниже 8.4'
 );
 runtimeRequireMarker(
     $root,
     'bin/healthcheck.php',
-    "version_compare(PHP_VERSION, '8.3.0', '>=')",
-    'healthcheck должен проверять минимум PHP 8.3'
+    "version_compare(PHP_VERSION, '8.4.0', '>=')",
+    'healthcheck должен проверять минимум PHP 8.4'
 );
 runtimeRequireMarker(
     $root,
     'core/CliRuntime.php',
-    "private const string MINIMUM_PHP_VERSION = '8.3.0';",
-    'общий CLI bootstrap должен фиксировать минимум PHP 8.3'
+    "private const string MINIMUM_PHP_VERSION = '8.4.0';",
+    'общий CLI bootstrap должен фиксировать минимум PHP 8.4'
 );
 runtimeRequireMarker(
     $root,
     'core/UpdateExternalCliSupport.php',
     "private const string MINIMUM_PHP_VERSION = '8.3.0';",
-    'автономный обновлятор должен фиксировать минимум PHP 8.3'
+    'автономный восстановитель должен сохранять совместимость с PHP 8.3'
 );
 runtimeRequireMarker(
     $root,
@@ -72,7 +72,7 @@ runtimeRequireMarker(
 
 require_once $root . '/core/CliRuntime.php';
 $minimumPhpConstant = new ReflectionClassConstant(\Core\CliRuntime::class, 'MINIMUM_PHP_VERSION');
-runtimeCheck((string) $minimumPhpConstant->getType() === 'string', 'тип минимальной версии PHP должен проверяться средствами PHP 8.3');
+runtimeCheck((string) $minimumPhpConstant->getType() === 'string', 'тип минимальной версии PHP должен проверяться средствами PHP 8.4');
 
 require_once $root . '/core/UpdateExternalCliSupport.php';
 require_once $root . '/core/UpdatePhpCli.php';
@@ -84,7 +84,7 @@ foreach ([\Core\UpdateExternalCliSupport::class, \Core\UpdatePhpCli::class] as $
 require_once $root . '/core/UpdateProcessRunner.php';
 require_once $root . '/core/UpdatePhpCli.php';
 
-runtimeCheck(\Core\UpdateProcessRunner::available(), 'proc_open должен быть доступен в профильном CI 1.2');
+runtimeCheck(\Core\UpdateProcessRunner::available(), 'proc_open должен быть доступен в профильном CI 1.3');
 $processResult = (new \Core\UpdateProcessRunner())->run(
     [PHP_BINARY, '-r', 'fwrite(STDOUT, "runtime-ok"); exit(23);'],
     $root,
@@ -158,7 +158,7 @@ runtimeCheck($emptyOutput['stdout'] === '' && $emptyOutput['stderr'] === '', 'п
 $previousUpdatePhp = getenv('UPDATE_PHP_BINARY');
 putenv('UPDATE_PHP_BINARY=' . PHP_BINARY);
 try {
-    $resolved = \Core\UpdatePhpCli::resolve('8.3.0');
+    $resolved = \Core\UpdatePhpCli::resolve();
     runtimeCheck(is_file($resolved), 'совместимый PHP CLI должен успешно разрешаться');
 
     $rejected = false;
@@ -176,4 +176,4 @@ try {
     }
 }
 
-echo 'Контракт эксплуатационного runtime PHP 8.3 выполнен' . PHP_EOL;
+echo 'Контракт эксплуатационного runtime PHP 8.4 выполнен' . PHP_EOL;

@@ -14,6 +14,8 @@ require_once __DIR__ . '/UpdatePath.php';
  */
 final class UpdateExternalCliSupport
 {
+    // Восстановление прежней установки должно оставаться доступным на PHP 8.3.
+    // Совместимость целевого пакета проверяется отдельно по requires_php.
     private const string MINIMUM_PHP_VERSION = '8.3.0';
 
     public function __construct(
@@ -36,7 +38,7 @@ final class UpdateExternalCliSupport
         fwrite(
             STDERR,
             sprintf(
-                "Внешнему обновлятору Workspace Organizer 1.2 требуется PHP %s или новее; запущен PHP %s.\n",
+                "Автономному обновлятору Workspace Organizer требуется PHP %s или новее; запущен PHP %s.\n",
                 self::MINIMUM_PHP_VERSION,
                 PHP_VERSION
             )

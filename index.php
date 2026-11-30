@@ -2,6 +2,15 @@
 
 declare(strict_types=1);
 
+// Проверяем версию до подключения кода ядра и конфигурации сайта.
+if (PHP_VERSION_ID < 80400) {
+    http_response_code(503);
+    header('Content-Type: text/plain; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo 'Для Notes 1.3 требуется PHP 8.4 или новее. Сейчас используется PHP ' . PHP_VERSION . PHP_EOL;
+    exit(2);
+}
+
 ini_set('display_errors', '0');
 error_reporting(E_ALL);
 
