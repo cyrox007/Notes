@@ -86,8 +86,15 @@ jobs:
           fi
           php candidate/tests/integration/upgrade_12000_to_13000_baseline.php prepare
           export MYSQL_PWD="$DBPASS"
-          mysqldump --protocol=tcp -h127.0.0.1 -u"$DBUSER" --single-transaction --skip-lock-tables --no-tablespaces "$DBNAME" > "$UPGRADE_BACKUP_FILE"
-          mysql --protocol=tcp -h127.0.0.1 -u"$DBUSER" workspace_upgrade_13_restore < "$UPGRADE_BACKUP_FILE"
+          # Для MySQL используем родной клиент из того же контейнера: дамп MariaDB
+          # может содержать несовместимые с MySQL служебные комментарии.
+          if [[ '${{ matrix.database.name }}' == 'MySQL 8.4' ]]; then
+            docker exec -e MYSQL_PWD="$DBPASS" '${{ job.services.mysql.id }}' mysqldump --protocol=tcp -h127.0.0.1 -u"$DBUSER" --single-transaction --skip-lock-tables --no-tablespaces --set-gtid-purged=OFF "$DBNAME" > "$UPGRADE_BACKUP_FILE"
+            docker exec -i -e MYSQL_PWD="$DBPASS" '${{ job.services.mysql.id }}' mysql --protocol=tcp -h127.0.0.1 -u"$DBUSER" workspace_upgrade_13_restore < "$UPGRADE_BACKUP_FILE"
+          else
+            mysqldump --protocol=tcp -h127.0.0.1 -u"$DBUSER" --single-transaction --skip-lock-tables --no-tablespaces "$DBNAME" > "$UPGRADE_BACKUP_FILE"
+            mysql --protocol=tcp -h127.0.0.1 -u"$DBUSER" workspace_upgrade_13_restore < "$UPGRADE_BACKUP_FILE"
+          fi
           cp "$UPGRADE_TEST_STORAGE/file_manager/probe.txt" "$UPGRADE_BACKUP_STORAGE"
           php candidate/tests/integration/upgrade_12000_to_13000_baseline.php verify
           # Предварительная проверка именно неизменённого обновлятора опубликованной 1.2.
