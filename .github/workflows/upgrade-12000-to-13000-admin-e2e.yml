@@ -55,6 +55,7 @@ jobs:
       E2E_TARGET_VERSION_CODE: '13000'
       E2E_UPDATE_ENTRY: admin
       E2E_REQUIRE_EXTERNAL: '1'
+      E2E_EXPECT_BACKUP_TABLES_FILE: /tmp/workspace-1200-1300/expected-backup-tables.json
       E2E_ENABLE_DEFECTS: '1'
       E2E_ENABLE_WORK_PERMITS: '1'
     steps:
