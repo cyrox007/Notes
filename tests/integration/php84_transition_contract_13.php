@@ -44,3 +44,89 @@ foreach (['index.php', 'install.php', 'ws_server/server.php', 'core.php'] as $pa
         'Проверка PHP должна предшествовать загрузке приложения: ' . $path);
 }
 echo 'Идентичность 1.3, барьер публикации и совместимость пакета подтверждены.' . PHP_EOL;
+
+
+// Проверяем состав замороженного исполнителя в отдельном процессе,
+// без случайной загрузки описаний БД из полного исходного дерева.
+require_once $root . '/core/UpdateExternalRuntime.php';
+require_once $root . '/core/DatabaseOwnership.php';
+require_once $root . '/core/MigrationManifest.php';
+$sourceOwnership = Core\DatabaseOwnership::fromPackageRoot($root);
+$expected = array_values(array_unique([...$sourceOwnership->tables(), 'schema_migrations']));
+$manifest = (new ReflectionMethod(Core\UpdateExternalRuntime::class, 'sourceManifest'))
+    ->invoke(new Core\UpdateExternalRuntime($root));
+$files = $manifest['files'];
+transitionAssert(isset($files['database/migrations/manifest.json']), 'В автономном комплекте нет реестра миграций.');
+foreach ($sourceOwnership->moduleIds() as $id) {
+    transitionAssert(isset($files['modules/' . $id . '/module.json']), 'Нет описания модуля: ' . $id);
+}
+foreach ($sourceOwnership->schemaFiles() as $schema) {
+    transitionAssert(isset($files[$schema]), 'Нет схемы: ' . $schema);
+}
+foreach ($sourceOwnership->migrationNamesInCanonicalOrder(
+    (new Core\MigrationManifest($root))->names()
+) as $migration) {
+    transitionAssert(isset($files['database/migrations/' . basename($migration)]), 'Нет миграции: ' . $migration);
+}
+$frozen = sys_get_temp_dir() . '/notes-frozen-db-13-' . bin2hex(random_bytes(8));
+if (!mkdir($frozen, 0700)) {
+    throw new RuntimeException('Не удалось создать каталог испытания автономного исполнителя.');
+}
+try {
+    foreach ($files as $relative => $metadata) {
+        $dest = $frozen . '/' . $relative;
+        if (!is_dir(dirname($dest)) && !mkdir(dirname($dest), 0700, true)) {
+            throw new RuntimeException('Не удалось подготовить копию исполнителя.');
+        }
+        if (!copy($root . '/' . $relative, $dest)
+            || !hash_equals($metadata['sha256'], (string) hash_file('sha256', $dest))) {
+            throw new RuntimeException('Неверная копия файла исполнителя: ' . $relative);
+        }
+    }
+    $probe = <<<'PHP'
+require $argv[1] . '/core/DatabasePrefix.php';
+require $argv[1] . '/core/DatabaseOwnership.php';
+$expected = json_decode($argv[2], true, 16, JSON_THROW_ON_ERROR);
+foreach (['', 'nt13_'] as $prefix) {
+    $namespace = new Core\DatabasePrefix($prefix, true);
+    foreach ($expected as $name) {
+        if (!$namespace->ownsTable($namespace->name($name))) {
+            fwrite(STDERR, 'В автономном исполнителе отсутствует таблица: ' . $name . PHP_EOL);
+            exit(1);
+        }
+    }
+    if ($namespace->ownsTable($prefix . 'unrelated_ci_table')
+        || ($prefix !== '' && $namespace->ownsTable('users'))) {
+        fwrite(STDERR, 'Автономный исполнитель захватывает чужую таблицу.' . PHP_EOL);
+        exit(1);
+    }
+}
+$actual = array_values(array_unique([
+    ...Core\DatabaseOwnership::fromPackageRoot($argv[1])->tables(), 'schema_migrations',
+]));
+sort($actual);
+sort($expected);
+if ($actual !== $expected) {
+    fwrite(STDERR, 'Состав владельцев таблиц в автономном исполнителе отличается от исходного.' . PHP_EOL);
+    exit(1);
+}
+echo 'Полный состав автономного исполнителя подтверждён: ' . count($actual) . ' таблиц, оба DBPREFIX.' . PHP_EOL;
+PHP;
+    $process = proc_open([PHP_BINARY, '-r', $probe, $frozen, json_encode($expected, JSON_THROW_ON_ERROR)],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    if (!is_resource($process)) {
+        throw new RuntimeException('Не удалось запустить независимую проверку исполнителя.');
+    }
+    fclose($pipes[0]);
+    $stdout = stream_get_contents($pipes[1]);
+    $stderr = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $status = proc_close($process);
+    echo $stdout;
+    if ($status !== 0) {
+        throw new RuntimeException('Проверка состава исполнителя не пройдена: ' . $stderr);
+    }
+} finally {
+    Core\UpdatePath::removeTree($frozen);
+}
