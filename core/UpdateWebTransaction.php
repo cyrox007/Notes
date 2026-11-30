@@ -18,6 +18,7 @@ require_once __DIR__ . '/UpdateVerifiedStage.php';
 require_once __DIR__ . '/UpdateTransactionJournal.php';
 require_once __DIR__ . '/UpdateTransactionStateMachine.php';
 require_once __DIR__ . '/UpdateBackupManager.php';
+require_once __DIR__ . '/DatabaseOwnership.php';
 require_once __DIR__ . '/UpdateReleaseCandidate.php';
 require_once __DIR__ . '/UpdateCoordinatorLock.php';
 require_once __DIR__ . '/UpdateWebContinuation.php';
@@ -265,6 +266,17 @@ final class UpdateWebTransaction
                 $this->excludedPaths()
             );
             $backups = $manager->create($transactionId, $db, new UpdateStepBudget());
+            // Проверяем по контракту живого исходного пакета, а не только по
+            // списку таблиц, который смог увидеть изолированный исполнитель.
+            $namespace = $db->namespace;
+            $required = array_map(fn (string $table): string => $namespace->name($table),
+                DatabaseOwnership::fromPackageRoot($this->appRoot)->tables());
+            $actual = array_column($backups['database']['table_metadata'] ?? [], 'name');
+            $missing = array_diff($required, $actual);
+            if ($missing !== []) {
+                throw new RuntimeException('Неполная резервная точка; изменение файлов запрещено. Не хватает таблиц: '
+                    . implode(', ', $missing));
+            }
         } finally {
             $db->close();
         }
