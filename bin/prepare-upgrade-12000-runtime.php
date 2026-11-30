@@ -6,6 +6,7 @@ require_once __DIR__ . '/../core/UpdatePath.php';
 require_once __DIR__ . '/../core/ModuleManifest.php';
 require_once __DIR__ . '/../core/DatabaseOwnership.php';
 require_once __DIR__ . '/../core/MigrationManifest.php';
+require_once __DIR__ . '/../core/Source12000CompositionBridge.php';
 
 use Core\UpdatePath;
 
@@ -71,7 +72,7 @@ function sourceRuntimeInputs(string $source, array $pins, string $composition): 
  * модулей и исторических миграций в выбранном пакете 1.3. PHP кандидата
  * не выполняется; проверка предшествует созданию файла результата.
  */
-function sourceRuntimeAssertTarget(string $source, string $candidate, array $pins): void
+function sourceRuntimeAssertTarget(string $source, string $candidate, array $pins, bool $bridge): array
 {
     $versionPath = $candidate . '/core/Version.php';
     $real = realpath($versionPath);
@@ -87,8 +88,13 @@ function sourceRuntimeAssertTarget(string $source, string $candidate, array $pin
     }
     $sourceOwnership = Core\DatabaseOwnership::fromPackageRoot($source);
     $targetOwnership = Core\DatabaseOwnership::fromPackageRoot($candidate);
-    if ($sourceOwnership->moduleIds() !== $targetOwnership->moduleIds()) {
+    $removed = array_diff($sourceOwnership->moduleIds(), $targetOwnership->moduleIds());
+    $added = array_diff($targetOwnership->moduleIds(), $sourceOwnership->moduleIds());
+    if ($removed !== [] || (!$bridge && $added !== [])) {
         throw new RuntimeException('Состав исходных и целевых модулей различается; требуется отдельный переход.');
+    }
+    if ($bridge && ($added === [] || array_diff($sourceOwnership->tables(), $targetOwnership->tables()) !== [])) {
+        throw new RuntimeException('Мост r2 предназначен только для добавления модулей с сохранением исходных таблиц.');
     }
 
     $sourceNames = (new Core\MigrationManifest($source))->names();
@@ -102,6 +108,55 @@ function sourceRuntimeAssertTarget(string $source, string $candidate, array $pin
         $path = 'database/migrations/' . $name;
         sourceRuntimePinnedBytes($candidate, $path, $pins[$path] ?? '');
     }
+    if (!$bridge) {
+        return [];
+    }
+    $sourceSelected = $sourceOwnership->migrationNamesInCanonicalOrder($sourceNames);
+    $targetSelected = $targetOwnership->migrationNamesInCanonicalOrder($targetNames);
+    if (array_diff($targetSelected, $sourceSelected) === []
+        || array_diff($targetOwnership->tables(), $sourceOwnership->tables()) === []) {
+        throw new RuntimeException('Мост r2 требует новых таблиц и новых миграций.');
+    }
+    // Для r2 разрешаем только добавление модулей с SQL после исторической границы.
+    // Возврат отсутствовавших исторических модулей требует отдельной процедуры.
+    foreach ($added as $id) {
+        $module = Core\ModuleManifest::fromFile($candidate . '/modules/' . $id . '/module.json', $id);
+        $migrations = array_map('basename', $module->databaseMigrations());
+        if ($migrations === [] || array_intersect($migrations, $sourceNames) !== []) {
+            throw new RuntimeException('Добавляемый модуль должен иметь новые, а не исторические миграции: ' . $id);
+        }
+    }
+    $paths = ['core/Version.php', 'database/migrations/manifest.json', ...$targetOwnership->schemaFiles()];
+    foreach ($targetOwnership->moduleIds() as $id) {
+        $paths[] = 'modules/' . $id . '/module.json';
+    }
+    foreach ($targetNames as $name) {
+        $paths[] = 'database/migrations/' . $name;
+    }
+    $hashes = [];
+    foreach (array_unique($paths) as $relative) {
+        $path = $candidate . '/' . $relative;
+        $real = realpath($path);
+        if (!UpdatePath::safeRelative($relative) || !is_string($real)
+            || UpdatePath::normalize($real) !== UpdatePath::normalize($path)
+            || !is_file($path) || is_link($path)) {
+            throw new RuntimeException('Небезопасный файл целевого пакета: ' . $relative);
+        }
+        $hash = hash_file('sha256', $path);
+        if (!is_string($hash)) {
+            throw new RuntimeException('Не удалось проверить файл целевого пакета: ' . $relative);
+        }
+        $hashes[$relative] = $hash;
+    }
+    ksort($hashes, SORT_STRING);
+    return [
+        'source_tables' => $sourceOwnership->tables(),
+        'source_migrations' => $sourceSelected,
+        'target_modules' => $targetOwnership->moduleIds(),
+        'target_tables' => $targetOwnership->tables(),
+        'target_migrations' => $targetSelected,
+        'hashes' => $hashes,
+    ];
 }
 
 function sourceRuntimeDefinitions(array $definitions, array $inputs): array
@@ -138,11 +193,11 @@ if (PHP_SAPI !== 'cli') {
     exit(1);
 }
 try {
-    $options = getopt('', ['source-root:', 'target-root:', 'output:', 'composition:', 'help'], $end);
+    $options = getopt('', ['source-root:', 'target-root:', 'output:', 'composition:', 'bridge', 'help'], $end);
     if (isset($options['help'])) {
         echo "Подготовка автономного исполнителя опубликованной r2 для перехода на 1.3.\n"
-            . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ [--composition=full|without-defects] [--target-root=КАТАЛОГ_КАНДИДАТА]\n"
-            . "Команда только формирует отдельный файл; исходная установка не меняется.\n";
+            . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ [--composition=full|without-defects] [--target-root=КАТАЛОГ_КАНДИДАТА] [--bridge]\n"
+            . "Команда формирует отдельный реестр; --bridge дополнительно формирует два файла проверок r2. Исходная установка не меняется.\n";
         exit(0);
     }
     $source = realpath((string) ($options['source-root'] ?? ''));
@@ -186,34 +241,53 @@ try {
         throw new RuntimeException('Неизвестная композиция исходного пакета.');
     }
     $inputs = sourceRuntimeInputs($source, $pins, $composition);
-    sourceRuntimeAssertTarget($source, $candidate, $pins);
+    $bridge = isset($options['bridge']);
+    if ($bridge && !isset($options['target-root'])) {
+        throw new RuntimeException('Для моста r2 укажите фактический целевой пакет.');
+    }
+    $plan = sourceRuntimeAssertTarget($source, $candidate, $pins, $bridge);
+    $files = [];
+    if ($bridge) {
+        $oldPreflight = sourceRuntimePinnedBytes($source, 'core/UpdateMigrationPreflight.php', '673c2776decdfbc40942e00a8809d3cfdb8aa869');
+        $oldPrefix = sourceRuntimePinnedBytes($source, 'core/PrefixMysqli.php', '6215d485eb2d1f20fcabd756f0738f1fcec0d669');
+        $files = Core\Source12000CompositionBridge::build($oldPreflight, $oldPrefix, $plan);
+    }
     // Читается только известный статический PHP-массив с проверенным Git SHA.
     $definitions = require $source . '/core/DatabaseIdentifiers.php';
     $definitions = sourceRuntimeDefinitions($definitions, $inputs);
     $bytes = "<?php\n// Подготовленный реестр опубликованной r2 для перехода на 1.3.\nreturn "
         . var_export($definitions, true) . ";\n";
-    $umask = umask(0077);
-    $handle = @fopen($output, 'xb');
-    umask($umask);
-    if (!is_resource($handle)) {
-        throw new RuntimeException('Файл результата уже существует или недоступен.');
-    }
+    $files = ['DatabaseIdentifiers.php' => $bytes] + $files;
+    $written = [];
     try {
-        if (fwrite($handle, $bytes) !== strlen($bytes) || !fflush($handle)) {
-            throw new RuntimeException('Не удалось полностью записать реестр.');
+        foreach ($files as $name => $contents) {
+            $file = dirname($output) . '/' . $name;
+            $umask = umask(0077);
+            $handle = @fopen($file, 'xb');
+            umask($umask);
+            if (!is_resource($handle)) {
+                throw new RuntimeException('Файл результата уже существует или недоступен: ' . $name);
+            }
+            $written[] = $file;
+            try {
+                if (fwrite($handle, $contents) !== strlen($contents) || !fflush($handle)) {
+                    throw new RuntimeException('Не удалось полностью записать файл: ' . $name);
+                }
+            } finally {
+                fclose($handle);
+            }
+            if (!hash_equals(hash('sha256', $contents), (string) hash_file('sha256', $file))) {
+                throw new RuntimeException('Не совпала контрольная сумма результата: ' . $name);
+            }
         }
     } catch (Throwable $error) {
-        fclose($handle);
-        @unlink($output);
+        foreach ($written as $file) {
+            @unlink($file);
+        }
         throw $error;
     }
-    fclose($handle);
-    if (!hash_equals(hash('sha256', $bytes), (string) hash_file('sha256', $output))) {
-        @unlink($output);
-        throw new RuntimeException('Не совпала контрольная сумма результата.');
-    }
     echo json_encode(['status' => 'ok', 'composition' => $composition, 'tables' => count($definitions['tables']),
-        'objects' => count($definitions['objects']), 'sha256' => hash('sha256', $bytes)],
+        'objects' => count($definitions['objects']), 'bridge' => $bridge, 'files' => array_map(static fn (string $contents): string => hash('sha256', $contents), $files), 'sha256' => hash('sha256', $bytes)],
         JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
 } catch (Throwable $error) {
     fwrite(STDERR, 'Подготовка остановлена: ' . $error->getMessage() . PHP_EOL);
