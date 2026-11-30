@@ -92,7 +92,14 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
         ensureSignedFixture($rows !== [], 'Отсутствуют контрольные данные: ' . $key);
         $snapshot[$key] = hash('sha256', serialize($rows));
     }
-    ensureSignedFixture(count($db->query('SELECT migration FROM schema_migrations')->fetch_all()) === 71, 'Неполный исторический журнал');
+    $sourceRoot = (string) getenv('UPGRADE_SOURCE_ROOT');
+    $ownership = Core\DatabaseOwnership::fromPackageRoot($sourceRoot);
+    $canonical = (new Core\MigrationManifest($sourceRoot))->names();
+    $selected = $ownership->migrationNamesInCanonicalOrder($canonical);
+    $ledger = array_column($db->query('SELECT migration FROM schema_migrations')->fetch_all(MYSQLI_NUM), 0);
+    sort($selected, SORT_STRING);
+    sort($ledger, SORT_STRING);
+    ensureSignedFixture($ledger === $selected, 'Неполный или посторонний исторический журнал');
     ensureSignedFixture((int) $db->query("SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE u.username='two-three-upgrade' AND r.code='superadmin'")->fetch_row()[0] === 1, 'Утрачены права администратора');
     if ($prefix !== '') {
         ensureSignedFixture(($raw->query('SELECT marker FROM users WHERE id=1')->fetch_row()[0] ?? '') === 'Чужая таблица', 'Изменена чужая таблица');
@@ -112,6 +119,9 @@ if ($mode === 'snapshot') {
 }
 ensureSignedFixture(json_decode((string) file_get_contents($path), true, 16, JSON_THROW_ON_ERROR) === $snapshot, 'Изменены контрольные данные, журнал или права');
 ensureSignedFixture(!file_exists($private . '/state/workspace-maintenance.json'), 'Не снят режим обслуживания');
+$sourceModules = Core\DatabaseOwnership::fromPackageRoot($source)->moduleIds();
+$liveModules = Core\DatabaseOwnership::fromPackageRoot($live)->moduleIds();
+ensureSignedFixture($sourceModules === $liveModules, 'Изменён состав установленных модулей');
 $version = file_get_contents($live . '/core/Version.php');
 if ($mode === 'rollback') {
     $log = file_get_contents($argv[2] ?? '');
