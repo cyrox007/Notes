@@ -33,7 +33,7 @@ function sourceRuntimePinnedBytes(string $source, string $relative, string $expe
     throw new RuntimeException('Файл отличается от опубликованной r2: ' . $relative);
 }
 
-function sourceRuntimeInputs(string $source, array $pins): array
+function sourceRuntimeInputs(string $source, array $pins, string $composition): array
 {
     $actual = [];
     foreach (['database/*.sql', 'database/migrations/*.sql', 'modules/*/module.json'] as $pattern) {
@@ -48,11 +48,17 @@ function sourceRuntimeInputs(string $source, array $pins): array
     }
     $expected = array_filter(array_keys($pins), static fn (string $path): bool =>
         preg_match('~^database/(?:migrations/)?[^/]+\.sql$|^modules/[^/]+/module\.json$~D', $path) === 1);
+    if ($composition === 'without-defects') {
+        if (file_exists($source . '/modules/defects') || is_link($source . '/modules/defects')) {
+            throw new RuntimeException('Сокращённая композиция требует отсутствия каталога модуля «Дефекты».');
+        }
+        $expected = array_values(array_diff($expected, ['modules/defects/module.json']));
+    }
     $names = array_keys($actual);
     sort($expected, SORT_STRING);
     sort($names, SORT_STRING);
     if ($names !== $expected) {
-        throw new RuntimeException('Поддерживается только полная подтверждённая композиция опубликованной r2.');
+        throw new RuntimeException('Состав файлов не соответствует явно выбранной композиции опубликованной r2.');
     }
     return $actual;
 }
@@ -91,10 +97,10 @@ if (PHP_SAPI !== 'cli') {
     exit(1);
 }
 try {
-    $options = getopt('', ['source-root:', 'output:', 'help'], $end);
+    $options = getopt('', ['source-root:', 'output:', 'composition:', 'help'], $end);
     if (isset($options['help'])) {
         echo "Подготовка автономного исполнителя опубликованной r2 для перехода на 1.3.\n"
-            . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ\n"
+            . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ [--composition=full|without-defects]\n"
             . "Команда только формирует отдельный файл; исходная установка не меняется.\n";
         exit(0);
     }
@@ -129,7 +135,11 @@ try {
     ] as $path => $hash) {
         sourceRuntimePinnedBytes($source, $path, $hash);
     }
-    $inputs = sourceRuntimeInputs($source, $pins);
+    $composition = $options['composition'] ?? 'full';
+    if (!is_string($composition) || !in_array($composition, ['full', 'without-defects'], true)) {
+        throw new RuntimeException('Неизвестная композиция исходного пакета.');
+    }
+    $inputs = sourceRuntimeInputs($source, $pins, $composition);
     // Читается только известный статический PHP-массив с проверенным Git SHA.
     $definitions = require $source . '/core/DatabaseIdentifiers.php';
     $definitions = sourceRuntimeDefinitions($definitions, $inputs);
@@ -155,7 +165,7 @@ try {
         @unlink($output);
         throw new RuntimeException('Не совпала контрольная сумма результата.');
     }
-    echo json_encode(['status' => 'ok', 'tables' => count($definitions['tables']),
+    echo json_encode(['status' => 'ok', 'composition' => $composition, 'tables' => count($definitions['tables']),
         'objects' => count($definitions['objects']), 'sha256' => hash('sha256', $bytes)],
         JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
 } catch (Throwable $error) {
