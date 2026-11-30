@@ -402,6 +402,7 @@ async function filesFolderCycle(vu, op) {
     throw new Error('Не удалена синтетическая папка: ' + id);
   }
   if (renameError) throw renameError;
+  metrics.coveredOperations.add(op.name);
   return deleted;
 }
 
@@ -472,6 +473,7 @@ async function filesTransferCycle(vu, op) {
       throw new Error('Синтетический загруженный файл не удалён: ' + id);
     }
   }
+  metrics.coveredOperations.add(op.name);
   return upload;
 }
 
@@ -738,6 +740,7 @@ class Metrics {
     this.loginFailures = 0;
     this.byKind = new Map();
     this.byOperation = new Map();
+    this.coveredOperations = new Set();
     this.byPhase = new Map();
     this.transportFailures = 0;
   }
@@ -783,6 +786,7 @@ class Metrics {
     this.statuses[String(status)] = (this.statuses[String(status)] || 0) + 1;
     this.bucket(this.byKind, kind).record(duration, ok, status);
     this.bucket(this.byOperation, name).record(duration, ok, status);
+    if (ok) this.coveredOperations.add(name);
     this.bucket(this.byPhase, phase).record(duration, ok, status);
   }
 
@@ -803,7 +807,7 @@ class Metrics {
     const overall = mergeBuckets([...this.byKind.values()]).histogram.summary();
     const activity = Object.fromEntries(this.phaseActivity);
     const missingOperations = profile.operations
-      .map(op => op.name).filter(name => (this.byOperation.get(name)?.total || 0) === 0);
+      .map(op => op.name).filter(name => !this.coveredOperations.has(name));
     const requiredSeconds = this.runSettings.rampSeconds + this.runSettings.steadySeconds
       + this.runSettings.soakSeconds + this.runSettings.peakSeconds
       + this.runSettings.recoverySeconds;

@@ -378,6 +378,7 @@ try {
   assert.ok([...sessions.values()].every(item => (item.folders?.size || 0) === 0),
     'После испытания остались синтетические папки');
   assert.equal(filesReport.requests.errors, 0, 'Ошибки файловой записи: ' + filesRun.transcript);
+  assert.deepEqual(filesReport.acceptance.requirements.all_operations_exercised.missing, []);
   assert.equal(filesReport.acceptance.passed, false);
   assert.deepEqual(errors, []);
 
@@ -407,6 +408,7 @@ try {
     'После испытания остались содержимое или метаданные файлов');
   assert.equal(transferReport.requests.errors, 0,
     'Ошибка передачи: ' + transferRun.transcript);
+  assert.deepEqual(transferReport.acceptance.requirements.all_operations_exercised.missing, []);
   assert.equal(transferReport.acceptance.passed, false);
   assert.deepEqual(errors, []);
 
