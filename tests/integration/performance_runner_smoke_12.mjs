@@ -385,6 +385,16 @@ try {
   assert.equal(messengerReport.requests.errors, 0, messengerRun.transcript);
   assert.deepEqual(errors, []);
 
+  const duplicateCredentials = path.join(temporary, 'duplicate.ndjson');
+  fs.writeFileSync(duplicateCredentials, [users[0], { ...users[0], username: users[0].username.toUpperCase() }]
+    .map(item => JSON.stringify(item)).join('\n'), { mode: 0o600 });
+  const duplicate = await run([
+    '--mode=smoke', '--profile=' + messengerProfilePath, '--base-url=' + target,
+    '--credentials=' + duplicateCredentials, '--users=2',
+  ], { PERF_MODE: 'smoke' });
+  assert.notEqual(duplicate.code, 0);
+  assert.match(duplicate.transcript, /уникальные непустые логины/);
+
   const denied = await run([
     '--mode=full',
     '--profile=tools/performance/profile-1.2.json',

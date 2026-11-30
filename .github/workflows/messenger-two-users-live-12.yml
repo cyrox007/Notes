@@ -324,6 +324,57 @@ jobs:
           node tests/e2e/messenger-websocket-live-12.mjs
           E2E_ENABLE_MESSENGER=1 php tests/e2e/messenger-websocket-verify-12.php
 
+      - name: Проверить нагрузочную отправку в Messenger через PHP и MySQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          DRILL="$(mktemp -d)"
+          trap 'rm -f "$DRILL"/{profile.json,credentials.ndjson,report.json}; rmdir "$DRILL"' EXIT
+          node --input-type=module - "$DRILL" <<'JS'
+          import fs from 'node:fs';
+          const dir = process.argv[2];
+          const profile = JSON.parse(fs.readFileSync('tools/performance/profile-1.3.json', 'utf8'));
+          profile.operations = [{ name: 'messenger_saved_send', kind: 'write', weight: 100 }];
+          fs.writeFileSync(dir + '/profile.json', JSON.stringify(profile));
+          const users = [process.env.E2E_USER, process.env.E2E_TARGET_USER, process.env.E2E_OUTSIDER_USER];
+          fs.writeFileSync(dir + '/credentials.ndjson', users.map(username =>
+            JSON.stringify({ username, password: process.env.E2E_PASSWORD })
+          ).join('\n'), { mode: 0o600 });
+          JS
+          result=0
+          node tools/performance/load-runner.mjs --mode=smoke --users=3 --ramp=1 --steady=4 \
+            --base-url=http://127.0.0.1:18093/workspace --profile="$DRILL/profile.json" \
+            --credentials="$DRILL/credentials.ndjson" --output="$DRILL/report.json" || result=$?
+          test "$result" -eq 2
+          node --input-type=module - "$DRILL/report.json" <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          assert.equal(report.sessions.failed, 0);
+          assert.equal(report.sessions.active_peak, 3);
+          assert.equal(report.requests.errors, 0);
+          assert.ok(report.by_operation.messenger_saved_send.requests >= 3);
+          JS
+          php <<'PHP'
+          <?php
+          require 'core/Environment.php';
+          require 'core/PrefixPDO.php';
+          Core\Environment::load(getcwd() . '/.env');
+          $pdo = new Core\PrefixPDO(
+              sprintf('mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4', getenv('DBHOST'), getenv('DBPORT'), getenv('DBNAME')),
+              getenv('DBUSER'),
+              getenv('DBPASS')
+          );
+          $writers = (int) $pdo->query(
+              "SELECT COUNT(DISTINCT m.from_user_id) FROM messages m
+               JOIN dialogs d ON d.id = m.dialog_id AND d.created_by = m.from_user_id
+               WHERE d.type = 'saved' AND m.is_deleted = 0"
+          )->fetchColumn();
+          if ($writers !== 3) {
+              throw new RuntimeException('Ожидались сохранённые сообщения трёх независимых отправителей');
+          }
+          PHP
+
       - name: Logs on failure
         if: failure()
         shell: bash

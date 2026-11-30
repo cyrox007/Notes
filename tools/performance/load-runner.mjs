@@ -947,11 +947,17 @@ function validateProfile(source) {
 
 function loadCredentials(file) {
   const rows = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+  const usernames = new Set();
   return rows.map((row, index) => {
     const value = safeJson(row);
     if (!value || typeof value.username !== 'string' || typeof value.password !== 'string') {
       fail(`Некорректная строка учётных данных ${index + 1}.`);
     }
+    const username = value.username.trim().toLowerCase();
+    if (!username || usernames.has(username)) {
+      fail(`Строка ${index + 1}: для независимых сессий нужны уникальные непустые логины.`);
+    }
+    usernames.add(username);
     return value;
   });
 }
