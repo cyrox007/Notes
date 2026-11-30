@@ -75,7 +75,10 @@ jobs:
           composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
           npm install --no-save playwright@1.55.0
           npx playwright install --with-deps chromium
-          sudo apt-get update -qq && sudo apt-get install -y default-mysql-client jq
+          if ! command -v mysql || ! command -v jq; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y default-mysql-client jq
+          fi
       - name: Подготовить опубликованную 1.2 и одноразовую БД
         shell: bash
         env:
@@ -317,6 +320,9 @@ jobs:
           DRILL=/tmp/workspace-1200-1300
           tail -n 100 "$DRILL/app-http.log" 2>/dev/null || true
           tail -n 20 /tmp/workspace-organizer-startup.log 2>/dev/null || true
+          if [[ -f "$E2E_APP_ROOT/core/SchemaReadiness.php" ]]; then
+            (cd "$E2E_APP_ROOT" && php -r 'require "core/ApplicationEntryPoint.php"; echo json_encode(Core\SchemaReadiness::inspect(getcwd()), JSON_THROW_ON_ERROR), PHP_EOL;') || true
+          fi
           for j in "$DRILL"/private/state/transactions/*.json; do
             [[ -f "$j" ]] && jq '{state,installed_version,target_version,live_mutation_started}' "$j" || true
           done
