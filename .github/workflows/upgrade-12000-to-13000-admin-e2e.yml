@@ -221,6 +221,33 @@ jobs:
           fi
           grep -Fq 'Состав исходных и целевых модулей различается' "$DRILL/wrong-target.log"
           test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
+          # Возвращаем правильный состав, затем независимо проверяем версию
+          # и изменение одного исторического SQL в копии кандидата.
+          if [[ "$UPGRADE_COMPOSITION" == full ]]; then
+            mkdir -p "$MISMATCH/modules/defects"
+            cp "$SOURCE/modules/defects/module.json" "$MISMATCH/modules/defects/module.json"
+          else
+            rm -rf "$MISMATCH/modules/defects"
+          fi
+          cp "$SOURCE/core/Version.php" "$MISMATCH/core/Version.php"
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --composition="$UPGRADE_COMPOSITION" --target-root="$MISMATCH" \
+            --output="$DRILL/runtime-wrong-target/DatabaseIdentifiers.php" > "$DRILL/wrong-version.log" 2>&1; then
+            echo 'Принята неверная целевая версия' >&2
+            exit 1
+          fi
+          grep -Fq 'Целевой пакет не относится к линии 1.3' "$DRILL/wrong-version.log"
+          test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
+          cp "$GITHUB_WORKSPACE/core/Version.php" "$MISMATCH/core/Version.php"
+          printf '\n-- Контрольное нарушение исторических байтов SQL\n' >> "$MISMATCH/database/migrations/20260913_messenger_v2.sql"
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --composition="$UPGRADE_COMPOSITION" --target-root="$MISMATCH" \
+            --output="$DRILL/runtime-wrong-target/DatabaseIdentifiers.php" > "$DRILL/wrong-sql.log" 2>&1; then
+            echo 'Принят изменённый исторический SQL' >&2
+            exit 1
+          fi
+          grep -Fq 'Файл отличается от опубликованной r2: database/migrations/20260913_messenger_v2.sql' "$DRILL/wrong-sql.log"
+          test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
           sha256sum -c "$DRILL/published-identifiers.sha256"
           php -l "$DRILL/runtime-preparation/DatabaseIdentifiers.php"
           cmp "$SOURCE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
