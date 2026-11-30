@@ -70,7 +70,23 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
         'license' => "SELECT setting_key,setting_value FROM system_settings WHERE setting_key IN ('installation_id','workspace_license_token') ORDER BY setting_key",
         'ledger' => 'SELECT migration,checksum FROM schema_migrations ORDER BY migration',
     ];
-    $snapshot = [];
+    // Независимое подключение: не позволяем SQL-фильтру обновлятора
+    // скрыть отсутствующие таблицы от стендовой проверки.
+    $inventory = array_column($raw->query(
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME"
+    )->fetch_all(MYSQLI_NUM), 0);
+    $expected = array_map(fn (string $table): string => $db->namespace->name($table),
+        Core\DatabaseOwnership::fromPackageRoot((string) getenv('UPGRADE_SOURCE_ROOT'))->tables());
+    $expected[] = $db->namespace->name('schema_migrations');
+    $expected = array_values(array_unique($expected));
+    sort($expected, SORT_STRING);
+    $actual = $inventory;
+    if ($prefix !== '') {
+        $actual = array_values(array_diff($actual, ['users']));
+    }
+    sort($actual, SORT_STRING);
+    ensureSignedFixture($actual === $expected, 'Фактический состав таблиц не совпадает с опубликованной схемой');
+    $snapshot = ['table_inventory' => $expected];
     foreach ($queries as $key => $query) {
         $rows = $db->query($query)->fetch_all(MYSQLI_ASSOC);
         ensureSignedFixture($rows !== [], 'Отсутствуют контрольные данные: ' . $key);
@@ -91,6 +107,7 @@ $snapshot = stableSnapshot($db, $raw, $prefix, $private);
 $path = $drill . '/stable-snapshot.json';
 if ($mode === 'snapshot') {
     file_put_contents($path, json_encode($snapshot, JSON_THROW_ON_ERROR), LOCK_EX);
+    file_put_contents($drill . '/expected-backup-tables.json', json_encode($snapshot['table_inventory'], JSON_THROW_ON_ERROR), LOCK_EX);
     exit(0);
 }
 ensureSignedFixture(json_decode((string) file_get_contents($path), true, 16, JSON_THROW_ON_ERROR) === $snapshot, 'Изменены контрольные данные, журнал или права');
@@ -119,5 +136,11 @@ if ($mode === 'rollback') {
     ensureSignedFixture(hash_equals($hash, (string) hash_file('sha256', $file)), 'Изменена конфигурация .env');
 } else {
     throw new RuntimeException('Неизвестный режим проверки');
+}
+foreach (glob($private . '/state/transactions/*.json') ?: [] as $journalPath) {
+    $record = json_decode((string) file_get_contents($journalPath), true, 32, JSON_THROW_ON_ERROR);
+    $names = array_column($record['backups']['database']['table_metadata'] ?? [], 'name');
+    sort($names, SORT_STRING);
+    ensureSignedFixture($names === $snapshot['table_inventory'], 'Резервная точка не охватывает все принадлежащие установке таблицы');
 }
 echo 'Подтверждены версия, состояние транзакции, права, лицензия, журнал, файл и изоляция БД: ' . $mode . PHP_EOL;
