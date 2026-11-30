@@ -7,6 +7,7 @@ namespace Core;
 use mysqli;
 use RuntimeException;
 
+require_once __DIR__ . '/ModuleManifest.php';
 require_once __DIR__ . '/DatabaseOwnership.php';
 require_once __DIR__ . '/PrefixMysqli.php';
 
@@ -29,7 +30,8 @@ final class UpdateModuleComposition
         DatabaseOwnership $target,
         array $sourceMigrations,
         array $targetMigrations,
-        array $applied
+        array $applied,
+        bool $ledgerPresent
     ): array {
         $removed = array_values(array_diff($source->moduleIds(), $target->moduleIds()));
         if ($removed !== []) {
@@ -46,7 +48,7 @@ final class UpdateModuleComposition
             || array_diff($sourceMigrations, $targetMigrations) !== []) {
             throw new RuntimeException('Расширение состава не сохраняет исходный контракт БД.');
         }
-        if (array_diff($sourceMigrations, array_keys($applied)) !== []) {
+        if (!$ledgerPresent || array_diff($sourceMigrations, array_keys($applied)) !== []) {
             throw new RuntimeException('Расширение состава требует полного журнала исходного пакета.');
         }
         $newTables = array_values(array_diff($targetTables, $sourceTables));
@@ -60,22 +62,38 @@ final class UpdateModuleComposition
         // Прямой запрос метаданных обязателен: фильтр DBPREFIX исходного
         // исполнителя может скрывать таблицу, которую новый модуль захватит.
         $namespace = $db instanceof PrefixMysqli ? $db->namespace : new DatabasePrefix();
+        foreach ($sourceTables as $table) {
+            $physical = $namespace->name($table);
+            if (!self::physicalTableExists($db, $physical)) {
+                throw new RuntimeException('Расширение состава требует полного исходного набора таблиц: ' . $physical);
+            }
+        }
         foreach ($newTables as $table) {
             $physical = $namespace->name($table);
-            if ($db instanceof PrefixMysqli) {
-                $exists = $db->physicalTableExists($physical);
-            } else {
-                $stmt = $db->prepare('SELECT 1 FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? LIMIT 1');
-                $stmt->bind_param('s', $physical);
-                $stmt->execute();
-                $exists = $stmt->get_result()->num_rows !== 0;
-                $stmt->close();
-            }
-            if ($exists) {
+            if (self::physicalTableExists($db, $physical)) {
                 throw new RuntimeException('Добавление модуля затрагивает существующий объект БД: ' . $physical);
             }
         }
 
         return ['added' => $added, 'new_tables' => $newTables, 'new_migrations' => $newMigrations];
     }
+
+    private static function physicalTableExists(mysqli $db, string $physical): bool
+    {
+        if ($db instanceof PrefixMysqli) {
+            return $db->physicalTableExists($physical);
+        }
+        $stmt = $db->prepare('SELECT 1 FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? LIMIT 1');
+        if (!$stmt instanceof \mysqli_stmt) {
+            throw new RuntimeException('Не удалось проверить физическое имя таблицы');
+        }
+        try {
+            $stmt->bind_param('s', $physical);
+            $stmt->execute();
+            return $stmt->get_result()->num_rows !== 0;
+        } finally {
+            $stmt->close();
+        }
+    }
+
 }
