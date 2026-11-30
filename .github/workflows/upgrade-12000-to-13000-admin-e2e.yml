@@ -316,6 +316,7 @@ jobs:
         run: |
           DRILL=/tmp/workspace-1200-1300
           tail -n 100 "$DRILL/app-http.log" 2>/dev/null || true
+          tail -n 20 /tmp/workspace-organizer-startup.log 2>/dev/null || true
           for j in "$DRILL"/private/state/transactions/*.json; do
             [[ -f "$j" ]] && jq '{state,installed_version,target_version,live_mutation_started}' "$j" || true
           done
