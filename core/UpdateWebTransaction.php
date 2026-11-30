@@ -18,6 +18,7 @@ require_once __DIR__ . '/UpdateVerifiedStage.php';
 require_once __DIR__ . '/UpdateTransactionJournal.php';
 require_once __DIR__ . '/UpdateTransactionStateMachine.php';
 require_once __DIR__ . '/UpdateBackupManager.php';
+require_once __DIR__ . '/ModuleManifest.php';
 require_once __DIR__ . '/DatabaseOwnership.php';
 require_once __DIR__ . '/UpdateReleaseCandidate.php';
 require_once __DIR__ . '/UpdateCoordinatorLock.php';
