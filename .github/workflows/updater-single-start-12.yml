@@ -1,0 +1,70 @@
+name: 1.2 — одиночный запуск обновлятора и порядок миграций
+on:
+  pull_request:
+    branches: ['1.2']
+    paths:
+      - 'assets/js/update-web-runner.js'
+      - 'modules/admin/assets/admin-updates.js'
+      - 'core/UpdateApplyCommand.php'
+      - 'core/UpdateMigrationPreflight.php'
+      - 'tests/e2e/updater-single-start.mjs'
+      - 'tests/integration/updater_migration_preflight_contract.php'
+      - '.github/workflows/updater-single-start-12.yml'
+  push:
+    branches: ['1.2']
+    paths:
+      - 'assets/js/update-web-runner.js'
+      - 'modules/admin/assets/admin-updates.js'
+      - 'core/UpdateApplyCommand.php'
+      - 'core/UpdateMigrationPreflight.php'
+      - 'tests/e2e/updater-single-start.mjs'
+      - 'tests/integration/updater_migration_preflight_contract.php'
+      - '.github/workflows/updater-single-start-12.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: updater_preflight_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mysqli, pdo_mysql, mbstring, sodium
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Проверить порядок и контрольные суммы миграций на MySQL
+        env:
+          DBHOST: 127.0.0.1
+          DBPORT: '3306'
+          DBUSER: root
+          DBPASS: root
+          MIGRATION_PREFLIGHT_DBNAME: updater_preflight_test
+        run: |
+          php -l core/UpdateApplyCommand.php
+          php -l core/UpdateMigrationPreflight.php
+          php tests/integration/updater_migration_preflight_contract.php
+      - name: Проверить одиночный запуск обновления в Chromium
+        run: |
+          npm install --no-save playwright@1.55.0
+          npx playwright install --with-deps chromium
+          node --check assets/js/update-web-runner.js
+          node --check modules/admin/assets/admin-updates.js
+          node tests/e2e/updater-single-start.mjs
