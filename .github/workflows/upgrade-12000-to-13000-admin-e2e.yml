@@ -262,7 +262,7 @@ jobs:
 
           (
             cd "$LIVE"
-            SSL_CERT_FILE="$DRILL/ca.crt"               E2E_APP_ROOT="$LIVE"               E2E_SUPPORT_ROOT="$GITHUB_WORKSPACE"               PHP_CLI_SERVER_WORKERS=4               php -d "openssl.cafile=$DRILL/ca.crt"               -d memory_limit=256M -d max_execution_time=80 -d "disable_functions=opcache_reset,proc_open,proc_get_status,proc_terminate,proc_close,exec,system,passthru,shell_exec,popen"               -S 127.0.0.1:18115 "$GITHUB_WORKSPACE/tests/e2e/router.php"               >"$DRILL/app-http.log" 2>&1 &
+            SSL_CERT_FILE="$DRILL/ca.crt"               E2E_APP_ROOT="$LIVE"               E2E_SUPPORT_ROOT="$LIVE"               PHP_CLI_SERVER_WORKERS=4               php -d "openssl.cafile=$DRILL/ca.crt"               -d log_errors=1 -d error_log=/dev/stderr -d memory_limit=256M -d max_execution_time=80 -d "disable_functions=opcache_reset,proc_open,proc_get_status,proc_terminate,proc_close,exec,system,passthru,shell_exec,popen"               -S 127.0.0.1:18115 "$GITHUB_WORKSPACE/tests/e2e/router.php"               >"$DRILL/app-http.log" 2>&1 &
             echo $! >"$DRILL/app-http.pid"
           )
 
