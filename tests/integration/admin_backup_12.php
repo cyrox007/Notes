@@ -110,7 +110,7 @@ try {
 
     // Повреждённая копия не должна начинать восстановление или создавать
     // новый защитный снимок. Текущие данные и режим обслуживания неизменны.
-    backupReject(fn () => $service->restore($bad['id']), ''); // Проверяется ниже независимо от текста ошибки.
+    backupReject(fn () => $service->restore($bad['id']), 'Контрольные суммы или состав файлов резервной копии не совпали');
     if ($maintenance->state()['active'] || count($service->list()) !== $beforeCount
         || $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
         || file_get_contents($private . '/user-data/document.txt') !== $beforeFile) {
