@@ -111,6 +111,9 @@ try {
   }
 
   let reached = false;
+  const expectedBackupPath = process.env.E2E_EXPECT_BACKUP_TABLES_FILE;
+  const expectedBackup = expectedBackupPath ? JSON.parse(await readFile(expectedBackupPath, 'utf8')) : null;
+  let backupChecked = false;
   let stepUrl = `${basePath}/admin/updates/web-step`;
   const handoff = (value) => {
     if (!value) return;
@@ -136,6 +139,18 @@ try {
     const phase = String(result.phase || '');
     const status = String(result.status || '');
 
+    if (expectedBackup && !backupChecked && phase === 'candidate' && status === 'in_progress') {
+      const journal = JSON.parse(await readFile(
+        `${stateRoot}/transactions/${transactionId}.json`, 'utf8'
+      ));
+      const actual = (journal.backups?.database?.table_metadata || []).map((table) => table.name).sort();
+      const expected = [...expectedBackup].sort();
+      if (journal.live_mutation_started !== false || JSON.stringify(actual) !== JSON.stringify(expected)) {
+        throw new Error('Резервная точка до переключения кода не содержит полный состав таблиц.');
+      }
+      backupChecked = true;
+    }
+
     if (phase === interruptPhase && status === 'in_progress') {
       reached = true;
       break;
@@ -156,6 +171,9 @@ try {
     }
   }
 
+  if (expectedBackup && !backupChecked) {
+    throw new Error('Не подтверждён состав резервной точки до изменения кода.');
+  }
   if (!reached) {
     throw new Error(`Updater не достиг фазы прерывания ${interruptPhase}`);
   }
