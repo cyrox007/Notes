@@ -37,7 +37,7 @@ runtimeRequireMarker(
     $root,
     'core/InstallerEnvironmentService.php',
     "'PHP 8.4+' => version_compare(PHP_VERSION, '8.4.0', '>=')",
-    'web-установщик должен отклонять PHP ниже 8.3'
+    'web-установщик должен отклонять PHP ниже 8.4'
 );
 runtimeRequireMarker(
     $root,

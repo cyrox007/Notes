@@ -1,15 +1,14 @@
 {
-  "version": "1.1.0",
-  "ready": true,
-  "blockers": [],
-  "publication_scope": "github_latest_release_after_ci",
-  "signed_channel_ready": false,
-  "post_publication_checks": [
-    "Production manifest signature and stable-feed acceptance through JSInteractive",
-    "Real-device Russian speech and cross-network media acceptance; browser-local recognition and direct-call limitations remain"
+  "version": "1.3.0-alpha.1",
+  "ready": false,
+  "blockers": [
+    "Разработка 1.3 не принята: миграции, эксплуатационные испытания, безопасность и нагрузка по #577."
   ],
+  "publication_scope": "development_only",
+  "signed_channel_ready": false,
+  "post_publication_checks": [],
   "candidate_ready": false,
-  "validated_runtime_commit": "d930cd81d26569995c87160f3f6c743a94b309c3",
-  "load_testing_version": "1.2.0",
-  "stable_release_authorized": true
+  "validated_runtime_commit": null,
+  "load_testing_version": "1.3.0",
+  "stable_release_authorized": false
 }
