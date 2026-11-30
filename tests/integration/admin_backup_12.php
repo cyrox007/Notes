@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// Сквозная приёмка операторской копии: настоящая MySQL и приватные файлы.
+// Приёмка операторской копии 1.3: одноразовая MySQL и приватные файлы.
 $root = dirname(__DIR__, 2);
 require_once $root . '/core/Environment.php';
 require_once $root . '/core/UpdatePath.php';
@@ -14,8 +14,26 @@ use Core\UpdatePath;
 
 $prefix = (string) (getenv('DBPREFIX') ?: '');
 $dbname = (string) getenv('DBNAME');
-if ($dbname === '') {
-    throw new RuntimeException('Для проверки требуется отдельная БД');
+if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
+    || $dbname !== 'notes_backup_ci' || !in_array($prefix, ['', 'test_'], true)) {
+    throw new RuntimeException('Испытание разрешено только на одноразовой БД CI');
+}
+if (PHP_VERSION_ID < 80400 || \Core\Version::VERSION_CODE < 13000 || \Core\Version::VERSION_CODE >= 14000) {
+    throw new RuntimeException('Требуется PHP 8.4+ и линия 1.3');
+}
+$versionHash = hash_file('sha256', $root . '/core/Version.php');
+
+function backupReject(callable $operation, string $reason): void
+{
+    try {
+        $operation();
+    } catch (RuntimeException $error) {
+        if (!str_contains($error->getMessage(), $reason)) {
+            throw new RuntimeException('Неожиданный отказ: ' . $error->getMessage(), 0, $error);
+        }
+        return;
+    }
+    throw new RuntimeException('Не получен обязательный отказ: ' . $reason);
 }
 $db = new mysqli(
     (string) getenv('DBHOST'),
@@ -85,6 +103,35 @@ try {
     file_put_contents($private . '/user-data/extra.txt', 'Лишний файл');
     file_put_contents($legacyDirectory . '/avatar.jpg', 'изменённый старый аватар');
 
+    $maintenance = new App\Services\MaintenanceModeService($private . '/updates', $root);
+    $beforeCount = count($service->list());
+    $beforeRow = $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0];
+    $beforeFile = file_get_contents($private . '/user-data/document.txt');
+
+    // Повреждённая копия не должна начинать восстановление или создавать
+    // новый защитный снимок. Текущие данные и режим обслуживания неизменны.
+    backupReject(fn () => $service->restore($bad['id']), ''); // Проверяется ниже независимо от текста ошибки.
+    if ($maintenance->state()['active'] || count($service->list()) !== $beforeCount
+        || $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
+        || file_get_contents($private . '/user-data/document.txt') !== $beforeFile) {
+        throw new RuntimeException('Отказ повреждённой копии изменил рабочие данные');
+    }
+
+    // Другая операция уже владеет общим режимом обслуживания.
+    $owner = 'operator-fixture-lock';
+    $held = $maintenance->enter($owner, 'Контроль конкурирующего обслуживания');
+    try {
+        backupReject(fn () => $service->create(), 'Maintenance mode is already owned');
+        backupReject(fn () => $service->restore($backup['id']), 'Maintenance mode is already owned');
+        if ($maintenance->state() !== $held || count($service->list()) !== $beforeCount
+            || $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
+            || file_get_contents($private . '/user-data/document.txt') !== $beforeFile) {
+            throw new RuntimeException('Конкурирующая операция изменила данные или чужой маркер обслуживания');
+        }
+    } finally {
+        $maintenance->leave($owner);
+    }
+
     $result = $service->restore($backup['id']);
     if ($result['id'] !== $backup['id']) throw new RuntimeException('Восстановлена не та копия');
     $row = $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_assoc();
@@ -111,6 +158,26 @@ try {
     if ((new App\Services\MaintenanceModeService($private . '/updates', $root))->state()['active']) {
         throw new RuntimeException('Режим обслуживания не снят после успеха');
     }
+    // Защитная копия должна не просто существовать, а возвращать состояние
+    // непосредственно перед восстановлением, включая ранее удалённый файл.
+    $service->restore($result['safety_id']);
+    if ($db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
+        || file_get_contents($private . '/user-data/document.txt') !== $beforeFile
+        || file_get_contents($private . '/user-data/extra.txt') !== 'Лишний файл'
+        || file_get_contents($legacyDirectory . '/avatar.jpg') !== 'изменённый старый аватар') {
+        throw new RuntimeException('Защитный снимок не восстановил предыдущее состояние');
+    }
+    $service->restore($backup['id']);
+    if ($db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== 'исходное состояние'
+        || file_get_contents($private . '/user-data/document.txt') !== "Содержимое вложения №1\n"
+        || file_exists($private . '/user-data/extra.txt')
+        || file_get_contents($legacyDirectory . '/avatar.jpg') !== 'исходный старый аватар'
+        || $maintenance->state()['active']
+        || hash_file('sha256', $root . '/core/Version.php') !== $versionHash
+        || ($prefix !== '' && (int) $db->query('SELECT id FROM foreign_unrelated')->fetch_row()[0] !== 55)) {
+        throw new RuntimeException('Повторное восстановление изменило версию, чужие данные или не вернуло исходное состояние');
+    }
+    echo 'Подтверждены отказ повреждения, конкурирующая операция, возврат защитного снимка и повтор без смены версии.' . PHP_EOL;
     echo "[OK] Резервная копия, повреждение, восстановление MySQL и файлов; префикс: "
         . ($prefix === '' ? 'нет' : $prefix) . "\n";
 } finally {
