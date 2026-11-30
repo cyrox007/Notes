@@ -20,9 +20,6 @@ jobs:
         database:
           - {name: 'MySQL 8.4', image: 'mysql:8.4', health: 'mysqladmin ping -h 127.0.0.1 -uroot -proot'}
           - {name: 'MariaDB 10.11', image: 'mariadb:10.11', health: 'healthcheck.sh --connect --innodb_initialized'}
-        exclude:
-          - history: migrated
-            composition: without-defects
     name: ${{ matrix.database.name }} / DBPREFIX=${{ matrix.prefix }} / ${{ matrix.history }} / ${{ matrix.composition }}
     services:
       mysql:
@@ -200,6 +197,30 @@ jobs:
             exit 1
           fi
           test ! -e "$DRILL/runtime-wrong-composition/DatabaseIdentifiers.php"
+          # Подмена состава кандидата проверяется отдельно от выбора исходной композиции.
+          MISMATCH="$DRILL/mismatch-target"
+          mkdir -p "$MISMATCH/core" "$MISMATCH/modules" "$DRILL/runtime-wrong-target"
+          cp "$GITHUB_WORKSPACE/core/Version.php" "$MISMATCH/core/Version.php"
+          cp -a "$GITHUB_WORKSPACE/database" "$MISMATCH/database"
+          for file in "$GITHUB_WORKSPACE"/modules/*/module.json; do
+            id="$(basename "$(dirname "$file")")"
+            mkdir -p "$MISMATCH/modules/$id"
+            cp "$file" "$MISMATCH/modules/$id/module.json"
+          done
+          if [[ "$UPGRADE_COMPOSITION" == full ]]; then
+            rm -rf "$MISMATCH/modules/defects"
+          else
+            mkdir -p "$MISMATCH/modules/defects"
+            git show HEAD:modules/defects/module.json > "$MISMATCH/modules/defects/module.json"
+          fi
+          if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" \
+            --composition="$UPGRADE_COMPOSITION" --target-root="$MISMATCH" \
+            --output="$DRILL/runtime-wrong-target/DatabaseIdentifiers.php" > "$DRILL/wrong-target.log" 2>&1; then
+            echo 'Разрешена смена состава при подготовке перехода с r2' >&2
+            exit 1
+          fi
+          grep -Fq 'Состав исходных и целевых модулей различается' "$DRILL/wrong-target.log"
+          test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
           sha256sum -c "$DRILL/published-identifiers.sha256"
           php -l "$DRILL/runtime-preparation/DatabaseIdentifiers.php"
           cmp "$SOURCE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
@@ -249,6 +270,13 @@ jobs:
 
           test "$(php -r "require '$TARGET/core/Version.php'; echo Core\\Version::VERSION;")" = '1.3.0-alpha.1'
           test "$(php -r "require '$TARGET/core/Version.php'; echo Core\\Version::VERSION_CODE;")" = '13000'
+
+          # Проверяем фактическое дерево кандидата, которое сейчас будет подписано.
+          mkdir "$DRILL/runtime-for-candidate"
+          php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
+            --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" \
+            --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+          cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
 
           cd "$DRILL"
           zip -qr "$DRILL/workspace-organizer-v1.3.0-alpha.1.zip" "$(basename "$TARGET")"
