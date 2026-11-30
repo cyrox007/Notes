@@ -56,12 +56,17 @@ try {
     $started = microtime(true);
     $next = $started;
     $previousCpu = readCpuCounters();
+    $failedSamples = 0;
 
     while (true) {
         $now = microtime(true);
         if ($now >= $next) {
             [$cpuPercent, $previousCpu] = cpuPercent($previousCpu, readCpuCounters());
-            writeLine($handle, collectSample($db, $cpuPercent));
+            $sample = collectSample($db, $cpuPercent);
+            if (isset($sample['mysql']['sample_error']) || isset($sample['application']['sample_error'])) {
+                $failedSamples++;
+            }
+            writeLine($handle, $sample);
             fflush($handle);
             $next += $interval;
         }
@@ -75,6 +80,7 @@ try {
 
     writeLine($handle, [
         'type' => 'completed',
+        'failed_samples' => $failedSamples,
         'completed_at' => gmdate(DATE_ATOM),
         'elapsed_seconds' => round(microtime(true) - $started, 3),
     ]);
@@ -82,6 +88,9 @@ try {
     fclose($handle);
     @chmod($output, 0600);
     DatabaseManager::resetInstance();
+    if ($failedSamples > 0) {
+        throw new RuntimeException("Не удалось снять метрики БД в {$failedSamples} интервалах");
+    }
     echo 'Сбор метрик завершён: ' . $output . PHP_EOL;
     exit(0);
 } catch (Throwable $e) {
@@ -280,9 +289,9 @@ function readNetworkCounters(): array
 function mysqlStatus(DatabaseManager $db): array
 {
     $wanted = [
-        'Threads_connected', 'Threads_running', 'Connections', 'Aborted_connects',
+        'Threads_connected', 'Threads_running', 'Max_used_connections', 'Connections', 'Aborted_connects',
         'Questions', 'Queries', 'Slow_queries', 'Created_tmp_disk_tables',
-        'Innodb_row_lock_current_waits', 'Innodb_row_lock_time', 'Innodb_row_lock_waits',
+        'Innodb_row_lock_current_waits', 'Innodb_row_lock_time', 'Innodb_row_lock_waits', 'Innodb_deadlocks',
         'Innodb_buffer_pool_reads', 'Innodb_buffer_pool_read_requests',
         'Bytes_received', 'Bytes_sent',
     ];
