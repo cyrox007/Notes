@@ -15,6 +15,7 @@ jobs:
         prefix: ['', 'test_']
     env:
       DBPREFIX: ${{ matrix.prefix }}
+      E2E_ENABLE_DEFECTS: "1"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -324,18 +325,20 @@ jobs:
           node tests/e2e/messenger-websocket-live-12.mjs
           E2E_ENABLE_MESSENGER=1 php tests/e2e/messenger-websocket-verify-12.php
 
-      - name: Проверить нагрузочную отправку в Messenger через PHP и MySQL
+      - name: Проверить нагрузочные операции Messenger и Дефектов через PHP и MySQL
         shell: bash
         run: |
           set -euo pipefail
           DRILL="$(mktemp -d)"
-          trap 'rm -f "$DRILL"/{profile.json,credentials.ndjson,report.json}; rmdir "$DRILL"' EXIT
+          trap 'rm -f "$DRILL"/{profile.json,defects-profile.json,defects-fixture.json,credentials.ndjson,report.json,defects-report.json}; rmdir "$DRILL"' EXIT
           node --input-type=module - "$DRILL" <<'JS'
           import fs from 'node:fs';
           const dir = process.argv[2];
           const profile = JSON.parse(fs.readFileSync('tools/performance/profile-1.3.json', 'utf8'));
           profile.operations = [{ name: 'messenger_saved_send', kind: 'write', weight: 100 }];
           fs.writeFileSync(dir + '/profile.json', JSON.stringify(profile));
+          profile.operations = [{ name: 'defects_create_close', kind: 'write', weight: 100 }];
+          fs.writeFileSync(dir + '/defects-profile.json', JSON.stringify(profile));
           const users = [process.env.E2E_USER, process.env.E2E_TARGET_USER, process.env.E2E_OUTSIDER_USER];
           fs.writeFileSync(dir + '/credentials.ndjson', users.map(username =>
             JSON.stringify({ username, password: process.env.E2E_PASSWORD })
@@ -350,12 +353,12 @@ jobs:
           import assert from 'node:assert/strict';
           import fs from 'node:fs';
           const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          assert.equal(report.sessions.failed, 0);
+          assert.equal(report.sessions.failed, 0, JSON.stringify(report.sessions));
           assert.equal(report.sessions.active_peak, 3);
-          assert.equal(report.requests.errors, 0);
+          assert.equal(report.requests.errors, 0, JSON.stringify(report.by_operation));
           assert.ok(report.by_operation.messenger_saved_send.requests >= 3);
           JS
-          php <<'PHP'
+          php >"$DRILL/defects-fixture.json" <<'PHP'
           <?php
           require 'core/Environment.php';
           require 'core/PrefixPDO.php';
@@ -372,6 +375,48 @@ jobs:
           )->fetchColumn();
           if ($writers !== 3) {
               throw new RuntimeException('Ожидались сохранённые сообщения трёх независимых отправителей');
+          }
+          $pdo->exec("UPDATE module_lifecycle SET configured_state = 'enabled' WHERE module_id = 'defects'");
+          $pdo->exec("INSERT INTO defect_areas (name) VALUES ('Capacity smoke')");
+          $area = (int) $pdo->lastInsertId();
+          $pdo->exec("INSERT INTO defect_object_categories (area_id,name) VALUES ($area,'Capacity smoke')");
+          $category = (int) $pdo->lastInsertId();
+          $pdo->exec("INSERT INTO defect_objects (category_id,name) VALUES ($category,'Capacity smoke')");
+          $object = (int) $pdo->lastInsertId();
+          $pdo->exec("INSERT INTO defect_services (name) VALUES ('Capacity smoke')");
+          echo json_encode(['object_id' => $object, 'service_ids' => [(int) $pdo->lastInsertId()]], JSON_THROW_ON_ERROR);
+          PHP
+          result=0
+          node tools/performance/load-runner.mjs --mode=smoke --users=3 --ramp=1 --steady=4 \
+            --base-url=http://127.0.0.1:18093/workspace --profile="$DRILL/defects-profile.json" \
+            --defects-fixture="$DRILL/defects-fixture.json" --credentials="$DRILL/credentials.ndjson" \
+            --output="$DRILL/defects-report.json" || result=$?
+          test "$result" -eq 2
+          node --input-type=module - "$DRILL/defects-report.json" <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          assert.equal(report.sessions.failed, 0, JSON.stringify(report.sessions));
+          assert.equal(report.sessions.active_peak, 3);
+          assert.equal(report.requests.errors, 0, JSON.stringify(report.by_operation));
+          assert.ok(report.by_operation.defects_create_close.requests >= 6);
+          JS
+          php <<'PHP'
+          <?php
+          require 'core/Environment.php';
+          require 'core/PrefixPDO.php';
+          Core\Environment::load(getcwd() . '/.env');
+          $pdo = new Core\PrefixPDO(
+              sprintf('mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4', getenv('DBHOST'), getenv('DBPORT'), getenv('DBNAME')),
+              getenv('DBUSER'),
+              getenv('DBPASS')
+          );
+          $closed = (int) $pdo->query(
+              "SELECT COUNT(DISTINCT registered_by_user_id) FROM defects
+               WHERE description LIKE 'perf-defect-%' AND status = 'closed' AND version = 2"
+          )->fetchColumn();
+          if ($closed !== 3) {
+              throw new RuntimeException('Ожидались закрытые дефекты трёх независимых пользователей');
           }
           PHP
 

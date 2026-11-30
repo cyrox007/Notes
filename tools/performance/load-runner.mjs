@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -39,6 +40,10 @@ if (mode === 'full') {
 if (credentials.length < settings.maxUsers) {
   fail(`Недостаточно учётных записей: нужно ${settings.maxUsers}, доступно ${credentials.length}.`);
 }
+
+const defectsFixture = profile.operations.some(op => op.name === 'defects_create_close')
+  ? loadDefectsFixture(args['defects-fixture'] || process.env.PERF_DEFECTS_FIXTURE)
+  : null;
 
 const target = new URL(baseUrl);
 const agents = {
@@ -199,6 +204,8 @@ async function executeOperation(vu, op) {
       return measuredRequest(vu, op, 'GET', '/messenger/realtime/poll?wait_seconds=1');
     case 'defects_list':
       return measuredRequest(vu, op, 'GET', '/api/defects/?status=open&limit=40');
+    case 'defects_create_close':
+      return createAndCloseDefect(vu, op);
     case 'defects_report':
       return measuredRequest(vu, op, 'GET', '/api/defects/report?status=all&area_limit=10');
     case 'calendar_create':
@@ -210,6 +217,61 @@ async function executeOperation(vu, op) {
     default:
       throw new Error(`Неизвестная операция профиля: ${op.name}`);
   }
+}
+
+function loadDefectsFixture(file) {
+  if (!file) fail('Операция defects_create_close требует JSON-файл PERF_DEFECTS_FIXTURE.');
+  const fixture = loadJson(file);
+  const isId = value => Number.isSafeInteger(value) && value > 0;
+  if (!isId(fixture?.object_id) || !Array.isArray(fixture.service_ids)
+      || !fixture.service_ids.length || !fixture.service_ids.every(isId)) {
+    fail('В PERF_DEFECTS_FIXTURE нужны object_id и service_ids испытательных справочников.');
+  }
+  return fixture;
+}
+
+async function createAndCloseDefect(vu, op) {
+  const marker = 'perf-defect-' + randomUUID();
+  const created = await measuredRequest(vu, op, 'POST', '/api/defects/', {
+    headers: jsonHeaders(vu),
+    body: JSON.stringify({
+      object_id: defectsFixture.object_id,
+      service_ids: defectsFixture.service_ids,
+      description: marker,
+      priority: 'normal',
+      discovered_at: new Date().toISOString(),
+      registered_by_name: 'Нагрузочное испытание',
+      command_id: randomUUID(),
+    }),
+    captureBody: true,
+    expectedStatus: 201,
+    validateBody: body => {
+      const result = safeJson(body);
+      return result?.status === 'ok' && Number.isSafeInteger(result.defect?.id)
+        && result.defect.id > 0 && result.defect.replayed === false;
+    },
+  });
+  const defect = safeJson(created.body)?.defect;
+  if (created.status !== 201 || !Number.isSafeInteger(defect?.id) || defect.id < 1
+      || defect.replayed !== false) return;
+
+  await measuredRequest(vu, op, 'POST', '/api/defects/' + defect.id + '/close', {
+    headers: jsonHeaders(vu),
+    body: JSON.stringify({
+      version: 1,
+      completed_work: marker,
+      completed_by_name: 'Нагрузочное испытание',
+      closed_at: new Date().toISOString(),
+      command_id: randomUUID(),
+    }),
+    captureBody: true,
+    expectedStatus: 200,
+    validateBody: body => {
+      const result = safeJson(body);
+      return result?.status === 'ok' && result.defect?.id === defect.id
+        && result.defect.version === 2 && result.defect.replayed === false;
+    },
+  });
 }
 
 async function sendSavedMessage(vu, op) {
@@ -492,6 +554,7 @@ async function measuredRequest(vu, op, method, requestPath, options = {}) {
       && (options.expectedBody === undefined || response.body === options.expectedBody)
       && (!options.validateBody || options.validateBody(response.body));
     const ok = response.status >= 200 && response.status < 400
+      && (options.expectedStatus === undefined || response.status === options.expectedStatus)
       && !response.url.pathname.includes('/auth/login') && validBody;
     metrics.record(op.name, op.kind, currentPhase, duration, response.status, ok);
     return response;
@@ -503,7 +566,7 @@ async function measuredRequest(vu, op, method, requestPath, options = {}) {
 }
 
 async function request(vu, method, requestPath, options = {}) {
-  let url = new URL(requestPath, target);
+  let url = new URL(requestPath.replace(/^\/+/, ''), target);
   let currentMethod = method;
   let body = options.body ?? null;
   const headers = { ...(options.headers || {}) };
