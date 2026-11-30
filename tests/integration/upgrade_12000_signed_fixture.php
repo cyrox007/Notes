@@ -1,0 +1,146 @@
+<?php
+
+declare(strict_types=1);
+
+// Только отдельная база и каталог CI. Рабочие установки не принимаются.
+$root = dirname(__DIR__, 2);
+$source = (string) getenv('UPGRADE_SOURCE_ROOT');
+$live = (string) getenv('E2E_APP_ROOT');
+$private = (string) getenv('PRIVATE_STORAGE_PATH');
+$drill = '/tmp/workspace-1200-1300';
+$mode = $argv[1] ?? '';
+function ensureSignedFixture(bool $condition, string $reason): void
+{
+    if (!$condition) {
+        throw new RuntimeException($reason);
+    }
+}
+ensureSignedFixture(getenv('CI') === 'true' && getenv('DBNAME') === 'workspace_upgrade_13_test'
+    && getenv('DBHOST') === '127.0.0.1' && $source === $drill . '/source'
+    && $live === $drill . '/live' && $private === $drill . '/private', 'Только одноразовый стенд CI');
+require_once $source . '/core/ModuleManifest.php';
+require_once $source . '/core/DatabaseOwnership.php';
+require_once $source . '/core/InstallerDatabaseService.php';
+require_once $source . '/core/UpdateDatabaseMigrator.php';
+require_once $source . '/core/MigrationManifest.php';
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+$host = (string) getenv('DBHOST');
+$port = (int) getenv('DBPORT');
+$user = (string) getenv('DBUSER');
+$password = (string) getenv('DBPASS');
+$name = (string) getenv('DBNAME');
+$prefix = (string) getenv('DBPREFIX');
+$raw = new mysqli($host, $user, $password, $name, $port);
+$raw->set_charset('utf8mb4');
+if ($mode === 'migrate') {
+    $old = realpath($argv[2] ?? '');
+    ensureSignedFixture($old === $drill . '/old' && $raw->query('SHOW FULL TABLES')->num_rows === 0, 'Нет исходной чистой схемы 1.1');
+    if ($prefix !== '') {
+        $raw->query('CREATE TABLE users (id INT PRIMARY KEY, marker VARCHAR(40) NOT NULL)');
+        $raw->query("INSERT INTO users VALUES (1, 'Чужая таблица')");
+    }
+    $schemas = Core\DatabaseOwnership::fromPackageRoot($old)->schemaFiles();
+    (new Core\InstallerDatabaseService())->importSchemas($host, $port, $name, $user, $password,
+        array_map(static fn ($path) => $old . '/' . $path, $schemas));
+    $runner = new Core\UpdateDatabaseMigrator($source);
+    $before = $runner->run(true, 11000);
+    ensureSignedFixture($before['pending'] > 0, 'Нет реальных ожидающих миграций 1.2');
+    $result = $runner->run(false, 11000);
+    ensureSignedFixture($result['applied'] === $before['pending'] && $result['pending'] === 0, 'Не завершены миграции 1.2');
+    echo 'Реально применены миграции 1.1 → 1.2: ' . $result['applied'] . PHP_EOL;
+    exit(0);
+}
+
+$db = new Core\PrefixMysqli($host, $user, $password, $name, $port);
+$db->set_charset('utf8mb4');
+if ($mode === 'seed') {
+    $hash = password_hash((string) getenv('E2E_PASSWORD'), PASSWORD_ARGON2ID);
+    $stmt = $db->prepare("INSERT INTO users (uid,username,email,password_hash,firstname,lastname,role,is_active) VALUES ('ba5e0000-0000-4000-8000-000000001300','two-three-upgrade','upgrade13-admin@example.test',?,'Проверка','Обновления',1,1)");
+    $stmt->bind_param('s', $hash);
+    $stmt->execute();
+    $stmt->close();
+    exit(0);
+}
+
+function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private): array
+{
+    $queries = [
+        'users' => "SELECT uid,username,email,password_hash,firstname,lastname,role,is_active FROM users WHERE username='two-three-upgrade'",
+        'roles' => "SELECT r.code FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE u.username='two-three-upgrade' ORDER BY r.code",
+        'license' => "SELECT setting_key,setting_value FROM system_settings WHERE setting_key IN ('installation_id','workspace_license_token') ORDER BY setting_key",
+        'ledger' => 'SELECT migration,checksum FROM schema_migrations ORDER BY migration',
+    ];
+    // Независимое подключение: не позволяем SQL-фильтру обновлятора
+    // скрыть отсутствующие таблицы от стендовой проверки.
+    $inventory = array_column($raw->query(
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME"
+    )->fetch_all(MYSQLI_NUM), 0);
+    $expected = array_map(fn (string $table): string => $db->namespace->name($table),
+        Core\DatabaseOwnership::fromPackageRoot((string) getenv('UPGRADE_SOURCE_ROOT'))->tables());
+    $expected[] = $db->namespace->name('schema_migrations');
+    $expected = array_values(array_unique($expected));
+    sort($expected, SORT_STRING);
+    $actual = $inventory;
+    if ($prefix !== '') {
+        $actual = array_values(array_diff($actual, ['users']));
+    }
+    sort($actual, SORT_STRING);
+    ensureSignedFixture($actual === $expected, 'Фактический состав таблиц не совпадает с опубликованной схемой');
+    $snapshot = ['table_inventory' => $expected];
+    foreach ($queries as $key => $query) {
+        $rows = $db->query($query)->fetch_all(MYSQLI_ASSOC);
+        ensureSignedFixture($rows !== [], 'Отсутствуют контрольные данные: ' . $key);
+        $snapshot[$key] = hash('sha256', serialize($rows));
+    }
+    ensureSignedFixture(count($db->query('SELECT migration FROM schema_migrations')->fetch_all()) === 71, 'Неполный исторический журнал');
+    ensureSignedFixture((int) $db->query("SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE u.username='two-three-upgrade' AND r.code='superadmin'")->fetch_row()[0] === 1, 'Утрачены права администратора');
+    if ($prefix !== '') {
+        ensureSignedFixture(($raw->query('SELECT marker FROM users WHERE id=1')->fetch_row()[0] ?? '') === 'Чужая таблица', 'Изменена чужая таблица');
+    }
+    $file = $private . '/file_manager/e2e-preserve.txt';
+    ensureSignedFixture(is_file($file), 'Не найден контрольный файл');
+    $snapshot['file'] = hash_file('sha256', $file);
+    return $snapshot;
+}
+
+$snapshot = stableSnapshot($db, $raw, $prefix, $private);
+$path = $drill . '/stable-snapshot.json';
+if ($mode === 'snapshot') {
+    file_put_contents($path, json_encode($snapshot, JSON_THROW_ON_ERROR), LOCK_EX);
+    file_put_contents($drill . '/expected-backup-tables.json', json_encode($snapshot['table_inventory'], JSON_THROW_ON_ERROR), LOCK_EX);
+    exit(0);
+}
+ensureSignedFixture(json_decode((string) file_get_contents($path), true, 16, JSON_THROW_ON_ERROR) === $snapshot, 'Изменены контрольные данные, журнал или права');
+ensureSignedFixture(!file_exists($private . '/state/workspace-maintenance.json'), 'Не снят режим обслуживания');
+$version = file_get_contents($live . '/core/Version.php');
+if ($mode === 'rollback') {
+    $log = file_get_contents($argv[2] ?? '');
+    ensureSignedFixture(preg_match('/^INTERRUPTED_TRANSACTION=([a-zA-Z0-9_-]+)$/m', $log, $match) === 1, 'Нет прерванной транзакции');
+    $journal = json_decode((string) file_get_contents($private . '/state/transactions/' . $match[1] . '.json'), true, 32, JSON_THROW_ON_ERROR);
+    ensureSignedFixture($journal['state'] === 'rollback_verified' && $journal['live_mutation_started'] === true, 'Откат после изменения кода не подтверждён');
+    ensureSignedFixture(str_contains($version, "VERSION = '1.2.0-rc.1'") && str_contains($version, 'VERSION_CODE = 12000;'), 'Не восстановлена версия 1.2');
+    foreach (file($drill . '/before-rollback.sha256', FILE_IGNORE_NEW_LINES) as $line) {
+        [$hash, $file] = explode('  ', $line, 2);
+        ensureSignedFixture(hash_equals($hash, (string) hash_file('sha256', $file)), 'Не восстановлена контрольная сумма исходного файла');
+    }
+} elseif ($mode === 'committed') {
+    ensureSignedFixture(str_contains($version, "VERSION = '1.3.0-alpha.1'") && str_contains($version, 'VERSION_CODE = 13000;'), 'Не установлена точная версия 1.3');
+    $states = [];
+    foreach (glob($private . '/state/transactions/*.json') ?: [] as $journalPath) {
+        $journal = json_decode((string) file_get_contents($journalPath), true, 32, JSON_THROW_ON_ERROR);
+        $states[] = $journal['state'];
+    }
+    sort($states);
+    ensureSignedFixture($states === ['committed', 'rollback_verified', 'rollback_verified'], 'Не подтверждены две отмены и одна фиксация');
+    [$hash, $file] = explode('  ', trim((string) file_get_contents($drill . '/environment.sha256')), 2);
+    ensureSignedFixture(hash_equals($hash, (string) hash_file('sha256', $file)), 'Изменена конфигурация .env');
+} else {
+    throw new RuntimeException('Неизвестный режим проверки');
+}
+foreach (glob($private . '/state/transactions/*.json') ?: [] as $journalPath) {
+    $record = json_decode((string) file_get_contents($journalPath), true, 32, JSON_THROW_ON_ERROR);
+    $names = array_column($record['backups']['database']['table_metadata'] ?? [], 'name');
+    sort($names, SORT_STRING);
+    ensureSignedFixture($names === $snapshot['table_inventory'], 'Резервная точка не охватывает все принадлежащие установке таблицы');
+}
+echo 'Подтверждены версия, состояние транзакции, права, лицензия, журнал, файл и изоляция БД: ' . $mode . PHP_EOL;

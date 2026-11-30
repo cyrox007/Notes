@@ -69,6 +69,8 @@ final class UpdateDatabaseMigrator
             $applied = $this->appliedMigrations($db);
             $this->verifyAppliedChecksums($canonicalManifest, $canonical, $applied);
 
+            MigrationBaseline::assertTrackedSource12000($baselineVersionCode, $canonical, $manifest, $applied);
+
             $baseline = [];
             if (!$ledgerPresent && is_int($baselineVersionCode) && $baselineVersionCode > 0) {
                 $baseline = MigrationBaseline::appliedNames($canonical, $baselineVersionCode);

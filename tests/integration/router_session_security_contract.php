@@ -245,7 +245,6 @@ $rawPassword = <<<'PASSWORD'
 C0mpl&x'"<>$Pass123
 PASSWORD;
 $postProperty = $requestReflection->getProperty('post');
-$postProperty->setAccessible(true);
 $postProperty->setValue($request, ['password' => $rawPassword]);
 if ($request->rawPost('password') !== $rawPassword) {
     failSecurityContract('raw POST credential bytes were changed before password verification');

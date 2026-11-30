@@ -129,6 +129,8 @@ final class UpdateMigrationPreflight
             }
         }
 
+        MigrationBaseline::assertTrackedSource12000($baselineVersionCode, $canonicalFiles, $files, $applied);
+
         $pending = [];
         foreach ($files as $filename) {
             if (isset($applied[$filename])) {
