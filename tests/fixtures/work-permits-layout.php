@@ -11,6 +11,8 @@ $view = new class {
     }
 };
 $can_manage_references = true;
+// Каждый экран ЖНДР проверяется в собственном серверном режиме.
+$section = $argv[2] ?? 'documents';
 require_once dirname(__DIR__, 2) . '/modules/files/services/FileSpaceAccessService.php';
 $can_manage_defects = true;
 $can_admin_files = true;
