@@ -157,6 +157,8 @@ namespace {
     $shares = new \App\Services\FileShareService($db);
     $check(array_map('count', $publications->publicItems(2, 1)) === ['notes'=>1,'tasks'=>1,'files'=>1], 'Не показаны разрешённые публикации');
     $check($shares->resolvePublishedFile('file', 1)['id'] == 2, 'Разрешённый файл недоступен');
+    $check(count($files->listWorkspaceFiles(2, 'File')) === 1, 'Поиск доступного файла не работает');
+    $check($files->listWorkspaceFiles(1, 'File') === [], 'Поиск раскрыл чужой файл');
     $db->pdo->exec("INSERT INTO roles VALUES(2,'limited'); INSERT INTO role_permissions VALUES(2,2); UPDATE user_roles SET role_id=2 WHERE user_id=1");
     $check(array_map('count', $publications->publicItems(2, 1)) === ['notes'=>0,'tasks'=>1,'files'=>0], 'Заголовки раскрыты посетителю без права модуля');
     $fileController = new \App\Controllers\FileController();
@@ -171,6 +173,17 @@ namespace {
     ] as [$change,$restore]) {
         $db->pdo->exec($change);
         $check($files->publicProfileItems(2, 10) === [], 'Скрытый файл попал в список публикаций');
+        try {
+            $check($files->listWorkspaceFiles(2, 'File') === [], 'Поиск раскрыл недоступный файл');
+        } catch (\DomainException $error) {
+            $check($error->getCode() === 403, 'Неожиданный отказ поиска');
+        }
+        try {
+            $files->exportWorkspaceFile(2, 'file');
+            throw new \RuntimeException('Экспорт недоступного файла разрешён');
+        } catch (\DomainException $error) {
+            $check(in_array($error->getCode(), [403,404], true), 'Неожиданный отказ экспорта');
+        }
         $check($publications->publicItems(2, 1)['files'] === [], 'Скрытый файл попал в профиль');
         $deny(fn () => $fileController->publishedFile($request, 'file'));
         $db->pdo->exec($restore);

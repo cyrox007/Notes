@@ -30,6 +30,9 @@ namespace {
         require $root.'/app/services/PermissionService.php';
         require $root.'/modules/files/services/FileShareService.php';
         require $root.'/modules/files/controllers/FileController.php';
+        require $root.'/core/ProfileContentProvider.php';
+        require $root.'/core/WorkspaceFileProvider.php';
+        require $root.'/modules/files/FilesCapability.php';
         $db=new \Core\DatabaseManager(); \Core\DatabaseManager::$instance=$db;
         $db->pdo=new PDO('sqlite::memory:');
         $db->pdo->setAttribute(PDO::ATTR_ERRMODE,PDO::ERRMODE_EXCEPTION);
@@ -47,6 +50,10 @@ namespace {
             INSERT INTO user_files VALUES(1,'parent',2,NULL,'folder','','folder','',0,'',0,0)");
         $stmt=$db->pdo->prepare("INSERT INTO user_files VALUES(2,'published',2,1,'report','txt','document','text/plain',14,:path,1,0)");
         $stmt->execute([':path'=>$argv[2].'/file.txt']);
+        $db->pdo->exec("CREATE TABLE file_shares(id INTEGER,share_token TEXT,expires_at TEXT,created_at TEXT,file_id INTEGER,owner_user_id INTEGER,is_active INTEGER)");
+        $shareToken = str_repeat('a',64);
+        $stmt=$db->pdo->prepare("INSERT INTO file_shares VALUES(1,:token,NULL,'2026-01-01',2,2,1)");
+        $stmt->execute([':token'=>$shareToken]);
         $changes=[
             'private'=>'UPDATE user_files SET is_profile_public=0 WHERE id=2',
             'revoked'=>'UPDATE user_files SET is_profile_public=0 WHERE id=2',
@@ -59,9 +66,22 @@ namespace {
             'deleted-parent'=>'UPDATE user_files SET is_deleted=1 WHERE id=1',
             'foreign-parent'=>'UPDATE user_files SET user_id=1 WHERE id=1',
             'cyclic-parent'=>'UPDATE user_files SET parent_id=1 WHERE id=1',
+            'share-owner'=>'UPDATE file_shares SET owner_user_id=1',
+            'share-blocked'=>"UPDATE users SET account_status='blocked' WHERE id=2",
+            'share-revoked'=>'UPDATE file_shares SET is_active=0',
+            'share-parent'=>'UPDATE user_files SET is_deleted=1 WHERE id=1',
         ];
         if (isset($changes[$case])) $db->pdo->exec($changes[$case]);
-        (new \App\Controllers\FileController())->publishedFile(new \Core\Request(),'published');
+        if (str_starts_with($case,'share-')) {
+            try {
+                $resolved=(new \Modules\Files\FilesCapability())->resolveWorkspaceFileShare($shareToken);
+                echo file_get_contents($resolved['file']['path']);
+            } catch (\DomainException $error) {
+                http_response_code($error->getCode());
+            }
+        } else {
+            (new \App\Controllers\FileController())->publishedFile(new \Core\Request(),'published');
+        }
         echo 'STATUS:'.http_response_code(); exit;
     }
     $dir=sys_get_temp_dir().'/notes-public-file-test-'.bin2hex(random_bytes(6));
@@ -70,15 +90,17 @@ namespace {
         $cases=['published'=>'PUBLIC CONTENT','private'=>'STATUS:404','revoked'=>'STATUS:404',
             'deleted'=>'STATUS:404','folder'=>'STATUS:404','inactive'=>'STATUS:404','blocked'=>'STATUS:404',
             'owner-revoked'=>'STATUS:404','viewer-revoked'=>'STATUS:403','anonymous'=>'STATUS:403',
-            'deleted-parent'=>'STATUS:404','foreign-parent'=>'STATUS:404','cyclic-parent'=>'STATUS:404'];
+            'deleted-parent'=>'STATUS:404','foreign-parent'=>'STATUS:404','cyclic-parent'=>'STATUS:404',
+            'share-ok'=>'PUBLIC CONTENT','share-owner'=>'STATUS:404','share-blocked'=>'STATUS:404',
+            'share-revoked'=>'STATUS:404','share-parent'=>'STATUS:404'];
         foreach ($cases as $case=>$expected) {
             $p=proc_open([PHP_BINARY,__FILE__,$case,$dir],[1=>['pipe','w'],2=>['pipe','w']],$pipes);
             if (!is_resource($p)) throw new \RuntimeException('Не удалось запустить сценарий: '.$case);
             $output=stream_get_contents($pipes[1]); $error=stream_get_contents($pipes[2]);
             fclose($pipes[1]); fclose($pipes[2]); $code=proc_close($p);
             if ($code!==0 || !str_contains($output,$expected)) throw new \RuntimeException($case.': '.$output.$error);
-            if ($case!=='published' && str_contains($output,'PUBLIC CONTENT')) throw new \RuntimeException('Раскрыто содержимое закрытого файла');
+            if (!in_array($case,['published','share-ok'],true) && str_contains($output,'PUBLIC CONTENT')) throw new \RuntimeException('Раскрыто содержимое закрытого файла');
         }
-        echo "Проверена реальная выдача опубликованного файла и отказ в 12 закрытых сценариях\n";
+        echo "Проверена выдача опубликованного файла и межмодульной ссылки: 18 сценариев\n";
     } finally { unlink($dir.'/file.txt'); rmdir($dir); }
 }

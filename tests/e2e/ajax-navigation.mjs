@@ -121,8 +121,10 @@ try {
         assert.equal(await page.evaluate(() => window.instance), instance);
         await page.locator('#fixture-download').evaluate(link => link.remove());
     }
+    const beforeHistory = version;
     await page.goBack();
     await page.waitForFunction(() => document.body.dataset.workspaceSection === 'notes');
+    assert.ok(version > beforeHistory, 'История не запросила актуальную страницу у сервера');
     await page.goForward();
     await page.waitForFunction(() => document.body.dataset.workspaceSection === 'tasks');
     assert.equal(await page.evaluate(() => window.instance), instance);

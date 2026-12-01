@@ -125,6 +125,10 @@ try {
     assert.equal(confirmed.message.message, wsText, 'Отправителю вернулось неверное сообщение');
     assert.equal(delivered.message.uid, confirmed.message.uid,
         'Получатель не получил ту же сохранённую запись');
+    const found = await sendAndWait(alice, 'SearchSocket:messages', { query: wsText, dialog_uid: dialogUid }, 'search_messages');
+    assert.ok(found.messages.some(item => item.uid === confirmed.message.uid), 'Разрешённое сообщение не найдено');
+    const hidden = await sendAndWait(outsider, 'SearchSocket:messages', { query: wsText, dialog_uid: dialogUid }, 'search_messages');
+    assert.deepEqual(hidden.messages, [], 'Поиск раскрыл сообщение чужого диалога');
     console.log('[OK] Сообщение передано через WebSocket и получено обоими участниками');
 
     await alice.evaluate(() => window.__wsAudit.socket.close(1000, 'Контрольное отключение'));
@@ -187,6 +191,9 @@ try {
     const groupMessage = await sendAndWait(alice, 'MessangerSocket:message_send',
         { dialog_uid: groupUid, message: marker + '-после исключения' }, 'send_message');
     assert.ok(groupMessage.message.uid);
+    const removedSearch = await sendAndWait(bob, 'SearchSocket:messages',
+        { query: marker, dialog_uid: groupUid }, 'search_messages');
+    assert.deepEqual(removedSearch.messages, [], 'Поиск раскрыл данные после исключения из группы');
     await sendAndWait(bob, 'MessangerSocket:get_dialogs', {}, 'get_dialogs');
     assert.equal(await bob.evaluate(({ offset, uid }) => window.__wsAudit.events.slice(offset)
         .some(e => e.action === 'send_message' && e.dialog_uid === uid), { offset: removedOffset, uid: groupUid }),

@@ -299,7 +299,7 @@ final class FileShareService
     }
 
     /** Проверяет цепочку от объекта до корня личного хранилища. */
-    private function assertActiveAncestors(array $item): void
+    public function assertActiveAncestors(array $item): void
     {
         $parentId = (int) ($item['parent_id'] ?? 0);
         $seen = [(int) $item['id'] => true];

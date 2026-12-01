@@ -72,6 +72,13 @@ class FileController extends Controller
             return;
         }
 
+        try {
+            (new FileShareService())->assertActiveAncestors((array) $folder);
+        } catch (\DomainException) {
+            Router::getInstance()->redirect('files');
+            return;
+        }
+
         $files = FileModel::select()
             ->where('user_id', '=', $user->id)
             ->where('parent_id', '=', $folderId)
@@ -344,6 +351,13 @@ class FileController extends Controller
             ->where('is_deleted', '=', 0)
             ->first();
 
+        if ($file) {
+            try {
+                (new FileShareService())->assertActiveAncestors((array) $file);
+            } catch (\DomainException) {
+                $file = null;
+            }
+        }
         $this->serveFile($file);
     }
 

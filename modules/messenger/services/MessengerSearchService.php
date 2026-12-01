@@ -30,6 +30,7 @@ final class MessengerSearchService
         $limit = max(1, min(50, $limit));
         $results = [];
 
+        $this->requireViewer($userUid);
         foreach ($this->messenger->listDialogs($userUid) as $dialog) {
             $haystack = trim(
                 (string) ($dialog['title'] ?? '') . ' ' .
@@ -57,18 +58,7 @@ final class MessengerSearchService
     ): array {
         $needle = $this->query($query);
         $limit = max(1, min(self::MAX_RESULTS, $limit));
-        $user = $this->db->fetchOne(
-            'SELECT id
-             FROM users
-             WHERE uid = :uid AND is_active = 1
-             LIMIT 1',
-            [':uid' => $userUid]
-        );
-        if (!$user) {
-            throw new DomainException('Пользователь не найден или заблокирован');
-        }
-
-        $viewerId = (int) $user['id'];
+        $viewerId = $this->requireViewer($userUid);
         $scanLimit = $this->scanLimit();
 
         $params = [
@@ -181,6 +171,14 @@ final class MessengerSearchService
         }
 
         return $results;
+    }
+
+    private function requireViewer(string $userUid): int
+    {
+        $user = $this->messenger->getUserByUid($userUid);
+        $id = (int) $user['id'];
+        (new PermissionService($this->db))->requirePermission($id, 'messenger.use');
+        return $id;
     }
 
     private function query(string $query): string

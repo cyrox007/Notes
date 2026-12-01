@@ -57,6 +57,8 @@ final class SecurityHeaders
         header('Content-Security-Policy: ' . self::policy());
         header('X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex');
         header('Referrer-Policy: no-referrer');
+        // Динамическая страница/API не должны переживать отзыв доступа в HTTP-кэше.
+        header('Cache-Control: private, no-store, max-age=0');
         self::$applied = true;
     }
 }
