@@ -56,6 +56,23 @@ jobs:
         name: Install dependencies
         run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
 
+      - name: Точечные испытания доставки Push
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        env:
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: 3306
+          TEST_DB_NAME: workspace_push_test
+          TEST_DB_USER: root
+          TEST_DB_PASS: root
+          BASE_PATH: /workspace
+        run: |
+          set -euo pipefail
+          php -r '$db = new mysqli("127.0.0.1", "root", "root", "", 3306); $db->query("CREATE DATABASE workspace_push_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
+          php -l tests/integration/notification_web_push_mysql_12.php
+          php tests/integration/notification_web_push_crypto_12.php
+          php tests/integration/notification_web_push_mysql_12.php
+          node tests/integration/notification_push_preferences_ui_12.mjs
+
       - name: Установить движки Playwright и официальные Chrome/Edge
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash

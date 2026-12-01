@@ -13,7 +13,8 @@ mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 if (!str_contains(strtolower($name), 'test')) {
     throw new RuntimeException('Проверка Push разрешена только на отдельной тестовой БД');
 }
-$mysqli = new mysqli($host, $user, $pass, $name, $port);
+require_once $root . '/core/PrefixMysqli.php';
+$mysqli = new \Core\PrefixMysqli($host, $user, $pass, $name, $port);
 $mysqli->set_charset('utf8mb4');
 
 function pushMysqlCheck(bool $value, string $message): void
@@ -29,7 +30,7 @@ function pushMysqlSchema(mysqli $db, string $filename): void
     $source = preg_replace('/^[ \t]*--[^\r\n]*(?:\r?\n|$)/m', '', $source) ?? '';
     foreach (explode(';', $source) as $part) {
         $statement = trim($part);
-        if ($statement !== '') $db->query($statement);
+        if ($statement !== '') $db->schemaQuery($statement);
     }
 }
 
@@ -68,6 +69,8 @@ require_once $root . '/app/services/notifications/WebPushNotificationChannel.php
 require_once $root . '/app/services/notifications/NotificationService.php';
 require_once $root . '/app/services/notifications/NotificationEvent.php';
 require_once $root . '/app/services/notifications/DatabaseNotificationStore.php';
+require_once $root . '/app/services/notifications/NotificationDeliveryWorker.php';
+require_once $root . '/app/services/notifications/DatabaseNotificationDeliveryQueue.php';
 
 use App\Services\Notifications\PushSubscriptionService;
 use App\Services\Notifications\WebPushCrypto;
@@ -76,6 +79,8 @@ use App\Services\Notifications\WebPushNotificationChannel;
 use App\Services\Notifications\NotificationService;
 use App\Services\Notifications\NotificationEvent;
 use App\Services\Notifications\DatabaseNotificationStore;
+use App\Services\Notifications\DatabaseNotificationDeliveryQueue;
+use App\Services\Notifications\NotificationDeliveryWorker;
 
 \Core\DatabaseManager::resetInstance();
 $db = \Core\DatabaseManager::getInstance();
@@ -160,26 +165,78 @@ final class WebPushMysqlHttp implements WebPushHttpTransport
 {
     public int $code = 201;
     public ?array $last = null;
+    public int $calls = 0;
     public function send(string $endpoint, string $body, array $headers): int
     {
+        ++$this->calls;
         $this->last = compact('endpoint','body','headers');
         return $this->code;
     }
 }
 $http = new WebPushMysqlHttp();
 $sender = new WebPushNotificationChannel($service, $http);
-$sent = $sender->deliver([
-    'recipient_user_id'=>$firstUser,
-    'channel_config_id'=>(int) $jobs[0]['channel_config_id'],
-    'notification_id'=>(int) $jobs[0]['notification_id'],
-    'target_path'=>'/tasks',
-]);
-pushMysqlCheck($sent->success && $sent->code === 'push_accepted',
-    'тестовый Push-сервис не принял зашифрованное сообщение');
+// Настоящая очередь и worker; заменён только внешний Push HTTP-сервис.
+// Код 201 означает приём шлюзом, а не показ уведомления на устройстве.
+$worker = new NotificationDeliveryWorker(new DatabaseNotificationDeliveryQueue($db), [$sender]);
+$firstJob = (int) $jobs[0]['id'];
+$secondJob = (int) $jobs[1]['id'];
+$http->code = 429;
+$retry = $worker->runJob('push-test-retry', $firstJob);
+pushMysqlCheck($retry === ['claimed'=>1,'sent'=>0,'retry'=>1,'failed'=>0], '429 должен назначить повтор');
+$row = $db->fetchOne(
+    'SELECT state,last_result_code,attempts,next_attempt_at FROM notification_delivery_jobs WHERE id=:id',
+    [':id'=>$firstJob]
+);
+pushMysqlCheck($row['state'] === 'retry' && $row['last_result_code'] === 'push_http_429'
+    && (int) $row['attempts'] === 1 && strtotime($row['next_attempt_at'] . ' UTC') > time(),
+    'повтор и задержка не сохранены');
+pushMysqlCheck($worker->runJob('push-test-too-early', $firstJob)['claimed'] === 0 && $http->calls === 1,
+    'повтор раньше срока недопустим');
+pushMysqlCheck($http->last['endpoint'] === $endpoint1, 'задание направлено не тому устройству');
+$http->code = 201;
+$sent = $worker->runJob('push-test-second', $secondJob);
+pushMysqlCheck($sent['sent'] === 1 && $http->last['endpoint'] === $endpoint2,
+    'независимое устройство не получило доставку');
+$db->execute('UPDATE notification_delivery_jobs SET next_attempt_at=UTC_TIMESTAMP()-INTERVAL 1 SECOND WHERE id=:id',
+    [':id'=>$firstJob]);
+pushMysqlCheck($worker->runJob('push-test-due', $firstJob)['sent'] === 1
+    && $http->last['endpoint'] === $endpoint1, 'повтор не завершился отправкой');
+pushMysqlCheck($worker->runJob('push-test-duplicate', $firstJob)['claimed'] === 0 && $http->calls === 3,
+    'успешная доставка повторно захвачена');
 pushMysqlCheck(!str_contains((string) $http->last['body'], 'Не раскрывать')
     && strlen($http->last['body']) > 100
     && str_starts_with($http->last['headers']['Authorization'], 'vapid t='),
     'Web Push должен отправлять только шифротекст и VAPID');
+
+// RFC 8291: независимый HKDF из PHP для фактического сообщения worker.
+$cipher = $http->last['body'];
+$senderPublic = substr($cipher, 21, 65);
+$shared = openssl_pkey_derive(WebPushCrypto::publicFromBytes($senderPublic), $browser);
+pushMysqlCheck(is_string($shared) && strlen($shared) === 32, 'ECDH не согласован');
+$ikm = hash_hkdf('sha256', $shared, 32, "WebPush: info\0" . WebPushCrypto::point($browser) . $senderPublic,
+    WebPushCrypto::decode64($deviceKeys['auth']));
+$salt = substr($cipher, 0, 16);
+$cek = hash_hkdf('sha256', $ikm, 16, "Content-Encoding: aes128gcm\0", $salt);
+$nonce = hash_hkdf('sha256', $ikm, 12, "Content-Encoding: nonce\0", $salt);
+$decoded = openssl_decrypt(substr($cipher, 86, -16), 'aes-128-gcm', $cek, OPENSSL_RAW_DATA, $nonce, substr($cipher, -16));
+pushMysqlCheck(is_string($decoded) && str_ends_with($decoded, "\x02"), 'сообщение worker не расшифровывается');
+$payload = json_decode(substr($decoded, 0, -1), true, 16, JSON_THROW_ON_ERROR);
+$expectedPath = '/' . trim((string) (getenv('BASE_PATH') ?: ''), '/');
+pushMysqlCheck($payload === ['id'=>(int) $jobs[0]['notification_id'],
+    'path'=>($expectedPath === '/' ? '' : $expectedPath) . '/tasks'], 'неверный или избыточный payload');
+
+$attempts = $db->fetchAll('SELECT result_state,result_code,error_summary FROM notification_delivery_attempts
+    WHERE job_id=:id ORDER BY attempt_no', [':id'=>$firstJob]);
+pushMysqlCheck(array_column($attempts, 'result_state') === ['retry','sent']
+    && array_column($attempts, 'result_code') === ['push_http_429','push_accepted'],
+    'история не различает отказ и приём шлюзом');
+$logged = json_encode($attempts, JSON_THROW_ON_ERROR);
+foreach ([$endpoint1,$endpoint2,$deviceKeys['auth'],$deviceKeys['p256dh']] as $secret) {
+    pushMysqlCheck(!str_contains($logged, $secret), 'секрет подписки попал в журнал');
+}
+$denied = $sender->deliver(['recipient_user_id'=>$secondUser,'channel_config_id'=>(int) $jobs[0]['channel_config_id']]);
+pushMysqlCheck(!$denied->success && $denied->code === 'push_subscription_revoked' && $http->calls === 3,
+    'чужая конфигурация не должна вызывать отправку');
 
 pushMysqlCheck($service->revoke($firstUser, $endpoint1), 'отзыв своего устройства не выполнился');
 pushMysqlCheck(!$service->revoke($firstUser, $endpoint1), 'повторный отзыв должен быть безопасен');
@@ -190,6 +247,11 @@ pushMysqlCheck($service->ownsHash($firstUser, $second['endpoint_hash']),
 pushMysqlCheck($service->subscriptionForJob($firstUser, (int) $configIds[0]['id']) === null,
     'старое задание нельзя доставить на отозванный endpoint');
 
+// Событие, поставленное в очередь до отзыва, также не должно уйти.
+$beforeRevoke = $notificationService->publish($event('queued-before-expiry'));
+$beforeJobs = $db->fetchAll('SELECT j.id FROM notification_delivery_jobs j JOIN notifications n ON n.id=j.notification_id
+    WHERE n.event_id=:id AND j.channel=\'browser\'', [':id'=>(int) $beforeRevoke['event_id']]);
+pushMysqlCheck(count($beforeJobs) === 1, 'после отзыва осталось не одно устройство');
 $next = $notificationService->publish($event('two'));
 $activeJobs = (int) $db->fetchValue(
     "SELECT COUNT(*) FROM notification_delivery_jobs j
@@ -199,19 +261,21 @@ $activeJobs = (int) $db->fetchValue(
 );
 pushMysqlCheck($activeJobs === 1, 'после отзыва новое событие адресуется только живому устройству');
 
-$remaining = (int) $configIds[1]['id'];
 $http->code = 410;
-$expired = $sender->deliver([
-    'recipient_user_id'=>$firstUser,
-    'channel_config_id'=>$remaining,
-    'notification_id'=>700,
-    'target_path'=>'/tasks',
-]);
-pushMysqlCheck(!$expired->success && $expired->code === 'push_expired'
-    && !$service->ownsHash($firstUser, $second['endpoint_hash']),
-    'push-сервис 410 должен отозвать неподдерживаемое устройство');
+$expired = $worker->runJob('push-test-expired', (int) $beforeJobs[0]['id']);
+pushMysqlCheck($expired['failed'] === 1 && !$service->ownsHash($firstUser, $second['endpoint_hash'])
+    && $http->calls === 4, '410 должен отозвать неподдерживаемое устройство без повтора');
+$expiredRow = $db->fetchOne('SELECT state,last_result_code FROM notification_delivery_jobs WHERE id=:id',
+    [':id'=>(int) $beforeJobs[0]['id']]);
+pushMysqlCheck($expiredRow['state'] === 'failed' && $expiredRow['last_result_code'] === 'push_expired',
+    '410 не сохранён как терминальный отказ');
+$pendingId = (int) $db->fetchValue('SELECT j.id FROM notification_delivery_jobs j JOIN notifications n ON n.id=j.notification_id
+    WHERE n.event_id=:id AND j.channel=\'browser\'', [':id'=>(int) $next['event_id']]);
+pushMysqlCheck($worker->runJob('push-test-revoked', $pendingId)['failed'] === 1 && $http->calls === 4,
+    'ранее поставленное задание отправлено после отзыва');
+pushMysqlCheck($service->ownsHash($secondUser, $other['endpoint_hash']), 'отзыв затронул другого пользователя');
 
 // Тестовая база одноразовая: данные остаются для диагностики состояния очереди.
 \Core\DatabaseManager::resetInstance();
 $mysqli->close();
-echo "Проверена MySQL-привязка нескольких устройств, изоляция, очередь, отзыв и 410\n";
+echo "Web Push: MySQL-очередь и worker, RFC 8291, 429/повтор/201, 410, изоляция и отзыв — OK (тестовый HTTP-сервис)\n";
