@@ -2,7 +2,7 @@ name: 1.3 — браузерная регрессия всех модулей
 
 on:
   push:
-    branches: ['1.3', 'diagnostic/safari-workspace/**']
+    branches: ['1.3', 'diagnostic/safari-workspace/**', 'diagnostic/backup/**']
   pull_request:
     branches: ['1.3']
 
@@ -12,13 +12,15 @@ permissions:
 jobs:
   workspace-ajax-lifecycle:
     # Диагностическая ветка запускает только штатный Safari, без Linux-матрицы.
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3' || startsWith(github.ref, 'refs/heads/diagnostic/backup/')
     strategy:
       fail-fast: false
       matrix:
-        prefix: ['', 'test_']
+        prefix: ${{ fromJSON(startsWith(github.ref, 'refs/heads/diagnostic/backup/') && '["test_"]' || '["","test_"]') }}
     env:
       DBPREFIX: ${{ matrix.prefix }}
+      E2E_BACKUP_FOCUSED: ${{ startsWith(github.ref, 'refs/heads/diagnostic/backup/') && '1' || '0' }}
+      E2E_BACKUP_SESSION_PROBE: '1'
     # Opera зависит от пакетов Qt5, доступных в Jammy.
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -55,6 +57,7 @@ jobs:
         run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
 
       - name: Установить движки Playwright и официальные Chrome/Edge
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -66,7 +69,19 @@ jobs:
           node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium firefox webkit
           node "$TOOLS/node_modules/playwright/cli.js" install chrome msedge
 
+      - name: Установить только Chromium для проверки резервирования
+        if: env.E2E_BACKUP_FOCUSED == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          mkdir -p "$TOOLS"
+          npm install --prefix "$TOOLS" --no-save playwright@1.55.0
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
+          printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
+
       - name: Установить Opera и Яндекс Браузер из подписанных репозиториев
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -98,6 +113,7 @@ jobs:
           printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
 
       - name: Syntax and isolated ownership contracts
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -287,6 +303,7 @@ jobs:
           fi
 
       - name: Кросс-браузерная и мобильная проверка рабочего пространства
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         env:
           E2E_ORIGIN: http://127.0.0.1:18093
@@ -317,6 +334,7 @@ jobs:
           mv "$RESULT.tmp" "$RESULT"
 
       - name: Сохранить только обезличенный результат браузерной матрицы
+        if: env.E2E_BACKUP_FOCUSED != '1'
         uses: actions/upload-artifact@v4
         with:
           name: workspace-browser-evidence-${{ github.sha }}-${{ matrix.prefix }}
@@ -325,6 +343,7 @@ jobs:
           if-no-files-found: error
 
       - name: Run all module AJAX lifecycle in Chromium
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         env:
           E2E_ORIGIN: http://127.0.0.1:18093
@@ -343,7 +362,16 @@ jobs:
           done
           node tests/e2e/admin-backup-lifecycle.mjs
 
+      - name: Точечная проверка создания и восстановления резервных копий
+        if: env.E2E_BACKUP_FOCUSED == '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+        run: node tests/e2e/admin-backup-lifecycle.mjs
+
       - name: Испытать штатный Mozilla Firefox через WebDriver
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         env:
           E2E_ORIGIN: http://127.0.0.1:18093
@@ -359,6 +387,7 @@ jobs:
           E2E_FIREFOX_BINARY="$RUNNER_TEMP/firefox/firefox" "$RUNNER_TEMP/notes-webdriver/bin/python" tests/e2e/installed-browser-evidence.py
 
       - name: Сохранить результат Firefox
+        if: env.E2E_BACKUP_FOCUSED != '1'
         uses: actions/upload-artifact@v4
         with:
           name: firefox-evidence-${{ github.sha }}-${{ matrix.prefix }}
@@ -367,6 +396,7 @@ jobs:
           retention-days: 14
 
       - name: Проверить полноту реальных браузеров Linux
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
           jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 9 and (.scenarios | length) == 9 and all(.scenarios[]; .status == "ok")' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
@@ -395,6 +425,7 @@ jobs:
 
 
   safari-native:
+    if: ${{ !startsWith(github.ref, 'refs/heads/diagnostic/backup/') }}
     name: Safari macOS (DBPREFIX=${{ matrix.prefix }})
     runs-on: macos-15
     timeout-minutes: 30

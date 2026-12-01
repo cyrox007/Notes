@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const { chromium } = createRequire(import.meta.url)('playwright');
 
@@ -31,6 +31,30 @@ async function login(username) {
     return page;
 }
 
+async function withSessionContender(page, operation) {
+    if (process.env.E2E_BACKUP_SESSION_PROBE !== '1') return operation();
+    const ready = '/tmp/workspace-ajax-browser/updates/.backup-session-probe-ready';
+    rmSync(ready, { force: true });
+    const contender = page.request.get(base + '/__e2e/backup-session-probe', { timeout: 35000 })
+        .then(response => ({ response }), error => ({ error }));
+    try {
+        const deadline = Date.now() + 5000;
+        while (!existsSync(ready)) {
+            assert.ok(Date.now() < deadline, 'Параллельный запрос не получил общий барьер');
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        await operation();
+        const result = await contender;
+        if (result.error) throw result.error;
+        assert.equal(result.response.status(), 200, 'Параллельный запрос не прочитал сессию');
+        assert.deepEqual(await result.response.json(), { sessionRead: true });
+        console.log('Параллельный запрос с той же сессией завершён без взаимной блокировки.');
+    } finally {
+        await contender;
+        rmSync(ready, { force: true });
+    }
+}
+
 async function submit(page, form, message, type) {
     // Ожидаем ответ сервера и состояние DOM, независимо от AJAX.
     const action = await form.evaluate(el => el.action);
@@ -39,8 +63,17 @@ async function submit(page, form, message, type) {
     await form.locator('button[type="submit"]').click();
     assert.ok((await response).status() < 400, 'Ошибка отправки формы резервирования');
     try {
-        await page.locator('.admin-page__flash--' + type).filter({ hasText: message })
-            .waitFor({ state: 'visible', timeout: 90000 });
+        const expected = page.locator('.admin-page__flash--' + type).filter({ hasText: message });
+        // Не ждём ещё 90 секунд после уже показанного отказа операции.
+        const failed = page.locator('.admin-page__flash--error').filter({
+            hasText: /Создание резервной копии не завершено|Восстановление не завершено/
+        });
+        if (type === 'success') {
+            await expected.or(failed).first().waitFor({ state: 'visible', timeout: 90000 });
+            assert.ok(await expected.isVisible(), 'Сервер уже отклонил операторскую операцию');
+        } else {
+            await expected.waitFor({ state: 'visible', timeout: 90000 });
+        }
     } catch (error) {
         // Только фиксированные сообщения интерфейса, без HTML, токенов,
         // содержимого резервной копии или произвольного текста исключения PHP.
@@ -68,7 +101,7 @@ try {
     await submit(page, create, 'Неверный текущий пароль', 'error');
     assert.deepEqual(state().backups, []);
     await create.locator('[name=current_password]').fill(password);
-    await submit(page, create, 'Резервная копия создана и проверена', 'success');
+    await withSessionContender(page, () => submit(page, create, 'Резервная копия создана и проверена', 'success'));
     const copied = state();
     assert.equal(copied.backups.length, 1);
     const id = copied.backups[0];
@@ -113,7 +146,7 @@ try {
     await entry().locator('summary').click();
     await restore().locator('[name=current_password]').fill(password);
     await restore().locator('[name=confirmation]').fill('ВОССТАНОВИТЬ');
-    await submit(page, restore(), 'Данные восстановлены. Защитная копия', 'success');
+    await withSessionContender(page, () => submit(page, restore(), 'Данные восстановлены. Защитная копия', 'success'));
     const restored = state();
     assert.equal(restored.firstname, initial.firstname);
     assert.equal(restored.file, initial.file);
