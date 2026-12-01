@@ -48,7 +48,7 @@ jobs:
       - name: Install dependencies
         run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
 
-      - name: Установить Chromium, Firefox и WebKit
+      - name: Установить движки Playwright и официальные Chrome/Edge
         shell: bash
         run: |
           set -euo pipefail
@@ -58,6 +58,31 @@ jobs:
           mkdir -p "$TOOLS"
           npm install --prefix "$TOOLS" --no-save playwright@1.55.0
           node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium firefox webkit
+          node "$TOOLS/node_modules/playwright/cli.js" install chrome msedge
+
+      - name: Установить Opera и Яндекс Браузер из подписанных репозиториев
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_browser() (
+            set -euo pipefail
+            local name="$1" key="$2" uri="$3" component="$4" package="$5"
+            curl --fail --silent --show-error --location --max-time 60 "$key" | sudo gpg --dearmor --yes -o "/usr/share/keyrings/notes-${name}.gpg"
+            printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/notes-%s.gpg] %s stable %s\n' "$name" "$uri" "$component" | sudo tee "/etc/apt/sources.list.d/notes-${name}.list" >/dev/null
+            sudo apt-get -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/notes-${name}.list" -o Dir::Etc::sourceparts="-" update
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$package"
+          )
+          if install_browser opera https://deb.opera.com/archive.key https://deb.opera.com/opera-stable/ non-free opera-stable; then
+            printf 'E2E_OPERA_PATH=%s\nE2E_OPERA_VERSION=%s\n' "$(command -v opera)" "$(dpkg-query -W -f='${Version}' opera-stable)" >> "$GITHUB_ENV"
+          else
+            echo '::warning::Opera не установлен; результат браузера должен быть BLOCKED'
+          fi
+          if install_browser yandex https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG https://repo.yandex.ru/yandex-browser/deb main yandex-browser-stable; then
+            printf 'E2E_YANDEX_PATH=%s\nE2E_YANDEX_VERSION=%s\n' "$(command -v yandex-browser-stable || command -v yandex-browser)" "$(dpkg-query -W -f='${Version}' yandex-browser-stable)" >> "$GITHUB_ENV"
+          else
+            echo '::warning::Яндекс Браузер не установлен; результат браузера должен быть BLOCKED'
+          fi
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
           printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
 
       - name: Syntax and isolated ownership contracts
@@ -270,9 +295,8 @@ jobs:
             sleep 0.25
           done
           test "$READY" = '1'
-          E2E_USER="$E2E_TARGET_USER" E2E_COOKIE_OUT="$COOKIE" E2E_BROWSER_RESULT_OUT="$RESULT" \
+          E2E_BRANDED_BROWSERS=1 E2E_USER="$E2E_TARGET_USER" E2E_COOKIE_OUT="$COOKIE" E2E_BROWSER_RESULT_OUT="$RESULT" \
             node "$TOOLS/release-browser-evidence.mjs"
-          jq -e '.status == "ok" and .authenticated_sessions == 5 and (.scenarios | length) == 5 and all(.scenarios[]; .status == "ok")' "$RESULT" >/dev/null
           jq --arg sha "$(git rev-parse HEAD)" --arg prefix "$DBPREFIX" '. + {commit: $sha, dbprefix: $prefix}' "$RESULT" > "$RESULT.tmp"
           mv "$RESULT.tmp" "$RESULT"
 
@@ -283,6 +307,11 @@ jobs:
           path: ${{ runner.temp }}/workspace-browser-evidence.json
           retention-days: 14
           if-no-files-found: error
+
+      - name: Проверить полноту реальных браузеров Linux
+        shell: bash
+        run: |
+          jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 9 and (.scenarios | length) == 9 and all(.scenarios[]; .status == "ok")' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
 
       - name: Run all module AJAX lifecycle in Chromium
         shell: bash

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import { chromium, firefox, webkit } from 'playwright';
 
 const origin = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18100').replace(/\/$/, '');
@@ -28,6 +29,29 @@ const scenarios = [
   },
 ];
 
+// Исторический профиль сохраняет пять сценариев. В 1.3 дополнительно
+// проверяем официальные браузеры, не подменяя отсутствующий пакет Chromium.
+const branded = process.env.E2E_BRANDED_BROWSERS === '1';
+const blocked = [];
+if (branded) {
+  const desktop = { viewport: { width: 1366, height: 768 } };
+  scenarios.push(
+    { name: 'chrome-desktop', launcher: chromium, launch: { channel: 'chrome' }, context: desktop, brand: 'Google Chrome' },
+    { name: 'edge-desktop', launcher: chromium, launch: { channel: 'msedge' }, context: desktop, brand: 'Microsoft Edge' },
+  );
+  for (const [name, brand, path, version] of [
+    ['opera-desktop', 'Opera', process.env.E2E_OPERA_PATH, process.env.E2E_OPERA_VERSION],
+    ['yandex-desktop', 'Яндекс Браузер', process.env.E2E_YANDEX_PATH, process.env.E2E_YANDEX_VERSION],
+  ]) {
+    if (!path || !version || !fs.existsSync(path)) {
+      blocked.push({ scenario: name, browser: brand, status: 'blocked', reason: 'Не установлен подтверждённый пакет браузера' });
+      continue;
+    }
+    scenarios.push({ name, brand, launcher: chromium, launch: { executablePath: path }, context: desktop, packageVersion: version });
+  }
+}
+const pushStatusPath = (basePath === '/' ? '' : basePath) + '/api/notifications/push/status';
+
 const modules = [
   { path: '/notes/', selector: '.notes' },
   { path: '/tasks/', selector: '.tasks' },
@@ -56,7 +80,8 @@ function isExpectedMessengerNavigationAbort(request) {
   const action = new URLSearchParams(request.postData() || '').get('action');
   const readonlyAction = url.pathname === messengerBase + '/realtime/action'
     && ['PingSocket:index', 'MessangerSocket:get_dialogs', 'DialogStateSocket:list', 'MessangerSocket:load', 'ReceiptSocket:list'].includes(action);
-  if (url.origin !== origin || (!expectedBackgroundPaths.has(url.pathname) && !readonlyAction)) return false;
+  const readonlyPushStatus = url.pathname === pushStatusPath && request.method() === 'GET';
+  if (url.origin !== origin || (!expectedBackgroundPaths.has(url.pathname) && !readonlyAction && !readonlyPushStatus)) return false;
 
   const failure = String(request.failure()?.errorText || '');
   const normalizedFailure = failure.toLowerCase();
@@ -190,7 +215,7 @@ const sessionCookies = [];
 
 for (const scenario of scenarios) {
   const started = performance.now();
-  const browser = await scenario.launcher.launch({ headless: true });
+  const browser = await scenario.launcher.launch({ headless: true, ...scenario.launch });
 
   try {
     const context = await browser.newContext(scenario.context);
@@ -198,6 +223,12 @@ for (const scenario of scenarios) {
     const pageErrors = [];
     const failedRequests = [];
     const escapedRequests = [];
+    page.on('response', response => {
+      const url = new URL(response.url());
+      if (url.origin === origin && url.pathname === pushStatusPath && response.status() >= 400) {
+        failedRequests.push('Статус Push: HTTP ' + response.status());
+      }
+    });
     page.on('pageerror', error => pageErrors.push(String(error?.stack || error)));
     page.on('requestfailed', request => {
       // При навигации браузер вправе отменить фоновые запросы Messenger:
@@ -218,6 +249,21 @@ for (const scenario of scenarios) {
     });
 
     await login(page, scenario.name);
+    // Отмена фонового чтения при переходе допустима; само API обязано
+    // успешно ответить в авторизованной сессии, независимо от навигации.
+    if (branded) {
+      const push = await context.request.get(origin + pushStatusPath);
+      if (push.status() !== 200 || (await push.json()).status !== 'ok') {
+        throw new Error(scenario.name + ': проверка статуса Push не пройдена');
+      }
+    }
+    const userAgent = await page.evaluate(() => navigator.userAgent);
+    if (scenario.name === 'opera-desktop' && !/\bOPR\//.test(userAgent)) {
+      throw new Error('Opera: идентичность браузера не подтверждена');
+    }
+    if (scenario.name === 'yandex-desktop' && !/\bYaBrowser\//.test(userAgent)) {
+      throw new Error('Яндекс Браузер: идентичность браузера не подтверждена');
+    }
     await assertDocumentFits(page, scenario.name + ' home');
 
     if (scenario.mobile) {
@@ -263,6 +309,11 @@ for (const scenario of scenarios) {
     results.push({
       scenario: scenario.name,
       mobile: Boolean(scenario.mobile),
+      browser: scenario.brand ?? scenario.launcher.name(),
+      mode: scenario.mobile ? 'mobile-emulation' : (scenario.brand ? 'installed-browser' : 'playwright-engine'),
+      version: browser.version(),
+      package_version: scenario.packageVersion ?? null,
+      os: os.platform() + ' ' + os.release(),
       viewport: scenario.context.viewport,
       duration_ms: Math.round(performance.now() - started),
       modules: modules.map(module => module.path),
@@ -286,7 +337,8 @@ fs.writeFileSync(cookieOut, uniqueSessions.join('\n') + '\n', { mode: 0o600 });
 fs.writeFileSync(
   resultOut,
   JSON.stringify({
-    status: 'ok',
+    status: blocked.length ? 'blocked' : 'ok',
+    blocked,
     origin,
     base_path: basePath,
     authenticated_sessions: uniqueSessions.length,
