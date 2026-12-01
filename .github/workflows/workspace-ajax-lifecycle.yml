@@ -399,7 +399,7 @@ jobs:
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
-          jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 8 and (.scenarios | length) == 8 and ([.scenarios[].name] | sort) == (["chromium-desktop", "firefox-desktop", "chromium-mobile-390", "chromium-mobile-412", "chrome-desktop", "edge-desktop", "opera-desktop", "yandex-desktop"] | sort) and all(.scenarios[]; .status == "ok")' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
+          jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 8 and (.scenarios | length) == 8 and ([.scenarios[].scenario] | sort) == (["chromium-desktop", "firefox-desktop", "chromium-mobile-390", "chromium-mobile-412", "chrome-desktop", "edge-desktop", "opera-desktop", "yandex-desktop"] | sort) and all(.scenarios[]; .status == "ok")' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
 
       - name: Logs on failure
         if: failure()
