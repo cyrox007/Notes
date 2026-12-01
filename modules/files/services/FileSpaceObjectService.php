@@ -145,31 +145,21 @@ final class FileSpaceObjectService
              ORDER BY n.deleted_at DESC,n.id DESC LIMIT 300'
         );
         $stmt->execute([':space' => (int) $space['id']]);
+        $nodes = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $parentIds = array_values(array_unique(array_map(
+            static fn (array $node): ?int => $node['parent_id'] === null ? null : (int) $node['parent_id'],
+            $nodes
+        ), SORT_REGULAR));
+        try {
+            $parents = $this->access->restoreContainerVersions($actorId, $parentIds);
+        } catch (DomainException) {
+            return [];
+        }
         $items = [];
-        $parents = [];
-
-        // За один просмотр корзины права и версия одинакового родителя
-        // вычисляются однажды. Между HTTP-запросами результаты не сохраняются.
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $node) {
+        foreach ($nodes as $node) {
             $parent = $node['parent_id'] === null ? null : (int) $node['parent_id'];
             $parentKey = $parent === null ? 'root' : 'node:' . $parent;
-            if (!array_key_exists($parentKey, $parents)) {
-                try {
-                    $rights = $this->access->decisions(
-                        $actorId, 'global', $parent, ['view', 'restore']
-                    );
-                    if (!$rights['view']['allowed'] || !$rights['restore']['allowed']) {
-                        $parents[$parentKey] = null;
-                    } else {
-                        $parents[$parentKey] = $this->containerVersion(
-                            (int) $space['id'], $parent
-                        );
-                    }
-                } catch (DomainException) {
-                    $parents[$parentKey] = null;
-                }
-            }
-            if ($parents[$parentKey] === null) {
+            if (!isset($parents[$parentKey])) {
                 continue;
             }
             $items[] = [

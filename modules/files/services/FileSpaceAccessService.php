@@ -142,14 +142,98 @@ final class FileSpaceAccessService
         // Цепочка проверяется и для администратора: удалённые предки
         // не должны становиться доступными через прямой маршрут.
         $chain = $this->chain((int) $space['id'], $nodeId, $includeDeletedTarget);
-        if ($actor['is_admin']) {
-            return array_fill_keys($permissions, [
-                'allowed' => true, 'source' => 'administrator',
-                'subject' => 'administrator',
-            ]);
-        }
+        $rules = $actor['is_admin'] ? [] : $this->loadRules(
+            (int) $space['id'], array_values(array_unique(array_column($chain, 'key'))), $permissions
+        );
+        return $this->resolveChainPermissions($actor, $chain, $permissions, $rules);
+    }
 
-        $scopes = array_values(array_unique(array_column($chain, 'key')));
+    /**
+     * Версии доступных для восстановления родительских папок корзины.
+     * Читаем членство и правила один раз; предков — пакетами по глубине.
+     * @param list<int|null> $parentIds
+     * @return array<string,int> Ключи root / node:ID.
+     */
+    public function restoreContainerVersions(int $userId, array $parentIds): array
+    {
+        if ($parentIds === []) {
+            return [];
+        }
+        if (count($parentIds) > 300) {
+            throw new InvalidArgumentException('Превышен размер пакета корзины');
+        }
+        $actor = $this->actor($userId);
+        $space = $this->space('global');
+        $spaceId = (int) $space['id'];
+        $nodes = $this->loadActiveAncestors($spaceId, $parentIds);
+        $chains = [];
+        $versions = [];
+        $scopes = [];
+        foreach ($parentIds as $parent) {
+            $key = $parent === null ? 'root' : 'node:' . $parent;
+            if (isset($chains[$key]) || ($parent !== null && ($nodes[$parent]['node_type'] ?? '') !== 'folder')) {
+                continue;
+            }
+            try {
+                $chain = $this->chain($spaceId, $parent, false, $nodes);
+            } catch (DomainException) {
+                continue;
+            }
+            $chains[$key] = $chain;
+            $versions[$key] = (int) ($parent === null ? $space['version'] : $nodes[$parent]['version']);
+            foreach ($chain as $scope) {
+                $scopes[$scope['key']] = true;
+            }
+        }
+        if ($chains === []) {
+            return [];
+        }
+        if ($space['space_type'] === 'personal') {
+            return (int) $space['owner_user_id'] === $userId ? $versions : [];
+        }
+        $permissions = ['view', 'restore'];
+        $rules = $actor['is_admin'] ? [] : $this->loadRules($spaceId, array_keys($scopes), $permissions);
+        $allowed = [];
+        foreach ($chains as $key => $chain) {
+            $rights = $this->resolveChainPermissions($actor, $chain, $permissions, $rules);
+            if ($rights['view']['allowed'] && $rights['restore']['allowed']) {
+                $allowed[$key] = $versions[$key];
+            }
+        }
+        return $allowed;
+    }
+
+    /** @param list<int|null> $parentIds @return array<int,array<string,mixed>> */
+    private function loadActiveAncestors(int $spaceId, array $parentIds): array
+    {
+        $frontier = array_fill_keys(array_filter($parentIds, static fn (?int $id): bool => $id !== null), true);
+        $seen = [];
+        $nodes = [];
+        for ($depth = 0; $depth < 64 && $frontier !== []; ++$depth) {
+            $ids = array_keys(array_diff_key($frontier, $seen));
+            if ($ids === []) {
+                break;
+            }
+            $seen += array_fill_keys($ids, true);
+            $marks = implode(',', array_fill(0, count($ids), '?'));
+            $rows = $this->db->fetchAll(
+                'SELECT id,parent_id,node_type,created_by,inherit_acl,version
+                 FROM file_space_nodes WHERE space_id=? AND is_deleted=0 AND id IN (' . $marks . ')',
+                [$spaceId, ...$ids]
+            );
+            $frontier = [];
+            foreach ($rows as $node) {
+                $nodes[(int) $node['id']] = $node;
+                if ($node['parent_id'] !== null && !isset($seen[(int) $node['parent_id']])) {
+                    $frontier[(int) $node['parent_id']] = true;
+                }
+            }
+        }
+        return $nodes;
+    }
+
+    private function loadRules(int $spaceId, array $scopes, array $permissions): array
+    {
         $rights = array_values(array_unique([...$permissions, 'view']));
         $scopeMarks = implode(',', array_fill(0, count($scopes), '?'));
         $rightMarks = implode(',', array_fill(0, count($rights), '?'));
@@ -158,28 +242,36 @@ final class FileSpaceAccessService
              FROM file_space_acl WHERE space_id=?
                AND scope_key IN (' . $scopeMarks . ')
                AND permission_key IN (' . $rightMarks . ')',
-            [(int) $space['id'], ...$scopes, ...$rights]
+            [$spaceId, ...$scopes, ...$rights]
         );
         $rules = [];
         foreach ($rows as $rule) {
             $rules[$rule['scope_key']][$rule['permission_key']][] = $rule;
         }
+        return $rules;
+    }
 
-        if ($nodeId !== null) {
-            $ancestors = array_slice($chain, 1);
-            foreach ($ancestors as $index => $_scope) {
-                $visible = $this->resolveLoaded(
-                    $actor, array_slice($ancestors, $index), 'view', $rules
-                );
-                if (!$visible['allowed']) {
-                    return array_fill_keys($permissions, [
-                        'allowed' => false, 'source' => 'ancestor',
-                        'subject' => 'closed_ancestor',
-                    ]);
-                }
+    /** Единое разрешение прав для одиночной и пакетной цепочки предков. */
+    private function resolveChainPermissions(array $actor, array $chain, array $permissions, array $rules): array
+    {
+        if ($actor['is_admin']) {
+            return array_fill_keys($permissions, [
+                'allowed' => true, 'source' => 'administrator',
+                'subject' => 'administrator',
+            ]);
+        }
+        $ancestors = array_slice($chain, 1);
+        foreach ($ancestors as $index => $_scope) {
+            $visible = $this->resolveLoaded(
+                $actor, array_slice($ancestors, $index), 'view', $rules
+            );
+            if (!$visible['allowed']) {
+                return array_fill_keys($permissions, [
+                    'allowed' => false, 'source' => 'ancestor',
+                    'subject' => 'closed_ancestor',
+                ]);
             }
         }
-
         $result = [];
         foreach ($permissions as $permission) {
             $result[$permission] = $this->resolveLoaded($actor, $chain, $permission, $rules);
@@ -337,7 +429,7 @@ final class FileSpaceAccessService
      * Корень всегда завершающий. Предел глубины не допускает циклических ссылок.
      * @return list<array{key:string,parent:?int,author:?int,inherit:bool}>
      */
-    private function chain(int $spaceId, ?int $nodeId, bool $includeDeletedTarget = false): array
+    private function chain(int $spaceId, ?int $nodeId, bool $includeDeletedTarget = false, ?array $loaded = null): array
     {
         $chain = [];
         $seen = [];
@@ -347,7 +439,9 @@ final class FileSpaceAccessService
                 throw new DomainException('Небезопасная структура каталогов', 409);
             }
             $seen[$cursor] = true;
-            $node = $this->node($spaceId, $cursor, $includeDeletedTarget && $cursor === $nodeId);
+            $node = $loaded === null
+                ? $this->node($spaceId, $cursor, $includeDeletedTarget && $cursor === $nodeId)
+                : ($loaded[$cursor] ?? throw new DomainException('Папка или файл недоступны', 404));
             $chain[] = [
                 'key' => 'node:' . $cursor,
                 'parent' => $node['parent_id'] === null ? null : (int) $node['parent_id'],

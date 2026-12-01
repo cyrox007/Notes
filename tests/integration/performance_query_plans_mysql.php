@@ -38,6 +38,253 @@ function runPlanCommand(string $root, array $arguments, int $expected = 0): stri
     }
 }
 
+/** Измеряем штатный счётчик менеджера, а не число строк в плане SQL. */
+function measuredReads(\Core\DatabaseManager $db, callable $read): array
+{
+    $before = $db->getQueryStats()['total_queries'];
+    $result = $read();
+    return [$result, $db->getQueryStats()['total_queries'] - $before];
+}
+
+function checkCalendarLinkGrowth(string $root, \Core\DatabaseManager $db, int $owner, int $outsider): void
+{
+    require_once $root . '/modules/calendar/services/CalendarLinkService.php';
+    require_once $root . '/modules/notes/NotesCalendarLinkProvider.php';
+    require_once $root . '/modules/tasks/TasksCalendarLinkProvider.php';
+    require_once $root . '/modules/files/FilesCalendarLinkProvider.php';
+    $registry = new \Core\ModuleCapabilityRegistry();
+    $providers = [
+        'note' => new \Modules\Notes\NotesCalendarLinkProvider($db),
+        'task' => new \Modules\Tasks\TasksCalendarLinkProvider($db),
+        'file' => new \Modules\Files\FilesCalendarLinkProvider($db),
+    ];
+    $modules = ['note' => 'notes', 'task' => 'tasks', 'file' => 'files'];
+    foreach ($providers as $type => $provider) {
+        $registry->register($modules[$type], 'workspace.' . $modules[$type] . '.calendar-links', $provider);
+    }
+    $registry->seal();
+    $service = new \Modules\Calendar\Services\CalendarLinkService($db, $registry);
+    $source = (string) $db->fetchValue(
+        "SELECT uid FROM calendar_events WHERE owner_user_id=? AND status='active' ORDER BY id LIMIT 1", [$owner]
+    );
+    checkPlans($source !== '', 'Нет синтетического события для связей');
+    $uids = [
+        'note' => array_column($db->fetchAll('SELECT uid FROM notes WHERE user_id=? AND is_deleted=0 ORDER BY id LIMIT 7', [$owner]), 'uid'),
+        'task' => array_column($db->fetchAll('SELECT uid FROM tasks WHERE user_id=? AND is_deleted=0 ORDER BY id LIMIT 6', [$owner]), 'uid'),
+        'file' => array_column($db->fetchAll("SELECT uid FROM user_files WHERE user_id=? AND is_deleted=0 AND type<>'folder' ORDER BY id LIMIT 6", [$owner]), 'uid'),
+    ];
+    checkPlans(count($uids['note']) === 7 && count($uids['task']) === 6 && count($uids['file']) === 6, 'Недостаточно целей Calendar');
+    $uids['note'][0] = strtoupper($uids['note'][0]);
+    $small = [];
+    $large = [];
+    // Чередуем типы, чтобы проверять именно исходный порядок, не порядок групп.
+    for ($i = 0; $i < 6; ++$i) {
+        foreach (['note','task','file'] as $type) {
+            $entry = ['type' => $type, 'uid' => $uids[$type][$i]];
+            $large[] = $entry;
+            if ($i === 0) {
+                $small[] = $entry;
+            }
+        }
+    }
+
+    $service->replaceLinks($owner, 'event', $source, $small);
+    [$smallRows, $smallCount] = measuredReads($db, fn () => $service->linksForItem($owner, 'event', $source));
+    $service->replaceLinks($owner, 'event', $source, $large);
+    [$largeRows, $largeCount] = measuredReads($db, fn () => $service->linksForItem($owner, 'event', $source));
+    // Эталон прежнего последовательного алгоритма: один разрешающий вызов
+    // поставщика на каждую связь, плюс два чтения самого Calendar.
+    [$serial, $serialCount] = measuredReads($db, function () use ($large, $providers, $owner): array {
+        $result = [];
+        foreach ($large as $link) {
+            $result[] = $providers[$link['type']]->resolveCalendarLinkTarget($owner, $link['uid']);
+        }
+        return $result;
+    });
+    checkPlans(count($smallRows) === 3 && count($largeRows) === 18
+        && $smallCount === $largeCount && $largeCount < $serialCount + 2,
+        'Calendar: число SQL растёт с числом связей: ' . $smallCount . '/' . $largeCount);
+    foreach ($largeRows as $i => $row) {
+        checkPlans($row['type'] === $large[$i]['type'] && $row['uid'] === $large[$i]['uid']
+            && $row['available'] === true && $row['title'] === $serial[$i]['title']
+            && $row['subtitle'] === $serial[$i]['subtitle'] && $row['href'] === $serial[$i]['href'],
+            'Calendar: изменились порядок или метаданные связи');
+    }
+
+    $foreign = (string) $db->fetchValue('SELECT uid FROM notes WHERE user_id=? ORDER BY id LIMIT 1', [$outsider]);
+    $folder = (string) $db->fetchValue("SELECT uid FROM user_files WHERE user_id=? AND type='folder' ORDER BY id LIMIT 1", [$owner]);
+    $deleted = $uids['note'][6];
+    $db->execute('UPDATE notes SET is_deleted=1 WHERE uid=? AND user_id=?', [$deleted, $owner]);
+    try {
+        $mixed = [...$small, ['type' => 'note','uid' => $foreign], ['type' => 'file','uid' => $folder],
+            ['type' => 'note','uid' => $deleted], ['type' => 'task','uid' => str_repeat('0',32)]];
+        $rows = $service->replaceLinks($owner, 'event', $source, $mixed);
+        checkPlans(array_column($rows, 'available') === [true,true,true,false,false,false,false],
+            'Calendar: чужая, удалённая, отсутствующая цель или папка стала доступной');
+        foreach (array_slice($rows, 3) as $row) {
+            checkPlans($row['href'] === null && $row['title'] === 'Связанный объект недоступен', 'Calendar: раскрыты закрытые метаданные');
+        }
+        $noProvider = new \Modules\Calendar\Services\CalendarLinkService($db, new \Core\ModuleCapabilityRegistry());
+        checkPlans(!in_array(true, array_column($noProvider->linksForItem($owner, 'event', $source), 'available'), true),
+            'Calendar: отсутствующая capability раскрывает метаданные');
+        $db->execute("UPDATE users SET account_status='blocked' WHERE id=?", [$owner]);
+        try {
+            checkPlans(!in_array(true, array_column($service->linksForItem($owner, 'event', $source), 'available'), true),
+                'Calendar: заблокированный пользователь получил метаданные');
+        } finally {
+            $db->execute("UPDATE users SET account_status='active' WHERE id=?", [$owner]);
+        }
+        try {
+            $service->linksForItem($outsider, 'event', $source);
+            throw new LogicException('Calendar: доступ к чужому событию разрешён');
+        } catch (InvalidArgumentException) {
+            // Ожидаемый отказ проверки владельца исходного события.
+        }
+    } finally {
+        $db->execute('UPDATE notes SET is_deleted=0 WHERE uid=? AND user_id=?', [$deleted, $owner]);
+        $service->replaceLinks($owner, 'event', $source, []);
+    }
+    echo 'N+1 Calendar: 3 связи=' . $smallCount . ', 18 связей=' . $largeCount
+        . ', последовательный эквивалент для 18=' . ($serialCount + 2) . " SQL\n";
+}
+
+function checkCrewRevisionGrowth(string $root, \Core\DatabaseManager $db, int $owner, int $outsider): void
+{
+    require_once $root . '/modules/work-permits/services/WorkPermitChangeService.php';
+    require_once $root . '/modules/work-permits/services/WorkPermitDraftService.php';
+    $service = new \Modules\WorkPermits\Services\WorkPermitChangeService($db);
+    $documents = array_column($db->fetchAll(
+        'SELECT id FROM work_permit_documents WHERE created_by_user_id=? ORDER BY id LIMIT 2', [$owner]
+    ), 'id');
+    checkPlans(count($documents) === 2, 'Нет двух документов для истории бригад');
+    [$document, $other] = array_map('intval', $documents);
+    [$empty, $emptyCount] = measuredReads($db, fn () => $service->details($document));
+    checkPlans($empty['crew_revisions'] === [] && $emptyCount === 2, 'Изменилось поведение пустой истории');
+
+    $add = function (int $doc, int $version, bool $withMembers = true) use ($db): void {
+        $db->execute(
+            "INSERT INTO work_permit_crew_revisions(document_id,previous_version,changed_at,reason)
+             VALUES (?, ?, '2026-10-30 12:00:00', 'Синтетический снимок истории')", [$doc, $version]
+        );
+        $id = (int) $db->lastInsertId();
+        if ($withMembers) {
+            // Обратный порядок вставки: выдача должна сохранить прежнюю сортировку.
+            foreach ([['member',102,'Член 2'],['issuer',101,'Выдавший'],['member',101,'Член 1']] as [$role,$employee,$name]) {
+                $db->execute(
+                    'INSERT INTO work_permit_crew_revision_members(revision_id,role,employee_id,employee_name,electrical_group)
+                     VALUES (?,?,?,?,?)', [$id,$role,$employee,$name . ' ' . $version,'IV']
+                );
+            }
+        }
+    };
+    $add($document, 1);
+    $add($other, 1);
+    [$one, $oneCount] = measuredReads($db, fn () => $service->details($document));
+    for ($i = 2; $i <= 20; ++$i) {
+        $add($document, $i, $i !== 10);
+    }
+    [$many, $manyCount] = measuredReads($db, fn () => $service->details($document));
+    // Сравнение с прежней формой: отдельный SELECT по каждой ревизии.
+    [$serial, $serialCount] = measuredReads($db, function () use ($db, $document): array {
+        $revisions = $db->fetchAll(
+            'SELECT id,previous_version,changed_at,reason FROM work_permit_crew_revisions WHERE document_id=? ORDER BY id ASC', [$document]
+        );
+        foreach ($revisions as &$revision) {
+            $revision['members'] = $db->fetchAll(
+                'SELECT role,employee_id,employee_name,electrical_group FROM work_permit_crew_revision_members
+                 WHERE revision_id=? ORDER BY role,employee_id', [$revision['id']]
+            );
+        }
+        unset($revision);
+        return $revisions;
+    });
+    checkPlans($oneCount === 3 && $manyCount === $oneCount && $serialCount + 1 === 22,
+        'Наряды: число SQL зависит от числа ревизий');
+    checkPlans(count($one['crew_revisions']) === 1 && count($many['crew_revisions']) === 20
+        && $many['crew_revisions'] === $serial && $many['crew_revisions'][9]['members'] === []
+        && count($service->details($other)['crew_revisions']) === 1,
+        'Наряды: изменились порядок, история или граница документа');
+    $drafts = new \Modules\WorkPermits\Services\WorkPermitDraftService($db);
+    checkPlans($drafts->detail($document, $outsider) === null, 'Наряды: чужой документ стал доступным');
+    echo 'N+1 Наряды: 1 ревизия=' . $oneCount . ', 20 ревизий=' . $manyCount
+        . ', последовательный эквивалент для 20=' . ($serialCount + 1) . " SQL\n";
+}
+
+function checkTrashGrowth(string $root, \Core\DatabaseManager $db, int $owner, int $outsider): void
+{
+    require_once $root . '/modules/files/services/FileSpaceAccessService.php';
+    require_once $root . '/modules/files/services/FileSpaceObjectService.php';
+    $access = new \App\Services\Files\FileSpaceAccessService($db);
+    $objects = new \App\Services\Files\FileSpaceObjectService($db, $access);
+    checkPlans(!$access->actor($owner)['is_admin'], 'Нужна проверка обычного пользователя Files');
+    $space = $access->space();
+    $spaceId = (int) $space['id'];
+    $rule = function (string $scope, string $permission, string $effect) use ($db, $spaceId, $owner): void {
+        $db->execute(
+            "INSERT INTO file_space_acl(space_id,scope_key,subject_type,subject_id,permission_key,effect)
+             VALUES (?,?,'user',?,?,?)", [$spaceId,$scope,$owner,$permission,$effect]
+        );
+    };
+    $rule('space', 'view', 'allow');
+    $rule('space', 'restore', 'allow');
+    $add = function (?int $parent, string $name, int $version, bool $deleted = false) use ($db, $spaceId, $owner): int {
+        $db->execute(
+            "INSERT INTO file_space_nodes(uid,space_id,parent_id,node_type,name,created_by,version,is_deleted,deleted_at)
+             VALUES (?,?,?,'folder',?,?,?,?,?)",
+            [bin2hex(random_bytes(16)),$spaceId,$parent,$name,$owner,$version,$deleted ? 1 : 0,
+                $deleted ? '2026-10-30 12:00:00' : null]
+        );
+        return (int) $db->lastInsertId();
+    };
+    $parents = [];
+    $children = [];
+    for ($i = 1; $i <= 20; ++$i) {
+        $parents[] = $parent = $add(null, 'Папка корзины ' . $i, 10 + $i);
+        $children[] = $add($parent, 'Удалённый объект ' . $i, 1, true);
+        if ($i === 1) {
+            [$one, $oneCount] = measuredReads($db, fn () => $objects->trash($owner));
+            checkPlans(count($one) === 1, 'Нет первой записи корзины');
+        }
+    }
+    [$many, $manyCount] = measuredReads($db, fn () => $objects->trash($owner));
+    [$serial, $serialCount] = measuredReads($db, function () use ($access, $db, $parents, $owner): array {
+        $versions = [];
+        foreach ($parents as $id) {
+            $rights = $access->decisions($owner, 'global', $id, ['view','restore']);
+            if ($rights['view']['allowed'] && $rights['restore']['allowed']) {
+                $versions[$id] = (int) $db->fetchValue("SELECT version FROM file_space_nodes WHERE id=? AND node_type='folder' AND is_deleted=0", [$id]);
+            }
+        }
+        return $versions;
+    });
+    checkPlans(count($many) === 20 && $oneCount === $manyCount && $manyCount < $serialCount + 2,
+        'Files: число запросов растёт с числом родительских папок');
+    checkPlans(array_column($many, 'id') === array_reverse($children), 'Files: нарушен порядок корзины');
+    foreach ($many as $item) {
+        checkPlans($item['parent_version'] === $serial[$item['parent_id']], 'Files: версия родителя отличается от одиночной проверки');
+    }
+
+    $rule('node:' . $parents[19], 'restore', 'deny');
+    $db->execute('UPDATE file_space_nodes SET inherit_acl=0 WHERE id=?', [$parents[18]]);
+    $db->execute("UPDATE file_space_nodes SET is_deleted=1,deleted_at='2026-10-30 12:00:00' WHERE id=?", [$parents[17]]);
+    $rule('node:' . $parents[16], 'view', 'deny');
+    $nested = $add($parents[16], 'Вложенная папка закрытого предка', 31);
+    $rule('node:' . $nested, 'view', 'allow');
+    $rule('node:' . $nested, 'restore', 'allow');
+    $nestedDeleted = $add($nested, 'Удалённый под закрытым предком', 1, true);
+    $rootDeleted = $add(null, 'Удалённый объект корня', 1, true);
+    $after = array_column($objects->trash($owner), null, 'id');
+    foreach ([$children[19],$children[18],$children[17],$children[16],$nestedDeleted] as $id) {
+        checkPlans(!isset($after[$id]), 'Files: недоступный объект раскрыт в корзине');
+    }
+    checkPlans(isset($after[$children[0]], $after[$rootDeleted])
+        && $after[$rootDeleted]['parent_version'] === (int) $space['version'],
+        'Files: исчезли разрешённые записи или версия корня');
+    checkPlans($objects->trash($outsider) === [], 'Files: пользователь без ACL получил корзину');
+    echo 'N+1 Files: 1 родитель=' . $oneCount . ', 20 родителей=' . $manyCount
+        . ', последовательный эквивалент для 20=' . ($serialCount + 2) . " SQL\n";
+}
+
 if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
     || getenv('DBNAME') !== 'workspace_sql_profile_test') {
     throw new RuntimeException('Проверка разрешена только в одноразовой БД CI');
@@ -85,6 +332,7 @@ try {
         checkPlans(!str_contains(json_encode($first, JSON_THROW_ON_ERROR), $fixture . '0001'), 'Логин пользователя попал в отчёт');
         $pdo = new \Core\PrefixPDO($dsn, $config['username'], $config['password'], [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false,
         ]);
         $db = \Core\DatabaseManager::forConnection($pdo);
         $owners = $db->fetchAll('SELECT id FROM users WHERE LEFT(username,11)=:prefix ORDER BY id', ['prefix' => $fixture]);
@@ -122,6 +370,9 @@ try {
         runPlanCommand($root, $command, 1);
         putenv('PERF_SQL_DBUSER=perf_plan_reader');
         putenv('PERF_SQL_DBPASS=' . $password);
+        checkCalendarLinkGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
+        checkCrewRevisionGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
+        checkTrashGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         echo 'DBPREFIX=' . $prefix . ': ' . count($first['cases'])
             . " планов, распределения, границы объектов и повторное наполнение подтверждены.\n";
     }
