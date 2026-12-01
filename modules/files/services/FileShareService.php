@@ -138,6 +138,48 @@ final class FileShareService
         );
     }
 
+    /** @return list<array<string,mixed>> */
+    public function publishedProfileItems(int $ownerId, int $limit): array
+    {
+        if (!(new PermissionService($this->db()))->hasPermission($ownerId, 'files.use')) {
+            return [];
+        }
+        $rows = $this->db()->fetchAll(
+            "SELECT id,user_id,parent_id,uid,name,extension,type,size,updated_at FROM user_files
+             WHERE user_id=:owner AND is_deleted=0 AND is_profile_public=1
+               AND type<>'folder' AND uid IS NOT NULL
+             ORDER BY updated_at DESC,id DESC LIMIT " . max(1, min(50, $limit)),
+            [':owner' => $ownerId]
+        );
+        $result = [];
+        foreach ($rows as $row) {
+            try {
+                $this->assertActiveAncestors($row);
+            } catch (DomainException) {
+                continue;
+            }
+            unset($row['id'], $row['user_id'], $row['parent_id']);
+            $result[] = $row;
+        }
+        return $result;
+    }
+
+    /** @return array<string,mixed> */
+    public function resolvePublishedFile(string $uid, int $viewerId): array
+    {
+        $this->requireFilesUse($viewerId);
+        $file = $this->db()->fetchOne(
+            "SELECT id,user_id,parent_id,uid,name,extension,type,mime_type,size,path FROM user_files
+             WHERE uid=:uid AND is_deleted=0 AND is_profile_public=1 AND type<>'folder' LIMIT 1",
+            [':uid' => $uid]
+        );
+        if (!$file || !(new PermissionService($this->db()))->hasPermission((int) $file['user_id'], 'files.use')) {
+            throw new DomainException('Объект недоступен', 404);
+        }
+        $this->assertActiveAncestors($file);
+        return $file;
+    }
+
     /** @return array<string,mixed> */
     public function resolveRoot(string $token): array
     {
@@ -261,7 +303,7 @@ final class FileShareService
     }
 
     /** Проверяет цепочку от объекта до корня личного хранилища. */
-    private function assertActiveAncestors(array $item): void
+    public function assertActiveAncestors(array $item): void
     {
         $parentId = (int) ($item['parent_id'] ?? 0);
         $seen = [(int) $item['id'] => true];

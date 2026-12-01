@@ -62,6 +62,14 @@ final class TaskApiCreateService
             );
             if (!$receipt['owner']) {
                 $answer = $this->commands->storedResponse($receipt['record']);
+                $task = $this->db->fetchOne(
+                    'SELECT id FROM tasks WHERE uid=:uid AND user_id=:owner
+                     AND is_deleted=0 AND archived_at IS NULL LIMIT 1 FOR UPDATE',
+                    [':uid' => (string) ($answer['task_uid'] ?? ''), ':owner' => $owner]
+                );
+                if (!$task) {
+                    throw new \DomainException('Задача не найдена или недоступна', 404);
+                }
                 $this->db->endTransaction();
                 return $answer;
             }

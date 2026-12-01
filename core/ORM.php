@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Core;
 
+require_once __DIR__ . '/DatabaseSqlInspector.php';
+
 use PDO;
 use PDOException;
 use Exception;
@@ -583,7 +585,6 @@ abstract class ORM {
      * Маскирует SQL для логирования
      */
     private function maskSql(string $sql): string {
-        // Можно добавить дополнительную обработку для чувствительных данных
-        return $sql;
+        return DatabaseSqlInspector::diagnosticQuery($sql, $this->params);
     }
 }

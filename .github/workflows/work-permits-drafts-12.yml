@@ -1,8 +1,8 @@
-name: Наряды и допуски — черновики 1.2
+name: Наряды и допуски — черновики 1.3
 
 on:
   push:
-    branches: ['1.2']
+    branches: ['1.3']
     paths:
       - 'modules/work-permits/**'
       - 'database/work_permits_schema.sql'
@@ -33,7 +33,7 @@ on:
       - 'tests/integration/module_registry_contract.php'
       - '.github/workflows/work-permits-drafts-12.yml'
   pull_request:
-    branches: ['1.2']
+    branches: ['1.3']
     paths:
       - 'modules/work-permits/**'
       - 'database/work_permits_schema.sql'
@@ -74,10 +74,10 @@ jobs:
     steps:
       - name: Получить исходники
         uses: actions/checkout@v4
-      - name: Подготовить PHP 8.3
+      - name: Подготовить PHP 8.4
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.4'
           extensions: mysqli, pdo_mysql, mbstring
           coverage: none
       - name: Подготовить шрифты и проверку PDF

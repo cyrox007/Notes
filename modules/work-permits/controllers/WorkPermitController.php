@@ -11,6 +11,7 @@ use Core\Request;
 use Core\UserActionLog;
 use DomainException;
 use InvalidArgumentException;
+use Modules\WorkPermits\WorkPermitsCapability;
 use Modules\WorkPermits\Services\WorkPermitDraftService;
 use Modules\WorkPermits\Services\WorkPermitDraftEditService;
 use Modules\WorkPermits\Services\WorkPermitIssuanceService;
@@ -87,8 +88,7 @@ final class WorkPermitController extends Controller
     public function show(Request $request, int $id): void
     {
         $this->handle($request, function (int $actor) use ($id): array {
-            $canManage = (new PermissionService())->hasPermission($actor, 'work_permits.manage');
-            $document = $this->drafts()->detail($id, $actor, $canManage);
+            $document = (new WorkPermitsCapability())->draft($id, $actor);
             if ($document === null) {
                 throw new DomainException('Документ не найден или недоступен', 404);
             }
@@ -100,13 +100,12 @@ final class WorkPermitController extends Controller
     public function pdf(Request $request, int $id): void
     {
         $actor = (int) $request->session('user_id', 0);
-        $permissions = new PermissionService();
-        if ($actor < 1 || !$permissions->hasPermission($actor, 'work_permits.use')) {
+        try {
+            $document = (new WorkPermitsCapability())->draft($id, $actor);
+        } catch (DomainException $error) {
             http_response_code(403);
             return;
         }
-        $canManage = $permissions->hasPermission($actor, 'work_permits.manage');
-        $document = $this->drafts()->detail($id, $actor, $canManage);
         if ($document === null) {
             http_response_code(404);
             return;

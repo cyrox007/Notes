@@ -79,10 +79,10 @@ final class UserAvatarService
     public function stream(string $userUid): void
     {
         $user = $this->db->fetchOne(
-            'SELECT id,uid,avatar,is_active FROM users WHERE uid = :uid LIMIT 1',
+            'SELECT id,uid,avatar,is_active,account_status FROM users WHERE uid = :uid LIMIT 1',
             [':uid' => $userUid]
         );
-        if (!$user || (int) $user['is_active'] !== 1 || empty($user['avatar'])) {
+        if (!$user || (int) $user['is_active'] !== 1 || $user['account_status'] !== 'active' || empty($user['avatar'])) {
             $this->notFound();
             return;
         }
@@ -115,7 +115,7 @@ final class UserAvatarService
         header('Content-Type: ' . $mime);
         header('Content-Length: ' . $size);
         header('X-Content-Type-Options: nosniff');
-        header('Cache-Control: private, max-age=300');
+        header('Cache-Control: private, no-store, max-age=0');
         header('Content-Disposition: inline; filename="avatar.jpg"');
         readfile($path);
     }

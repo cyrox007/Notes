@@ -23,7 +23,8 @@ final class NotificationDeliveryWorker
     public function __construct(
         private NotificationDeliveryQueue $queue,
         iterable $channels,
-        private ?NotificationDeliveryActionLinks $actionLinks = null
+        private ?NotificationDeliveryActionLinks $actionLinks = null,
+        private ?\Closure $recipientCheck = null
     ) {
         foreach ($channels as $channel) {
             $name = trim($channel->name());
@@ -112,6 +113,20 @@ final class NotificationDeliveryWorker
                     true,
                     $stats
                 );
+                continue;
+            }
+
+            // Между захватом пачки и отправкой права могли измениться.
+            try {
+                $allowed = $this->recipientCheck === null || ($this->recipientCheck)($job);
+            } catch (Throwable) {
+                $this->completeFailure($job, $workerId, 'recipient_check_failed',
+                    'Не удалось проверить актуальный доступ получателя', true, $stats);
+                continue;
+            }
+            if (!$allowed) {
+                $this->completeFailure($job, $workerId, 'recipient_ineligible',
+                    'Доступ получателя к событию отозван', false, $stats);
                 continue;
             }
 

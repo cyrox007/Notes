@@ -47,11 +47,8 @@ final class WorkPermitDraftEditService
             $description, $data['roles'] ?? null, $data['member_ids'] ?? null,
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
 
-        $existing = $this->replay($command, $documentId, $actor, $fingerprint);
-        if ($existing !== null) {
-            return $existing;
-        }
-
+        // Даже подтверждённая команда требует актуального владения документом.
+        $ownerChecked = false;
         $this->db->beginTransaction();
         try {
             // Сериализуем изменения карточки до проверки версии и бригады.
@@ -63,6 +60,7 @@ final class WorkPermitDraftEditService
             if ($row === null) {
                 throw new DomainException('Черновик не найден или принадлежит другому пользователю', 404);
             }
+            $ownerChecked = true;
             $existing = $this->replay($command, $documentId, $actor, $fingerprint);
             if ($existing !== null) {
                 $this->db->endTransaction();
@@ -115,9 +113,11 @@ final class WorkPermitDraftEditService
             return ['id' => $documentId, 'version' => $version + 1, 'replayed' => false];
         } catch (Throwable $error) {
             $this->db->endTransaction(false);
-            $existing = $this->replay($command, $documentId, $actor, $fingerprint);
-            if ($existing !== null) {
-                return $existing;
+            if ($ownerChecked) {
+                $existing = $this->replay($command, $documentId, $actor, $fingerprint);
+                if ($existing !== null) {
+                    return $existing;
+                }
             }
             throw $error;
         }
@@ -127,8 +127,10 @@ final class WorkPermitDraftEditService
     private function replay(string $command, int $documentId, int $actor, string $hash): ?array
     {
         $row = $this->db->fetchOne(
-            'SELECT document_id,actor_user_id,request_hash,result_version
-             FROM work_permit_edit_commands WHERE command_id=:command LIMIT 1',
+            'SELECT c.document_id,c.actor_user_id,c.request_hash,c.result_version,d.created_by_user_id
+             FROM work_permit_edit_commands c
+             JOIN work_permit_documents d ON d.id=c.document_id
+             WHERE c.command_id=:command LIMIT 1',
             [':command' => $command]
         );
         if ($row === null) {
@@ -138,6 +140,9 @@ final class WorkPermitDraftEditService
             || (int) $row['actor_user_id'] !== $actor
             || !hash_equals((string) $row['request_hash'], $hash)) {
             throw new DomainException('Команда изменения уже использована с другим содержимым', 409);
+        }
+        if ((int) $row['created_by_user_id'] !== $actor) {
+            throw new DomainException('Черновик не найден или принадлежит другому пользователю', 404);
         }
         return ['id' => $documentId, 'version' => (int) $row['result_version'], 'replayed' => true];
     }

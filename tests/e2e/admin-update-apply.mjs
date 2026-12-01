@@ -45,6 +45,16 @@ function instrument(page) {
     }
 
     unexpectedHttpErrors.push(failure);
+    if (response.status() === 500 && url.pathname === socketTicketPath) {
+      // Не выводим тело ответа, билет или параметры запроса. Для связи с
+      // журналом нужны только время, метод, тип ответа и факт обслуживания.
+      console.error('[socket-ticket HTTP 500]', JSON.stringify({
+        at: new Date().toISOString(),
+        method: response.request().method(),
+        contentType: response.headers()['content-type'] || '',
+        installationWindow
+      }));
+    }
   });
   page.on('dialog', async (dialog) => {
     await dialog.accept();

@@ -11,12 +11,25 @@ try {
     await page.goto(base + '/auth/login/');
     await page.locator('#login').fill(process.env.E2E_USER);
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
+    const legacyDraft = new URL(base).pathname + '/notes/legacy/edit';
+    await page.evaluate(path => {
+        localStorage.setItem('workspace.note.draft:' + path, JSON.stringify({title:'Чужой черновик',content:'Секрет'}));
+        sessionStorage.setItem('wspace:messenger-dialogs:v1:legacy', JSON.stringify([{uid:'old',title:'Закрытый чат'}]));
+        sessionStorage.setItem('wspace:messenger-active:v1:legacy', JSON.stringify({uid:'old',draft:'Секрет'}));
+        localStorage.setItem('unrelated-fixture-preference','keep');
+    }, legacyDraft);
     await Promise.all([
         page.waitForURL(url => !url.pathname.includes('/auth/login')),
         page.getByRole('button', { name: 'Войти', exact: true }).click(),
     ]);
     await page.evaluate(() => { window.ajaxDocumentMarker = crypto.randomUUID(); window.ajaxLoads = 0; document.addEventListener('wspace:page-loaded', () => window.ajaxLoads++); });
     const marker = await page.evaluate(() => window.ajaxDocumentMarker);
+    assert.deepEqual(await page.evaluate(path => [
+        localStorage.getItem('workspace.note.draft:' + path),
+        sessionStorage.getItem('wspace:messenger-dialogs:v1:legacy'),
+        sessionStorage.getItem('wspace:messenger-active:v1:legacy'),
+        localStorage.getItem('unrelated-fixture-preference')
+    ], legacyDraft), [null,null,null,'keep'], 'Старые приватные копии не удалены или удалены посторонние настройки');
     async function action(callback) {
         const before = await page.evaluate(() => window.ajaxLoads);
         await callback();
@@ -37,6 +50,10 @@ try {
     const editor = page.locator('form.note__edit');
     await editor.waitFor();
     await editor.locator('textarea[name="content"]').fill(`AJAX saved content ${stamp}`);
+    await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent.includes('только в открытом редакторе'));
+    await page.waitForTimeout(800);
+    assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('workspace.note.draft:'))), false,
+        'Несохранённая заметка записана в localStorage');
     await editor.getByRole('button', { name: 'Сохранить текст', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
@@ -64,6 +81,9 @@ try {
     await action(() => page.getByRole('button', { name: 'Сохранить лимит загрузки', exact: true }).click());
     assert.equal(await page.locator('#max_upload_mb').inputValue(), '12');
     for (const key of ['messenger', 'tasks', 'messenger', 'notes', 'home', 'calendar', 'profile']) await visit(key);
+    assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(key =>
+        key.startsWith('wspace:messenger-dialogs:v1:') || key.startsWith('wspace:messenger-active:v1:'))), false,
+        'Приватный кэш Messenger сохранён повторно');
     assert.deepEqual(errors, []);
     console.log('Real application AJAX lifecycle: every module, task/note/event/folder/profile/settings mutations and repeated messenger transitions passed');
 } finally {

@@ -84,7 +84,8 @@ nativeMessengerAssert(
     str_contains($script, "performHttpEvent('MessangerSocket:get_dialogs', {})"),
     'первичная загрузка диалогов всё ещё зависит от WebSocket/Long Poll'
 );
-nativeMessengerAssert(str_contains($script, 'sessionStorage.getItem(this.dialogCacheKey)'), 'Messenger не восстанавливает безопасный session-кэш списка диалогов');
+nativeMessengerAssert(!str_contains($script, 'sessionStorage') && !str_contains($script, 'localStorage'),
+    'Messenger не должен восстанавливать или сохранять приватные чаты и черновики из браузерного хранилища');
 nativeMessengerAssert(str_contains($script, "this.el.newChatButton.disabled = state !== 'loaded'"), 'создание нового чата доступно до подтверждения списка существующих диалогов');
 nativeMessengerAssert(
     str_contains($script, "this.dialogs.length > 0 ? 'stale' : 'error'"),

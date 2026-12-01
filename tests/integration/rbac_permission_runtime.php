@@ -16,6 +16,42 @@ function failRbac(string $message): never
     exit(1);
 }
 
+if (in_array('--isolated', $argv ?? [], true)) {
+    require_once $root . '/app/services/RolePolicyService.php';
+    $pdo = PDO::connect('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
+    $db = DatabaseManager::forConnection($pdo);
+    $pdo->exec("CREATE TABLE users(id INTEGER,is_active INTEGER,account_status TEXT);
+        CREATE TABLE roles(id INTEGER,code TEXT);
+        CREATE TABLE permissions(id INTEGER,code TEXT);
+        CREATE TABLE user_roles(user_id INTEGER,role_id INTEGER);
+        CREATE TABLE role_permissions(role_id INTEGER,permission_id INTEGER);
+        CREATE TABLE role_module_policies(role_id INTEGER,module_id TEXT,policy_key TEXT,value_type TEXT,value_json TEXT);
+        INSERT INTO users VALUES(1,1,'active');
+        INSERT INTO roles VALUES(1,'user'),(2,'superadmin');
+        INSERT INTO permissions VALUES(1,'files.use'),(2,'admin.access');
+        INSERT INTO user_roles VALUES(1,1);
+        INSERT INTO role_permissions VALUES(1,1);
+        INSERT INTO role_module_policies VALUES(1,'files','can_create_folders','bool','false')");
+    $permissions = new PermissionService($db);
+    $policies = new \App\Services\RolePolicyService($db,$permissions);
+    if (!$permissions->hasPermission(1,'files.use') || $permissions->permissionsForUser(1)!==['files.use']
+        || $policies->effectiveValue(1,'files','can_create_folders')!==false) failRbac('исходные разрешения');
+    $pdo->exec("UPDATE role_module_policies SET value_json='true'; DELETE FROM role_permissions");
+    if ($permissions->hasPermission(1,'files.use') || $permissions->permissionsForUser(1)!==[]
+        || $policies->effectiveValue(1,'files','can_create_folders')!==true) failRbac('отзыв права или изменение политики не учтено');
+    $pdo->exec('UPDATE user_roles SET role_id=2');
+    if (!$permissions->hasPermission(1,'admin.access') || $permissions->hasPermission(1,'admin.unknown')
+        || $permissions->roleCodesForUser(1)!==['superadmin']) failRbac('новая роль не учтена');
+    $pdo->exec("UPDATE users SET account_status='blocked'");
+    if ($permissions->hasPermission(1,'admin.access') || $permissions->permissionsForUser(1)!==[]) failRbac('блокировка не учтена');
+    $pdo->exec("UPDATE users SET account_status='active',is_active=0");
+    if ($permissions->hasPermission(1,'admin.access') || $permissions->permissionsForUser(1)!==[]) failRbac('деактивация не учтена');
+    $pdo->exec('UPDATE users SET is_active=1; DELETE FROM user_roles');
+    if ($permissions->hasPermission(1,'admin.access') || $permissions->roleCodesForUser(1)!==[]) failRbac('снятие роли не учтено');
+    echo "Актуальность RBAC и политик на неизменных экземплярах сервисов: OK\n";
+    exit;
+}
+
 $db = DatabaseManager::getInstance();
 $permissions = new PermissionService($db);
 

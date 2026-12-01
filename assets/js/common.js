@@ -14,6 +14,26 @@
         url: socketUrl
     };
 
+    // Старые версии сохраняли открытые черновики и метаданные чатов.
+    // Не читаем их содержимое: удаляем только известные ключи Notes.
+    try {
+        const storage = global.localStorage;
+        const prefix = 'workspace.note.draft:' + appBasePath + '/';
+        for (let index = storage.length - 1; index >= 0; index--) {
+            const key = storage.key(index);
+            if (key?.startsWith(prefix)) storage.removeItem(key);
+        }
+    } catch (_) { /* Хранилище может быть отключено. */ }
+    try {
+        const storage = global.sessionStorage;
+        for (let index = storage.length - 1; index >= 0; index--) {
+            const key = storage.key(index);
+            if (key?.startsWith('wspace:messenger-dialogs:v1:') || key?.startsWith('wspace:messenger-active:v1:')) {
+                storage.removeItem(key);
+            }
+        }
+    } catch (_) { /* Хранилище может быть отключено. */ }
+
     wspace.basePath = appBasePath;
     wspace.path = function appPath(value = '/') {
         const raw = String(value || '/');

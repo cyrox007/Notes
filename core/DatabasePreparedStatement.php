@@ -46,7 +46,7 @@ final class DatabasePreparedStatement
         return $this->statement->rowCount();
     }
 
-    public function bindValue(string|int $parameter, mixed $value, int $type = PDO::PARAM_STR): bool
+    public function bindValue(string|int $parameter, #[\SensitiveParameter] mixed $value, int $type = PDO::PARAM_STR): bool
     {
         return $this->statement->bindValue($parameter, $value, $type);
     }

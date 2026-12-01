@@ -72,8 +72,15 @@ jobs:
           $tests = @(
             'profile_avatar_image_processor_contract.php',
             'profile_published_content_runtime.php',
+            'profile_published_file_runtime.php',
+            'messenger_shared_presence_runtime.php',
+            'native_websocket_runtime_regressions.php',
             'notification_web_push_crypto_12.php',
             'notification_http_response_limit_12.php',
+            'notification_delivery_contract.php',
+            'tasks_api_tokens_12.php',
+            'tasks_read_api_12.php',
+            'security_observability_contract.php',
             'router_session_security_contract.php'
           )
           foreach ($test in $tests) {
@@ -83,6 +90,12 @@ jobs:
             if ($status -ne 0) { exit $status }
             if ($output -match '(?i)\bdeprecated:') { Write-Error "Устаревший вызов: $test"; exit 1 }
           }
+
+      - name: Проверить отзыв полномочий на тех же экземплярах сервисов
+        shell: pwsh
+        run: |
+          php -d error_reporting=32767 tests/integration/rbac_permission_runtime.php --isolated
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Проверить платформенные контракты PHP 8.4
         shell: pwsh

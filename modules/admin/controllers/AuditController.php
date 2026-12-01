@@ -46,7 +46,7 @@ final class AuditController extends Controller
             $result = ['items' => [], 'total' => 0];
             $filters['error'] = $e->getMessage();
         } catch (Throwable $e) {
-            error_log('Audit log read failed: ' . $e->getMessage());
+            error_log('Не удалось прочитать журнал действий: ' . $e::class);
             http_response_code(500);
             $result = ['items' => [], 'total' => 0];
             $filters['error'] = 'Не удалось прочитать журнал действий';

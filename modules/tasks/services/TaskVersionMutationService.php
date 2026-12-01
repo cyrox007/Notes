@@ -96,15 +96,14 @@ final class TaskVersionMutationService
             if ($task === null) {
                 throw new RuntimeException('Задача не найдена или недоступна');
             }
+            if ($action === 'task.api.update'
+                && ((int) ($task['is_deleted'] ?? 0) !== 0 || $task['archived_at'] !== null)) {
+                throw new RuntimeException('Задача не найдена или недоступна');
+            }
             if (!$receipt['owner']) {
                 $response = $this->commands->storedResponse($receipt['record']);
                 $this->db->endTransaction();
                 return $response;
-            }
-
-            if ($action === 'task.api.update'
-                && ((int) ($task['is_deleted'] ?? 0) !== 0 || $task['archived_at'] !== null)) {
-                throw new RuntimeException('Задача не найдена или недоступна');
             }
 
             $currentVersion = (int) ($task['version'] ?? 1);
