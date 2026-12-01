@@ -364,16 +364,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.socketAuthorized = false;
             this.dialogs = [];
             this.dialogMap.clear();
-            this.currentDialog = null;
-            this.messages = [];
-            this.pendingOpenUid = null;
-            this.clearComposeContext();
-            if (this.el.input) this.el.input.value = '';
+            this.closeCurrentDialog();
             this.el.dialogList?.replaceChildren();
-            this.el.messageList?.replaceChildren();
-            if (this.el.chatActive) this.el.chatActive.hidden = true;
-            if (this.el.chatEmpty) this.el.chatEmpty.hidden = false;
-            this.root.classList.remove('messenger-app--chat-open');
             this.setConnectionState('offline', 'Сессия завершена');
             this.showToast('Сессия завершена. Обновите страницу и войдите снова.');
             document.dispatchEvent(new CustomEvent('wspace:messenger-session-unavailable'));
@@ -705,17 +697,14 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 this.renderChatHeader();
             } else if (this.currentDialog) {
                 // Сервер больше не подтверждает членство: прежние данные не показываем.
-                this.currentDialog = null;
-                this.messages = [];
-                this.clearComposeContext();
-                if (this.el.input) this.el.input.value = '';
-                this.el.messageList?.replaceChildren();
-                if (this.el.chatActive) this.el.chatActive.hidden = true;
-                if (this.el.chatEmpty) this.el.chatEmpty.hidden = false;
-                this.root.classList.remove('messenger-app--chat-open');
+                this.closeCurrentDialog();
             }
 
-            if (this.pendingOpenUid && !this.requestedDialogUid && !this.dialogMap.has(this.pendingOpenUid)) {
+            if (this.pendingOpenUid && !this.dialogMap.has(this.pendingOpenUid)) {
+                // Ссылка из адреса не является разрешением на чтение.
+                if (this.pendingOpenUid === this.requestedDialogUid) {
+                    this.replaceDialogLocation('');
+                }
                 this.pendingOpenUid = null;
             }
             if (this.pendingOpenUid && this.dialogMap.has(this.pendingOpenUid)) {
@@ -861,9 +850,38 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             });
         }
 
+        // В адресе сохраняется только уже поддерживаемый идентификатор диалога,
+        // без названия, сообщений, участников или текста черновика.
+        replaceDialogLocation(uid) {
+            const url = new URL(window.location.href);
+            if (uid) url.searchParams.set('dialog', uid);
+            else url.searchParams.delete('dialog');
+            if (!uid || this.requestedDialogUid !== uid) {
+                url.searchParams.delete('message');
+                this.requestedMessageUid = '';
+                this.requestedMessageAttempts = 0;
+            }
+            this.requestedDialogUid = uid;
+            window.history.replaceState(window.history.state, '', url.href);
+        }
+
+        closeCurrentDialog() {
+            this.currentDialog = null;
+            this.messages = [];
+            this.pendingOpenUid = null;
+            this.replaceDialogLocation('');
+            this.clearComposeContext();
+            if (this.el.input) this.el.input.value = '';
+            this.el.messageList?.replaceChildren();
+            if (this.el.chatActive) this.el.chatActive.hidden = true;
+            if (this.el.chatEmpty) this.el.chatEmpty.hidden = false;
+            this.root.classList.remove('messenger-app--chat-open');
+        }
+
         openDialog(uid) {
             const dialog = this.dialogMap.get(uid);
             if (!dialog) return;
+            this.replaceDialogLocation(uid);
 
             if (this.currentDialog?.uid !== uid && this.el.input) {
                 this.el.input.value = '';

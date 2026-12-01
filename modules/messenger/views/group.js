@@ -379,12 +379,7 @@ window.wspace.page.register('modules/messenger/views/group.js', (pageScope) => {
 
         const closeRemovedGroup = (dialogUid, message) => {
             if (app.currentDialog?.uid === dialogUid) {
-                app.currentDialog = null;
-                app.messages = [];
-                app.el.chatActive.hidden = true;
-                app.el.chatEmpty.hidden = false;
-                app.root.classList.remove('messenger-app--chat-open');
-                app.el.messageList?.replaceChildren();
+                app.closeCurrentDialog();
             }
             group = null;
             if (el.dialog.open) window.wspace.modalMotion.closeDialog(el.dialog);
