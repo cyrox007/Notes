@@ -132,7 +132,7 @@ final class FileSpaceAdminController extends Controller
             $admin->requireAdmin($actor);
             $rawIds = $request->post('subject_ids', []);
             $rawPermissions = $request->post('permissions', []);
-            if (!is_array($rawIds) || !is_array($rawPermissions)) {
+            if (!is_array($rawIds) || !is_array($rawPermissions) || count($rawIds) > 25 || count($rawPermissions) > 12) {
                 throw new InvalidArgumentException('Выберите получателей и разрешения');
             }
             $ids = [];
@@ -149,23 +149,51 @@ final class FileSpaceAdminController extends Controller
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
-            $result = $folders->setRulesBulk(
-                $actor,
+            $arguments = [
                 $this->optionalId($request->post('folder_id', '')),
                 (string) $request->post('subject_type', ''),
                 $ids,
                 $permissions,
                 (string) $request->post('effect', ''),
                 $this->positiveInt($request->post('expected_version', '')),
-                (string) $request->post('command_id', '')
+                (string) $request->post('command_id', ''),
+            ];
+            if ($request->post('background') === '1') {
+                $jobId = \App\Services\HeavyJobQueue::forInstallation()->enqueueOperation($actor, 'files-acl', $arguments);
+                $this->json(['success' => true, 'job_id' => $jobId], 202);
+                return;
+            }
+            $result = (new \App\Services\HeavyRequestLimit(DatabaseManager::getInstance()))->run(
+                $actor, static fn (): array => $folders->setRulesBulk($actor, ...$arguments)
             );
             $this->reply($result);
         } catch (InvalidArgumentException|DomainException $error) {
+            if ($error->getCode() === 429) {
+                header('Retry-After: 2');
+            }
             $this->json(['success' => false, 'message' => $error->getMessage()],
                 $this->status($error, 422));
         } catch (Throwable $error) {
             error_log('Ошибка массового назначения прав Files: ' . $error->getMessage());
             $this->json(['success' => false, 'message' => 'Не удалось назначить права'], 500);
+        }
+    }
+
+    public function bulkAclJob(Request $request, string $jobId): void
+    {
+        try {
+            $actor = $this->actor($request);
+            [$admin] = $this->services();
+            $admin->requireAdmin($actor);
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+            $job = \App\Services\HeavyJobQueue::forInstallation()->status($actor, $jobId, 'files-acl');
+            $this->json(['success' => true] + $job, 200);
+        } catch (DomainException $error) {
+            $this->json(['success' => false, 'message' => $error->getMessage()], $this->status($error, 403));
+        } catch (Throwable $error) {
+            $this->json(['success' => false, 'message' => 'Не удалось получить результат задания'], 500);
         }
     }
 

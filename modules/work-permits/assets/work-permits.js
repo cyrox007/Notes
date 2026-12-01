@@ -58,6 +58,37 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             return result;
         };
 
+        pageScope.listen(root, 'click', async event => {
+            const link = event.target.closest('a[data-wp-pdf]');
+            if (!link || root.dataset.backgroundJobs !== '1') return;
+            event.preventDefault();
+            if (link.dataset.pending === '1') return;
+            link.dataset.pending = '1';
+            try {
+                const route = '/' + Number(link.dataset.wpPdf) + '/pdf-jobs';
+                const layout = link.dataset.wpLayout === 'form' ? 'form' : 'report';
+                const { job_id: job } = await request(route + '?layout=' + layout, {});
+                const statusRoute = route + '/' + encodeURIComponent(job);
+                const deadline = Date.now() + 90000;
+                notify('PDF поставлен в очередь');
+                while (root.isConnected && Date.now() < deadline) {
+                    const status = await request(statusRoute);
+                    if (status.state === 'ready') {
+                        window.location.assign(api + statusRoute + '?download=1');
+                        notify('');
+                        return;
+                    }
+                    if (status.state !== 'queued') throw new Error('Не удалось сформировать PDF');
+                    await new Promise(resolve => setTimeout(resolve, 2000));
+                }
+                if (root.isConnected) throw new Error('PDF ещё готовится');
+            } catch (error) {
+                if (root.isConnected) notify(error.message, true);
+            } finally {
+                delete link.dataset.pending;
+            }
+        });
+
         const render = (item) => {
             const section = node('article', '');
             section.className = 'wp-journal__row';
@@ -70,10 +101,13 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             section.append(number, facility, state, work);
             if (item.kind === 'permit' && item.state !== 'draft') {
                 const exportLink = node('a', 'Скачать PDF');
+                exportLink.dataset.wpPdf = String(item.id);
                 exportLink.href = api + '/' + Number(item.id) + '/pdf';
                 exportLink.setAttribute('download', 'naryad-' + Number(item.id) + '.pdf');
                 section.append(exportLink);
                 const previewLink = node('a', 'Макет бланка для сверки');
+                previewLink.dataset.wpPdf = String(item.id);
+                previewLink.dataset.wpLayout = 'form';
                 previewLink.href = api + '/' + Number(item.id) + '/pdf?layout=form';
                 section.append(previewLink);
             }

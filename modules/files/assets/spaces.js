@@ -105,6 +105,25 @@ window.wspace.page.register('modules/files/assets/spaces.js', (pageScope) => {
                     }
                     throw new Error(result.message || ('Ошибка HTTP ' + response.status));
                 }
+                if (response.status === 202 && result.job_id) {
+                    const path = form.action.replace(/\/bulk\/?$/, '/bulk-jobs/') + encodeURIComponent(result.job_id);
+                    const deadline = Date.now() + 90000;
+                    let done = false;
+                    while (form.isConnected && Date.now() < deadline) {
+                        const poll = await pageScope.fetch(path, { headers: { Accept: 'application/json' } });
+                        const job = await poll.json();
+                        if (!poll.ok || job.state === 'failed') throw new Error('Не удалось применить правила');
+                        if (job.state === 'ready') {
+                            if (job.result?.error === 'version_conflict') pageScope.refresh();
+                            if (job.result?.success !== true) throw new Error('Правила не сохранены. Обновите страницу.');
+                            done = true;
+                            break;
+                        }
+                        await new Promise(resolve => setTimeout(resolve, 2000));
+                    }
+                    if (!form.isConnected) return;
+                    if (!done) throw new Error('Изменение прав ещё в очереди');
+                }
                 form.querySelector('[name="command_id"]').value = newCommandId();
                 pageScope.refresh();
             } catch (error) {

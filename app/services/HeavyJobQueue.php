@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Modules\Defects\Services;
+namespace App\Services;
 
 use Core\Environment;
 use Core\PrivateStorageResolver;
@@ -10,8 +10,8 @@ use DomainException;
 use RuntimeException;
 use Throwable;
 
-/** Bounded, installation-local queue for read-only reports. */
-final class DefectReportJobQueue
+/** Bounded, installation-local queue for bounded HTTP work. */
+final class HeavyJobQueue
 {
     private const LIMIT = 64;
     private const LIFETIME = 900;
@@ -54,8 +54,17 @@ final class DefectReportJobQueue
         return $this->enqueueJob($actor, $kind, ['contents' => base64_encode($contents), 'hash' => $hash]);
     }
 
+    public function enqueueOperation(int $actor, string $kind, array $payload): string
+    {
+        if ($actor < 1 || !in_array($kind, ['permit-pdf', 'files-acl'], true)) {
+            throw new \InvalidArgumentException('Некорректное фоновое задание');
+        }
+        return $this->enqueueJob($actor, $kind, $payload);
+    }
+
     private function enqueueJob(int $actor, string $kind, array $payload): string
     {
+        $key = hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR));
         $lock = $this->lock('queue');
         if ($lock === null) {
             throw new DomainException('Очередь отчётов занята', 429);
@@ -70,6 +79,10 @@ final class DefectReportJobQueue
                     continue;
                 }
                 ++$active;
+                if ($job['actor'] === $actor && $kind === 'permit-pdf' && ($job['kind'] ?? '') === $kind
+                    && $job['state'] === 'ready' && ($job['key'] ?? '') === $key) {
+                    return $job['id'];
+                }
                 if ($job['actor'] === $actor && $job['state'] === 'queued') {
                     if (($job['kind'] ?? 'report') === $kind && $this->payload($job) === $payload) {
                         return $job['id'];
@@ -83,7 +96,7 @@ final class DefectReportJobQueue
             $id = bin2hex(random_bytes(16));
             $this->write($this->path($id), [
                 'id' => $id, 'actor' => $actor, 'state' => 'queued', 'expires' => time() + self::LIFETIME,
-                'kind' => $kind, 'payload' => $payload,
+                'kind' => $kind, 'payload' => $payload, 'key' => $key,
             ]);
             return $id;
         } finally {
@@ -91,15 +104,15 @@ final class DefectReportJobQueue
         }
     }
 
-    public function status(int $actor, string $id, bool $import = false): array
+    public function status(int $actor, string $id, string $group = 'report'): array
     {
         $path = $this->path($id);
         $job = is_file($path) ? $this->read($path) : null;
         if ($job === null || $job['actor'] !== $actor || $job['expires'] <= time()
-            || (($job['kind'] ?? 'report') !== 'report') !== $import) {
+            || ($group === 'import' ? !str_starts_with($job['kind'] ?? 'report', 'import-') : ($job['kind'] ?? 'report') !== $group)) {
             throw new DomainException('Отчёт не найден', 404);
         }
-        return ['state' => $job['state'], ($import ? 'result' : 'report') => $job['report'] ?? null];
+        return ['state' => $job['state'], ($group === 'report' ? 'report' : 'result') => $job['report'] ?? null];
     }
 
     /** @param callable(int,string,array):array $process */
@@ -176,8 +189,8 @@ final class DefectReportJobQueue
         if (is_link($path)) {
             throw new RuntimeException('Недопустимый файл отчёта');
         }
-        $data = file_get_contents($path, false, null, 0, 1048577);
-        if (!is_string($data) || strlen($data) > 1048576) {
+        $data = file_get_contents($path, false, null, 0, 4194305);
+        if (!is_string($data) || strlen($data) > 4194304) {
             throw new RuntimeException('Не удалось прочитать отчёт');
         }
         return json_decode($data, true, 32, JSON_THROW_ON_ERROR);
@@ -186,7 +199,7 @@ final class DefectReportJobQueue
     private function write(string $path, array $job): void
     {
         $bytes = json_encode($job, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
-        if (strlen($bytes) > 1048576) {
+        if (strlen($bytes) > 4194304) {
             unset($job['report']);
             $job['state'] = 'failed';
             $bytes = json_encode($job, JSON_THROW_ON_ERROR);

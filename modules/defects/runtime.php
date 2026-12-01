@@ -6,7 +6,6 @@ $root = __DIR__;
 foreach ([
     'services/DefectPriorityPolicy.php',
     'services/DefectHistoryService.php',
-    'services/DefectHeavyRequestLimit.php',
     'services/DefectReferenceService.php',
     'services/DefectReferenceLifecycleService.php',
     'services/DefectReferenceImportService.php',
@@ -15,7 +14,6 @@ foreach ([
     'services/DefectServiceAssignmentService.php',
     'services/DefectAdministrationService.php',
     'services/DefectReportService.php',
-    'services/DefectReportJobQueue.php',
     'controllers/DefectsPageController.php',
     'controllers/DefectsApiController.php',
     'DefectsCapability.php',

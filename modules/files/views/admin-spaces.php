@@ -236,6 +236,9 @@ ob_start();
             <form action="<?= $view->e($view->route('files_admin_acl_bulk')) ?>"
                   method="post" data-filespace-action>
                 <?= $view->csrfInput() ?>
+                <?php if (getenv('WORKSPACE_BACKGROUND_JOBS') === '1'): ?>
+                    <input type="hidden" name="background" value="1">
+                <?php endif; ?>
                 <input type="hidden" name="folder_id" value="<?= $folderId ?? '' ?>">
                 <input type="hidden" name="expected_version" value="<?= $folderVersion ?>">
                 <input type="hidden" name="command_id" value="<?= $view->e($command()) ?>">

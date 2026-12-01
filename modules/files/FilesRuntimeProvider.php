@@ -94,6 +94,8 @@ final class FilesRuntimeProvider implements ModuleRuntimeProvider
                 [LoginRequared::class, RequireAdminSettingsManage::class, RequireFilesUse::class, CSRFMiddleware::class], 'files_admin_acl')
             ->add('POST', '/acl/bulk', [FileSpaceAdminController::class, 'setAclBulk'],
                 [LoginRequared::class, RequireFilesUse::class, CSRFMiddleware::class], 'files_admin_acl_bulk')
+            ->add('GET', '/acl/bulk-jobs/{str:jobId}', [FileSpaceAdminController::class, 'bulkAclJob'],
+                [LoginRequared::class, RequireFilesUse::class], 'files_admin_acl_bulk_job')
             ->add('POST', '/retention', [FileSpaceAdminController::class, 'retention'],
                 [LoginRequared::class, RequireAdminSettingsManage::class, RequireFilesUse::class, CSRFMiddleware::class], 'files_admin_retention')
             ->endGroup();

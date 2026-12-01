@@ -121,11 +121,17 @@ final class WorkPermitController extends Controller
             }
             $renderer = new WorkPermitPdfRenderer();
             // Не подменяем существующую учётную копию неподтверждённым бланком.
-            $output = $layout === 'form'
-                ? $renderer->renderForm($document)
-                : $renderer->render($document);
+            $output = (new \App\Services\HeavyRequestLimit(DatabaseManager::getInstance()))->run(
+                $actor,
+                static fn (): string => $layout === 'form'
+                    ? $renderer->renderForm($document)
+                    : $renderer->render($document)
+            );
         } catch (DomainException $error) {
-            http_response_code($error->getCode() === 409 ? 409 : 400);
+            if ($error->getCode() === 429) {
+                header('Retry-After: 2');
+            }
+            http_response_code(in_array($error->getCode(), [409, 429], true) ? $error->getCode() : 400);
             header('Content-Type: text/plain; charset=utf-8');
             echo $error->getMessage();
             return;
@@ -146,6 +152,68 @@ final class WorkPermitController extends Controller
         header('Cache-Control: private, no-store, max-age=0');
         header('X-Content-Type-Options: nosniff');
         echo $output;
+    }
+
+    public function enqueuePdf(Request $request, int $id): void
+    {
+        $this->handle($request, function (int $actor) use ($request, $id): array {
+            $document = (new WorkPermitsCapability())->draft($id, $actor);
+            if ($document === null) {
+                throw new DomainException('Документ не найден или недоступен', 404);
+            }
+            $layout = (string) $request->get('layout', 'report');
+            if (!in_array($layout, ['report', 'form'], true)) {
+                throw new InvalidArgumentException('Некорректный вид PDF');
+            }
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+            return ['job_id' => \App\Services\HeavyJobQueue::forInstallation()->enqueueOperation(
+                $actor, 'permit-pdf', ['id' => $id, 'layout' => $layout, 'version' => (int) $document['version']]
+            )];
+        }, 202);
+    }
+
+    public function pdfJob(Request $request, int $id, string $jobId): void
+    {
+        $actor = (int) $request->session('user_id', 0);
+        try {
+            $document = (new WorkPermitsCapability())->draft($id, $actor);
+            if ($document === null) {
+                throw new DomainException('Документ не найден или недоступен', 404);
+            }
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+            $job = \App\Services\HeavyJobQueue::forInstallation()->status($actor, $jobId, 'permit-pdf');
+            if ($job['state'] !== 'ready' || $request->get('download') !== '1') {
+                $this->responseJson(['status' => 'ok', 'state' => $job['state']]);
+                return;
+            }
+            $result = $job['result'];
+            if ($result['id'] !== $id || $result['version'] !== (int) $document['version']) {
+                throw new DomainException('Документ изменился. Запросите PDF заново.', 409);
+            }
+            $pdf = base64_decode($result['pdf'], true);
+            if ($pdf === false) {
+                throw new \RuntimeException('Повреждён результат формирования PDF');
+            }
+            $filename = $result['layout'] === 'form' ? 'naryad-maket-' : 'naryad-';
+            UserActionLog::emit($actor, 'work_permits.pdf_export', 'work-permits', 'http', 'success', 200,
+                ['document_id' => $id, 'version' => $document['version']]);
+            header('Content-Type: application/pdf');
+            header('Content-Disposition: attachment; filename="' . $filename . $id . '.pdf"');
+            header('Cache-Control: private, no-store, max-age=0');
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Length: ' . strlen($pdf));
+            echo $pdf;
+        } catch (DomainException $error) {
+            http_response_code(in_array($error->getCode(), [403, 404, 409], true) ? $error->getCode() : 403);
+            $this->responseJson(['status' => 'error', 'message' => $error->getMessage()]);
+        } catch (Throwable $error) {
+            http_response_code(500);
+            $this->responseJson(['status' => 'error', 'message' => 'Не удалось получить PDF']);
+        }
     }
 
     public function managementList(Request $request): void
@@ -496,7 +564,10 @@ final class WorkPermitController extends Controller
             (new PermissionService())->requirePermission($actor, 'work_permits.use');
             $this->respond(['status' => 'ok'] + $operation($actor), $status);
         } catch (DomainException $error) {
-            $code = in_array($error->getCode(), [401, 403, 404, 409], true) ? $error->getCode() : 409;
+            if ($error->getCode() === 429) {
+                header('Retry-After: 2');
+            }
+            $code = in_array($error->getCode(), [401, 403, 404, 409, 429], true) ? $error->getCode() : 409;
             $this->respond(['status' => 'error', 'message' => $error->getMessage()], $code);
         } catch (InvalidArgumentException $error) {
             $this->respond(['status' => 'error', 'message' => $error->getMessage()], 422);

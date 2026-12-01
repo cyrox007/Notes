@@ -17,9 +17,9 @@ use Modules\Defects\Services\DefectReferenceService;
 use Modules\Defects\Services\DefectReferenceLifecycleService;
 use Modules\Defects\Services\DefectReferenceImportService;
 use Modules\Defects\Services\DefectHistoryService;
-use Modules\Defects\Services\DefectHeavyRequestLimit;
+use App\Services\HeavyRequestLimit;
 use Modules\Defects\Services\DefectReportService;
-use Modules\Defects\Services\DefectReportJobQueue;
+use App\Services\HeavyJobQueue;
 use Modules\Defects\Services\DefectRegistrationService;
 use Modules\Defects\Services\DefectRegistryService;
 use Modules\Defects\Services\DefectAdministrationService;
@@ -72,7 +72,7 @@ final class DefectsApiController extends Controller
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
-            return ['job_id' => DefectReportJobQueue::forInstallation()->enqueue(
+            return ['job_id' => HeavyJobQueue::forInstallation()->enqueue(
                 $actor,
                 $this->reportFilters($request),
                 $this->integer($request->get('after_area_id', 0), 'after_area_id'),
@@ -87,7 +87,7 @@ final class DefectsApiController extends Controller
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
-            return DefectReportJobQueue::forInstallation()->status($actor, $id);
+            return HeavyJobQueue::forInstallation()->status($actor, $id);
         });
     }
 
@@ -274,7 +274,7 @@ final class DefectsApiController extends Controller
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
-            return ['job_id' => DefectReportJobQueue::forInstallation()->enqueueImport(
+            return ['job_id' => HeavyJobQueue::forInstallation()->enqueueImport(
                 $actor, 'import-' . $action, $this->uploadedText($request), is_string($hash) ? $hash : null
             )];
         }, 202);
@@ -286,7 +286,7 @@ final class DefectsApiController extends Controller
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
-            return DefectReportJobQueue::forInstallation()->status($actor, $id, import: true);
+            return HeavyJobQueue::forInstallation()->status($actor, $id, group: 'import');
         });
     }
 
@@ -466,7 +466,7 @@ final class DefectsApiController extends Controller
                 $permissions->requirePermission($userId, $permission);
             }
             $result = $heavy
-                ? (new DefectHeavyRequestLimit(DatabaseManager::getInstance()))->run($userId, fn (): array => $action($userId))
+                ? (new HeavyRequestLimit(DatabaseManager::getInstance()))->run($userId, fn (): array => $action($userId))
                 : $action($userId);
             $this->respond(['status' => 'ok'] + $result, $successStatus);
         } catch (DomainException $error) {

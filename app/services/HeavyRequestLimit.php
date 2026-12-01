@@ -2,15 +2,15 @@
 
 declare(strict_types=1);
 
-namespace Modules\Defects\Services;
+namespace App\Services;
 
 use Core\DatabaseManager;
 use DomainException;
 use PDO;
 use RuntimeException;
 
-/** Nonblocking admission for synchronous reports and reference imports. */
-final class DefectHeavyRequestLimit
+/** Nonblocking admission for synchronous heavy routes. */
+final class HeavyRequestLimit
 {
     private const SLOT_COUNT = 4;
 
@@ -18,11 +18,11 @@ final class DefectHeavyRequestLimit
     {
     }
 
-    /** @param callable():array<string,mixed> $action */
-    public function run(int $userId, callable $action): array
+    /** @template T @param callable():T $action @return T */
+    public function run(int $userId, callable $action): mixed
     {
         $pdo = $this->db->getPdo();
-        $namespace = 'notes:defects:' . substr(hash('sha256', (string) getenv('DBNAME') . "\0" . (string) getenv('DBPREFIX')), 0, 20);
+        $namespace = 'notes:heavy:' . substr(hash('sha256', (string) getenv('DBNAME') . "\0" . (string) getenv('DBPREFIX')), 0, 20);
         $actor = $namespace . ':user:' . $userId;
         if (!$this->acquire($pdo, $actor)) {
             throw new DomainException('Операция уже выполняется. Повторите запрос позже.', 429);

@@ -13,7 +13,7 @@ use Core\ModuleLifecycleStore;
 use Core\ModuleRegistry;
 use Core\Version;
 use Core\UserActionLog;
-use Modules\Defects\Services\DefectReportJobQueue;
+use App\Services\HeavyJobQueue;
 use Modules\Defects\Services\DefectReportService;
 use Modules\Defects\Services\DefectReferenceImportService;
 
@@ -24,16 +24,40 @@ try {
     $db = DatabaseManager::getInstance();
     $registry = ModuleRegistry::boot($root . '/modules', Version::VERSION,
         new ModuleLifecycleStore($db, new LicenseModuleEntitlementService()));
-    if (!$registry->has('defects') || !$registry->isRuntimeEnabled('defects')) {
-        CliRuntime::writeJson(['status' => 'skipped', 'reason' => 'defects_disabled']);
-        exit(0);
-    }
-    require_once $root . '/modules/defects/runtime.php';
     $permissions = new PermissionService($db);
-    $reports = new DefectReportService($db);
-    $processed = DefectReportJobQueue::forInstallation()->runOne(
-        static function (int $actor, string $kind, array $payload) use ($permissions, $reports, $db): array {
+    $processed = HeavyJobQueue::forInstallation()->runOne(
+        static function (int $actor, string $kind, array $payload) use ($permissions, $registry, $root, $db): array {
+            $module = match ($kind) {
+                'permit-pdf' => 'work-permits',
+                'files-acl' => 'files',
+                'report', 'import-preview', 'import-apply' => 'defects',
+                default => throw new DomainException('Неизвестный вид задания'),
+            };
+            if (!$registry->has($module) || !$registry->isRuntimeEnabled($module)) {
+                throw new DomainException('Модуль недоступен');
+            }
+            require_once $root . '/modules/' . $module . '/runtime.php';
+            if ($kind === 'permit-pdf') {
+                $document = (new \Modules\WorkPermits\WorkPermitsCapability())->draft($payload['id'], $actor);
+                if ($document === null || (int) $document['version'] !== $payload['version']) {
+                    throw new DomainException('Документ изменился или недоступен');
+                }
+                $renderer = new \Modules\WorkPermits\Services\WorkPermitPdfRenderer();
+                $pdf = $payload['layout'] === 'form'
+                    ? $renderer->renderForm($document)
+                    : $renderer->render($document);
+                return $payload + ['pdf' => base64_encode($pdf)];
+            }
+            if ($kind === 'files-acl') {
+                if (!(new LicenseRuntimePolicy())->canMutate()) {
+                    throw new DomainException('Изменение прав сейчас недоступно');
+                }
+                $access = new \App\Services\Files\FileSpaceAccessService($db);
+                (new \App\Services\Files\FileSpaceAdminService($db, $access))->requireAdmin($actor);
+                return (new \App\Services\Files\FileSpaceFolderService($db, $access))->setRulesBulk($actor, ...$payload);
+            }
             $permissions->requirePermission($actor, 'defects.use');
+            $reports = new DefectReportService($db);
             if ($kind === 'report') {
                 return $reports->summary($payload['filters'], $payload['after'], $payload['limit']);
             }
