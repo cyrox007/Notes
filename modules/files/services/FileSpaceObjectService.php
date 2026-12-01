@@ -54,9 +54,10 @@ final class FileSpaceObjectService
             throw new RuntimeException('Для операции с файлом нужна отдельная транзакция');
         }
 
+        // Неблокирующее чтение до BEGIN не создаёт старый read view.
+        $space = $this->access->space();
         $this->db->beginTransaction();
         try {
-            $space = $this->access->space();
             // Единая блокировка пространства сериализует перемещения и исключает
             // циклы, даже если два участника одновременно двигают родительские папки.
             $this->access->lockSpaceVersion((int) $space['id'], true);
@@ -386,9 +387,14 @@ final class FileSpaceObjectService
     private function containerVersion(int $spaceId, ?int $parent): int
     {
         $stmt = $this->db->prepare($parent === null
-            ? 'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0'
-            : 'SELECT version FROM file_space_nodes WHERE id=:id AND node_type="folder" AND is_deleted=0');
-        $stmt->execute([':id' => $parent ?? $spaceId]);
+            ? 'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0 FOR UPDATE'
+            : 'SELECT version FROM file_space_nodes WHERE id=:id AND space_id=:space
+               AND node_type="folder" AND is_deleted=0 FOR UPDATE');
+        $params = [':id' => $parent ?? $spaceId];
+        if ($parent !== null) {
+            $params[':space'] = $spaceId;
+        }
+        $stmt->execute($params);
         $v = $stmt->fetchColumn();
         if ($v === false) {
             throw new DomainException('Родительская папка недоступна', 404);

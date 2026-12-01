@@ -88,7 +88,8 @@ try {
         ),
         'rename' => $objects->mutate(
             $actor, $nodeId, 'rename', $version, $parentVersion, $commandId,
-            ['name' => 'Параллельный-' . $workerId . '.txt']
+            ['name' => ($config['mode'] === 'mixed_upload_rename' ? 'Смешанный-' : 'Параллельный-')
+                . $workerId . '.txt']
         ),
         'move' => $objects->mutate(
             $actor, $nodeId, 'move', $version, $parentVersion, $commandId,

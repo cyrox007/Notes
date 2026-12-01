@@ -218,9 +218,9 @@ final class FileSpaceFolderService
             'name' => $name,
             'expected_version' => $expectedVersion,
         ]);
+        $space = $this->access->space('global');
         $this->begin();
         try {
-            $space = $this->access->space('global');
             $target = $this->lockTarget((int) $space['id'], $parentId);
             $this->access->require($actorId, 'global', $parentId, 'create_folder');
 
@@ -322,9 +322,9 @@ final class FileSpaceFolderService
             'effect' => $effect, 'inherit_acl' => $inheritAcl,
             'expected_version' => $expectedVersion,
         ]);
+        $space = $this->access->space('global');
         $this->begin();
         try {
-            $space = $this->access->space('global');
             $target = $this->lockTarget((int) $space['id'], $folderId);
             $this->access->require($actorId, 'global', $folderId, 'manage_acl');
             $this->assertSubject($subjectType, $subjectId);
@@ -446,9 +446,9 @@ final class FileSpaceFolderService
             'effect' => $effect,
             'expected_version' => $expectedVersion,
         ]);
+        $space = $this->access->space('global');
         $this->begin();
         try {
-            $space = $this->access->space('global');
             $target = $this->lockTarget((int) $space['id'], $folderId);
             $this->access->require($actorId, 'global', $folderId, 'manage_acl');
 
@@ -531,7 +531,6 @@ final class FileSpaceFolderService
         if ($folderId === null) {
             return ['version' => $spaceVersion];
         }
-        $this->folder($spaceId, $folderId);
         $query = $this->db->prepare(
             'SELECT version FROM file_space_nodes WHERE id=:id
              AND space_id=:space_id AND node_type="folder" AND is_deleted=0 FOR UPDATE'

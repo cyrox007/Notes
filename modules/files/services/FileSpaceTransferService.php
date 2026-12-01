@@ -64,8 +64,8 @@ final class FileSpaceTransferService
         $staged = $this->stageUpload($upload);
         $keepStaged = false;
         try {
-            $this->db->beginTransaction();
             $space = $this->access->space();
+            $this->db->beginTransaction();
             $version = $this->lockContainer((int) $space['id'], $parentId);
             $this->access->require($actorId, 'global', $parentId, 'upload');
             $receipt = $this->commands->acquire(
@@ -187,8 +187,8 @@ final class FileSpaceTransferService
         $keepStaged = false;
         $oldPath = null;
         try {
-            $this->db->beginTransaction();
             $space = $this->access->space();
+            $this->db->beginTransaction();
             $lockedSpaceVersion = $this->access->lockSpaceVersion((int) $space['id'], true);
             $nodeQuery = $this->db->prepare(
                 'SELECT id,uid,space_id,parent_id,created_by,name,node_type,storage_key,version
