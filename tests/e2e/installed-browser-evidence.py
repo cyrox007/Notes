@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urlparse
 
 from selenium import webdriver
 from selenium.common.exceptions import StaleElementReferenceException, WebDriverException
@@ -101,6 +102,79 @@ def check_files(driver, base, wait):
     return ["folder-create", "file-upload-download"]
 
 
+def check_messenger(driver, base):
+    # Две независимые штатные сессии Firefox, реальные действия интерфейса.
+    # Используем тех же испытательных пользователей и селекторы, что и Playwright.
+    peer = make_driver("firefox")
+    wait = WebDriverWait(driver, 30, ignored_exceptions=(StaleElementReferenceException,))
+    peer_wait = WebDriverWait(peer, 30, ignored_exceptions=(StaleElementReferenceException,))
+    marker = "Messenger-WebDriver-" + str(time.time_ns())
+
+    def ready(browser, browser_wait):
+        browser.get(base + "/messenger/")
+        browser_wait.until(EC.visibility_of_element_located((By.ID, "messenger-app")))
+        browser_wait.until(lambda d: d.execute_script(
+            "return document.querySelector('#new-chat-button')?.disabled === false"
+        ))
+
+    def shown(browser_wait, text):
+        browser_wait.until(lambda d: d.execute_script(
+            "return [...document.querySelectorAll('#message-list .messenger-message')].some(el => el.textContent.includes(arguments[0]))",
+            text
+        ))
+
+    def send(browser, browser_wait, text):
+        browser_wait.until(lambda d: d.execute_script(
+            "return document.querySelector('#message-list')?.getAttribute('aria-busy') === 'false'"
+        ))
+        field = interactable(browser_wait, (By.ID, "message-input"))
+        field.send_keys(text)
+        require(field.get_attribute("value") == text, "Черновик исчез до отправки")
+        interactable(browser_wait, (By.ID, "message-send-button")).click()
+        shown(browser_wait, text)
+        browser_wait.until(lambda d: d.find_element(By.ID, "message-input").get_attribute("value") == "")
+
+    try:
+        peer.set_window_size(1366, 768)
+        peer.get(base + "/auth/login/")
+        peer_wait.until(EC.visibility_of_element_located((By.ID, "login"))).send_keys(os.environ["E2E_TARGET_USER"])
+        peer.find_element(By.ID, "password").send_keys(os.environ["E2E_PASSWORD"])
+        peer.find_element(By.CSS_SELECTOR, "button[type='submit']").click()
+        peer_wait.until(EC.visibility_of_element_located((By.ID, "main-content")))
+        require("/auth/login" not in peer.current_url, "Вход второго участника не выполнен")
+        cookies = [d.get_cookie("PHPSESSID") for d in (driver, peer)]
+        require(all(cookies) and cookies[0]["value"] != cookies[1]["value"], "Нет двух независимых сессий")
+        ready(peer, peer_wait)
+        ready(driver, wait)
+        interactable(wait, (By.ID, "new-chat-button")).click()
+        contact = wait.until(lambda d: next((el for el in d.find_elements(
+            By.CSS_SELECTOR, "#new-chat-dialog .messenger-contact"
+        ) if "@" + os.environ["E2E_TARGET_USER"] in el.text), False))
+        contact.click()
+        require(contact.find_element(By.CSS_SELECTOR, "input[type=checkbox]").is_selected(), "Участник не выбран")
+        interactable(wait, (By.ID, "create-chat-button")).click()
+        wait.until(lambda d: d.execute_script("return document.querySelector('#chat-active')?.hidden === false"))
+        first, second = marker + "-first", marker + "-reply"
+        send(driver, wait, first)
+        incoming = peer_wait.until(lambda d: next((el for el in d.find_elements(
+            By.CSS_SELECTOR, ".messenger-dialog-item"
+        ) if first in el.text), False))
+        incoming.click()
+        shown(peer_wait, first)
+        send(peer, peer_wait, second)
+        shown(wait, second)
+        dialogs = [parse_qs(urlparse(d.current_url).query).get("dialog") for d in (driver, peer)]
+        require(bool(dialogs[0]) and dialogs[0] == dialogs[1], "Участники открыли разные диалоги")
+        for browser, browser_wait in ((driver, wait), (peer, peer_wait)):
+            browser.refresh()
+            shown(browser_wait, first)
+            shown(browser_wait, second)
+        print("Messenger: Firefox; две сессии, двусторонняя доставка, история после перезагрузки — OK", flush=True)
+        return ["messenger-two-sessions", "messenger-bidirectional", "messenger-reload"]
+    finally:
+        peer.quit()
+
+
 def check_workspace(driver, base):
     # Повторяется только поиск DOM во время перерисовки, не команда записи.
     wait = WebDriverWait(driver, 20, ignored_exceptions=(StaleElementReferenceException,))
@@ -155,6 +229,7 @@ def check_workspace(driver, base):
     wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".note-draft-status").text == "Все изменения сохранены на сервере")
 
     file_checks = check_files(driver, base, wait)
+    messenger_checks = check_messenger(driver, base)
 
     push = driver.execute_async_script("""
         const done = arguments[arguments.length - 1];
@@ -163,7 +238,7 @@ def check_workspace(driver, base):
           .catch(() => done({http: 0, status: 'error'}));
     """, base + "/api/notifications/push/status")
     require(push == {"http": 200, "status": "ok"}, "Статус Push не получен")
-    return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "note-save", "private-draft-storage"] + file_checks + ["push-status"]
+    return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "note-save", "private-draft-storage"] + file_checks + messenger_checks + ["push-status"]
 
 
 def main():

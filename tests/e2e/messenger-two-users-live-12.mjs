@@ -5,7 +5,12 @@ import { writeFile } from 'node:fs/promises';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const base = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18093') + (process.env.E2E_BASE_PATH || '/workspace');
 const marker = 'Messenger-12-' + Date.now();
-const browser = await chromium.launch({ headless: true });
+const channel = process.env.E2E_BROWSER_CHANNEL;
+const executablePath = process.env.E2E_CHROMIUM_PATH;
+const textOnly = process.env.E2E_MESSENGER_TEXT_ONLY === '1';
+const brand = process.env.E2E_MESSENGER_BRAND;
+assert.ok(!(channel && executablePath), 'Укажите либо канал, либо исполняемый файл');
+const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
 const contexts = [await browser.newContext(), await browser.newContext()];
 const pages = await Promise.all(contexts.map(context => context.newPage()));
 const errors = [];
@@ -46,6 +51,16 @@ try {
         signIn(alice, process.env.E2E_USER),
         signIn(bob, process.env.E2E_TARGET_USER),
     ]);
+    if (textOnly) {
+        const signatures = { chrome: /\bChrome\//, msedge: /\bEdg\//, opera: /\bOPR\//, yandex: /\bYaBrowser\// };
+        assert.ok(signatures[brand], 'Не указан поддерживаемый штатный браузер');
+        for (const page of pages) {
+            assert.match(await page.evaluate(() => navigator.userAgent), signatures[brand]);
+        }
+        const sessions = await Promise.all(contexts.map(async context =>
+            (await context.cookies(base)).find(cookie => cookie.name === 'PHPSESSID')?.value));
+        assert.ok(sessions.every(Boolean) && sessions[0] !== sessions[1], 'Нет двух независимых сессий');
+    }
     await alice.locator('#new-chat-button').click();
     await alice.locator('#new-chat-dialog .messenger-contact')
         .filter({ hasText: '@' + process.env.E2E_TARGET_USER })
@@ -80,8 +95,11 @@ try {
         'После подтверждённого сохранения черновик не очищен');
     console.log('[OK] Первый участник получил подтверждение сохранённого сообщения');
 
-    await bob.locator('.messenger-dialog-item').first().waitFor({ timeout: 30000 });
-    await bob.locator('.messenger-dialog-item').first().click();
+    const incoming = textOnly
+        ? bob.locator('.messenger-dialog-item').filter({ hasText: first })
+        : bob.locator('.messenger-dialog-item').first();
+    await incoming.waitFor({ timeout: 30000 });
+    await incoming.click();
     await bob.waitForFunction(() => document.querySelector('#message-list')?.getAttribute('aria-busy') === 'false', null, { timeout: 30000 });
     await displayed(bob, first);
     console.log('[OK] Второй участник получил первое сообщение');
@@ -95,36 +113,48 @@ try {
     await displayed(alice, second);
     console.log('[OK] Двусторонний обмен подтверждён');
 
-    const fileCaption = marker + '-вложение';
-    await alice.locator('#message-input').click();
-    await alice.locator('#message-input').pressSequentially(fileCaption, { delay: 2 });
-    assert.equal(await alice.locator('#message-input').inputValue(), fileCaption,
-        'Черновик подписи вложения исчез до отправки');
-    await alice.locator('#message-file-input').setInputFiles({
-        name: 'проверка-messenger.txt',
-        mimeType: 'text/plain',
-        buffer: Buffer.from('Контрольное вложение для проверки сохранения', 'utf8'),
-    });
-    await displayed(alice, fileCaption);
-    await displayed(bob, fileCaption);
-    assert.equal(await alice.locator('#message-input').inputValue(), '',
-        'После подтверждённой записи вложения подпись не очищена');
-    console.log('[OK] Вложение отправлено и доставлено после подтверждённой записи');
+    if (textOnly) {
+        const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
+        assert.ok(selected[0] && selected[0] === selected[1], 'Открыт другой диалог');
+        await Promise.all([alice.reload(), bob.reload()]);
+        for (const page of pages) {
+            await displayed(page, first);
+            await displayed(page, second);
+        }
+        assert.deepEqual(errors, [], 'Ошибка JavaScript в штатном браузере');
+        console.log('Messenger: ' + brand + ' ' + browser.version() + '; две сессии, двусторонняя доставка, история после перезагрузки — OK');
+    } else {
+        const fileCaption = marker + '-вложение';
+        await alice.locator('#message-input').click();
+        await alice.locator('#message-input').pressSequentially(fileCaption, { delay: 2 });
+        assert.equal(await alice.locator('#message-input').inputValue(), fileCaption,
+            'Черновик подписи вложения исчез до отправки');
+        await alice.locator('#message-file-input').setInputFiles({
+            name: 'проверка-messenger.txt',
+            mimeType: 'text/plain',
+            buffer: Buffer.from('Контрольное вложение для проверки сохранения', 'utf8'),
+        });
+        await displayed(alice, fileCaption);
+        await displayed(bob, fileCaption);
+        assert.equal(await alice.locator('#message-input').inputValue(), '',
+            'После подтверждённой записи вложения подпись не очищена');
+        console.log('[OK] Вложение отправлено и доставлено после подтверждённой записи');
 
-    const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
-    assert.ok(selected[0] && selected[0] === selected[1], 'Открытый диалог не закреплён в адресе');
-    await Promise.all([alice.reload(), bob.reload()]);
-    // История восстанавливается после свежей авторизации, без локального кэша.
-    await displayed(alice, first);
-    await displayed(alice, second);
-    await displayed(alice, fileCaption);
-    await displayed(bob, first);
-    await displayed(bob, second);
-    await displayed(bob, fileCaption);
-    assert.deepEqual(errors, [], 'Ошибка JavaScript в настоящем браузере');
+        const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
+        assert.ok(selected[0] && selected[0] === selected[1], 'Открытый диалог не закреплён в адресе');
+        await Promise.all([alice.reload(), bob.reload()]);
+        // История восстанавливается после свежей авторизации, без локального кэша.
+        await displayed(alice, first);
+        await displayed(alice, second);
+        await displayed(alice, fileCaption);
+        await displayed(bob, first);
+        await displayed(bob, second);
+        await displayed(bob, fileCaption);
+        assert.deepEqual(errors, [], 'Ошибка JavaScript в настоящем браузере');
 
-    await writeFile('/tmp/notes-messenger-12-marker', marker, { mode: 0o600 });
-    console.log('[OK] Оба сообщения сохранились после повторного открытия страницы');
+        await writeFile('/tmp/notes-messenger-12-marker', marker, { mode: 0o600 });
+        console.log('[OK] Оба сообщения сохранились после повторного открытия страницы');
+    }
 } finally {
     await Promise.all(contexts.map(context => context.close()));
     await browser.close();
