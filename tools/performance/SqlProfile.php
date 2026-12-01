@@ -281,11 +281,11 @@ final class SqlProfile
             || $since > $until) {
             throw new RuntimeException('Некорректные границы диагностического журнала');
         }
+        // Сначала материализуем только команды выбранной БД. Иначе оптимизатор
+        // может вычислить STATEMENT_DIGEST для служебных записей наблюдателя.
         $stmt = $this->pdo->prepare(
             "SELECT thread_id, SHA2(argument,256) AS raw_hash, command_type,
-                    CASE WHEN command_type <> 'Prepare' THEN STATEMENT_DIGEST(CONVERT(argument USING utf8mb4)) END AS digest,
-                    CASE WHEN command_type <> 'Prepare' THEN STATEMENT_DIGEST_TEXT(CONVERT(argument USING utf8mb4)) END AS template,
-                    COUNT(*) AS executions
+                    MIN(event_time) AS event_time, COUNT(*) AS executions
              FROM mysql.general_log
              WHERE event_time >= ? AND event_time < ?
                AND command_type IN ('Query','Execute','Prepare')
@@ -294,10 +294,42 @@ final class SqlProfile
                    WHERE command_type = 'Connect'
                      AND LOCATE(CONCAT(' on ', ?, ' using '), CONVERT(argument USING utf8mb4)) > 0
                )
-             GROUP BY thread_id, raw_hash, command_type, digest, template"
+             GROUP BY thread_id, raw_hash, command_type"
         );
         $stmt->execute([$since, $until, $this->schema]);
-        return $stmt->fetchAll();
+        $rows = $stmt->fetchAll();
+        $stmt->closeCursor();
+        $parse = $this->pdo->prepare(
+            'SELECT STATEMENT_DIGEST(CONVERT(argument USING utf8mb4)) AS digest,
+                    STATEMENT_DIGEST_TEXT(CONVERT(argument USING utf8mb4)) AS template
+             FROM mysql.general_log WHERE thread_id = ? AND event_time = ?
+               AND command_type = ? AND SHA2(argument,256) = ? LIMIT 1'
+        );
+        foreach ($rows as &$row) {
+            if ($row['command_type'] === 'Prepare') {
+                continue;
+            }
+            try {
+                $parse->execute([$row['thread_id'], $row['event_time'], $row['command_type'], $row['raw_hash']]);
+                $normalized = $parse->fetch();
+                if ($normalized === false) {
+                    throw new RuntimeException('Запись диагностического журнала исчезла');
+                }
+                $row += $normalized;
+            } catch (PDOException $error) {
+                if ((int) ($error->errorInfo[1] ?? 0) !== 3677) {
+                    throw $error;
+                }
+                // Не подменяем неизвестный шаблон выдуманным SQL и не раскрываем
+                // исходные значения. Число исполнений всё равно сохраняется.
+                $row['digest'] = null;
+                $row['template'] = null;
+            } finally {
+                $parse->closeCursor();
+            }
+        }
+        unset($row);
+        return $rows;
     }
 
     /** Совместимый источник счётчиков для отдельных сценариев Files и «Дефектов». */
@@ -347,7 +379,7 @@ final class SqlProfile
         $report = $this->logReport($rows, 'mysql.general_log + mysql.slow_log');
         $report['native_execute_global'] = $delta['native_execute_global'];
         $report['native_count_matches'] = (string) $report['native_executions'] === $delta['native_execute_global'];
-        $report['valid'] = $report['native_count_matches'];
+        $report['valid'] = $report['valid'] && $report['native_count_matches'];
         return $report;
     }
 
@@ -385,7 +417,8 @@ final class SqlProfile
                 continue;
             }
             if (preg_match('/^[a-f0-9]{64}$/iD', (string) $digest) !== 1) {
-                throw new RuntimeException('Журнал содержит SQL без нормализованного отпечатка');
+                $digest = 'unclassified';
+                $template = 'Не разобрано SQL-парсером MySQL';
             }
             $rows[$digest] ??= [
                 'digest' => $digest, 'template' => $template,
@@ -428,7 +461,10 @@ final class SqlProfile
             'schema' => 1, 'source' => $source,
             'scope' => 'соединения с выбранной схемой на одноразовом MySQL',
             'coverage' => 'частота Query/Execute без Prepare; время только при однозначном сопоставлении',
-            'valid' => true, 'executions' => $executions,
+            'valid' => !in_array('unclassified', array_column($rows, 'digest'), true),
+            'unclassified_executions' => array_sum(array_column(array_filter($rows,
+                static fn (array $row): bool => $row['digest'] === 'unclassified'), 'executions')),
+            'executions' => $executions,
             'native_executions' => array_sum(array_column($rows, 'native_executions')),
             'timed_executions' => $timed,
             'untimed_executions' => $executions - $timed,

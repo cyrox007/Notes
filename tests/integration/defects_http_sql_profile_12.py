@@ -13,6 +13,7 @@ import subprocess
 import uuid
 
 from defects_http_load_12 import get_json, login, new_payload, post_json
+from performance_sql_profile import general_counts
 
 
 def mysql(query):
@@ -26,22 +27,6 @@ def mysql(query):
         timeout=15, encoding="utf-8",
     )
     return result.stdout.strip().splitlines()
-
-
-def general_counts(started_at):
-    """Единый источник нормализованной статистики ядра Notes 1.3."""
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        ["php", str(root / "tools/performance/sample-metrics.php"),
-         "--sql-general-counts", "--since=" + started_at],
-        cwd=root, env={**os.environ, "PERF_FIXTURE_CONFIRM": "WORKSPACE_PERFORMANCE_ONLY",
-                       "PERF_ISOLATED_STAND": "1", "PERF_SQL_LOG_DISPOSABLE": "1"},
-        check=True, capture_output=True, text=True, timeout=30,
-    )
-    report = json.loads(result.stdout)
-    if not report["valid"]:
-        raise RuntimeError("Общий SQL-профиль недостоверен")
-    return report["digests"]
 
 
 def sql_family(statement):
@@ -178,7 +163,9 @@ def main():
             raise SystemExit("На неизменном состоянии модулей остались лишние SQL UPDATE: " + name)
         if values["чтений_жизненного_цикла"] > values["HTTP_запросов"]:
             raise SystemExit("Остались повторные чтения жизненного цикла модулей: " + name)
-        # После включения отдельных схем модулей ядро выполняет четыре\n        # ограниченных проверки information_schema на один HTTP-запрос.\n        if values["чтений_метаданных"] > 4 * values["HTTP_запросов"]:
+        # После включения отдельных схем модулей ядро выполняет четыре
+        # ограниченных проверки information_schema на один HTTP-запрос.
+        if values["чтений_метаданных"] > 4 * values["HTTP_запросов"]:
             raise SystemExit("Количество проверок структуры БД неожиданно возросло: " + name)
 
 

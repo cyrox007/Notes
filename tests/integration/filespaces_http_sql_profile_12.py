@@ -14,7 +14,7 @@ import subprocess
 import uuid
 
 from filespaces_http_load_12 import Fields, connect, multipart, request
-from defects_http_sql_profile_12 import general_counts
+from performance_sql_profile import general_counts
 
 
 def mysql_command(statement):

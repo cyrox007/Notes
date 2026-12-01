@@ -7,6 +7,9 @@ on:
       - 'tools/performance/**'
       - 'tests/integration/performance_runner_contract.php'
       - 'tests/integration/performance_sql_profile_mysql.php'
+      - 'tests/integration/performance_sql_profile.py'
+      - 'tests/integration/defects_http_sql_profile_12.py'
+      - 'tests/integration/filespaces_http_sql_profile_12.py'
       - 'tests/integration/performance_runner_smoke_12.mjs'
       - '.github/workflows/performance-runner-contract.yml'
   push:
@@ -63,6 +66,9 @@ jobs:
           node --check tools/performance/load-runner.mjs
           node --check tests/integration/performance_runner_smoke_12.mjs
           bash -n tools/performance/run-reference.sh
+
+      - name: Проверить общие Python-адаптеры SQL
+        run: python3 -m py_compile tests/integration/performance_sql_profile.py tests/integration/defects_http_sql_profile_12.py tests/integration/filespaces_http_sql_profile_12.py
 
       - name: Проверить профиль и статический контракт
         run: |

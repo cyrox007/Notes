@@ -60,7 +60,7 @@ try {
         $after = $profile->snapshot(true);
         $delta = SqlProfile::delta($before, $after);
         $logged = $profile->slowInterval($before, $after);
-        checkSqlProfile($logged['valid'], 'Журнал не подтвердил native Execute: ' . $logged['native_executions'] . '/' . $logged['native_execute_global']);
+        checkSqlProfile($logged['valid'], 'Журнал не подтвердил native Execute: ' . $logged['native_executions'] . '/' . $logged['native_execute_global'] . '; не разобрано: ' . $logged['unclassified_executions']);
         checkSqlProfile($delta['valid'] && $delta['executions'] >= 3, 'Не получена достоверная статистика');
         checkSqlProfile((int) $delta['native_execute_global'] >= 3, 'Не учтены выполнения native prepared statements');
         checkSqlProfile(!str_contains(json_encode([$before, $after, $delta, $logged], JSON_THROW_ON_ERROR), $secret),
