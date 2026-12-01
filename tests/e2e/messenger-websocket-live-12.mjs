@@ -125,6 +125,9 @@ try {
     assert.equal(confirmed.message.message, wsText, 'Отправителю вернулось неверное сообщение');
     assert.equal(delivered.message.uid, confirmed.message.uid,
         'Получатель не получил ту же сохранённую запись');
+    assert.equal(await alice.evaluate(() => Object.keys(sessionStorage).some(key =>
+        key.startsWith('wspace:messenger-dialogs:v1:') || key.startsWith('wspace:messenger-active:v1:'))), false,
+        'Список диалогов сохранён в sessionStorage');
     const found = await sendAndWait(alice, 'SearchSocket:messages', { query: wsText, dialog_uid: dialogUid }, 'search_messages');
     assert.ok(found.messages.some(item => item.uid === confirmed.message.uid), 'Разрешённое сообщение не найдено');
     const hidden = await sendAndWait(outsider, 'SearchSocket:messages', { query: wsText, dialog_uid: dialogUid }, 'search_messages');
