@@ -62,7 +62,7 @@ if ($mode === 'seed') {
     exit(0);
 }
 
-function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private, bool $committed): array
+function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private, bool $committed, bool $added): array
 {
     $queries = [
         'users' => "SELECT uid,username,email,password_hash,firstname,lastname,role,is_active FROM users WHERE username='two-three-upgrade'",
@@ -85,6 +85,25 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
     if ($prefix !== '') {
         $actual = array_values(array_diff($actual, ['users']));
     }
+    if ($added) {
+        $physical = $db->namespace->name('composition_probe_items');
+        ensureSignedFixture(in_array($physical, $actual, true), 'Не создана таблица нового модуля');
+        $rows = $raw->query('SELECT id,label FROM ' . chr(96) . $physical . chr(96))->fetch_all(MYSQLI_NUM);
+        ensureSignedFixture(count($rows) === 1 && (int) $rows[0][0] === 1
+            && $rows[0][1] === 'Контроль добавления', 'Не сохранены данные нового модуля');
+        $actual = array_values(array_diff($actual, [$physical]));
+        $migration = '20261130_composition_probe.sql';
+        $stmt = $db->prepare('SELECT checksum FROM schema_migrations WHERE migration=?');
+        $stmt->bind_param('s', $migration);
+        $stmt->execute();
+        $row = $stmt->get_result()->fetch_row();
+        $stmt->close();
+        ensureSignedFixture(is_array($row) && hash_equals(
+            (string) hash_file('sha256', getenv('E2E_APP_ROOT') . '/database/migrations/' . $migration),
+            (string) $row[0]
+        ), 'Новая миграция не зафиксирована с точной контрольной суммой');
+        $queries['ledger'] = "SELECT migration,checksum FROM schema_migrations WHERE migration NOT IN ('20261130_composition_probe.sql', '20261201_file_shares_owner_created_index.sql') ORDER BY migration";
+    }
     sort($actual, SORT_STRING);
     ensureSignedFixture($actual === $expected, 'Фактический состав таблиц не совпадает с опубликованной схемой');
     $snapshot = ['table_inventory' => $expected];
@@ -95,7 +114,6 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
     }
     $migration = '20261201_file_shares_owner_created_index.sql';
     $ledger = $db->query('SELECT migration,checksum FROM schema_migrations')->fetch_all(MYSQLI_ASSOC);
-    ensureSignedFixture(count($ledger) === 71 + (int) $committed, 'Неверный размер журнала миграций');
     $checksums = array_column($ledger, 'checksum', 'migration');
     $table = $db->namespace->name('file_shares');
     $index = $raw->query("SELECT COLUMN_NAME FROM information_schema.statistics
@@ -106,6 +124,15 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
     ensureSignedFixture($committed
         ? ($checksums[$migration] ?? null) === hash_file('sha256', dirname(__DIR__, 2) . '/database/migrations/' . $migration)
         : !isset($checksums[$migration]), 'Запись миграции индекса не соответствует результату обновления или отката');
+    $sourceRoot = (string) getenv('UPGRADE_SOURCE_ROOT');
+    $ownership = Core\DatabaseOwnership::fromPackageRoot($sourceRoot);
+    $canonical = (new Core\MigrationManifest($sourceRoot))->names();
+    $selected = $ownership->migrationNamesInCanonicalOrder($canonical);
+    $ledger = array_column($db->query('SELECT migration FROM schema_migrations')->fetch_all(MYSQLI_NUM), 0);
+    $ledger = array_values(array_diff($ledger, [$migration, '20261130_composition_probe.sql']));
+    sort($selected, SORT_STRING);
+    sort($ledger, SORT_STRING);
+    ensureSignedFixture($ledger === $selected, 'Неполный или посторонний исторический журнал');
     ensureSignedFixture((int) $db->query("SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE u.username='two-three-upgrade' AND r.code='superadmin'")->fetch_row()[0] === 1, 'Утрачены права администратора');
     if ($prefix !== '') {
         ensureSignedFixture(($raw->query('SELECT marker FROM users WHERE id=1')->fetch_row()[0] ?? '') === 'Чужая таблица', 'Изменена чужая таблица');
@@ -116,7 +143,8 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
     return $snapshot;
 }
 
-$snapshot = stableSnapshot($db, $raw, $prefix, $private, $mode === 'committed');
+$added = $mode === 'committed' && getenv('UPGRADE_TRANSITION') === 'add';
+$snapshot = stableSnapshot($db, $raw, $prefix, $private, $mode === 'committed', $added);
 $path = $drill . '/stable-snapshot.json';
 if ($mode === 'snapshot') {
     file_put_contents($path, json_encode($snapshot, JSON_THROW_ON_ERROR), LOCK_EX);
@@ -125,6 +153,12 @@ if ($mode === 'snapshot') {
 }
 ensureSignedFixture(json_decode((string) file_get_contents($path), true, 16, JSON_THROW_ON_ERROR) === $snapshot, 'Изменены контрольные данные, журнал или права');
 ensureSignedFixture(!file_exists($private . '/state/workspace-maintenance.json'), 'Не снят режим обслуживания');
+$sourceModules = Core\DatabaseOwnership::fromPackageRoot($source)->moduleIds();
+$liveModules = Core\DatabaseOwnership::fromPackageRoot($live)->moduleIds();
+if ($added) $sourceModules[] = 'composition-probe';
+sort($sourceModules, SORT_STRING);
+sort($liveModules, SORT_STRING);
+ensureSignedFixture($sourceModules === $liveModules, 'Изменён состав установленных модулей');
 $version = file_get_contents($live . '/core/Version.php');
 if ($mode === 'rollback') {
     $log = file_get_contents($argv[2] ?? '');

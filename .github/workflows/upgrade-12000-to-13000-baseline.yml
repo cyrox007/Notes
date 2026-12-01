@@ -91,3 +91,5 @@ jobs:
           php candidate/tests/integration/upgrade_12000_to_13000_baseline.php verify
           # Предварительная проверка именно неизменённого обновлятора опубликованной 1.2.
           php -r 'require "published/core/PrefixMysqli.php"; require "published/core/UpdateMigrationPreflight.php"; $db=new \Core\PrefixMysqli(getenv("DBHOST"),getenv("DBUSER"),getenv("DBPASS"),getenv("DBNAME"),(int)getenv("DBPORT")); $db->set_charset("utf8mb4"); $r=(new \Core\UpdateMigrationPreflight("candidate","published"))->check($db,12000); if (!$r["ledger_present"] || $r["pending"] !== 0) exit(1); echo "Исходный обновлятор принял подготовленный журнал без исторических SQL.\n";'
+          # На подготовленной одноразовой БД испытать реальное добавление таблицы нового модуля и откат.
+          php candidate/tests/integration/upgrade_composition_contract_13.php
