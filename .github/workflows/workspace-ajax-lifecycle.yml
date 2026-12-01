@@ -48,7 +48,7 @@ jobs:
       - name: Install dependencies
         run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
 
-      - name: Install Chromium
+      - name: Установить Chromium, Firefox и WebKit
         shell: bash
         run: |
           set -euo pipefail
@@ -57,7 +57,7 @@ jobs:
           TOOLS="$RUNNER_TEMP/workspace-browser-tools"
           mkdir -p "$TOOLS"
           npm install --prefix "$TOOLS" --no-save playwright@1.55.0
-          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium firefox webkit
           printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
 
       - name: Syntax and isolated ownership contracts
@@ -244,6 +244,45 @@ jobs:
             cat /tmp/workspace-ajax-browser-http.log >&2
             exit 1
           fi
+
+      - name: Кросс-браузерная и мобильная проверка рабочего пространства
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          COOKIE="$RUNNER_TEMP/workspace-browser-sessions.txt"
+          RESULT="$RUNNER_TEMP/workspace-browser-evidence.json"
+          # ESM разрешает пакет относительно файла, поэтому используем ту же копию
+          # испытания рядом с изолированной установкой Playwright.
+          cp tests/e2e/release-browser-evidence.mjs "$TOOLS/release-browser-evidence.mjs"
+          php ws_server/server.php run >"$RUNNER_TEMP/workspace-browser-ws.log" 2>&1 &
+          WS_PID=$!
+          trap 'rm -f "$COOKIE"; kill "$WS_PID" 2>/dev/null || true' EXIT
+          READY=0
+          for i in {1..80}; do
+            if php ws_server/server.php status >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 0.25
+          done
+          test "$READY" = '1'
+          E2E_USER="$E2E_TARGET_USER" E2E_COOKIE_OUT="$COOKIE" E2E_BROWSER_RESULT_OUT="$RESULT" \
+            node "$TOOLS/release-browser-evidence.mjs"
+          jq -e '.status == "ok" and .authenticated_sessions == 5 and (.scenarios | length) == 5 and all(.scenarios[]; .status == "ok")' "$RESULT" >/dev/null
+          jq --arg sha "$(git rev-parse HEAD)" --arg prefix "$DBPREFIX" '. + {commit: $sha, dbprefix: $prefix}' "$RESULT" > "$RESULT.tmp"
+          mv "$RESULT.tmp" "$RESULT"
+
+      - name: Сохранить только обезличенный результат браузерной матрицы
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-browser-evidence-${{ github.sha }}-${{ matrix.prefix }}
+          path: ${{ runner.temp }}/workspace-browser-evidence.json
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Run all module AJAX lifecycle in Chromium
         shell: bash

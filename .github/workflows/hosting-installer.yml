@@ -1,10 +1,9 @@
-name: Hosting installer
+name: 1.3 — установка на виртуальном хостинге
 
 on:
   pull_request:
-    branches: [master, '1.0', '1.1', 'release/1.0.*-rc']
-  push:
-    branches: [hosting-installer-e2e]
+    branches: ['1.3']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,10 +30,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup PHP 8.2
+      - name: Подготовить PHP 8.4
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.2'
+          php-version: '8.4'
           extensions: mysqli, pdo_mysql, mbstring, sodium, openssl, zlib, fileinfo, gd
           coverage: none
 
@@ -246,22 +245,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup PHP 7.4
+      - name: Подготовить PHP 8.3
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '7.4'
+          php-version: '8.3'
           coverage: none
 
-      - name: Проверить понятный отказ установщика на PHP 7.4
+      - name: Проверить понятный отказ установщика на PHP 8.3
         shell: bash
         run: |
           set -euo pipefail
           php -l install.php
-          php install.php > /tmp/php74-installer.html
-          grep -Fq 'Требуется PHP 8.2 или новее' /tmp/php74-installer.html
-          grep -Fq 'Выберите PHP 8.2+ в панели хостинга' /tmp/php74-installer.html
-          ! grep -Fq 'Parse error' /tmp/php74-installer.html
-          ! grep -Fq 'Fatal error' /tmp/php74-installer.html
+          set +e
+          php install.php > /tmp/php83-installer.html
+          status=$?
+          set -e
+          test "$status" -eq 2
+          grep -Fq 'Требуется PHP 8.4 или новее' /tmp/php83-installer.html
+          grep -Fq 'Выберите PHP 8.4+ в панели хостинга' /tmp/php83-installer.html
+          ! grep -Fq 'Parse error' /tmp/php83-installer.html
+          ! grep -Fq 'Fatal error' /tmp/php83-installer.html
 
 
   mariadb-compatibility:
@@ -286,10 +289,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup PHP 8.3
+      - name: Подготовить PHP 8.4
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.4'
           extensions: mysqli, pdo_mysql, mbstring, sodium, openssl, zlib, fileinfo, gd
           coverage: none
 
