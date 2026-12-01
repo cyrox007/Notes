@@ -265,6 +265,9 @@ final class MessagerController extends Controller
             header(sprintf('Content-Range: bytes %d-%d/%d', $start, $end, $size));
         }
 
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         $handle = fopen($path, 'rb');
         if ($handle === false) {
             http_response_code(500);

@@ -422,6 +422,9 @@ class FileController extends Controller
         header('Content-Length: ' . (string) filesize($fullPath));
         header('Content-Disposition: ' . $disposition . '; filename="' . $downloadName . '"');
         header('Cache-Control: private, no-store, max-age=0');
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         readfile($fullPath);
         exit;
     }

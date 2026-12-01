@@ -53,6 +53,9 @@ final class DefectsApiController extends Controller
     public function report(Request $request): void
     {
         $this->handle($request, 'defects.use', function () use ($request): array {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
             return ['report' => $this->reports()->summary(
                 $this->reportFilters($request),
                 $this->integer($request->get('after_area_id', 0), 'after_area_id'),
@@ -211,6 +214,9 @@ final class DefectsApiController extends Controller
     public function previewImport(Request $request): void
     {
         $this->handle($request, 'defects.manage', function () use ($request): array {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
             return ['preview' => $this->importService()->preview($this->uploadedText($request))];
         });
     }
@@ -223,6 +229,9 @@ final class DefectsApiController extends Controller
                 throw new InvalidArgumentException('Предварительный просмотр обязателен');
             }
 
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
             $result = $this->importService()->apply($this->uploadedText($request), $hash, $userId);
             if ($result['created'] > 0) {
                 $this->audit($userId, 'defects.references.imported', $result);
