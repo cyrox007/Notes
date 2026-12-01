@@ -108,6 +108,27 @@ namespace {
         }
         membershipAssert($limitHit, 'не применяется ограничение количества участников');
 
+        // Массовое сохранение через штатный интерфейс не меняет роли.
+        $boards = new \App\Services\TaskBoardService($db);
+        $db->execute("INSERT INTO task_board_members(board_id,user_id,role) VALUES(1,15,'manager')");
+        $boards->replaceMembers(12, $uid, [13,14]);
+        membershipAssert($db->fetchValue('SELECT role FROM task_board_members WHERE user_id=12') === 'manager'
+            && $db->fetchValue('SELECT role FROM task_board_members WHERE user_id=15') === 'manager',
+            'руководитель исключил руководителя массовой формой');
+        membershipAssert($db->fetchValue('SELECT role FROM task_board_members WHERE user_id=13') === 'viewer',
+            'наблюдатель получил право записи после сохранения состава');
+        $boards->replaceMembers(11, $uid, [12,13,14,16]);
+        membershipAssert($db->fetchValue('SELECT role FROM task_board_members WHERE user_id=15') === null
+            && $db->fetchValue('SELECT role FROM task_board_members WHERE user_id=16') === 'member',
+            'владелец не смог изменить состав');
+        $boards->replaceMembers(11, $uid, [12,13,14]);
+        $excluded = false;
+        try { $boards->boardForUser(16, $uid); } catch (\DomainException) { $excluded = true; }
+        membershipAssert($excluded, 'исключённый участник сохранил доступ');
+        $viewerDenied = false;
+        try { $boards->replaceMembers(13, $uid, [12,13]); } catch (\DomainException) { $viewerDenied = true; }
+        membershipAssert($viewerDenied, 'наблюдатель изменил состав');
+
         $db->execute("UPDATE task_boards SET audience='all_active' WHERE id=1");
         $publicDenied = false;
         try {

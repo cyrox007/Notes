@@ -18,10 +18,13 @@ namespace {
     $r=dirname(__DIR__,2);
     require $r.'/core/ProfileContentProvider.php';
     require $r.'/core/WorkspaceNoteCreator.php';
+    require $r.'/core/WorkspaceTaskCreator.php';
+    require $r.'/core/AccountDeactivationGuard.php';
     require $r.'/app/services/PermissionService.php';
     require $r.'/modules/notes/NotesCapability.php';
     require $r.'/modules/notes/controllers/NoteAttachmentController.php';
     require $r.'/modules/notes/controllers/NoteShareController.php';
+    require $r.'/modules/tasks/TasksCapability.php';
     require $r.'/modules/tasks/controllers/TaskController.php';
     $db=new \Core\DatabaseManager();\Core\DatabaseManager::$instance=$db;
     $db->pdo=new PDO('sqlite::memory:');$db->pdo->setAttribute(PDO::ATTR_ERRMODE,PDO::ERRMODE_EXCEPTION);
@@ -30,17 +33,17 @@ namespace {
       CREATE TABLE roles(id INTEGER,code TEXT);
       INSERT INTO roles VALUES(1,'user');
       CREATE TABLE permissions(id INTEGER,code TEXT);
-      INSERT INTO permissions VALUES(1,'notes.use');
+      INSERT INTO permissions VALUES(1,'notes.use'),(2,'tasks.use');
       CREATE TABLE user_roles(user_id INTEGER,role_id INTEGER);
       INSERT INTO user_roles VALUES(1,1),(2,1);
       CREATE TABLE role_permissions(role_id INTEGER,permission_id INTEGER);
-      INSERT INTO role_permissions VALUES(1,1);
+      INSERT INTO role_permissions VALUES(1,1),(1,2);
       CREATE TABLE shared_notes(note_id INTEGER,owner_id INTEGER,shared_with_user_id INTEGER,share_token TEXT,access_type TEXT,is_active INTEGER,expires_at TEXT);
       INSERT INTO shared_notes VALUES(1,2,NULL,'token','view',1,NULL);
       CREATE TABLE notes(id INTEGER,uid TEXT,user_id INTEGER,notename TEXT,content TEXT,is_encrypted INTEGER,is_deleted INTEGER,is_profile_public INTEGER,content_type TEXT,created_note TEXT,updated_note TEXT);
       INSERT INTO notes VALUES(1,'note',2,'Title','cipher:<script>unsafe</script>',1,0,1,'text','2026-01-01','2026-01-01');
-      CREATE TABLE tasks(id INTEGER,uid TEXT,user_id INTEGER,title TEXT,description TEXT,status TEXT,priority TEXT,due_date TEXT,is_deleted INTEGER,is_profile_public INTEGER);
-      INSERT INTO tasks VALUES(1,'task',2,'Task','Description','in_progress','medium',NULL,0,1);
+      CREATE TABLE tasks(id INTEGER,uid TEXT,user_id INTEGER,title TEXT,description TEXT,status TEXT,priority TEXT,due_date TEXT,is_deleted INTEGER,is_profile_public INTEGER,updated_at TEXT);
+      INSERT INTO tasks VALUES(1,'task',2,'Task','Description','in_progress','medium',NULL,0,1,'2026-01-01');
       CREATE TABLE subtasks(task_id INTEGER,title TEXT,is_completed INTEGER,sort_order INTEGER,id INTEGER);
       INSERT INTO subtasks VALUES(1,'Step',1,0,1);
       CREATE TABLE note_attachments(note_id INTEGER,file_uid TEXT,file_name TEXT,is_deleted INTEGER,id INTEGER);
@@ -111,5 +114,30 @@ namespace {
     $cap->setProfileVisibility(2, 'note', true);
     $check($cap->resolvePublishedNote(1, 'note') !== null, 'Доступ не восстановился');
     echo "Подтверждена единая проверка публикации заметки и вложений при изменении прав.\n";
+
+    $tasks = new \Modules\Tasks\TasksCapability($db);
+    $taskController = new \App\Controllers\TaskController();
+    $check(count($tasks->publicProfileItems(2, 10)) === 1, 'Задача отсутствует в профиле');
+    $check(count($tasks->resolvePublishedTask(1, 'task')['subtasks']) === 1, 'Подзадачи недоступны');
+    foreach ([1, 2] as $actor) {
+        $db->pdo->exec("UPDATE users SET account_status='blocked' WHERE id=$actor");
+        $deny(fn () => $taskController->published($request, 'task'));
+        $db->pdo->exec("UPDATE users SET account_status='active' WHERE id=$actor");
+        $db->pdo->exec("DELETE FROM user_roles WHERE user_id=$actor");
+        $deny(fn () => $taskController->published($request, 'task'));
+        if ($actor === 2) {
+            $check($tasks->publicProfileItems(2, 10) === [], 'Задача без права видна в профиле');
+            $tasks->setProfileVisibility(2, 'task', false);
+            try {
+                $tasks->setProfileVisibility(2, 'task', true);
+                throw new \RuntimeException('Публикация задачи без tasks.use разрешена');
+            } catch (\InvalidArgumentException) {}
+        }
+        $db->pdo->exec("INSERT INTO user_roles VALUES($actor,1)");
+    }
+    $tasks->setProfileVisibility(2, 'task', true);
+    $check($tasks->resolvePublishedTask(1, 'task') !== null, 'Доступ к задаче не восстановлен');
+    echo "Подтверждена проверка публикации Tasks при изменении прав.\n";
+
     echo "[OK] published notes/tasks, decryption, subtasks, isolated attachments, revocation, deletion and inactive/anonymous denial\n";
 }

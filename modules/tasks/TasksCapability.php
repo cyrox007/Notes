@@ -67,6 +67,9 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
     /** @return list<array<string,mixed>> */
     public function publicProfileItems(int $userId, int $limit): array
     {
+        if (!(new PermissionService($this->db()))->hasPermission($userId, 'tasks.use')) {
+            return [];
+        }
         $limit = max(1, min(50, $limit));
         return $this->db()->fetchAll(
             'SELECT uid, title, status, priority, due_date, updated_at
@@ -85,6 +88,11 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
             throw new InvalidArgumentException('Некорректный объект публикации');
         }
 
+        // Отзыв публикации допустим даже после отзыва права tasks.use.
+        if ($isPublic && !(new PermissionService($this->db()))->hasPermission($userId, 'tasks.use')) {
+            throw new InvalidArgumentException('Публикация задач недоступна');
+        }
+
         $id = $this->db()->fetchValue(
             'SELECT id FROM tasks WHERE uid = :uid AND user_id = :user_id AND is_deleted = 0 LIMIT 1',
             [':uid' => $uid, ':user_id' => $userId]
@@ -97,6 +105,30 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
             'UPDATE tasks SET is_profile_public = :is_public WHERE id = :id AND user_id = :user_id AND is_deleted = 0',
             [':is_public' => $isPublic ? 1 : 0, ':id' => (int) $id, ':user_id' => $userId]
         );
+    }
+
+    /** @return array<string,mixed>|null */
+    public function resolvePublishedTask(int $viewerId, string $uid): ?array
+    {
+        $db = $this->db();
+        $permissions = new PermissionService($db);
+        if (!$permissions->hasPermission($viewerId, 'tasks.use')) {
+            return null;
+        }
+        $task = $db->fetchOne(
+            'SELECT t.id,t.user_id,t.title,t.description,t.status,t.priority,t.due_date,u.username AS owner
+             FROM tasks t INNER JOIN users u ON u.id=t.user_id
+             WHERE t.uid=:uid AND t.is_deleted=0 AND t.is_profile_public=1 LIMIT 1',
+            [':uid' => $uid]
+        );
+        if (!$task || !$permissions->hasPermission((int) $task['user_id'], 'tasks.use')) {
+            return null;
+        }
+        $task['subtasks'] = $db->fetchAll(
+            'SELECT title,is_completed FROM subtasks WHERE task_id=:id ORDER BY sort_order,id',
+            [':id' => (int) $task['id']]
+        );
+        return $task;
     }
 
     /** @return array<string,mixed> */
