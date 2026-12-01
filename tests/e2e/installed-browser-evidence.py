@@ -175,6 +175,77 @@ def check_messenger(driver, base):
         peer.quit()
 
 
+def check_pwa(driver, base, wait):
+    # Не регистрируем worker из теста: ждём штатной активации и захвата клиента.
+    scope = base + "/"
+    worker = scope + "service-worker.js"
+    driver.set_script_timeout(20)
+    wait.until(lambda d: d.execute_async_script("""
+        const done = arguments[arguments.length - 1];
+        if (!window.isSecureContext || !navigator.serviceWorker) return done(false);
+        navigator.serviceWorker.getRegistration(arguments[0]).then(registration => done(
+            registration?.scope === arguments[0] &&
+            registration.active?.state === 'activated' &&
+            registration.active.scriptURL === arguments[1] &&
+            navigator.serviceWorker.controller?.scriptURL === arguments[1]
+        ), () => done(false));
+    """, scope, worker))
+    result = driver.execute_async_script("""
+        const done = arguments[arguments.length - 1], scope = arguments[0];
+        (async () => {
+            const link = document.querySelector('link[rel="manifest"]')?.href;
+            if (link !== scope + 'manifest.webmanifest') throw new Error('manifest');
+            const response = await fetch(link);
+            if (!response.ok) throw new Error('manifest HTTP');
+            const manifest = await response.json();
+            const urls = [manifest.id, manifest.scope, manifest.start_url, ...manifest.shortcuts.map(item => item.url)];
+            const privateResponse = await fetch(scope + 'notes/', {credentials:'same-origin'});
+            await privateResponse.text();
+            return {
+                validManifest: manifest.display === 'standalone' && urls.every(value => new URL(value, link).href.startsWith(scope))
+                    && new URL(manifest.scope, link).href === scope,
+                noStore: privateResponse.ok && /\\bno-store\\b/i.test(privateResponse.headers.get('Cache-Control') || ''),
+                cacheEmpty: (await caches.keys()).length === 0,
+                privateStorageEmpty: !Object.keys(localStorage).some(key => key.startsWith('workspace.note.draft:'))
+                    && !Object.keys(sessionStorage).some(key => key.startsWith('wspace:messenger-dialogs:v1:') || key.startsWith('wspace:messenger-active:v1:'))
+            };
+        })().then(done, error => done({error:error.name}));
+    """, scope)
+    require(result == {"validManifest": True, "noStore": True, "cacheEmpty": True, "privateStorageEmpty": True}, "PWA: " + json.dumps(result))
+    return ["pwa-worker", "pwa-manifest", "pwa-private-storage"]
+
+
+def check_logout(driver, base, wait):
+    # Тот же штатный выход и известные ключи, без очистки всего origin.
+    driver.execute_script("""
+        localStorage.setItem('workspace.note.draft:' + arguments[0] + '/notes/legacy/edit', 'Старый черновик');
+        sessionStorage.setItem('wspace:messenger-dialogs:v1:legacy', 'Старый список');
+        sessionStorage.setItem('wspace:messenger-active:v1:legacy', 'Старый диалог');
+        localStorage.setItem('unrelated-fixture-preference', 'keep');
+    """, urlparse(base).path)
+    interactable(wait, (By.CSS_SELECTOR, '.navbar__logout-form button[type="submit"]')).click()
+    wait.until(EC.visibility_of_element_located((By.ID, "login")))
+    result = driver.execute_async_script("""
+        const done = arguments[arguments.length - 1], base = arguments[0];
+        (async () => {
+            const response = await fetch(base + '/notes/', {credentials:'same-origin'});
+            await response.text();
+            return {
+                denied: [401,403,404].includes(response.status) || (response.redirected && new URL(response.url).pathname.includes('/auth/login')),
+                storage: [
+                    localStorage.getItem('workspace.note.draft:' + new URL(base).pathname + '/notes/legacy/edit'),
+                    sessionStorage.getItem('wspace:messenger-dialogs:v1:legacy'),
+                    sessionStorage.getItem('wspace:messenger-active:v1:legacy'),
+                    localStorage.getItem('unrelated-fixture-preference')
+                ],
+                cacheEmpty: (await caches.keys()).length === 0
+            };
+        })().then(done, error => done({error:error.name}));
+    """, base)
+    require(result == {"denied": True, "storage": [None,None,None,"keep"], "cacheEmpty": True}, "Очистка после выхода: " + json.dumps(result))
+    return ["pwa-logout"]
+
+
 def check_workspace(driver, base):
     # Повторяется только поиск DOM во время перерисовки, не команда записи.
     wait = WebDriverWait(driver, 20, ignored_exceptions=(StaleElementReferenceException,))
@@ -238,7 +309,8 @@ def check_workspace(driver, base):
           .catch(() => done({http: 0, status: 'error'}));
     """, base + "/api/notifications/push/status")
     require(push == {"http": 200, "status": "ok"}, "Статус Push не получен")
-    return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "note-save", "private-draft-storage"] + file_checks + messenger_checks + ["push-status"]
+    pwa_checks = check_pwa(driver, base, wait) + check_logout(driver, base, wait)
+    return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "note-save", "private-draft-storage"] + file_checks + messenger_checks + ["push-status"] + pwa_checks
 
 
 def main():

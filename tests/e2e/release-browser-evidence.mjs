@@ -127,6 +127,41 @@ async function login(page, scenarioName) {
   await page.waitForLoadState('load');
 }
 
+async function assertPwa(page, scenarioName) {
+  const scope = baseUrl + '/';
+  const workerUrl = scope + 'service-worker.js';
+  // Проверяем результат штатной регистрации, а не регистрируем worker из теста.
+  await page.waitForFunction(async ({ scope, workerUrl }) => {
+    if (!window.isSecureContext || !navigator.serviceWorker) return false;
+    const registration = await navigator.serviceWorker.getRegistration(scope);
+    return registration?.scope === scope
+      && registration.active?.state === 'activated'
+      && registration.active.scriptURL === workerUrl
+      && navigator.serviceWorker.controller?.scriptURL === workerUrl;
+  }, { scope, workerUrl }, { timeout: 20000 });
+  const result = await page.evaluate(async scope => {
+    const link = document.querySelector('link[rel="manifest"]')?.href;
+    if (link !== scope + 'manifest.webmanifest') throw new Error('Неверная ссылка на манифест');
+    const response = await fetch(link);
+    if (!response.ok) throw new Error('Манифест HTTP ' + response.status);
+    const manifest = await response.json();
+    const urls = [manifest.id, manifest.scope, manifest.start_url, ...manifest.shortcuts.map(item => item.url)];
+    const validManifest = manifest.display === 'standalone'
+      && urls.every(value => new URL(value, link).href.startsWith(scope))
+      && new URL(manifest.scope, link).href === scope;
+    const privateResponse = await fetch(scope + 'notes/', { credentials: 'same-origin' });
+    await privateResponse.text();
+    const noStore = privateResponse.ok && /\bno-store\b/i.test(privateResponse.headers.get('Cache-Control') || '');
+    const cacheNames = await caches.keys();
+    const privateStorageEmpty = !Object.keys(localStorage).some(key => key.startsWith('workspace.note.draft:'))
+      && !Object.keys(sessionStorage).some(key => key.startsWith('wspace:messenger-dialogs:v1:') || key.startsWith('wspace:messenger-active:v1:'));
+    return { workerActive: true, validManifest, noStore, cacheEmpty: cacheNames.length === 0, privateStorageEmpty };
+  }, scope);
+  if (!Object.values(result).every(Boolean)) throw new Error(scenarioName + ': PWA ' + JSON.stringify(result));
+  console.log('PWA: ' + scenarioName + ' — worker, manifest, no-store, пустой CacheStorage и приватные ключи OK');
+  return result;
+}
+
 async function assertMessengerDialogGeometry(page, scenarioName) {
   const response = await page.goto(baseUrl + '/messenger/', { waitUntil: 'load' });
   if (!response || response.status() !== 200) {
@@ -289,6 +324,8 @@ for (const scenario of scenarios) {
       await assertDocumentFits(page, scenario.name + ' ' + module.path);
     }
 
+    const pwa = branded ? await assertPwa(page, scenario.name) : null;
+
     if (pageErrors.length > 0) {
       throw new Error(scenario.name + ': page error: ' + pageErrors[0]);
     }
@@ -319,6 +356,7 @@ for (const scenario of scenarios) {
       viewport: scenario.context.viewport,
       duration_ms: Math.round(performance.now() - started),
       modules: modules.map(module => module.path),
+      ...(pwa ? { pwa } : {}),
       status: 'ok',
     });
 

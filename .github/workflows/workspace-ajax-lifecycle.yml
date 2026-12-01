@@ -302,6 +302,10 @@ jobs:
             exit 1
           fi
 
+      - name: Контракт PWA и отсутствия перехвата приватных запросов
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        run: node tests/integration/notification_pwa_push_12.mjs
+
       - name: Проверить обмен сообщениями в штатных Chrome, Edge, Opera и Яндекс Браузере
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
@@ -418,8 +422,8 @@ jobs:
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
-          jq -e '.status == "ok" and (.checks | index("messenger-bidirectional") != null) and (.checks | index("messenger-reload") != null)' "$RUNNER_TEMP/firefox-evidence.json" >/dev/null
-          jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 8 and (.scenarios | length) == 8 and ([.scenarios[].scenario] | sort) == (["chromium-desktop", "firefox-desktop", "chromium-mobile-390", "chromium-mobile-412", "chrome-desktop", "edge-desktop", "opera-desktop", "yandex-desktop"] | sort) and all(.scenarios[]; .status == "ok")' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
+          jq -e '.status == "ok" and (.checks | index("messenger-bidirectional") != null) and (.checks | index("messenger-reload") != null) and (.checks | index("pwa-worker") != null) and (.checks | index("pwa-manifest") != null) and (.checks | index("pwa-private-storage") != null) and (.checks | index("pwa-logout") != null)' "$RUNNER_TEMP/firefox-evidence.json" >/dev/null
+          jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 8 and (.scenarios | length) == 8 and ([.scenarios[].scenario] | sort) == (["chromium-desktop", "firefox-desktop", "chromium-mobile-390", "chromium-mobile-412", "chrome-desktop", "edge-desktop", "opera-desktop", "yandex-desktop"] | sort) and all(.scenarios[]; .status == "ok" and .pwa.workerActive == true and .pwa.validManifest == true and .pwa.noStore == true and .pwa.cacheEmpty == true and .pwa.privateStorageEmpty == true)' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
 
       - name: Logs on failure
         if: failure()
