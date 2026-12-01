@@ -32,7 +32,7 @@ ob_start();
     <?php if ($shareItems === []): ?>
         <div class="file-manager__empty">
             <i class="fa fa-link" aria-hidden="true"></i>
-            <strong>Публичных ссылок пока нет</strong>
+            <strong><?= ($sharesPage ?? 1) > 1 ? 'На этой странице ссылок нет' : 'Публичных ссылок пока нет' ?></strong>
             <p>Создайте ссылку из файлового менеджера. Здесь можно будет изменить срок действия или отозвать доступ.</p>
         </div>
     <?php else: ?>
@@ -101,6 +101,16 @@ ob_start();
                 </tbody>
             </table>
         </div>
+    <?php endif; ?>
+    <?php if (($sharesPage ?? 1) > 1 || !empty($sharesHasNextPage)): ?>
+        <nav class="file-shares__actions" aria-label="Страницы публичных ссылок">
+            <?php if ($sharesPage > 1): ?>
+                <a class="file-manager__btn file-manager__btn--secondary" href="<?= $view->e($view->route('files_shares') . '?page=' . ($sharesPage - 1)) ?>">Назад</a>
+            <?php endif; ?>
+            <?php if (!empty($sharesHasNextPage)): ?>
+                <a class="file-manager__btn file-manager__btn--secondary" href="<?= $view->e($view->route('files_shares') . '?page=' . ($sharesPage + 1)) ?>">Далее</a>
+            <?php endif; ?>
+        </nav>
     <?php endif; ?>
 </section>
 <?php
