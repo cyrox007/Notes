@@ -160,6 +160,8 @@ assertMarkers($files['metrics'], [
     'Slow_queries',
     'Innodb_row_lock_current_waits',
     'notification_jobs_ready',
+    'SqlProfile::delta',
+    'sql-snapshot',
     'calendar_reminders_pending',
     'messenger_activity_active',
     '/proc/diskstats',
@@ -174,6 +176,8 @@ assertMarkers($files['reference'], [
     'load-runner.mjs',
     'sha256sum',
     'manifest.txt',
+    'sql-profile.json',
+    'sql_profile_exit',
 ], 'Эталонный запуск');
 
 $readme = (string) file_get_contents($files['readme']);

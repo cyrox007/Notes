@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -25,6 +26,15 @@ if (!credentialPath || !fs.existsSync(credentialPath)) {
 
 const credentials = loadCredentials(credentialPath);
 const settings = resolveSettings(profile, mode, args);
+const sqlRouteOutput = args['sql-route-output'] ? path.resolve(String(args['sql-route-output'])) : null;
+const sqlRoutes = [];
+let sqlRouteErrors = 0;
+if (sqlRouteOutput && (mode !== 'smoke' || settings.nominalUsers !== 1
+    || sqlRouteOutput === outputPath
+    || process.env.PERF_FIXTURE_CONFIRM !== 'WORKSPACE_PERFORMANCE_ONLY'
+    || process.env.PERF_ISOLATED_STAND !== '1')) {
+  fail('SQL-профиль маршрутов требует smoke, одного пользователя, отдельного файла и подтверждённого стенда.');
+}
 if (mode === 'full' || mode === 'baseline') {
   if (process.env.PERF_FIXTURE_CONFIRM !== 'WORKSPACE_PERFORMANCE_ONLY'
       || process.env.PERF_ISOLATED_STAND !== '1') {
@@ -110,14 +120,15 @@ async function runVirtualUser(vu) {
   }
   metrics.recordSessionReady();
   try {
-    while (!stopping && vu.enabled) {
-      const op = chooseOperation(profile.operations);
+    const pending = sqlRouteOutput ? [...profile.operations] : null;
+    while (!stopping && vu.enabled && (!pending || pending.length > 0)) {
+      const op = pending ? pending.shift() : chooseOperation(profile.operations);
       try {
         await executeOperation(vu, op);
       } catch (error) {
         metrics.recordTransportFailure(error);
       }
-      await sleep(randomInt(settings.thinkMinMs, settings.thinkMaxMs));
+      if (!pending) await sleep(randomInt(settings.thinkMinMs, settings.thinkMaxMs));
     }
   } finally {
     metrics.recordSessionInactive();
@@ -559,7 +570,7 @@ function jsonHeaders(vu) {
 async function measuredRequest(vu, op, method, requestPath, options = {}) {
   const started = performance.now();
   try {
-    const response = await request(vu, method, requestPath, options);
+    const response = await request(vu, method, requestPath, { ...options, sqlOperation: op.name });
     const duration = performance.now() - started;
     const validBody = (!options.requireJsonSuccess || safeJson(response.body)?.success === true)
       && (options.expectedBody === undefined || response.body === options.expectedBody)
@@ -585,7 +596,10 @@ async function request(vu, method, requestPath, options = {}) {
   const maxRedirects = 5;
 
   for (let redirect = 0; redirect <= maxRedirects; redirect += 1) {
-    const response = await requestOnce(vu, url, currentMethod, headers, body, options.captureBody === true);
+    const send = () => requestOnce(vu, url, currentMethod, headers, body, options.captureBody === true);
+    const response = sqlRouteOutput
+      ? await profileHttpRequest(send, options.sqlOperation || 'login', currentMethod, url)
+      : await send();
     const location = response.headers.location;
     if (!follow || !location || ![301, 302, 303, 307, 308].includes(response.status)) return response;
     if (redirect === maxRedirects) throw new Error('Превышен предел HTTP-переходов.');
@@ -602,6 +616,57 @@ async function request(vu, method, requestPath, options = {}) {
     }
   }
   throw new Error('Не удалось завершить HTTP-запрос.');
+}
+
+// Идентификатор маршрута не содержит URL-параметров, UID и иных значений.
+// Для неизвестного сегмента оставляем только признак параметра.
+const publicRouteSegments = new Set([
+  'auth','login','notes','tasks','boards','api','v1','update','calendar','events',
+  'files','spaces','global','create-folder','rename','delete','upload','get',
+  'messenger','realtime','action','poll','notifications','unread-count','defects','report','close',
+]);
+
+function routeLabel(url) {
+  const relative = url.pathname.startsWith(target.pathname)
+    ? url.pathname.slice(target.pathname.length) : '';
+  return '/' + relative.split('/').filter(Boolean)
+    .map(segment => publicRouteSegments.has(segment) ? segment : ':parameter').join('/');
+}
+
+function sqlCommand(options, input) {
+  const result = spawnSync('php', [path.join(here, 'sample-metrics.php'), ...options], {
+    input, encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.status !== 0 || result.error) throw new Error('Сбор SQL-профиля не завершился успешно.');
+  return JSON.parse(result.stdout);
+}
+
+async function profileHttpRequest(send, operation, method, url) {
+  let before;
+  const entry = { operation, method, route: routeLabel(url) };
+  try {
+    before = sqlCommand(['--sql-snapshot', '--sql-quiescent']);
+  } catch {
+    sqlRouteErrors += 1;
+    entry.error = 'Не получен исходный изолированный снимок';
+  }
+  try {
+    const response = await send();
+    entry.status = response.status;
+    return response;
+  } finally {
+    if (before) {
+      try {
+        const after = sqlCommand(['--sql-snapshot', '--sql-quiescent']);
+        entry.sql = sqlCommand(['--sql-delta'], JSON.stringify({ before, after }));
+      } catch {
+        sqlRouteErrors += 1;
+        entry.error = 'Не получена достоверная дельта SQL';
+      }
+    }
+    // Не препятствуем штатной очистке синтетических объектов при сбое измерения.
+    sqlRoutes.push(entry);
+  }
 }
 
 function requestOnce(vu, url, method, headers, body, captureBody) {
@@ -1130,9 +1195,13 @@ try {
   currentPhase = 'ramp';
   metrics.sampleActive(currentPhase);
   await rampUsers(settings.nominalUsers, settings.rampSeconds);
-  await waitForSessions(settings.nominalUsers, 60);
+  if (sqlRouteOutput) {
+    await Promise.allSettled(virtualUsers.map(vu => vu.promise));
+  } else {
+    await waitForSessions(settings.nominalUsers, 60);
+  }
 
-  if (!stopping) {
+  if (!stopping && !sqlRouteOutput) {
     currentPhase = 'steady';
     metrics.sampleActive(currentPhase);
     await sleepSeconds(settings.steadySeconds);
@@ -1173,7 +1242,20 @@ try {
   fs.writeFileSync(outputPath, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
   printSummary(report, outputPath);
 
-  if (!report.acceptance.passed) {
+  if (sqlRouteOutput) {
+    const missing = report.acceptance.requirements.all_operations_exercised.missing;
+    const valid = sqlRouteErrors === 0 && report.sessions.ready === 1
+      && report.requests.errors === 0 && report.requests.transport_failures === 0
+      && missing.length === 0 && sqlRoutes.length > 0
+      && sqlRoutes.some(entry => entry.sql?.executions > 0);
+    fs.mkdirSync(path.dirname(sqlRouteOutput), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(sqlRouteOutput, JSON.stringify({
+      schema: 1, valid, commit_sha: process.env.PERF_COMMIT_SHA || 'unknown',
+      coverage: 'Последовательные HTTP-интервалы на выделенном стенде; не причинная трассировка параллельной нагрузки',
+      errors: sqlRouteErrors, missing_operations: missing, routes: sqlRoutes,
+    }, null, 2) + '\n', { mode: 0o600 });
+    if (!valid) process.exitCode = 2;
+  } else if (!report.acceptance.passed) {
     process.exitCode = 2;
   }
 }

@@ -8,11 +8,44 @@ $root = \Core\CliRuntime::loadEnvironment();
 
 use Core\DatabaseManager;
 
-$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'help']);
+$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'before:', 'after:', 'help']);
 if (isset($options['help'])) {
     echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--output=FILE]\n";
     echo "Пишет NDJSON с CPU/RAM/swap/process/storage/network/MySQL и очередями приложения.\n";
+    echo "SQL: --sql-snapshot [--sql-quiescent] или --sql-delta --before=FILE --after=FILE (или JSON из stdin).\n";
     exit(0);
+}
+
+if (isset($options['sql-snapshot']) || isset($options['sql-delta'])) {
+    require_once __DIR__ . '/SqlProfile.php';
+    try {
+        if (isset($options['sql-snapshot'], $options['sql-delta'])) {
+            throw new InvalidArgumentException('Выберите один режим SQL-профиля');
+        }
+        if (isset($options['sql-snapshot'])) {
+            $profile = SqlProfile::connect();
+            if (isset($options['sql-quiescent'])) {
+                $profile->waitForQuiet();
+            }
+            $result = $profile->snapshot();
+        } else {
+            if (isset($options['before'], $options['after'])) {
+                $before = json_decode((string) file_get_contents($options['before']), true, 64, JSON_THROW_ON_ERROR);
+                $after = json_decode((string) file_get_contents($options['after']), true, 64, JSON_THROW_ON_ERROR);
+            } else {
+                $input = json_decode((string) stream_get_contents(STDIN), true, 64, JSON_THROW_ON_ERROR);
+                $before = $input['before'];
+                $after = $input['after'];
+            }
+            $result = SqlProfile::delta($before, $after);
+        }
+        \Core\CliRuntime::writeJson($result);
+        exit(($result['valid'] ?? true) ? 0 : 2);
+    } catch (Throwable $e) {
+        // Исключения PDO могут содержать адрес, имя пользователя и текст SQL.
+        fwrite(STDERR, 'Не удалось получить SQL-профиль: ' . ($e instanceof PDOException ? 'ошибка доступа к MySQL' : $e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
 }
 
 $duration = isset($options['duration']) ? (int) $options['duration'] : 10800;

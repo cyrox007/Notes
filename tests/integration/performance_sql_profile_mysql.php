@@ -1,0 +1,80 @@
+<?php
+
+declare(strict_types=1);
+
+require_once dirname(__DIR__, 2) . '/core/CliRuntime.php';
+$root = \Core\CliRuntime::loadEnvironment();
+\Core\CliRuntime::registerAutoloader($root);
+require_once $root . '/tools/performance/SqlProfile.php';
+
+function checkSqlProfile(bool $ok, string $message): void
+{
+    if (!$ok) {
+        throw new RuntimeException($message);
+    }
+}
+
+if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
+    || getenv('DBNAME') !== 'workspace_sql_profile_test') {
+    throw new RuntimeException('Тест разрешён только на одноразовой БД CI');
+}
+$profile = SqlProfile::connect();
+$config = \Core\Config::$db_connection;
+$dsn = 'mysql:host=' . $config['hostname'] . ';port=' . $config['port'] . ';dbname=' . $config['database'];
+foreach (['', 'stage2_'] as $prefix) {
+    putenv('DBPREFIX=' . $prefix);
+    $pdo = new \Core\PrefixPDO($dsn, $config['username'], $config['password'], [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false,
+    ]);
+    $mysqli = new \Core\PrefixMysqli($config['hostname'], $config['username'], $config['password'],
+        $config['database'], (int) $config['port']);
+    $pdo->exec('CREATE TABLE notes (id INT PRIMARY KEY, content VARCHAR(100)) ENGINE=InnoDB');
+    $pdo->exec("INSERT INTO notes VALUES (1,'synthetic')");
+    $before = $profile->snapshot();
+    $statement = $pdo->prepare('SELECT content FROM notes WHERE id = ? AND ? <> ?');
+    $secret = 'SQL_PROFILE_SECRET_19281';
+    foreach ([1, 2, 3] as $i) {
+        $statement->execute([$i, $secret, 'other']);
+        $statement->fetchAll();
+        $statement->closeCursor();
+    }
+    $mysqli->query("SELECT SLEEP(0.02), content FROM notes WHERE id=1")->free();
+    $pdo->beginTransaction();
+    $pdo->exec("UPDATE notes SET content='changed' WHERE id=1");
+    $pdo->commit();
+    $after = $profile->snapshot();
+    $delta = SqlProfile::delta($before, $after);
+    checkSqlProfile($delta['valid'] && $delta['executions'] >= 3, 'Не получена достоверная статистика');
+    checkSqlProfile((int) $delta['native_execute_global'] >= 3, 'Не учтены выполнения native prepared statements');
+    checkSqlProfile(!str_contains(json_encode([$before, $after, $delta], JSON_THROW_ON_ERROR), $secret),
+        'Параметр запроса попал в артефакт');
+    $rows = $delta['digests'];
+    $prepared = array_values(array_filter($rows, static fn (array $r): bool =>
+        str_contains(strtolower($r['template']), 'content') && str_contains(strtolower($r['template']), 'where')
+        && !str_contains(strtolower($r['template']), 'sleep') && str_starts_with(strtoupper($r['template']), 'SELECT')));
+    // Нативный протокол не на каждой конфигурации даёт отпечаток.
+    // Не выдаём глобальный счётчик Execute за покрытие SQL-шаблонов.
+    echo 'DBPREFIX=' . $prefix . ': native Execute=' . $delta['native_execute_global']
+        . '; выполнения видимого подготовленного шаблона=' . array_sum(array_column($prepared, 'executions')) . PHP_EOL;
+    $slow = array_values(array_filter($rows, static fn (array $r): bool => str_contains(strtolower($r['template']), 'sleep')));
+    checkSqlProfile(count($slow) === 1 && $slow[0]['mean_ms'] >= 10, 'Не выявлен медленный запрос mysqli');
+    $commits = array_filter($rows, static fn (array $r): bool => strtoupper(trim($r['template'])) === 'COMMIT');
+    checkSqlProfile(count($commits) === 1, 'Не учтён COMMIT');
+    $bad = $after;
+    $bad['uptime'] = -1;
+    try {
+        SqlProfile::delta($before, $bad);
+        throw new LogicException('Перезапуск ошибочно принят');
+    } catch (RuntimeException) {
+        // Ожидаемый отказ.
+    }
+    $bad = $after;
+    $bad['overflow'] = (string) ((int) $after['overflow'] + 1);
+    checkSqlProfile(!SqlProfile::delta($before, $bad)['valid'], 'Переполнение скрыто');
+    $statement = null;
+    $mysqli->close();
+    $pdo->exec('DROP TABLE notes');
+    $pdo = null;
+    $profile->waitForQuiet();
+}
+echo "SQL-профиль MySQL 8.4: дельты, медленные запросы, DBPREFIX, изоляция и отсутствие параметров проверены.\n";

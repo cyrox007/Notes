@@ -45,11 +45,18 @@ REPORT_FILE="$OUTPUT_DIR/load-report.json"
 RUN_LOG="$OUTPUT_DIR/load-runner.log"
 METRICS_LOG="$OUTPUT_DIR/metrics.log"
 MANIFEST_FILE="$OUTPUT_DIR/manifest.txt"
+SQL_BEFORE="$OUTPUT_DIR/sql-before.json"
+SQL_AFTER="$OUTPUT_DIR/sql-after.json"
+SQL_REPORT="$OUTPUT_DIR/sql-profile.json"
+umask 077
 
 php tools/performance/collect-environment.php \
   --output="$ENVIRONMENT_FILE" \
   --commit="$COMMIT_SHA" \
   --environment="$PERF_ENVIRONMENT_NAME"
+
+# Снимок до запуска рабочих запросов и сборщика.
+php tools/performance/sample-metrics.php --sql-snapshot >"$SQL_BEFORE"
 
 TOTAL_SECONDS="$(php -r '
 $p=json_decode(file_get_contents($argv[1]), true, 64, JSON_THROW_ON_ERROR);
@@ -86,6 +93,13 @@ METRICS_STATUS=0
 wait "$METRICS_PID" || METRICS_STATUS=$?
 trap - EXIT INT TERM
 
+SQL_STATUS=0
+if php tools/performance/sample-metrics.php --sql-snapshot >"$SQL_AFTER"; then
+  php tools/performance/sample-metrics.php --sql-delta --before="$SQL_BEFORE" --after="$SQL_AFTER" >"$SQL_REPORT" || SQL_STATUS=$?
+else
+  SQL_STATUS=1
+fi
+
 {
   php -r 'require "core/Version.php"; echo "Workspace Organizer ", Core\Version::VERSION, " — эталонный нагрузочный прогон\n";'
   echo "commit=$COMMIT_SHA"
@@ -93,12 +107,13 @@ trap - EXIT INT TERM
   echo "started_profile_seconds=$TOTAL_SECONDS"
   echo "runner_exit=$RUNNER_STATUS"
   echo "metrics_exit=$METRICS_STATUS"
+  echo "sql_profile_exit=$SQL_STATUS"
   echo "base_url_host=$(php -r '$u=parse_url($argv[1]); echo is_array($u)?($u["host"]??""):"";' "$PERF_BASE_URL")"
   echo "generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo
-  sha256sum "$ENVIRONMENT_FILE" "$METRICS_FILE" "$REPORT_FILE" "$RUN_LOG" "$METRICS_LOG" 2>/dev/null || true
+  sha256sum "$ENVIRONMENT_FILE" "$METRICS_FILE" "$REPORT_FILE" "$RUN_LOG" "$METRICS_LOG" "$SQL_BEFORE" "$SQL_AFTER" "$SQL_REPORT" 2>/dev/null || true
 } >"$MANIFEST_FILE"
-chmod 600 "$ENVIRONMENT_FILE" "$METRICS_FILE" "$REPORT_FILE" "$RUN_LOG" "$METRICS_LOG" "$MANIFEST_FILE" 2>/dev/null || true
+chmod 600 "$ENVIRONMENT_FILE" "$METRICS_FILE" "$REPORT_FILE" "$RUN_LOG" "$METRICS_LOG" "$MANIFEST_FILE" "$SQL_BEFORE" "$SQL_AFTER" "$SQL_REPORT" 2>/dev/null || true
 
 echo "Артефакты эталонного прогона: $OUTPUT_DIR"
 echo "Exact commit: $COMMIT_SHA"
@@ -106,5 +121,8 @@ echo "Код runner: $RUNNER_STATUS; код сборщика метрик: $METR
 
 if [[ "$METRICS_STATUS" -ne 0 ]]; then
   exit "$METRICS_STATUS"
+fi
+if [[ "$SQL_STATUS" -ne 0 ]]; then
+  exit "$SQL_STATUS"
 fi
 exit "$RUNNER_STATUS"
