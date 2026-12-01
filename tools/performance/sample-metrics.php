@@ -8,12 +8,28 @@ $root = \Core\CliRuntime::loadEnvironment();
 
 use Core\DatabaseManager;
 
-$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'since:', 'before:', 'after:', 'help']);
+$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'explain-cases', 'case:', 'fixture-prefix:', 'since:', 'before:', 'after:', 'help']);
 if (isset($options['help'])) {
     echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--output=FILE]\n";
     echo "Пишет NDJSON с CPU/RAM/swap/process/storage/network/MySQL и очередями приложения.\n";
     echo "SQL: --sql-snapshot [--sql-quiescent] или --sql-delta --before=FILE --after=FILE (или JSON из stdin); --sql-slow-log для отдельной диагностической пробы.\n";
+    echo "Планы: --explain-cases [--case=ID] [--fixture-prefix=perf_11_] (только изолированный стенд).\n";
     exit(0);
+}
+
+if (isset($options['explain-cases'])) {
+    require_once __DIR__ . '/QueryPlans.php';
+    try {
+        if (array_intersect(['sql-snapshot','sql-delta','sql-general-counts','sql-slow-log'], array_keys($options))) {
+            throw new InvalidArgumentException('Выберите один режим диагностики');
+        }
+        $report = QueryPlans::run($root, (string) ($options['fixture-prefix'] ?? 'perf_11_'), $options['case'] ?? null);
+        \Core\CliRuntime::writeJson($report, true);
+        exit($report['valid'] ? 0 : 2);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Не удалось исследовать планы: ' . ($e instanceof PDOException ? 'ошибка MySQL' : $e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
 }
 
 if (isset($options['sql-snapshot']) || isset($options['sql-delta']) || isset($options['sql-general-counts'])) {

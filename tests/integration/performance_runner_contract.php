@@ -205,3 +205,20 @@ function assertMarkers(string $file, array $markers, string $label): void
         }
     }
 }
+
+
+require_once $root . '/tools/performance/QueryPlans.php';
+$cases = QueryPlans::catalog($root);
+if (count($cases) < 20) {
+    throw new RuntimeException('Недостаточное покрытие реестра критических выборок');
+}
+foreach (['UPDATE users SET is_active=0', 'SELECT 1; DELETE FROM users', 'SELECT id FROM users FOR UPDATE',
+    'SELECT SLEEP(1)', 'SELECT GET_LOCK(\'x\',1)', 'SELECT 1 INTO OUTFILE \'/tmp/file\'', 'SELECT /*+ SET_VAR(x=1) */ 1'] as $unsafe) {
+    try {
+        QueryPlans::assertSelect($unsafe);
+        throw new LogicException('Разрешена опасная SQL-проба');
+    } catch (RuntimeException) {
+        // Ожидаемый отказ проверки формы.
+    }
+}
+echo 'Реестр критических выборок: ' . count($cases) . ' форм, исходные методы и отрицательные пробы проверены.' . PHP_EOL;

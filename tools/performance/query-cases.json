@@ -1,0 +1,774 @@
+{
+  "schema": 1,
+  "description": "Фиксированные диагностические формы SELECT из текущих исходников; параметры берутся только из синтетических данных. Отдельные формы не подменяют полный маршрут и проверку ACL.",
+  "cases": [
+    {
+      "id": "notes.personal.first",
+      "module": "notes",
+      "source": "modules/notes/controllers/NoteController.php",
+      "method": "index",
+      "source_methods": {
+        "index": "2ab7f1c9"
+      },
+      "expressions": [
+        "'SELECT uid,notename,created_note,updated_note,content_type\n             FROM notes\n             WHERE ' . $personalWhereSql . '\n             ORDER BY ' . $query['sort_column'] . ' ' . $query['direction_sql'] . ', id DESC\n             LIMIT ' . (int) $query['limit'] . ' OFFSET ' . (int) $query['offset']"
+      ],
+      "substitutions": {
+        "$personalWhereSql": "user_id = :user_id AND is_deleted = 0",
+        "$query['sort_column']": "notes.created_note",
+        "$query['direction_sql']": "DESC",
+        "(int) $query['limit']": 20,
+        "(int) $query['offset']": 0
+      },
+      "params": {
+        "user_id": "owner"
+      },
+      "tables": [
+        "notes"
+      ],
+      "scope": "Личная первая страница"
+    },
+    {
+      "id": "notes.personal.search",
+      "module": "notes",
+      "source": "modules/notes/controllers/NoteController.php",
+      "method": "index",
+      "source_methods": {
+        "index": "2ab7f1c9"
+      },
+      "expressions": [
+        "'SELECT uid,notename,created_note,updated_note,content_type\n             FROM notes\n             WHERE ' . $personalWhereSql . '\n             ORDER BY ' . $query['sort_column'] . ' ' . $query['direction_sql'] . ', id DESC\n             LIMIT ' . (int) $query['limit'] . ' OFFSET ' . (int) $query['offset']"
+      ],
+      "substitutions": {
+        "$personalWhereSql": "user_id = :user_id AND is_deleted = 0 AND notename LIKE :q",
+        "$query['sort_column']": "notes.created_note",
+        "$query['direction_sql']": "DESC",
+        "(int) $query['limit']": 20,
+        "(int) $query['offset']": 20
+      },
+      "params": {
+        "user_id": "owner",
+        "q": "search"
+      },
+      "tables": [
+        "notes"
+      ],
+      "scope": "Поиск и смещение"
+    },
+    {
+      "id": "notes.personal.count",
+      "module": "notes",
+      "source": "modules/notes/controllers/NoteController.php",
+      "method": "index",
+      "source_methods": {
+        "index": "2ab7f1c9"
+      },
+      "expressions": [
+        "'SELECT COUNT(*) FROM notes WHERE ' . $personalWhereSql"
+      ],
+      "substitutions": {
+        "$personalWhereSql": "user_id = :user_id AND is_deleted = 0 AND notename LIKE :q"
+      },
+      "params": {
+        "user_id": "owner",
+        "q": "search"
+      },
+      "tables": [
+        "notes"
+      ],
+      "scope": "Подсчёт результатов поиска"
+    },
+    {
+      "id": "notes.admin.list",
+      "module": "notes",
+      "source": "modules/notes/controllers/NoteController.php",
+      "method": "index",
+      "source_methods": {
+        "index": "2ab7f1c9"
+      },
+      "expressions": [
+        "'SELECT\n                    notes.uid,notes.notename,notes.created_note,notes.updated_note,notes.content_type,\n                    author.username AS author_username,author.id AS author_id\n                 FROM notes\n                 INNER JOIN users author ON author.id = notes.user_id\n                 WHERE ' . $allWhereSql . '\n                 ORDER BY ' . $query['sort_column'] . ' ' . $query['direction_sql'] . ', notes.id DESC\n                 LIMIT ' . (int) $query['limit'] . ' OFFSET ' . (int) $query['offset']"
+      ],
+      "substitutions": {
+        "$allWhereSql": "notes.is_deleted = 0",
+        "$query['sort_column']": "notes.created_note",
+        "$query['direction_sql']": "DESC",
+        "(int) $query['limit']": 20,
+        "(int) $query['offset']": 0
+      },
+      "params": {},
+      "tables": [
+        "notes",
+        "users"
+      ],
+      "scope": "Административная выборка"
+    },
+    {
+      "id": "tasks.personal.first",
+      "module": "tasks",
+      "source": "modules/tasks/services/TaskReadApiService.php",
+      "method": "listOwned",
+      "source_methods": {
+        "listOwned": "e1b8713b"
+      },
+      "expressions": [
+        "'SELECT id,uid,title,description,status,priority,due_date,completed_at,\n                    archived_at,version,created_at,updated_at\n             FROM tasks\n             WHERE user_id = :owner AND is_deleted = 0' . $filter .\n            ' ORDER BY created_at DESC, id DESC LIMIT ' . ($limit + 1)"
+      ],
+      "substitutions": {
+        "$filter": "",
+        "($limit + 1)": 31
+      },
+      "params": {
+        "owner": "owner"
+      },
+      "tables": [
+        "tasks"
+      ],
+      "scope": "Первая страница API"
+    },
+    {
+      "id": "tasks.personal.cursor",
+      "module": "tasks",
+      "source": "modules/tasks/services/TaskReadApiService.php",
+      "method": "listOwned",
+      "source_methods": {
+        "listOwned": "e1b8713b"
+      },
+      "expressions": [
+        "'SELECT id,uid,title,description,status,priority,due_date,completed_at,\n                    archived_at,version,created_at,updated_at\n             FROM tasks\n             WHERE user_id = :owner AND is_deleted = 0' . $filter .\n            ' ORDER BY created_at DESC, id DESC LIMIT ' . ($limit + 1)"
+      ],
+      "substitutions": {
+        "$filter": " AND (created_at < :created OR (created_at = :created AND id < :last_id))",
+        "($limit + 1)": 31
+      },
+      "params": {
+        "owner": "owner",
+        "created": "task_created",
+        "last_id": "task_id"
+      },
+      "tables": [
+        "tasks"
+      ],
+      "scope": "Следующая страница по курсору; повтор параметра как в исходнике"
+    },
+    {
+      "id": "tasks.boards",
+      "module": "tasks",
+      "source": "modules/tasks/services/TaskBoardService.php",
+      "method": "listBoards",
+      "source_methods": {
+        "listBoards": "4217f801"
+      },
+      "expressions": [
+        "\"SELECT DISTINCT\n                b.id,b.uid,b.owner_user_id,b.name,b.audience,b.created_at,b.updated_at,\n                owner.username AS owner_username,\n                CASE\n                    WHEN b.owner_user_id = :user_id_owner THEN 'owner'\n                    WHEN bm.role IS NOT NULL THEN bm.role\n                    WHEN b.audience = 'all_active' THEN 'member'\n                    ELSE NULL\n                END AS access_role,\n                CASE\n                    WHEN b.audience = 'all_active' THEN (\n                        SELECT COUNT(*) FROM users au WHERE au.is_active = 1 AND au.account_status = 'active'\n                    )\n                    ELSE (\n                        SELECT COUNT(*) FROM task_board_members m WHERE m.board_id = b.id\n                    )\n                END AS member_count,\n                (SELECT COUNT(*) FROM task_board_items i WHERE i.board_id = b.id AND i.is_deleted = 0) AS task_count\n             FROM task_boards b\n             INNER JOIN users owner ON owner.id = b.owner_user_id\n             LEFT JOIN task_board_members bm ON bm.board_id = b.id AND bm.user_id = :user_id_member\n             WHERE b.is_archived = 0\n               AND (b.owner_user_id = :user_id_filter OR bm.user_id IS NOT NULL OR b.audience = 'all_active')\n             ORDER BY b.updated_at DESC,b.id DESC\" . $pagination"
+      ],
+      "substitutions": {
+        "$pagination": " LIMIT 51 OFFSET 0"
+      },
+      "params": {
+        "user_id_owner": "owner",
+        "user_id_member": "owner",
+        "user_id_filter": "owner"
+      },
+      "tables": [
+        "task_boards",
+        "task_board_members",
+        "task_board_items",
+        "users"
+      ],
+      "scope": "Владелец и участник"
+    },
+    {
+      "id": "tasks.board.items",
+      "module": "tasks",
+      "source": "modules/tasks/services/TaskBoardService.php",
+      "method": "listTasks",
+      "source_methods": {
+        "listTasks": "7f972f8c"
+      },
+      "expressions": [
+        "\"SELECT i.*,creator.username AS creator_username\n             FROM task_board_items i\n             INNER JOIN users creator ON creator.id = i.creator_user_id\n             WHERE i.board_id = :board_id AND i.is_deleted = 0\n             ORDER BY FIELD(i.status,'pending','studying','in_progress','review','completed'),i.updated_at DESC,i.id DESC\""
+      ],
+      "substitutions": {},
+      "params": {
+        "board_id": "board"
+      },
+      "tables": [
+        "task_board_items",
+        "users"
+      ],
+      "scope": "Доступная владельцу доска"
+    },
+    {
+      "id": "tasks.board.people",
+      "module": "tasks",
+      "source": "modules/tasks/services/TaskBoardService.php",
+      "method": "activeUsers",
+      "source_methods": {
+        "activeUsers": "9b86a3e3"
+      },
+      "expressions": [
+        "\"SELECT id,uid,username,firstname,lastname\n             FROM users\n             WHERE is_active = 1 AND account_status = 'active'\n             ORDER BY firstname ASC,lastname ASC,username ASC,id ASC\""
+      ],
+      "substitutions": {},
+      "params": {},
+      "tables": [
+        "users"
+      ],
+      "scope": "Справочник участников"
+    },
+    {
+      "id": "files.shares",
+      "module": "files",
+      "source": "modules/files/services/FileShareService.php",
+      "method": "listOwnerShares",
+      "source_methods": {
+        "listOwnerShares": "f1e6a3d5"
+      },
+      "expressions": [
+        "'SELECT fs.id,fs.share_token,fs.expires_at,fs.created_at,fs.is_active,'\n            . 'uf.uid,uf.name,uf.extension,uf.type,uf.size,uf.is_deleted '\n            . 'FROM file_shares fs INNER JOIN user_files uf ON uf.id = fs.file_id '\n            . 'WHERE fs.owner_user_id = :owner_user_id '\n            . 'ORDER BY fs.created_at DESC, fs.id DESC LIMIT ' . (self::OWNER_SHARE_PAGE_SIZE + 1)\n            . ' OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "(self::OWNER_SHARE_PAGE_SIZE + 1)": 51,
+        "$offset": 0
+      },
+      "params": {
+        "owner_user_id": "owner"
+      },
+      "tables": [
+        "file_shares",
+        "user_files"
+      ],
+      "scope": "Ссылки владельца"
+    },
+    {
+      "id": "files.shares.deep",
+      "module": "files",
+      "source": "modules/files/services/FileShareService.php",
+      "method": "listOwnerShares",
+      "source_methods": {
+        "listOwnerShares": "f1e6a3d5"
+      },
+      "expressions": [
+        "'SELECT fs.id,fs.share_token,fs.expires_at,fs.created_at,fs.is_active,'\n            . 'uf.uid,uf.name,uf.extension,uf.type,uf.size,uf.is_deleted '\n            . 'FROM file_shares fs INNER JOIN user_files uf ON uf.id = fs.file_id '\n            . 'WHERE fs.owner_user_id = :owner_user_id '\n            . 'ORDER BY fs.created_at DESC, fs.id DESC LIMIT ' . (self::OWNER_SHARE_PAGE_SIZE + 1)\n            . ' OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "(self::OWNER_SHARE_PAGE_SIZE + 1)": 51,
+        "$offset": 50
+      },
+      "params": {
+        "owner_user_id": "owner"
+      },
+      "tables": [
+        "file_shares",
+        "user_files"
+      ],
+      "scope": "Следующая страница ссылок"
+    },
+    {
+      "id": "files.shared.folder",
+      "module": "files",
+      "source": "modules/files/services/FileShareService.php",
+      "method": "folderView",
+      "source_methods": {
+        "folderView": "2ce17464"
+      },
+      "expressions": [
+        "'SELECT id,uid,parent_id,name,extension,type,mime_type,size,updated_at '\n            . 'FROM user_files WHERE user_id = :user_id AND parent_id = :parent_id AND is_deleted = 0 '\n            . 'ORDER BY type DESC,name ASC'"
+      ],
+      "substitutions": {},
+      "params": {
+        "user_id": "owner",
+        "parent_id": "folder"
+      },
+      "tables": [
+        "user_files"
+      ],
+      "scope": "Содержимое разрешённой папки"
+    },
+    {
+      "id": "files.global.root",
+      "module": "files",
+      "source": "modules/files/services/FileSpaceFolderService.php",
+      "method": "browse",
+      "source_methods": {
+        "browse": "d56de2f8"
+      },
+      "expressions": [
+        "'SELECT id,uid,name,node_type,created_by,version,inherit_acl,byte_size,mime_type\n                    FROM file_space_nodes\n                    WHERE space_id=:space_id AND is_deleted=0 AND '\n                . ($parentId === null ? 'parent_id IS NULL' : 'parent_id=:parent_id')",
+        "' ORDER BY name ASC,id ASC LIMIT ' . $batchSize"
+      ],
+      "substitutions": {
+        "($parentId === null ? 'parent_id IS NULL' : 'parent_id=:parent_id')": "parent_id IS NULL",
+        "$batchSize": 80
+      },
+      "params": {
+        "space_id": "space"
+      },
+      "tables": [
+        "file_space_nodes"
+      ],
+      "scope": "Корень общего каталога; SQL до пакетной проверки ACL"
+    },
+    {
+      "id": "calendar.range.month",
+      "module": "calendar",
+      "source": "modules/calendar/services/CalendarEventService.php",
+      "method": "listForUser",
+      "source_methods": {
+        "listForUser": "0fae60d0"
+      },
+      "expressions": [
+        "'SELECT id, uid, title, description, location, is_all_day, timezone, starts_at_utc, ends_at_utc, recurrence_rule '\n            . 'FROM calendar_events '\n            . \"WHERE owner_user_id = :user_id AND status = 'active' \"\n            . 'AND (recurrence_rule IS NOT NULL OR starts_at_utc <= :range_end) '\n            . 'AND (recurrence_rule IS NOT NULL OR COALESCE(ends_at_utc, starts_at_utc) >= :range_start) '\n            . 'ORDER BY starts_at_utc ASC, id ASC'"
+      ],
+      "substitutions": {},
+      "params": {
+        "user_id": "owner",
+        "range_start": "month_start",
+        "range_end": "month_end"
+      },
+      "tables": [
+        "calendar_events"
+      ],
+      "scope": "Диапазон месяца"
+    },
+    {
+      "id": "calendar.range.year",
+      "module": "calendar",
+      "source": "modules/calendar/services/CalendarEventService.php",
+      "method": "listForUser",
+      "source_methods": {
+        "listForUser": "0fae60d0"
+      },
+      "expressions": [
+        "'SELECT id, uid, title, description, location, is_all_day, timezone, starts_at_utc, ends_at_utc, recurrence_rule '\n            . 'FROM calendar_events '\n            . \"WHERE owner_user_id = :user_id AND status = 'active' \"\n            . 'AND (recurrence_rule IS NOT NULL OR starts_at_utc <= :range_end) '\n            . 'AND (recurrence_rule IS NOT NULL OR COALESCE(ends_at_utc, starts_at_utc) >= :range_start) '\n            . 'ORDER BY starts_at_utc ASC, id ASC'"
+      ],
+      "substitutions": {},
+      "params": {
+        "user_id": "owner",
+        "range_start": "year_start",
+        "range_end": "year_end"
+      },
+      "tables": [
+        "calendar_events"
+      ],
+      "scope": "Широкий диапазон"
+    },
+    {
+      "id": "messenger.dialogs",
+      "module": "messenger",
+      "source": "modules/messenger/services/MessengerService.php",
+      "method": "listDialogs",
+      "source_methods": {
+        "listDialogs": "bbc5e28f"
+      },
+      "expressions": [
+        "'SELECT\n                d.id AS dialog_id,\n                d.uid,\n                d.type,\n                d.name,\n                d.avatar,\n                d.updated_at,\n                utd.role,\n                utd.last_read_message_id,\n                (\n                    SELECT COUNT(*)\n                    FROM messages unread\n                    WHERE unread.dialog_id = d.id\n                      AND unread.is_deleted = 0\n                      AND unread.from_user_id <> :unread_user_id\n                      AND unread.id > COALESCE(utd.last_read_message_id, 0)\n                      AND NOT EXISTS (\n                          SELECT 1 FROM message_user_deletions mud_u\n                          WHERE mud_u.message_id = unread.id AND mud_u.user_id = :unread_hidden_user_id\n                      )\n                ) AS unread_count,\n                lm.id AS last_message_id,\n                lm.uid AS last_message_uid,\n                lm.from_user_id AS last_message_from_user_id,\n                lm.message AS last_message,\n                lm.message_type AS last_message_type,\n                lm.media_url AS last_message_media_url,\n                lm.created_at AS last_message_at,\n                lu.uid AS last_sender_uid,\n                lu.firstname AS last_sender_firstname,\n                lu.lastname AS last_sender_lastname\n             FROM user_to_dialogs utd\n             INNER JOIN dialogs d ON d.id = utd.dialog_id\n             LEFT JOIN messages lm ON lm.id = (\n                 SELECT m2.id\n                 FROM messages m2\n                 WHERE m2.dialog_id = d.id\n                   AND m2.is_deleted = 0\n                   AND NOT EXISTS (\n                       SELECT 1 FROM message_user_deletions mud_l\n                       WHERE mud_l.message_id = m2.id AND mud_l.user_id = :last_hidden_user_id\n                   )\n                 ORDER BY m2.id DESC\n                 LIMIT 1\n             )\n             LEFT JOIN users lu ON lu.id = lm.from_user_id\n             WHERE utd.user_id = :member_user_id\n               AND utd.is_deleted = 0\n             ORDER BY COALESCE(utd.pinned_at, \"1000-01-01 00:00:00\") DESC,\n                      COALESCE(lm.created_at, d.updated_at) DESC'"
+      ],
+      "substitutions": {},
+      "params": {
+        "unread_user_id": "owner",
+        "unread_hidden_user_id": "owner",
+        "last_hidden_user_id": "owner",
+        "member_user_id": "owner"
+      },
+      "tables": [
+        "dialogs",
+        "user_to_dialogs",
+        "messages",
+        "message_user_deletions",
+        "users"
+      ],
+      "scope": "Диалоги, последние и непрочитанные сообщения"
+    },
+    {
+      "id": "messenger.history",
+      "module": "messenger",
+      "source": "modules/messenger/services/MessengerService.php",
+      "method": "getMessages",
+      "source_methods": {
+        "getMessages": "6b464cd2"
+      },
+      "expressions": [
+        "'SELECT\n                m.id,\n                m.uid,\n                m.dialog_id,\n                m.from_user_id,\n                m.reply_to_message_id,\n                m.message,\n                m.message_type,\n                m.media_url,\n                m.meta_data,\n                m.message_status,\n                m.edited_at,\n                m.created_at,\n                u.uid AS user_uid,\n                u.username,\n                u.firstname,\n                u.lastname,\n                u.avatar,\n                reply.uid AS reply_uid,\n                reply.message AS reply_message,\n                reply.message_type AS reply_message_type,\n                reply_user.uid AS reply_user_uid,\n                reply_user.firstname AS reply_user_firstname,\n                reply_user.lastname AS reply_user_lastname\n             FROM messages m\n             INNER JOIN users u ON u.id = m.from_user_id\n             LEFT JOIN messages reply ON reply.id = m.reply_to_message_id AND reply.is_deleted = 0\n             LEFT JOIN users reply_user ON reply_user.id = reply.from_user_id\n             WHERE m.dialog_id = :dialog_id\n               AND m.is_deleted = 0\n               AND NOT EXISTS (\n                   SELECT 1 FROM message_user_deletions mud\n                   WHERE mud.message_id = m.id AND mud.user_id = :viewer_id\n               )' . $whereBefore . '\n             ORDER BY m.id DESC\n             LIMIT ' . $limit"
+      ],
+      "substitutions": {
+        "$whereBefore": "",
+        "$limit": 50
+      },
+      "params": {
+        "dialog_id": "dialog",
+        "viewer_id": "owner"
+      },
+      "tables": [
+        "messages",
+        "message_user_deletions",
+        "users"
+      ],
+      "scope": "История доступной группы"
+    },
+    {
+      "id": "messenger.history.cursor",
+      "module": "messenger",
+      "source": "modules/messenger/services/MessengerService.php",
+      "method": "getMessages",
+      "source_methods": {
+        "getMessages": "6b464cd2"
+      },
+      "expressions": [
+        "'SELECT\n                m.id,\n                m.uid,\n                m.dialog_id,\n                m.from_user_id,\n                m.reply_to_message_id,\n                m.message,\n                m.message_type,\n                m.media_url,\n                m.meta_data,\n                m.message_status,\n                m.edited_at,\n                m.created_at,\n                u.uid AS user_uid,\n                u.username,\n                u.firstname,\n                u.lastname,\n                u.avatar,\n                reply.uid AS reply_uid,\n                reply.message AS reply_message,\n                reply.message_type AS reply_message_type,\n                reply_user.uid AS reply_user_uid,\n                reply_user.firstname AS reply_user_firstname,\n                reply_user.lastname AS reply_user_lastname\n             FROM messages m\n             INNER JOIN users u ON u.id = m.from_user_id\n             LEFT JOIN messages reply ON reply.id = m.reply_to_message_id AND reply.is_deleted = 0\n             LEFT JOIN users reply_user ON reply_user.id = reply.from_user_id\n             WHERE m.dialog_id = :dialog_id\n               AND m.is_deleted = 0\n               AND NOT EXISTS (\n                   SELECT 1 FROM message_user_deletions mud\n                   WHERE mud.message_id = m.id AND mud.user_id = :viewer_id\n               )' . $whereBefore . '\n             ORDER BY m.id DESC\n             LIMIT ' . $limit"
+      ],
+      "substitutions": {
+        "$whereBefore": " AND m.id < :before_id",
+        "$limit": 50
+      },
+      "params": {
+        "dialog_id": "dialog",
+        "viewer_id": "owner",
+        "before_id": "message_id"
+      },
+      "tables": [
+        "messages",
+        "message_user_deletions",
+        "users"
+      ],
+      "scope": "История с курсором"
+    },
+    {
+      "id": "defects.registry",
+      "module": "defects",
+      "source": "modules/defects/services/DefectRegistryService.php",
+      "method": "list",
+      "source_methods": {
+        "list": "9c476cf6"
+      },
+      "expressions": [
+        "'SELECT d.id,d.object_id,d.description,d.priority,d.discovered_at,d.due_at,\n                    d.registered_by_name,d.status,d.version,d.closed_at,d.is_archived,\n                    o.name AS object_name,c.name AS category_name,a.name AS area_name\n             FROM defects d\n             JOIN defect_objects o ON o.id=d.object_id\n             JOIN defect_object_categories c ON c.id=o.category_id\n             JOIN defect_areas a ON a.id=c.area_id\n             WHERE ' . implode(' AND ', $where) . ' ORDER BY d.id ASC LIMIT ' . $limit"
+      ],
+      "substitutions": {
+        "implode(' AND ', $where)": "d.id > :after_id AND d.is_archived=0 AND d.status = :status",
+        "$limit": 40
+      },
+      "params": {
+        "after_id": 0,
+        "status": "open"
+      },
+      "tables": [
+        "defects",
+        "defect_objects",
+        "defect_object_categories",
+        "defect_areas"
+      ],
+      "scope": "Реестр открытых дефектов"
+    },
+    {
+      "id": "defects.object",
+      "module": "defects",
+      "source": "modules/defects/services/DefectRegistryService.php",
+      "method": "list",
+      "source_methods": {
+        "list": "9c476cf6"
+      },
+      "expressions": [
+        "'SELECT d.id,d.object_id,d.description,d.priority,d.discovered_at,d.due_at,\n                    d.registered_by_name,d.status,d.version,d.closed_at,d.is_archived,\n                    o.name AS object_name,c.name AS category_name,a.name AS area_name\n             FROM defects d\n             JOIN defect_objects o ON o.id=d.object_id\n             JOIN defect_object_categories c ON c.id=o.category_id\n             JOIN defect_areas a ON a.id=c.area_id\n             WHERE ' . implode(' AND ', $where) . ' ORDER BY d.id ASC LIMIT ' . $limit"
+      ],
+      "substitutions": {
+        "implode(' AND ', $where)": "d.id > :after_id AND d.is_archived=0 AND d.status = :status AND d.object_id = :object_id",
+        "$limit": 40
+      },
+      "params": {
+        "after_id": 0,
+        "status": "open",
+        "object_id": "object"
+      },
+      "tables": [
+        "defects",
+        "defect_objects",
+        "defect_object_categories",
+        "defect_areas"
+      ],
+      "scope": "Выборка объекта"
+    },
+    {
+      "id": "defects.report",
+      "module": "defects",
+      "source": "modules/defects/services/DefectReportService.php",
+      "method": "summary",
+      "source_methods": {
+        "summary": "66b21297",
+        "relations": "9a5b3e59",
+        "conditions": "da4bb649"
+      },
+      "expressions": [
+        "'SELECT d.priority,d.status,COUNT(*) AS total,\n                    SUM(CASE WHEN d.status = :open_status\n                        AND d.due_at < :now_utc THEN 1 ELSE 0 END) AS overdue\n             ' . $relations\n            . ' WHERE ' . $conditionSql\n            . ' GROUP BY d.priority,d.status ORDER BY d.priority,d.status'"
+      ],
+      "substitutions": {
+        "$relations": "FROM defects d JOIN defect_objects o ON o.id=d.object_id JOIN defect_object_categories c ON c.id=o.category_id JOIN defect_areas a ON a.id=c.area_id",
+        "$conditionSql": "d.is_archived=0 AND d.status=:status"
+      },
+      "params": {
+        "status": "open",
+        "open_status": "open",
+        "now_utc": "now"
+      },
+      "tables": [
+        "defects",
+        "defect_objects",
+        "defect_object_categories",
+        "defect_areas"
+      ],
+      "scope": "Агрегирование по приоритетам"
+    },
+    {
+      "id": "defects.search",
+      "module": "defects",
+      "source": "modules/defects/services/DefectReportService.php",
+      "method": "search",
+      "source_methods": {
+        "search": "e57f64cd",
+        "relations": "9a5b3e59",
+        "conditions": "da4bb649"
+      },
+      "expressions": [
+        "'SELECT d.id,d.object_id,d.description,d.priority,d.discovered_at,d.due_at,\n                    d.registered_by_name,d.created_at,d.status,d.version,d.closed_at,\n                    o.name AS object_name,c.name AS category_name,a.name AS area_name,\n                    (SELECT GROUP_CONCAT(s.name)\n                       FROM defect_responsible_services ds\n                       JOIN defect_services s ON s.id=ds.service_id\n                       WHERE ds.defect_id=d.id) AS service_names\n             ' . $this->relations()\n            . ' WHERE ' . implode(' AND ', $where)\n            . ' ORDER BY ' . $orderBy . ' LIMIT ' . $limit . $offset"
+      ],
+      "substitutions": {
+        "$this->relations()": "FROM defects d JOIN defect_objects o ON o.id=d.object_id JOIN defect_object_categories c ON c.id=o.category_id JOIN defect_areas a ON a.id=c.area_id",
+        "implode(' AND ', $where)": "d.is_archived=0 AND d.status=:status AND EXISTS (SELECT 1 FROM defect_responsible_services ds WHERE ds.defect_id=d.id AND ds.service_id=:service_id)",
+        "$orderBy": "d.due_at ASC, d.id ASC",
+        "$limit": 40,
+        "$offset": " OFFSET 0"
+      },
+      "params": {
+        "status": "open",
+        "service_id": "service"
+      },
+      "tables": [
+        "defects",
+        "defect_objects",
+        "defect_object_categories",
+        "defect_areas",
+        "defect_responsible_services",
+        "defect_services"
+      ],
+      "scope": "Отчёт по службе и сроку"
+    },
+    {
+      "id": "permits.mine",
+      "module": "work-permits",
+      "source": "modules/work-permits/services/WorkPermitDraftService.php",
+      "method": "listMine",
+      "source_methods": {
+        "listMine": "cb952d1f"
+      },
+      "expressions": [
+        "'SELECT id,kind,state,organization,subdivision,facility,organization_id,department_id,facility_id,\n                    work_description,version,created_at\n             FROM work_permit_documents\n             WHERE created_by_user_id = :user AND created_at >= UTC_TIMESTAMP() - INTERVAL 1 MONTH'\n             . $cursorSql . ' ORDER BY id DESC LIMIT ' . ($limit + 1)"
+      ],
+      "substitutions": {
+        "$cursorSql": " AND state <> 'closed'",
+        "($limit + 1)": 21
+      },
+      "params": {
+        "user": "owner"
+      },
+      "tables": [
+        "work_permit_documents"
+      ],
+      "scope": "Личный журнал за месяц"
+    },
+    {
+      "id": "permits.management",
+      "module": "work-permits",
+      "source": "modules/work-permits/services/WorkPermitDraftService.php",
+      "method": "managementList",
+      "source_methods": {
+        "managementList": "3e6c64ba"
+      },
+      "expressions": [
+        "'SELECT id,kind,state,organization,facility,work_description,version,\n                    created_by_user_id,created_at,\n                    (SELECT COUNT(*) FROM work_permit_first_admissions fa\n                     WHERE fa.document_id=work_permit_documents.id) AS has_first_admission,\n                    (SELECT COUNT(*) FROM work_permit_completions co\n                     WHERE co.document_id=work_permit_documents.id) AS has_completion\n             FROM work_permit_documents\n             WHERE ' . $stateFilter . $cursor . ' ORDER BY id DESC LIMIT ' . ($limit + 1)"
+      ],
+      "substitutions": {
+        "$stateFilter": "state <> 'closed'",
+        "$cursor": "",
+        "($limit + 1)": 21
+      },
+      "params": {},
+      "tables": [
+        "work_permit_documents",
+        "work_permit_first_admissions",
+        "work_permit_completions"
+      ],
+      "scope": "Управленческий журнал"
+    },
+    {
+      "id": "profile.directory",
+      "module": "profile",
+      "source": "modules/profile/controllers/UserDirectoryController.php",
+      "method": "index",
+      "source_methods": {
+        "index": "eeb587dd"
+      },
+      "expressions": [
+        "'SELECT uid,username,firstname,lastname,avatar FROM users WHERE ' . $where\n            . ' ORDER BY firstname ASC,lastname ASC,username ASC LIMIT ' . $perPage . ' OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "$where": "is_active = 1 AND account_status = 'active' AND id <> :current_user_id",
+        "$perPage": 40,
+        "$offset": 0
+      },
+      "params": {
+        "current_user_id": "owner"
+      },
+      "tables": [
+        "users"
+      ],
+      "scope": "Справочник активных пользователей"
+    },
+    {
+      "id": "profile.search",
+      "module": "profile",
+      "source": "modules/profile/controllers/UserDirectoryController.php",
+      "method": "index",
+      "source_methods": {
+        "index": "eeb587dd"
+      },
+      "expressions": [
+        "'SELECT uid,username,firstname,lastname,avatar FROM users WHERE ' . $where\n            . ' ORDER BY firstname ASC,lastname ASC,username ASC LIMIT ' . $perPage . ' OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "$where": "is_active = 1 AND account_status = 'active' AND id <> :current_user_id AND (username LIKE :username_query OR firstname LIKE :firstname_query OR lastname LIKE :lastname_query OR CONCAT(firstname, ' ', lastname) LIKE :fullname_query)",
+        "$perPage": 40,
+        "$offset": 0
+      },
+      "params": {
+        "current_user_id": "owner",
+        "username_query": "user_search",
+        "firstname_query": "user_search",
+        "lastname_query": "user_search",
+        "fullname_query": "user_search"
+      },
+      "tables": [
+        "users"
+      ],
+      "scope": "Поиск пользователей"
+    },
+    {
+      "id": "admin.users",
+      "module": "admin",
+      "source": "modules/admin/services/AdminUserService.php",
+      "method": "searchUsers",
+      "source_methods": {
+        "searchUsers": "618f94ba"
+      },
+      "expressions": [
+        "'SELECT id,uid,username,email,firstname,patronymic,lastname,phone,role,is_active,account_status,deletion_requested_at,purge_after,anonymized_at,created_at '\n            . 'FROM users' . $whereSql\n            . ' ORDER BY ' . $sortColumn . ' ' . $directionSql . ', id ASC'\n            . ' LIMIT ' . $limit . ' OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "$whereSql": "",
+        "$sortColumn": "id",
+        "$directionSql": "ASC",
+        "$limit": 50,
+        "$offset": 0
+      },
+      "params": {},
+      "tables": [
+        "users"
+      ],
+      "scope": "Административный список"
+    },
+    {
+      "id": "admin.search",
+      "module": "admin",
+      "source": "modules/admin/services/AdminUserService.php",
+      "method": "searchUsers",
+      "source_methods": {
+        "searchUsers": "618f94ba"
+      },
+      "expressions": [
+        "'SELECT id,uid,username,email,firstname,patronymic,lastname,phone,role,is_active,account_status,deletion_requested_at,purge_after,anonymized_at,created_at '\n            . 'FROM users' . $whereSql\n            . ' ORDER BY ' . $sortColumn . ' ' . $directionSql . ', id ASC'\n            . ' LIMIT ' . $limit . ' OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "$whereSql": " WHERE (username LIKE :q_username OR email LIKE :q_email OR firstname LIKE :q_firstname OR lastname LIKE :q_lastname)",
+        "$sortColumn": "username",
+        "$directionSql": "ASC",
+        "$limit": 50,
+        "$offset": 0
+      },
+      "params": {
+        "q_username": "user_search",
+        "q_email": "user_search",
+        "q_firstname": "user_search",
+        "q_lastname": "user_search"
+      },
+      "tables": [
+        "users"
+      ],
+      "scope": "Административный поиск"
+    },
+    {
+      "id": "core.notification.list",
+      "module": "core",
+      "source": "app/services/notifications/DatabaseNotificationCenter.php",
+      "method": "listForUser",
+      "source_methods": {
+        "listForUser": "24d80eea",
+        "buildFilters": "ac6beed5"
+      },
+      "expressions": [
+        "'SELECT\n                n.id,\n                n.title,\n                n.body,\n                n.target_path,\n                n.read_at,\n                n.created_at,\n                e.event_name,\n                e.event_version,\n                e.source_name,\n                e.category,\n                e.importance,\n                e.occurred_at,\n                (SELECT COUNT(*)\n                 FROM notification_delivery_jobs dj_total\n                 WHERE dj_total.notification_id = n.id) AS delivery_total,\n                (SELECT COUNT(*)\n                 FROM notification_delivery_jobs dj_sent\n                 WHERE dj_sent.notification_id = n.id AND dj_sent.state = \\'sent\\') AS delivery_sent,\n                (SELECT COUNT(*)\n                 FROM notification_delivery_jobs dj_active\n                 WHERE dj_active.notification_id = n.id\n                   AND dj_active.state IN (\\'pending\\', \\'processing\\', \\'retry\\')) AS delivery_active,\n                (SELECT COUNT(*)\n                 FROM notification_delivery_jobs dj_failed\n                 WHERE dj_failed.notification_id = n.id AND dj_failed.state = \\'failed\\') AS delivery_failed\n             FROM notifications n\n             INNER JOIN notification_events e ON e.id = n.event_id\n             WHERE ' . $whereSql . '\n             ORDER BY n.created_at DESC, n.id DESC\n             LIMIT ' . $limit . ' OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "$whereSql": "n.recipient_user_id = :recipient_user_id AND n.read_at IS NULL",
+        "$limit": 20,
+        "$offset": 0
+      },
+      "params": {
+        "recipient_user_id": "owner"
+      },
+      "tables": [
+        "notifications",
+        "notification_events",
+        "notification_delivery_jobs"
+      ],
+      "scope": "Непрочитанные уведомления"
+    },
+    {
+      "id": "core.notification.unread",
+      "module": "core",
+      "source": "app/services/notifications/DatabaseNotificationCenter.php",
+      "method": "unreadCount",
+      "source_methods": {
+        "unreadCount": "cd16d7ba"
+      },
+      "expressions": [
+        "'SELECT COUNT(*)\n             FROM notifications\n             WHERE recipient_user_id = :recipient_user_id\n               AND read_at IS NULL'"
+      ],
+      "substitutions": {},
+      "params": {
+        "recipient_user_id": "owner"
+      },
+      "tables": [
+        "notifications"
+      ],
+      "scope": "Счётчик непрочитанных"
+    },
+    {
+      "id": "core.schema",
+      "module": "core",
+      "source": "core/SchemaReadiness.php",
+      "method": "inspect",
+      "source_methods": {
+        "inspect": "38d7eda0"
+      },
+      "expressions": [
+        "'SELECT t.table_name, c.column_name '\n                . 'FROM information_schema.tables t '\n                . 'LEFT JOIN information_schema.columns c '\n                . 'ON c.table_schema = t.table_schema '\n                . 'AND c.table_name = t.table_name '\n                . \"AND t.table_name = 'users' \"\n                . 'WHERE t.table_schema = DATABASE()'"
+      ],
+      "substitutions": {},
+      "params": {},
+      "tables": [
+        "users"
+      ],
+      "scope": "Проверка метаданных через штатный префикс"
+    }
+  ]
+}
