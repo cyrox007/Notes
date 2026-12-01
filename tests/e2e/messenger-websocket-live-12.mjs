@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const base = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18093')
@@ -139,6 +140,68 @@ try {
         'Получатель не восстановил сообщение из базы');
     assert.equal(restored.messages.length, 4, 'После повторного соединения потеряна история');
 
+    // Состав группы меняется штатными командами; старое соединение исключённого
+    // участника остаётся открытым, но больше не имеет доступа к этой группе.
+    const bobUid = await bob.evaluate(() => window.__wsAudit.events.find(e => e.action === 'Authorized')?.user_uid);
+    assert.ok(bobUid, 'Не удалось определить участника проверочного диалога');
+    const outsiderUid = await outsider.evaluate(() => window.__wsAudit.events.find(e => e.action === 'Authorized')?.user_uid);
+    assert.ok(outsiderUid, 'Не удалось определить постороннего пользователя');
+    const created = await sendAndWait(alice, 'MessangerSocket:create_dialog',
+        { type: 'group', name: marker + '-группа', participants: [bobUid, outsiderUid] }, 'dialog_created');
+    const groupUid = created.dialog.uid;
+    assert.ok(groupUid, 'Не создана проверочная группа');
+    const groupInfo = await sendAndWait(bob, 'GroupSocket:info', { dialog_uid: groupUid }, 'group_info');
+    assert.equal(groupInfo.group.current_role, 'member');
+
+    const fixture = (...args) => execFileSync('php', ['tests/e2e/messenger-websocket-verify-12.php', ...args], {
+        env: { ...process.env, E2E_ENABLE_MESSENGER: '1' }, stdio: 'inherit'
+    });
+    const mediaResponse = (page, uid) => page.evaluate(async id => {
+        const response = await fetch('/workspace/messenger/media/' + encodeURIComponent(id),
+            { credentials: 'same-origin', cache: 'no-store', redirect: 'manual' });
+        return response.status;
+    }, uid);
+    assert.equal(await mediaResponse(bob, attachmentUid), 200, 'Участник не может скачать своё доступное вложение');
+    // Имитируем нарушенную связь: вложение указывает на доступную постороннему
+    // группу, однако сообщение осталось в исходном закрытом диалоге.
+    fixture('--attachment-dialog', groupUid);
+    try {
+        assert.equal(await mediaResponse(outsider, attachmentUid), 404, 'Вложение из другого диалога раскрыто постороннему');
+    } finally {
+        fixture('--restore-attachment');
+    }
+
+    const bobGroupOffset = await bob.evaluate(() => window.__wsAudit.events.length);
+    await sendAndWait(alice, 'GroupSocket:remove_member', { dialog_uid: groupUid, member_uid: bobUid }, 'group_changed');
+    await receivedAfter(bob, bobGroupOffset, 'group_removed');
+    for (const [action, data] of [
+        ['GroupSocket:info', { dialog_uid: groupUid }],
+        ['GroupSocket:rename', { dialog_uid: groupUid, name: 'Недопустимое изменение' }],
+        ['MessangerSocket:load', { dialog_uid: groupUid }],
+        ['MessangerSocket:message_send', { dialog_uid: groupUid, message: 'Недопустимая запись' }]
+    ]) {
+        const rejected = await sendAndWait(bob, action, data, 'error');
+        assert.equal(rejected.code, 'forbidden', 'Исключённый участник получил доступ: ' + action);
+    }
+    const removedOffset = await bob.evaluate(() => window.__wsAudit.events.length);
+    const groupMessage = await sendAndWait(alice, 'MessangerSocket:message_send',
+        { dialog_uid: groupUid, message: marker + '-после исключения' }, 'send_message');
+    assert.ok(groupMessage.message.uid);
+    await sendAndWait(bob, 'MessangerSocket:get_dialogs', {}, 'get_dialogs');
+    assert.equal(await bob.evaluate(({ offset, uid }) => window.__wsAudit.events.slice(offset)
+        .some(e => e.action === 'send_message' && e.dialog_uid === uid), { offset: removedOffset, uid: groupUid }),
+    false, 'Исключённый участник получил новое сообщение группы');
+    await sendAndWait(alice, 'GroupSocket:delete_group', { dialog_uid: groupUid }, 'group_deleted');
+
+    // Блокируем тестовый аккаунт, не разрывая соединение на стороне браузера.
+    fixture('--block-target');
+    try {
+        await bob.waitForFunction(() => window.__wsAudit?.closed === true, null, { timeout: 15000 });
+        assert.notEqual(await mediaResponse(bob, attachmentUid), 200, 'Заблокированному пользователю доступен файл');
+        assert.equal(await alice.evaluate(() => window.__wsAudit.closed), false, 'Отзыв права затронул другого участника');
+    } finally {
+        fixture('--restore-target');
+    }
     await writeFile('/tmp/notes-messenger-12-websocket-marker', marker, { mode: 0o600 });
     console.log('[OK] Переподключение, история без дубликатов и защита чужого диалога подтверждены');
 } finally {

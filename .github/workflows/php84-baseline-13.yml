@@ -72,6 +72,8 @@ jobs:
           $tests = @(
             'profile_avatar_image_processor_contract.php',
             'profile_published_content_runtime.php',
+            'messenger_shared_presence_runtime.php',
+            'native_websocket_runtime_regressions.php',
             'notification_web_push_crypto_12.php',
             'notification_http_response_limit_12.php',
             'router_session_security_contract.php'

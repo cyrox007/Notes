@@ -457,7 +457,7 @@ final class MessengerMediaService
                 ON utd.dialog_id = a.dialog_id
                AND utd.user_id = u.id
                AND utd.is_deleted = 0
-             LEFT JOIN messages m ON m.id = a.message_id
+             LEFT JOIN messages m ON m.id = a.message_id AND m.dialog_id = a.dialog_id
              WHERE a.uid = :attachment_uid
                AND a.is_deleted = 0
                AND (

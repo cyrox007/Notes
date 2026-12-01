@@ -9,6 +9,8 @@ final class PresenceDatabase extends \Core\DatabaseManager {
         $this->pdo->sqliteCreateFunction('UNIX_TIMESTAMP',static fn($v)=>strtotime((string)$v.' UTC'));
         $this->pdo->setAttribute(PDO::ATTR_ERRMODE,PDO::ERRMODE_EXCEPTION);
         $this->pdo->exec("CREATE TABLE users(id INTEGER,uid TEXT,is_active INTEGER);
+        CREATE TABLE dialogs(id INTEGER,uid TEXT);
+        INSERT INTO dialogs VALUES(10,'dialog-a'),(20,'dialog-b');
         CREATE TABLE user_to_dialogs(dialog_id INTEGER,user_id INTEGER,is_deleted INTEGER);
         CREATE TABLE messenger_activity(dialog_id INTEGER,user_id INTEGER,activity TEXT,expires_at TEXT,updated_at TEXT,PRIMARY KEY(dialog_id,user_id,activity));
         INSERT INTO users VALUES(1,'alice',1),(2,'bob',1),(3,'outsider',1);
@@ -26,6 +28,10 @@ final class PresenceDatabase extends \Core\DatabaseManager {
     public function fetchAll(string $query,array $params=[]): array {
         return $this->execute($query,$params)->fetchAll(PDO::FETCH_ASSOC);
     }
+    public function fetchOne(string $query,array $params=[]): ?array {
+        $row=$this->execute($query,$params)->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : $row;
+    }
 }
 function check(bool $ok,string $message): void {if(!$ok)throw new RuntimeException($message);}
 $db=new PresenceDatabase();
@@ -38,11 +44,14 @@ check(count($a->onlineUids('alice'))===2,'Heartbeat must upsert, not duplicate')
 $lastSeen=$a->lastSeenByUid('alice');
 check(isset($lastSeen['bob'])&&!isset($lastSeen['outsider']),'Last seen must stay within shared dialogs');
 $db->pdo->exec("UPDATE messenger_activity SET expires_at='2000-01-01' WHERE user_id=2");
-$cleanup=new ReflectionMethod($a,'cleanupExpired');$cleanup->setAccessible(true);$cleanup->invoke($a);
+$cleanup=new ReflectionMethod($a,'cleanupExpired');$cleanup->invoke($a);
 check($a->lastSeenByUid('alice')['bob']===$lastSeen['bob'],'Expiry cleanup must retain last activity');
 check($a->onlineUids('alice')===['alice'],'Expired peers must become offline');
 $b->touchPresence('bob');$db->pdo->exec('UPDATE users SET is_active=0 WHERE id=2');
 check($a->onlineUids('alice')===['alice'],'Inactive peers must be offline');
-$db->pdo->exec('UPDATE users SET is_active=1 WHERE id=2; UPDATE user_to_dialogs SET is_deleted=1 WHERE user_id=2');
+$db->pdo->exec("UPDATE users SET is_active=1 WHERE id=2; INSERT INTO messenger_activity VALUES(10,2,'typing','2099-01-01','2026-01-01')");
+check($a->snapshot('alice','dialog-a')===[['user_uid'=>'bob','activity'=>'typing']],'Участник должен видеть текущую активность другого участника');
+$db->pdo->exec('UPDATE user_to_dialogs SET is_deleted=1 WHERE user_id=2');
+check($a->snapshot('alice','dialog-a')===[],'Исключённый участник не должен оставаться в снимке активности');
 check($a->onlineUids('alice')===['alice'],'Removed members must not leak presence');
 echo "[OK] shared presence, expiry, isolation and deactivated/removed users\n";
