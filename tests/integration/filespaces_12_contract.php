@@ -220,6 +220,47 @@ filespaceCheck((int) $unchanged === 0, 'личные файлы не должн�
 $events = (int) $pdo->query('SELECT COUNT(*) FROM file_space_events')->fetchColumn();
 filespaceCheck($events >= 7, 'значимые операции записаны в журнал');
 
+// Существующий контракт использует одноразовую БД. Проверяем публичную
+// ссылку на вложенную папку без записи файлов и без сохранения фикстур.
+require_once $root . '/app/services/PermissionService.php';
+require_once $root . '/modules/files/services/FileShareService.php';
+$pdo->beginTransaction();
+try {
+    $insert = $pdo->prepare("INSERT INTO user_files (uid,user_id,parent_id,name,type,is_deleted) VALUES (?,?,?,?,'folder',0)");
+    $insert->execute(['share-parent-fixture',$reader,null,'Родитель']);
+    $parent = (int) $pdo->lastInsertId();
+    $insert->execute(['share-child-fixture',$reader,$parent,'Вложенная папка']);
+    $child = (int) $pdo->lastInsertId();
+    $token = str_repeat('a',64);
+    $pdo->prepare('INSERT INTO file_shares (file_id,owner_user_id,share_token,is_active) VALUES (?,?,?,1)')
+        ->execute([$child,$reader,$token]);
+    $shares = new \App\Services\FileShareService($db);
+    $deniedShare = static function () use ($shares,$token): bool {
+        try {
+            $shares->resolveRoot($token);
+        } catch (\DomainException $error) {
+            return $error->getCode() === 404;
+        }
+        return false;
+    };
+    filespaceCheck((int) $shares->resolveRoot($token)['id'] === $child, 'действующая ссылка открывается');
+    $pdo->prepare("UPDATE users SET account_status='blocked' WHERE id=?")->execute([$reader]);
+    filespaceCheck($deniedShare(), 'блокировка владельца закрывает ранее выданную ссылку');
+    $pdo->prepare("UPDATE users SET account_status='active' WHERE id=?")->execute([$reader]);
+    $pdo->prepare('DELETE FROM user_roles WHERE user_id=?')->execute([$reader]);
+    filespaceCheck($deniedShare(), 'отзыв права модуля закрывает ранее выданную ссылку');
+    $pdo->prepare('INSERT INTO user_roles (user_id,role_id) VALUES (?,?)')->execute([$reader,$regularRole]);
+    $pdo->prepare('UPDATE user_files SET is_deleted=1 WHERE id=?')->execute([$parent]);
+    filespaceCheck($deniedShare(), 'удалённый предок закрывает прямую ссылку');
+    $pdo->prepare('UPDATE user_files SET is_deleted=0 WHERE id=?')->execute([$parent]);
+    $pdo->prepare('UPDATE file_shares SET owner_user_id=? WHERE share_token=?')->execute([$member,$token]);
+    filespaceCheck($deniedShare(), 'несовпадение владельца ссылки и объекта запрещено');
+    $pdo->prepare('UPDATE file_shares SET owner_user_id=?,is_active=0 WHERE share_token=?')->execute([$reader,$token]);
+    filespaceCheck($deniedShare(), 'отозванная ссылка недоступна');
+} finally {
+    $pdo->rollBack();
+}
+
 require __DIR__ . '/filespaces_transfers_12_scenarios.php';
 require __DIR__ . '/filespaces_operations_12_scenarios.php';
 require __DIR__ . '/filespaces_admin_12_scenarios.php';
