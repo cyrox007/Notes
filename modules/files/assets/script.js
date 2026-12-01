@@ -227,7 +227,10 @@ pageScope.onInit( function () {
                 return;
             }
             const formData = new FormData();
-            formData.append('file', file);
+            // WebKit может потерять multipart-тело при сериализации File с диска
+            // (WebKit #319985). Blob-срез сохраняет байты без чтения всего файла
+            // в JS-память; исходное имя передаём явно.
+            formData.append('file', file.slice(0, file.size, file.type), file.name);
             formData.append('parent_id', String(currentFolderId));
 
             resetProgress(file.name);

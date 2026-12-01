@@ -1,5 +1,8 @@
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const base = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18093') + (process.env.E2E_BASE_PATH || '/workspace');
 const channel = process.env.E2E_BROWSER_CHANNEL;
@@ -74,9 +77,17 @@ try {
     await page.locator('.file-manager__item').filter({ hasText: `AJAX folder ${stamp}` }).waitFor();
     const fileName = `ajax-${stamp}.txt`;
     const fileContent = `Проверка содержимого ${stamp}`;
-    await page.locator('#file-input').setInputFiles({ name: fileName, mimeType: 'text/plain', buffer: Buffer.from(fileContent, 'utf8') });
+    // Выбор существующего файла, а не только синтетического объекта из буфера.
+    const fileDir = await mkdtemp(join(tmpdir(), 'notes-ajax-file-'));
     const fileItem = page.locator('.file-manager__item').filter({ has: page.getByText(fileName, { exact: true }) });
-    await fileItem.waitFor();
+    try {
+        const path = join(fileDir, fileName);
+        await writeFile(path, fileContent, 'utf8');
+        await page.locator('#file-input').setInputFiles(path);
+        await fileItem.waitFor();
+    } finally {
+        await rm(fileDir, { recursive: true, force: true });
+    }
     const fileId = await fileItem.getAttribute('data-id');
     assert.ok(fileId, 'У загруженного файла отсутствует идентификатор');
     const downloaded = await page.evaluate(async url => {
