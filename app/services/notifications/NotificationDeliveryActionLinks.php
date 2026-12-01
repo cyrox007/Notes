@@ -40,6 +40,11 @@ final class NotificationDeliveryActionLinks
             return $job;
         }
 
+        // Ссылка просмотра не является разрешением на запись. Права проверяются при переходе.
+        $path = '/tasks/notification/' . $notificationId . '/preview';
+        $job['target_path'] = $path . '?open=1';
+        $job['open_url'] = $base . $job['target_path'];
+
         $token = ($job['event_name'] ?? '') === 'tasks.board_overdue_repeat'
             ? $this->tokens->issueForBoardTask($userId, $notificationId)
             : $this->tokens->issueForTask($userId, $notificationId, $uid);

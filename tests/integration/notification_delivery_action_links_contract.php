@@ -51,4 +51,10 @@ linkContract(str_contains($worker, "->decorate(")
 linkContract(!str_contains($links, 'error_log(') && !str_contains($links, 'last_result_code'),
     'Секрет не должен записываться в журналы или результаты попыток');
 
-echo "Ссылки подтверждения пяти личных каналов проверены\n";
+linkContract(str_contains($links, "'target_path'") && str_contains($links, "'open_url'")
+    && str_contains($links, '?open=1')
+    && str_contains((string) file_get_contents($root . '/app/services/notifications/BotNotificationChannel.php'), 'open_url')
+    && str_contains((string) file_get_contents($root . '/app/services/notifications/SmsGatewayNotificationChannel.php'), 'open_url')
+    && !str_contains($webhook, 'open_url'),
+    'Персональная ссылка просмотра доступна независимо от разрешения на изменение');
+echo "Ссылки просмотра и подтверждения пяти личных каналов проверены\n";

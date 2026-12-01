@@ -35,6 +35,13 @@ final class TaskBoardController extends Controller
             'options' => ['min_range' => 1, 'max_range' => intdiv(PHP_INT_MAX, TaskBoardService::BOARD_PAGE_SIZE)],
         ]) ?: 1;
         $boardUid = trim((string) $request->get('board', ''));
+        $focusedTask = $request->get('task', '');
+        if (!is_string($focusedTask) || ($focusedTask !== '' && ($boardUid === ''
+            || preg_match('/^[a-f0-9]{32}$/D', $focusedTask) !== 1))) {
+            http_response_code(404);
+            echo 'Задача не найдена';
+            return;
+        }
         $flash = $request->session('task_boards_flash');
         $request->unsetSession('task_boards_flash');
 
@@ -48,7 +55,10 @@ final class TaskBoardController extends Controller
             $canEditMembers = false;
             if ($boardUid !== '') {
                 $selected = $service->boardForUser($userId, $boardUid);
-                $tasks = $service->listTasks($userId, $boardUid);
+                $tasks = $service->listTasks($userId, $boardUid, $focusedTask !== '' ? $focusedTask : null);
+                if ($focusedTask !== '' && $tasks === []) {
+                    throw new DomainException('Задача не найдена или недоступна', 404);
+                }
                 $canEditMembers = !empty($selected['can_manage']) && ($selected['audience'] ?? null) === 'members';
                 if ($canEditMembers || (!empty($selected['can_write']) && !empty($policies['can_assign_tasks']))) {
                     $members = $service->members($userId, $boardUid);
@@ -69,6 +79,11 @@ final class TaskBoardController extends Controller
                 $activeUsers = $service->activeUsers();
             }
         } catch (DomainException $e) {
+            if ($focusedTask !== '' && (int) $e->getCode() === 404) {
+                http_response_code(404);
+                echo 'Задача не найдена или недоступна';
+                return;
+            }
             if ((int) $e->getCode() === 404 && $boardUid !== '') {
                 $request->setSession('task_boards_flash', ['type' => 'error', 'message' => $e->getMessage()]);
                 Router::getInstance()->redirect('task_boards', 'name');
@@ -91,6 +106,7 @@ final class TaskBoardController extends Controller
             'boardsHasNextPage' => $hasNextPage,
             'selectedBoard' => $selected,
             'boardTasks' => $tasks,
+            'focusedTask' => $focusedTask,
             'boardMembers' => $members,
             'activeUsers' => $activeUsers,
             'boardPolicies' => $policies,

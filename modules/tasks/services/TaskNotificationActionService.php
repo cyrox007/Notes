@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Tasks;
 
 use App\Services\PermissionService;
+use App\Services\TaskBoardService;
 use Core\DatabaseManager;
 use DateTimeImmutable;
 use DomainException;
@@ -91,6 +92,22 @@ final class TaskNotificationActionService
 
     public const BOARD_EVENT = 'tasks.board_overdue_repeat';
 
+    /** @return array{route:string,query:array<string,string>} */
+    public function openTarget(int $userId, int $notificationId): array
+    {
+        $notice = $this->loadNotice($userId, $notificationId);
+        $uid = self::taskUidFromEvent($notice);
+        if ($uid === null) {
+            throw new DomainException('Задача недоступна', 404);
+        }
+        if (($notice['event_name'] ?? null) === self::BOARD_EVENT) {
+            $task = (new TaskBoardService($this->db))->taskForUser($userId, $uid);
+            return ['route' => 'task_boards', 'query' => ['board' => (string) $task['board_uid'], 'task' => $uid]];
+        }
+        $this->loadPersonalTask($userId, $notice, true);
+        return ['route' => 'tasks', 'query' => ['task' => $uid]];
+    }
+
     public function boardVersion(int $userId, int $notificationId): ?int
     {
         $notice = $this->loadNotice($userId, $notificationId);
@@ -145,7 +162,12 @@ final class TaskNotificationActionService
     /** @return array<string,mixed> */
     private function loadTask(int $userId, int $notificationId): array
     {
-        $notice = $this->loadNotice($userId, $notificationId);
+        return $this->loadPersonalTask($userId, $this->loadNotice($userId, $notificationId));
+    }
+
+    /** @param array<string,mixed> $notice @return array<string,mixed> */
+    private function loadPersonalTask(int $userId, array $notice, bool $allowArchived = false): array
+    {
         $uid = self::taskUidFromEvent($notice);
         if ($uid === null || ($notice['event_name'] ?? null) === self::BOARD_EVENT) {
             throw new DomainException('Для этого уведомления нет действия по личной задаче', 422);
@@ -161,7 +183,7 @@ final class TaskNotificationActionService
         if ($task === null) {
             throw new DomainException('Задача больше не доступна', 404);
         }
-        if ($task['archived_at'] !== null) {
+        if (!$allowArchived && $task['archived_at'] !== null) {
             throw new DomainException('Архивную задачу нельзя изменить из уведомления', 409);
         }
         return $task;

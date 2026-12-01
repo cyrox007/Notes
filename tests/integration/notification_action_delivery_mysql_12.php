@@ -70,6 +70,8 @@ require_once $root . '/core/Config.php';
 require_once $root . '/core/DatabaseManager.php';
 require_once $root . '/core/MutationCommandStore.php';
 require_once $root . '/app/services/PermissionService.php';
+require_once $root . '/app/services/RolePolicyService.php';
+require_once $root . '/modules/tasks/services/TaskBoardService.php';
 require_once $root . '/modules/tasks/services/TaskVersionMutationService.php';
 require_once $root . '/modules/tasks/services/TaskNotificationActionService.php';
 require_once $root . '/app/services/notifications/NotificationService.php';
@@ -407,7 +409,58 @@ try {
         'штатная команда приняла задачу один раз; повтор и новые ссылки запрещены');
     deliveryActionAssert($db->fetchValue('SELECT status FROM tasks WHERE uid=:uid', [':uid' => $taskUid]) === 'pending',
         'командное принятие не изменило личную задачу');
-    echo "Сквозная MySQL-проверка: очередь, версия, перенос и принятие командной задачи успешно\n";
+    // Просмотр независим от токенов, назначения и версии изменяющей команды.
+    $personalToken = $tokens->issueForTask($userId, $expectedNotice, $taskUid);
+    $personalVersion = (int) $db->fetchValue('SELECT version FROM tasks WHERE uid=:uid', [':uid' => $taskUid]);
+    deliveryActionAssert(is_string($personalToken)
+        && $actions->openTarget($userId, $expectedNotice) === ['route' => 'tasks', 'query' => ['task' => $taskUid]]
+        && $tokens->inspect($userId, $personalToken, NotificationActionTokenStore::TASK_ACTIONS, $personalVersion) === $expectedNotice,
+        'открытие личной задачи не расходует токен');
+    deliveryActionAssert($actions->openTarget($userId, $boardNotice)
+        === ['route' => 'task_boards', 'query' => ['board' => $boardUid, 'task' => $taskUid]],
+        'открытие принятой командной задачи не зависит от токена, совпадение UID безопасно');
+    $deniedForeign = false;
+    try { $actions->openTarget($ownerId, $boardNotice); }
+    catch (DomainException $error) { $deniedForeign = $error->getCode() === 404; }
+    deliveryActionAssert($deniedForeign, 'чужое уведомление недоступно даже владельцу доски');
+    $db->execute('UPDATE tasks SET archived_at=UTC_TIMESTAMP() WHERE uid=:uid', [':uid' => $taskUid]);
+    deliveryActionAssert($actions->openTarget($userId, $expectedNotice)['query']['task'] === $taskUid,
+        'собственную архивную задачу можно открыть без изменения');
+    $db->execute("UPDATE task_board_members SET role='viewer' WHERE board_id=:board AND user_id=:user", $membership);
+    $db->execute('DELETE FROM task_board_assignees WHERE task_id=:item AND user_id=:user', $assignment);
+    deliveryActionAssert($actions->openTarget($userId, $boardNotice)['query']['board'] === $boardUid,
+        'наблюдатель с правом чтения может открыть доску даже без назначения');
+    $boardService = new \App\Services\TaskBoardService($db);
+    $otherUid = bin2hex(random_bytes(16));
+    $db->execute('INSERT INTO task_board_items (uid,board_id,creator_user_id,title) VALUES (:uid,:board,:owner,:title)',
+        [':uid' => $otherUid, ':board' => $boardId, ':owner' => $ownerId, ':title' => 'Другая задача']);
+    $focused = $boardService->listTasks($userId, $boardUid, $taskUid);
+    deliveryActionAssert(count($focused) === 1 && $focused[0]['uid'] === $taskUid
+        && count($boardService->listTasks($userId, $boardUid)) === 2
+        && $boardService->listTasks($userId, $boardUid, str_repeat('f', 32)) === [],
+        'точный UID не подменяется соседней задачей и не меняет общий список');
+    $decorator = new NotificationDeliveryActionLinks($tokens, 'https://notes.example.test/workspace');
+    // Повторно декорируем чистое задание, как это делает worker.
+    unset($outbound['action_url'], $outbound['open_url']);
+    $readOnlyJob = $decorator->decorate($outbound + ['recipient_eligible' => true, 'channel_enabled' => true]);
+    deliveryActionAssert(!isset($readOnlyJob['action_url'])
+        && ($readOnlyJob['target_path'] ?? '') === '/tasks/notification/' . $boardNotice . '/preview?open=1'
+        && ($readOnlyJob['open_url'] ?? '') === 'https://notes.example.test/workspace/tasks/notification/' . $boardNotice . '/preview?open=1',
+        'даже без разрешения на изменение персональное уведомление содержит ссылку просмотра с BASE_PATH');
+    $db->execute('DELETE FROM task_board_members WHERE board_id=:board AND user_id=:user', $membership);
+    $deniedBoard = false;
+    try { $actions->openTarget($userId, $boardNotice); }
+    catch (DomainException $error) { $deniedBoard = $error->getCode() === 404; }
+    deliveryActionAssert($deniedBoard, 'после отзыва членства ссылка просмотра недоступна');
+    $db->execute('UPDATE tasks SET is_deleted=1 WHERE uid=:uid', [':uid' => $taskUid]);
+    $deniedDeleted = false;
+    try { $actions->openTarget($userId, $expectedNotice); }
+    catch (DomainException $error) { $deniedDeleted = $error->getCode() === 404; }
+    deliveryActionAssert($deniedDeleted, 'удалённая задача не открывается');
+    deliveryActionAssert((int) $db->fetchValue('SELECT version FROM task_board_items WHERE id=:id', [':id' => $itemId]) === 10
+        && (int) $db->fetchValue('SELECT version FROM tasks WHERE uid=:uid', [':uid' => $taskUid]) === $personalVersion,
+        'просмотр не создаёт версионных изменений');
+    echo "Сквозная MySQL-проверка: очередь, версия, перенос, принятие и открытие задачи успешно\n";
 } finally {
     if ($eventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $eventId]);

@@ -36,7 +36,7 @@ ob_start();
             </div>
         </div>
         <button class="filter-btn" type="button" data-notification-action-confirm disabled>Подтвердить действие</button>
-        <a class="filter-btn" href="<?= $view->e($view->route('tasks')) ?>">Вернуться к задачам</a>
+        <a class="filter-btn" href="<?= $view->e($view->route('task_notification_preview', ['notificationId' => $notificationId]) . '?open=1') ?>">Открыть задачу</a>
     </div>
 </section>
 <?php

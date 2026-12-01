@@ -105,19 +105,22 @@ final class TaskMutationController extends Controller
      */
     public function previewExternalNotification(Request $request, int $notificationId): void
     {
-        $userId = $this->currentUserId($request);
-        $exists = DatabaseManager::getInstance()->fetchValue(
-            'SELECT id FROM notifications WHERE id = :id AND recipient_user_id = :user LIMIT 1',
-            [':id' => $notificationId, ':user' => $userId]
-        );
-        if ($exists === null) {
-            http_response_code(404);
-            echo 'Уведомление недоступно';
-            return;
-        }
-
         header('Cache-Control: no-store');
         header('Referrer-Policy: no-referrer');
+        try {
+            $target = (new TaskNotificationActionService(DatabaseManager::getInstance()))
+                ->openTarget($this->currentUserId($request), $notificationId);
+        } catch (DomainException|InvalidArgumentException $error) {
+            http_response_code($error->getCode() === 403 ? 403 : 404);
+            echo 'Задача недоступна';
+            return;
+        }
+        if ($request->get('open', '') === '1') {
+            $router = Router::getInstance();
+            $url = $router->getRoute($target['route']) . '?' . http_build_query($target['query'], '', '&', PHP_QUERY_RFC3986);
+            $router->redirect($url, 'url');
+            return;
+        }
         $this->render_template('@tasks/notification-confirm', [
             'notificationId' => $notificationId,
         ]);

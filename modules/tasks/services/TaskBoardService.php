@@ -303,16 +303,22 @@ final class TaskBoardService
     }
 
     /** @return list<array<string,mixed>> */
-    public function listTasks(int $userId, string $boardUid): array
+    public function listTasks(int $userId, string $boardUid, ?string $taskUid = null): array
     {
         $board = $this->boardForUser($userId, $boardUid);
+        $params = [':board_id' => (int) $board['id']];
+        $focusSql = '';
+        if ($taskUid !== null) {
+            $focusSql = ' AND i.uid = :focused_uid';
+            $params[':focused_uid'] = $taskUid;
+        }
         $rows = $this->db->fetchAll(
             "SELECT i.*,creator.username AS creator_username
              FROM task_board_items i
              INNER JOIN users creator ON creator.id = i.creator_user_id
-             WHERE i.board_id = :board_id AND i.is_deleted = 0
+             WHERE i.board_id = :board_id AND i.is_deleted = 0" . $focusSql . "
              ORDER BY FIELD(i.status,'pending','studying','in_progress','review','completed'),i.updated_at DESC,i.id DESC",
-            [':board_id' => (int) $board['id']]
+            $params
         );
 
         if ($rows === []) {
