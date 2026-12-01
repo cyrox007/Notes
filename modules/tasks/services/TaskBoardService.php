@@ -35,11 +35,18 @@ final class TaskBoardService
     {
     }
 
+    public const BOARD_PAGE_SIZE = 50;
+
     /** @return list<array<string,mixed>> */
-    public function listBoards(int $userId): array
+    public function listBoards(int $userId, ?int $page = null): array
     {
         $this->ensureSchema();
         $this->assertActiveUser($userId);
+        $pagination = '';
+        if ($page !== null) {
+            $offset = (max(1, min($page, intdiv(PHP_INT_MAX, self::BOARD_PAGE_SIZE))) - 1) * self::BOARD_PAGE_SIZE;
+            $pagination = ' LIMIT ' . (self::BOARD_PAGE_SIZE + 1) . ' OFFSET ' . $offset;
+        }
 
         return $this->db->fetchAll(
             "SELECT DISTINCT
@@ -65,7 +72,7 @@ final class TaskBoardService
              LEFT JOIN task_board_members bm ON bm.board_id = b.id AND bm.user_id = :user_id_member
              WHERE b.is_archived = 0
                AND (b.owner_user_id = :user_id_filter OR bm.user_id IS NOT NULL OR b.audience = 'all_active')
-             ORDER BY b.updated_at DESC,b.id DESC",
+             ORDER BY b.updated_at DESC,b.id DESC" . $pagination,
             [
                 ':user_id_owner' => $userId,
                 ':user_id_member' => $userId,

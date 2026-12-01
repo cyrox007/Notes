@@ -65,16 +65,20 @@ final class FileShareService
         return $this->sharePayload($row, $item);
     }
 
+    public const OWNER_SHARE_PAGE_SIZE = 50;
+
     /** @return list<array<string,mixed>> */
-    public function listOwnerShares(int $userId): array
+    public function listOwnerShares(int $userId, int $page = 1): array
     {
         $this->requireFilesUse($userId);
+        $offset = (max(1, min($page, intdiv(PHP_INT_MAX, self::OWNER_SHARE_PAGE_SIZE))) - 1) * self::OWNER_SHARE_PAGE_SIZE;
         $rows = $this->db()->fetchAll(
             'SELECT fs.id,fs.share_token,fs.expires_at,fs.created_at,fs.is_active,'
             . 'uf.uid,uf.name,uf.extension,uf.type,uf.size,uf.is_deleted '
             . 'FROM file_shares fs INNER JOIN user_files uf ON uf.id = fs.file_id '
             . 'WHERE fs.owner_user_id = :owner_user_id '
-            . 'ORDER BY fs.created_at DESC, fs.id DESC',
+            . 'ORDER BY fs.created_at DESC, fs.id DESC LIMIT ' . (self::OWNER_SHARE_PAGE_SIZE + 1)
+            . ' OFFSET ' . $offset,
             [':owner_user_id' => $userId]
         );
         $now = time();

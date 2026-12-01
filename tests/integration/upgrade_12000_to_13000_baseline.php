@@ -120,10 +120,10 @@ $storage = (string) getenv('UPGRADE_TEST_STORAGE');
 checkUpgrade(PHP_VERSION_ID >= 80400 && getenv('CI') === 'true', 'Испытание разрешено только в CI на PHP 8.4+');
 checkUpgrade($dbName === 'workspace_upgrade_13_test' && $host === '127.0.0.1', 'Требуется отдельная одноразовая локальная БД');
 checkUpgrade(in_array($prefix, ['', 'nt13_'], true), 'Неизвестный тестовый DBPREFIX');
-checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'backup', 'restore', 'verify'], true), 'Не задан опубликованный источник или режим');
+checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'backup', 'restore', 'verify-source', 'verify'], true), 'Не задан опубликованный источник или режим');
 checkUpgrade($storage !== '' && is_dir(dirname($storage)) && !is_link($storage), 'Не задан отдельный каталог испытания');
 
-$runtime = in_array($phase, ['restore', 'verify'], true) ? $root : $source;
+$runtime = in_array($phase, ['restore', 'verify-source', 'verify'], true) ? $root : $source;
 require_once $runtime . '/core/ModuleManifest.php';
 require_once $runtime . '/core/DatabaseOwnership.php';
 require_once $runtime . '/core/InstallerDatabaseService.php';
@@ -222,15 +222,22 @@ require_once $root . '/core/UpdateMigrationPreflight.php';
 require_once $root . '/core/UpdateMigrationPostcheck.php';
 $targetManifest = new MigrationManifest($root);
 $targetOwnership = DatabaseOwnership::fromPackageRoot($root);
-checkUpgrade($names === $targetManifest->names(), 'Появились новые SQL-миграции: расширьте данный сценарий');
-checkUpgrade($sourceSelected === $targetOwnership->migrationNamesInCanonicalOrder($names), 'Изменился состав миграций модулей');
+$newMigration = '20261201_file_shares_owner_created_index.sql';
+checkUpgrade([...$names, $newMigration] === $targetManifest->names(), 'Неизвестные новые SQL-миграции');
+checkUpgrade([...$sourceSelected, $newMigration] === $targetOwnership->migrationNamesInCanonicalOrder($targetManifest->names()), 'Изменился состав миграций модулей');
 checkUpgrade($sourceOwnership->tables() === $targetOwnership->tables(), 'Изменился состав таблиц');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
     checkUpgrade(hash_equals(hash('sha256', $sourceManifest->readMigration($name)), hash('sha256', $targetManifest->readMigration($name))), 'Изменена историческая миграция: ' . $name);
 }
 foreach ($sourceOwnership->schemaFiles() as $file) {
-    checkUpgrade(hash_file('sha256', $source . '/' . $file) === hash_file('sha256', $root . '/' . $file), 'Изменена исходная схема: ' . $file);
+    $sourceSchema = file_get_contents($source . '/' . $file);
+    $targetSchema = file_get_contents($root . '/' . $file);
+    if ($file === 'database/file_manager_module_schema.sql') {
+        $targetSchema = preg_replace('/^ *KEY `idx_file_shares_owner_created` \(`owner_user_id`, `created_at`, `id`\),\R/m', '', $targetSchema, 1, $changes);
+        checkUpgrade($changes === 1, 'Новый индекс отсутствует в канонической схеме');
+    }
+    checkUpgrade($sourceSchema === $targetSchema, 'Изменена исходная схема: ' . $file);
 }
 $db = new PrefixMysqli($host, $user, $password, $dbName, $port);
 $db->set_charset('utf8mb4');
@@ -344,17 +351,35 @@ unset($withoutLedger[$ledger]);
 checkUpgrade($initial === $withoutLedger, 'Подготовка журнала изменила данные');
 
 $checked = $preflight->check($db, 12000);
-checkUpgrade($checked['ledger_present'] && $checked['pending'] === 0, 'Предварительная проверка не подтвердила неизменный SQL');
+checkUpgrade($checked['ledger_present'] && array_column($checked['pending_migrations'], 'name') === [$newMigration],
+    'Предварительная проверка не выделила единственную новую миграцию');
+if ($phase === 'verify-source') {
+    checkUpgrade(snapshotDatabase($raw) === $tracked, 'Проверка миграции изменила исходную БД');
+    echo 'Исходный журнал готов, миграция индекса ожидает обновления.', PHP_EOL;
+    exit(0);
+}
+$applied = $runner->run(false, 12000);
+checkUpgrade($applied['applied'] === 1 && $applied['pending'] === 0, 'Не применена миграция индекса');
+$fileShares = $db->namespace->name('file_shares');
+$index = $raw->query("SELECT COLUMN_NAME FROM information_schema.statistics
+    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$fileShares}'
+      AND INDEX_NAME='idx_file_shares_owner_created' ORDER BY SEQ_IN_INDEX")->fetch_all(MYSQLI_NUM);
+checkUpgrade(array_column($index, 0) === ['owner_user_id', 'created_at', 'id'], 'Неверный индекс публичных ссылок');
+$afterIndex = snapshotDatabase($raw);
+checkUpgrade($afterIndex[$fileShares]['rows'] === $tracked[$fileShares]['rows'], 'Индекс изменил данные публичных ссылок');
+$withoutIndexChanges = $afterIndex;
+$withoutIndexChanges[$fileShares] = $tracked[$fileShares];
+$withoutIndexChanges[$ledger] = $tracked[$ledger];
+checkUpgrade($withoutIndexChanges === $tracked, 'Миграция изменила посторонние таблицы');
 for ($i = 0; $i < 2; $i++) {
-    $applied = $runner->run(false, 12000);
-    checkUpgrade($applied['applied'] === 0 && $applied['pending'] === 0, 'Повторное применение изменило исторический набор');
-    UpdateMigrationPostcheck::assertComplete($runner->run(true, 12000)['stdout']);
-    [$code, $output] = runCli($root, false);
+    $repeated = $runner->run(false, 12000);
+    checkUpgrade($repeated['applied'] === 0 && $repeated['pending'] === 0, 'Повторное применение изменило журнал');
+    [$code, $output] = runCli($root, $i === 0);
     checkUpgrade($code === 0, 'CLI миграций: ' . $output);
-    [$code, $output] = runCli($root, true);
-    checkUpgrade($code === 0, 'CLI проверки: ' . $output);
-    UpdateMigrationPostcheck::assertComplete($output);
-    checkUpgrade(snapshotDatabase($raw) === $tracked, 'Изменилась структура или содержимое исходных таблиц/журнала');
+    [$statusCode, $statusOutput] = runCli($root, true);
+    checkUpgrade($statusCode === 0, 'Статус CLI миграций: ' . $statusOutput);
+    UpdateMigrationPostcheck::assertComplete($statusOutput);
+    checkUpgrade(snapshotDatabase($raw) === $afterIndex, 'Повтор изменил структуру или данные');
     checkUpgrade(hash_file('sha256', $filePath) === $fileHash, 'Изменился контрольный файл');
 }
 echo 'Подтверждены неизменность ' . count($names) . ' SQL-файлов, ' . count($sourceOwnership->moduleIds())

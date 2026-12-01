@@ -101,11 +101,11 @@ if (($profile12['nominal_users'] ?? 0) < 1000 || ($profile12['peak_users'] ?? 0)
 }
 
 $workflow = (string) file_get_contents($root . '/.github/workflows/performance-runner-contract.yml');
-if (!str_contains($workflow, "branches: ['1.1', '1.2']")) {
-    throw new RuntimeException('Нагрузочный контракт должен работать в ветке 1.2');
+if (!str_contains($workflow, "branches: ['1.1', '1.2', '1.3']")) {
+    throw new RuntimeException('Нагрузочный контракт должен работать для PR в ветку 1.3');
 }
-if (!str_contains($workflow, "'1.1', '1.2', 'perf/1.1-1000-users-runner-*'")) {
-    throw new RuntimeException('Проверка обязательна и после прямого обновления ветки 1.2');
+if (!str_contains($workflow, "'1.1', '1.2', '1.3', 'perf/1.1-1000-users-runner-*'")) {
+    throw new RuntimeException('Проверка обязательна и после прямого обновления ветки 1.3');
 }
 if (!str_contains($workflow, 'node tests/integration/performance_runner_smoke_12.mjs')) {
     throw new RuntimeException('В CI отсутствует локальное HTTP-испытание генератора');
@@ -160,6 +160,8 @@ assertMarkers($files['metrics'], [
     'Slow_queries',
     'Innodb_row_lock_current_waits',
     'notification_jobs_ready',
+    'SqlProfile::delta',
+    'sql-snapshot',
     'calendar_reminders_pending',
     'messenger_activity_active',
     '/proc/diskstats',
@@ -174,6 +176,8 @@ assertMarkers($files['reference'], [
     'load-runner.mjs',
     'sha256sum',
     'manifest.txt',
+    'sql-profile.json',
+    'sql_profile_exit',
 ], 'Эталонный запуск');
 
 $readme = (string) file_get_contents($files['readme']);

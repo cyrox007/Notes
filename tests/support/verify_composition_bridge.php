@@ -46,8 +46,16 @@ try {
     bridgeAssert(!$db->physicalTableExists($physical), 'Имя новой таблицы уже занято');
     $initial = $db->query('SELECT migration,checksum FROM schema_migrations ORDER BY id')->fetch_all(MYSQLI_ASSOC);
     $positive = $check();
-    bridgeAssert($positive['pending'] === 1 && $positive['pending_migrations'][0]['name'] === $migration,
-        'Мост не выделил ровно одну новую миграцию');
+    // Кандидат содержит и штатную миграцию Files, и новый стендовый модуль.
+    // Проверяем точный состав и контрольные суммы, а не только количество.
+    $expectedPending = ['20261201_file_shares_owner_created_index.sql', $migration];
+    $actualPending = array_column($positive['pending_migrations'], 'name');
+    bridgeAssert($positive['pending'] === count($expectedPending) && $actualPending === $expectedPending,
+        'Мост не выделил точный список новых миграций: ' . implode(', ', $actualPending));
+    foreach ($positive['pending_migrations'] as $entry) {
+        bridgeAssert(hash_equals((string) hash_file('sha256', $target . '/database/migrations/' . $entry['name']),
+            (string) $entry['sha256']), 'Не совпадает контрольная сумма новой миграции: ' . $entry['name']);
+    }
 
     $raw->query('CREATE TABLE ' . $quoted . ' (id INT PRIMARY KEY) ENGINE=InnoDB');
     try {

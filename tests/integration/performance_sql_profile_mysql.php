@@ -1,0 +1,117 @@
+<?php
+
+declare(strict_types=1);
+
+require_once dirname(__DIR__, 2) . '/core/CliRuntime.php';
+$root = \Core\CliRuntime::loadEnvironment();
+\Core\CliRuntime::registerAutoloader($root);
+require_once $root . '/tools/performance/SqlProfile.php';
+
+function checkSqlProfile(bool $ok, string $message): void
+{
+    if (!$ok) {
+        throw new RuntimeException($message);
+    }
+}
+
+if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
+    || getenv('DBNAME') !== 'workspace_sql_profile_test') {
+    throw new RuntimeException('Тест разрешён только на одноразовой БД CI');
+}
+$profile = SqlProfile::connect();
+$config = \Core\Config::$db_connection;
+$dsn = 'mysql:host=' . $config['hostname'] . ';port=' . $config['port'] . ';dbname=' . $config['database'];
+$admin = new PDO('mysql:host=' . $config['hostname'] . ';port=' . $config['port'],
+    $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$settings = $admin->query(
+    "SHOW GLOBAL VARIABLES WHERE Variable_name IN
+    ('general_log','slow_query_log','log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements')"
+)->fetchAll(PDO::FETCH_KEY_PAIR);
+$settings = array_change_key_case($settings, CASE_LOWER);
+checkSqlProfile($settings['slow_query_log'] === 'OFF' && $settings['general_log'] === 'OFF', 'Ожидался чистый одноразовый стенд');
+try {
+    $admin->exec("SET GLOBAL log_output='TABLE'");
+    $admin->exec('SET GLOBAL long_query_time=0');
+    $admin->exec('SET GLOBAL min_examined_row_limit=0');
+    $admin->exec('SET GLOBAL log_slow_admin_statements=ON');
+    $admin->exec('SET GLOBAL slow_query_log=ON');
+    $admin->exec('SET GLOBAL general_log=ON');
+    foreach (['', 'stage2_'] as $prefix) {
+        putenv('DBPREFIX=' . $prefix);
+        $pdo = new \Core\PrefixPDO($dsn, $config['username'], $config['password'], [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false,
+        ]);
+        $mysqli = new \Core\PrefixMysqli($config['hostname'], $config['username'], $config['password'],
+            $config['database'], (int) $config['port']);
+        $pdo->exec('CREATE TABLE notes (id INT PRIMARY KEY, content VARCHAR(100)) ENGINE=InnoDB');
+        $pdo->exec("INSERT INTO notes VALUES (1,'synthetic')");
+        $before = $profile->snapshot(true);
+        $statement = $pdo->prepare('SELECT content FROM notes WHERE id = ? AND ? <> ?');
+        $secret = 'SQL_PROFILE_SECRET_19281';
+        foreach ([1, 2, 3] as $i) {
+            $statement->execute([$i, $secret, 'other']);
+            $statement->fetchAll();
+            $statement->closeCursor();
+        }
+        $mysqli->query("SELECT SLEEP(0.02), content FROM notes WHERE id=1")->free();
+        $pdo->beginTransaction();
+        $pdo->exec("UPDATE notes SET content='changed' WHERE id=1");
+        $pdo->commit();
+        $after = $profile->snapshot(true);
+        $delta = SqlProfile::delta($before, $after);
+        $logged = $profile->slowInterval($before, $after);
+        checkSqlProfile($logged['valid'], 'Журнал не подтвердил native Execute: ' . $logged['native_executions'] . '/' . $logged['native_execute_global'] . '; не разобрано: ' . $logged['unclassified_executions']);
+        checkSqlProfile($delta['valid'] && $delta['executions'] >= 3, 'Не получена достоверная статистика');
+        checkSqlProfile((int) $delta['native_execute_global'] >= 3, 'Не учтены выполнения native prepared statements');
+        checkSqlProfile(!str_contains(json_encode([$before, $after, $delta, $logged], JSON_THROW_ON_ERROR), $secret),
+            'Параметр запроса попал в артефакт');
+        $rows = $delta['digests'];
+        $prepared = array_values(array_filter($rows, static fn (array $r): bool =>
+            str_contains(strtolower($r['template']), 'content') && str_contains(strtolower($r['template']), 'where')
+            && !str_contains(strtolower($r['template']), 'sleep') && str_starts_with(strtoupper($r['template']), 'SELECT')));
+        // Нативный протокол не на каждой конфигурации даёт отпечаток.
+        // Не выдаём глобальный счётчик Execute за покрытие SQL-шаблонов.
+        echo 'DBPREFIX=' . $prefix . ': native Execute=' . $delta['native_execute_global']
+            . '; выполнения видимого подготовленного шаблона=' . array_sum(array_column($prepared, 'executions')) . PHP_EOL;
+        $loggedPrepared = array_filter($logged['digests'], static fn (array $r): bool =>
+            str_contains(strtolower($r['template']), 'content') && str_contains(strtolower($r['template']), 'where')
+            && !str_contains(strtolower($r['template']), 'sleep') && str_starts_with(strtoupper($r['template']), 'SELECT'));
+        checkSqlProfile(array_sum(array_column($loggedPrepared, 'executions')) === 3,
+            'General Log не подтвердил ровно три исполнения подготовленного шаблона');
+        checkSqlProfile(array_sum(array_column($loggedPrepared, 'timed_executions')) === 3,
+            'Slow Log не подтвердил время трёх исполнений: ' . array_sum(array_column($loggedPrepared, 'timed_executions')));
+        $counts = $profile->generalCounts($before['mysql_time']);
+        checkSqlProfile($counts['native_executions'] === 3, 'Общий счётчик General Log не исключил Prepare');
+        $slow = array_values(array_filter($rows, static fn (array $r): bool => str_contains(strtolower($r['template']), 'sleep')));
+        checkSqlProfile(count($slow) === 1 && $slow[0]['mean_ms'] >= 10, 'Не выявлен медленный запрос mysqli');
+        $commits = array_filter($rows, static fn (array $r): bool => strtoupper(trim($r['template'])) === 'COMMIT');
+        checkSqlProfile(count($commits) === 1, 'Не учтён COMMIT');
+        $bad = $after;
+        $bad['uptime'] = -1;
+        try {
+            SqlProfile::delta($before, $bad);
+            throw new LogicException('Перезапуск ошибочно принят');
+        } catch (RuntimeException) {
+            // Ожидаемый отказ.
+        }
+        $bad = $after;
+        $bad['overflow'] = (string) ((int) $after['overflow'] + 1);
+        checkSqlProfile(!SqlProfile::delta($before, $bad)['valid'], 'Переполнение скрыто');
+        $statement = null;
+        $mysqli->close();
+        $pdo->exec('DROP TABLE notes');
+        $pdo = null;
+        $profile->waitForQuiet();
+    }
+} finally {
+    $admin->exec('SET GLOBAL general_log=OFF');
+    $admin->exec('SET GLOBAL slow_query_log=OFF');
+    $admin->exec('SET GLOBAL log_output=' . $admin->quote($settings['log_output']));
+    $admin->exec('SET GLOBAL long_query_time=' . (float) $settings['long_query_time']);
+    $admin->exec('SET GLOBAL min_examined_row_limit=' . (int) $settings['min_examined_row_limit']);
+    $admin->exec('SET GLOBAL log_slow_admin_statements=' . ($settings['log_slow_admin_statements'] === 'ON' ? 'ON' : 'OFF'));
+    // Уничтожаем сырые синтетические строки только на одноразовом CI.
+    $admin->exec('TRUNCATE TABLE mysql.slow_log');
+    $admin->exec('TRUNCATE TABLE mysql.general_log');
+}
+echo "SQL-профиль MySQL 8.4: дельты, медленные запросы, DBPREFIX, изоляция и отсутствие параметров проверены.\n";

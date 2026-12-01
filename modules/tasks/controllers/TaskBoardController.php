@@ -28,20 +28,31 @@ final class TaskBoardController extends Controller
         $selected = null;
         $tasks = [];
         $members = [];
+        $activeUsers = [];
         $stats = ['pending' => 0, 'in_progress' => 0, 'studying' => 0, 'review' => 0, 'completed' => 0];
         $operational = null;
+        $page = filter_var($request->get('page', 1), FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 1, 'max_range' => intdiv(PHP_INT_MAX, TaskBoardService::BOARD_PAGE_SIZE)],
+        ]) ?: 1;
         $boardUid = trim((string) $request->get('board', ''));
         $flash = $request->session('task_boards_flash');
         $request->unsetSession('task_boards_flash');
 
         try {
-            $boards = $service->listBoards($userId);
+            $boards = $service->listBoards($userId, $page);
+            $hasNextPage = count($boards) > TaskBoardService::BOARD_PAGE_SIZE;
+            if ($hasNextPage) {
+                array_pop($boards);
+            }
             $policies = $service->policySnapshot($userId);
-            $activeUsers = $service->activeUsers();
+            $canEditMembers = false;
             if ($boardUid !== '') {
                 $selected = $service->boardForUser($userId, $boardUid);
                 $tasks = $service->listTasks($userId, $boardUid);
-                $members = $service->members($userId, $boardUid);
+                $canEditMembers = !empty($selected['can_manage']) && ($selected['audience'] ?? null) === 'members';
+                if ($canEditMembers || (!empty($selected['can_write']) && !empty($policies['can_assign_tasks']))) {
+                    $members = $service->members($userId, $boardUid);
+                }
                 if (!empty($selected['can_manage'])) {
                     $operational = (new \Modules\Tasks\TaskBoardOperationalSummary(
                         \Core\DatabaseManager::getInstance()
@@ -53,6 +64,9 @@ final class TaskBoardController extends Controller
                         $stats[$status]++;
                     }
                 }
+            }
+            if (!empty($policies['can_create_shared_boards']) || $canEditMembers) {
+                $activeUsers = $service->activeUsers();
             }
         } catch (DomainException $e) {
             if ((int) $e->getCode() === 404 && $boardUid !== '') {
@@ -73,6 +87,8 @@ final class TaskBoardController extends Controller
         $this->render_template('@tasks/boards', [
             'user' => $user,
             'boards' => $boards,
+            'boardsPage' => $page,
+            'boardsHasNextPage' => $hasNextPage,
             'selectedBoard' => $selected,
             'boardTasks' => $tasks,
             'boardMembers' => $members,

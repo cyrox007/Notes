@@ -9,12 +9,12 @@ import argparse
 import json
 import os
 import pathlib
-import re
 import statistics
 import subprocess
 import uuid
 
 from filespaces_http_load_12 import Fields, connect, multipart, request
+from performance_sql_profile import general_counts
 
 
 def mysql_command(statement):
@@ -29,50 +29,17 @@ def mysql_command(statement):
     return result.stdout
 
 
-def sql_template(statement):
-    """Оставить тип команды и имена таблиц без значений и пользовательских данных."""
-    normalized = " ".join(statement.split())
-    command = normalized.split(" ", 1)[0].upper() if normalized else "UNKNOWN"
-    tables = re.findall(
-        r"\b(?:FROM|JOIN|INTO|UPDATE)\s+[\x60a-zA-Z0-9_.]+",
-        normalized, flags=re.IGNORECASE
-    )
-    table_names = []
-    for match in tables:
-        table = match.split(None, 1)[-1].strip(chr(96)).split(".")[-1].strip(chr(96))
-        if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table):
-            table_names.append(table)
-    if command in ("START", "COMMIT", "ROLLBACK", "SET"):
-        return command
-    return command + (" " + " ".join(table_names[:8]) if table_names else "")
-
-
 def measured(opener, url, method="GET", payload=None, headers=None):
-    # Включать журнал только между отправкой одного HTTP-запроса и его ответом.
-    # Не извлекать из MySQL параметры файлов, cookie и другую персональную информацию.
-    mysql_command(
-        "SET GLOBAL general_log=OFF; "
-        "SET GLOBAL log_output='TABLE'; "
-        "TRUNCATE TABLE mysql.general_log; "
-        "SET GLOBAL general_log=ON"
-    )
+    # Общий компонент сам исключает наблюдателя и подготовку выражений.
+    # До отключения журнала дожидаемся завершения соединений приложения.
+    mysql_command("SET GLOBAL log_output='TABLE'; SET GLOBAL general_log=ON")
     try:
+        started = mysql_command("SELECT CAST(NOW(6) AS CHAR)").strip()
         status, body, latency = request(opener, url, method, payload, headers)
+        rows = general_counts(started)
+        changes = {row["template"]: row["executions"] for row in rows}
     finally:
-        mysql_command("SET GLOBAL general_log=OFF")
-    output = mysql_command(
-        "SELECT command_type, REPLACE(REPLACE(argument, CHAR(10), ' '), CHAR(9), ' ') "
-        "FROM mysql.general_log WHERE command_type IN ('Query','Execute')"
-    )
-    changes = {}
-    for line in output.splitlines():
-        kind, statement = line.split("\t", 1)
-        if statement.upper().startswith("SET GLOBAL GENERAL_LOG"):
-            continue
-        template = sql_template(statement)
-        if kind not in ("Query", "Execute"):
-            continue
-        changes[template] = changes.get(template, 0) + 1
+        mysql_command("SET GLOBAL general_log=OFF; SET GLOBAL log_output='FILE'")
     if len(changes) < 4:
         raise RuntimeError("MySQL не предоставил полный SQL-профиль HTTP-запроса")
     return status, body, latency, changes
@@ -175,7 +142,7 @@ def main():
     report = {
         "стенд": "изолированный HTTP, один авторизованный клиент, без фоновой нагрузки",
         "схема": "fsp_http_load",
-        "источник": "mysql.general_log (Query и Execute; без Prepare)",
+        "источник": "общий SQL-профиль 1.3 / General Log (Query и Execute; без Prepare)",
         "ограничение": "Журнал включается лишь на время одного HTTP-ответа; "
                        "в тестовом MySQL нет посторонних клиентов. Лог удаляется "
                        "вместе с контейнером. В отчёте нет значений SQL.",

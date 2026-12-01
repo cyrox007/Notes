@@ -8,11 +8,52 @@ $root = \Core\CliRuntime::loadEnvironment();
 
 use Core\DatabaseManager;
 
-$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'help']);
+$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'since:', 'before:', 'after:', 'help']);
 if (isset($options['help'])) {
     echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--output=FILE]\n";
     echo "Пишет NDJSON с CPU/RAM/swap/process/storage/network/MySQL и очередями приложения.\n";
+    echo "SQL: --sql-snapshot [--sql-quiescent] или --sql-delta --before=FILE --after=FILE (или JSON из stdin); --sql-slow-log для отдельной диагностической пробы.\n";
     exit(0);
+}
+
+if (isset($options['sql-snapshot']) || isset($options['sql-delta']) || isset($options['sql-general-counts'])) {
+    require_once __DIR__ . '/SqlProfile.php';
+    try {
+        if (count(array_intersect(['sql-snapshot','sql-delta','sql-general-counts'], array_keys($options))) !== 1) {
+            throw new InvalidArgumentException('Выберите один режим SQL-профиля');
+        }
+        if (isset($options['sql-general-counts'])) {
+            $profile = SqlProfile::connect();
+            $profile->waitForQuiet();
+            $result = $profile->generalCounts((string) ($options['since'] ?? ''));
+        } elseif (isset($options['sql-snapshot'])) {
+            $profile = SqlProfile::connect();
+            if (isset($options['sql-quiescent'])) {
+                $profile->waitForQuiet();
+            }
+            $result = $profile->snapshot(isset($options['sql-slow-log']));
+        } else {
+            if (isset($options['before'], $options['after'])) {
+                $before = json_decode((string) file_get_contents($options['before']), true, 64, JSON_THROW_ON_ERROR);
+                $after = json_decode((string) file_get_contents($options['after']), true, 64, JSON_THROW_ON_ERROR);
+            } else {
+                $input = json_decode((string) stream_get_contents(STDIN), true, 64, JSON_THROW_ON_ERROR);
+                $before = $input['before'];
+                $after = $input['after'];
+            }
+            $result = SqlProfile::delta($before, $after);
+            if (isset($options['sql-slow-log'])) {
+                $result['slow_log'] = SqlProfile::connect()->slowInterval($before, $after);
+                $result['valid'] = $result['valid'] && $result['slow_log']['valid'];
+            }
+        }
+        \Core\CliRuntime::writeJson($result);
+        exit(($result['valid'] ?? true) ? 0 : 2);
+    } catch (Throwable $e) {
+        // Исключения PDO могут содержать адрес, имя пользователя и текст SQL.
+        fwrite(STDERR, 'Не удалось получить SQL-профиль: ' . ($e instanceof PDOException ? 'ошибка доступа к MySQL' : $e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
 }
 
 $duration = isset($options['duration']) ? (int) $options['duration'] : 10800;
@@ -56,12 +97,17 @@ try {
     $started = microtime(true);
     $next = $started;
     $previousCpu = readCpuCounters();
+    $failedSamples = 0;
 
     while (true) {
         $now = microtime(true);
         if ($now >= $next) {
             [$cpuPercent, $previousCpu] = cpuPercent($previousCpu, readCpuCounters());
-            writeLine($handle, collectSample($db, $cpuPercent));
+            $sample = collectSample($db, $cpuPercent);
+            if (isset($sample['mysql']['sample_error']) || isset($sample['application']['sample_error'])) {
+                $failedSamples++;
+            }
+            writeLine($handle, $sample);
             fflush($handle);
             $next += $interval;
         }
@@ -75,6 +121,7 @@ try {
 
     writeLine($handle, [
         'type' => 'completed',
+        'failed_samples' => $failedSamples,
         'completed_at' => gmdate(DATE_ATOM),
         'elapsed_seconds' => round(microtime(true) - $started, 3),
     ]);
@@ -82,6 +129,9 @@ try {
     fclose($handle);
     @chmod($output, 0600);
     DatabaseManager::resetInstance();
+    if ($failedSamples > 0) {
+        throw new RuntimeException("Не удалось снять метрики БД в {$failedSamples} интервалах");
+    }
     echo 'Сбор метрик завершён: ' . $output . PHP_EOL;
     exit(0);
 } catch (Throwable $e) {
@@ -135,8 +185,9 @@ function collectSample(DatabaseManager $db, ?float $cpuPercent): array
     ];
 
     try {
-        $sample['mysql'] = mysqlStatus($db);
-        $sample['application'] = applicationQueues($db);
+        $metadata = mysqlMetadata($db);
+        $sample['mysql'] = mysqlStatus($db, $metadata);
+        $sample['application'] = applicationQueues($db, $metadata['tables']);
     } catch (Throwable $e) {
         $sample['mysql'] = ['sample_error' => $e::class];
         $sample['application'] = ['sample_error' => $e::class];
@@ -277,12 +328,12 @@ function readNetworkCounters(): array
 }
 
 /** @return array<string,int|float|string> */
-function mysqlStatus(DatabaseManager $db): array
+function mysqlStatus(DatabaseManager $db, array $metadata): array
 {
     $wanted = [
-        'Threads_connected', 'Threads_running', 'Connections', 'Aborted_connects',
+        'Threads_connected', 'Threads_running', 'Max_used_connections', 'Connections', 'Aborted_connects',
         'Questions', 'Queries', 'Slow_queries', 'Created_tmp_disk_tables',
-        'Innodb_row_lock_current_waits', 'Innodb_row_lock_time', 'Innodb_row_lock_waits',
+        'Innodb_row_lock_current_waits', 'Innodb_row_lock_time', 'Innodb_row_lock_waits', 'Innodb_deadlocks',
         'Innodb_buffer_pool_reads', 'Innodb_buffer_pool_read_requests',
         'Bytes_received', 'Bytes_sent',
     ];
@@ -293,27 +344,26 @@ function mysqlStatus(DatabaseManager $db): array
         $value = (string) $row['Value'];
         $result[(string) $row['Variable_name']] = is_numeric($value) ? (int) $value : $value;
     }
-    $result['database_size_bytes'] = (int) $db->fetchValue(
-        'SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.tables WHERE table_schema = DATABASE()'
-    );
+    $result['database_size_bytes'] = $metadata['size_bytes'];
+    $result['metadata_age_seconds'] = round((hrtime(true) - $metadata['at']) / 1e9, 3);
     return $result;
 }
 
 /** @return array<string,int> */
-function applicationQueues(DatabaseManager $db): array
+function applicationQueues(DatabaseManager $db, array $tables): array
 {
     $result = [];
-    if (tableExists($db, 'notification_delivery_jobs')) {
+    if (isset($tables['notification_delivery_jobs'])) {
         $result['notification_jobs_ready'] = (int) $db->fetchValue(
             "SELECT COUNT(*) FROM notification_delivery_jobs WHERE state IN ('pending','retry','processing')"
         );
     }
-    if (tableExists($db, 'calendar_reminders')) {
+    if (isset($tables['calendar_reminders'])) {
         $result['calendar_reminders_pending'] = (int) $db->fetchValue(
             "SELECT COUNT(*) FROM calendar_reminders WHERE state = 'pending'"
         );
     }
-    if (tableExists($db, 'messenger_activity')) {
+    if (isset($tables['messenger_activity'])) {
         $result['messenger_activity_active'] = (int) $db->fetchValue(
             'SELECT COUNT(*) FROM messenger_activity WHERE expires_at > NOW(3)'
         );
@@ -321,12 +371,31 @@ function applicationQueues(DatabaseManager $db): array
     return $result;
 }
 
-function tableExists(DatabaseManager $db, string $table): bool
+/**
+ * Метаданные медленно меняются на изолированном стенде. Одно чтение вместо
+ * четырёх на каждом интервале; имена приводит штатный DatabasePrefix.
+ *
+ * @return array{size_bytes:int,tables:array<string,true>,at:int}
+ */
+function mysqlMetadata(DatabaseManager $db): array
 {
-    return (int) $db->fetchValue(
-        'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = :table',
-        [':table' => $table]
-    ) === 1;
+    static $metadata = null;
+    $now = hrtime(true);
+    if ($metadata !== null && $now - $metadata['at'] < 60_000_000_000) {
+        return $metadata;
+    }
+    $namespace = new \Core\DatabasePrefix();
+    $rows = $db->fetchAll(
+        'SELECT table_name AS table_name, COALESCE(data_length,0)+COALESCE(index_length,0) AS size_bytes'
+        . ' FROM information_schema.tables WHERE table_schema = DATABASE()'
+    );
+    $tables = [];
+    $size = 0;
+    foreach ($rows as $row) {
+        $tables[$namespace->logical((string) $row['table_name'])] = true;
+        $size += (int) $row['size_bytes'];
+    }
+    return $metadata = ['size_bytes' => $size, 'tables' => $tables, 'at' => $now];
 }
 
 function safeDiskTotal(string $path): int
