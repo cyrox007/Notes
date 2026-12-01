@@ -37,6 +37,7 @@ $workerId = isset($options['worker-id'])
     : notificationWorkerId();
 
 try {
+    CliRuntime::admitBackground($root, $json, true);
     if ($limit < 1 || $limit > 100) {
         throw new InvalidArgumentException('Размер пакета уведомлений должен быть в диапазоне 1..100');
     }

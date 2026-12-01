@@ -10,6 +10,8 @@ if (!defined('SITEPATH')) {
     define('SITEPATH', \Core\CliRuntime::projectRoot());
 }
 
+\Core\CliRuntime::loadEnvironment(SITEPATH);
+\Core\CliRuntime::admitBackground(SITEPATH, true);
 require_once SITEPATH . '/core.php';
 
 use App\Services\MessengerMediaCleanupService;

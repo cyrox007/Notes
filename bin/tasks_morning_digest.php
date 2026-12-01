@@ -26,6 +26,7 @@ if (isset($options['help'])) {
 
 $json = isset($options['json']);
 try {
+    CliRuntime::admitBackground($root, $json, true);
     $db = DatabaseManager::getInstance();
     $publisher = new TaskMorningDigestPublisher($db, new NotificationService());
     $result = $publisher->run(null, isset($options['limit']) ? (int) $options['limit'] : 100, isset($options['after-user']) ? (int) $options['after-user'] : 0);

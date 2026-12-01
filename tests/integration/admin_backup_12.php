@@ -124,6 +124,28 @@ try {
         if (is_resource($reader)) fclose($reader);
         $maintenance->leave($barrierOwner);
     }
+    $background = \Core\OperatorRequestBarrier::sharedOperation($maintenance);
+    if (!is_resource($background)) throw new RuntimeException('Фоновая операция не получила блокировку');
+    $maintenance->enter($barrierOwner, 'Проверка фоновой операции');
+    try {
+        if (\Core\OperatorRequestBarrier::sharedOperation($maintenance) !== false) {
+            throw new RuntimeException('Новый фоновый проход допущен при обслуживании');
+        }
+        backupReject(
+            fn () => \Core\OperatorRequestBarrier::exclusive($maintenance, $barrierOwner, 0),
+            'Активные веб-запросы не завершились'
+        );
+        \Core\OperatorRequestBarrier::finishOperation($background);
+        $background = null;
+        $lease = \Core\OperatorRequestBarrier::exclusive($maintenance, $barrierOwner, 0);
+        \Core\OperatorRequestBarrier::release($lease);
+    } finally {
+        \Core\OperatorRequestBarrier::finishOperation($background);
+        $maintenance->leave($barrierOwner);
+    }
+    $background = \Core\OperatorRequestBarrier::sharedOperation($maintenance);
+    if (!is_resource($background)) throw new RuntimeException('Фоновая работа не возобновилась');
+    \Core\OperatorRequestBarrier::finishOperation($background);
     echo 'Подтверждён отказ при активном запросе и получение исключительной блокировки после его завершения.' . PHP_EOL;
     $beforeCount = count($service->list());
     $beforeRow = $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0];

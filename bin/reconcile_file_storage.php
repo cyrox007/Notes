@@ -20,6 +20,7 @@ $options = getopt('', ['cleanup-deleted']);
 $cleanupDeleted = array_key_exists('cleanup-deleted', $options);
 
 try {
+    CliRuntime::admitBackground(SITEPATH, true, false);
     $result = (new FileLifecycleService())->reconcile($cleanupDeleted);
     CliRuntime::writeJson($result);
 

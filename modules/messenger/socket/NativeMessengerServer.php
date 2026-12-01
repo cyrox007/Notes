@@ -15,6 +15,7 @@ use Closure;
 use Core\DatabaseManager;
 use Core\ModuleLifecycleStore;
 use Core\ModuleRegistry;
+use Core\OperatorRequestBarrier;
 use Core\UserActionLog;
 use Core\Version;
 use RuntimeException;
@@ -167,12 +168,18 @@ final class NativeMessengerServer
 
     public function run(): void
     {
-        $this->bootLifecycleStore();
-        $this->listener = $this->createListener();
-        $this->running = true;
-        $this->lastHeartbeatAt = microtime(true);
-        $this->lastFallbackRevisionCheckAt = $this->lastHeartbeatAt;
-        $this->initializeFallbackRevisionBridge();
+        $lease = OperatorRequestBarrier::sharedOperation(new MaintenanceModeService());
+        if ($lease === false) throw new RuntimeException('Запуск WebSocket отложен: выполняется обслуживание');
+        try {
+            $this->bootLifecycleStore();
+            $this->listener = $this->createListener();
+            $this->running = true;
+            $this->lastHeartbeatAt = microtime(true);
+            $this->lastFallbackRevisionCheckAt = $this->lastHeartbeatAt;
+            $this->initializeFallbackRevisionBridge();
+        } finally {
+            OperatorRequestBarrier::finishOperation($lease);
+        }
         $this->installSignalHandlers();
 
         $startedMessage = sprintf(
@@ -427,6 +434,25 @@ final class NativeMessengerServer
     private function processHandshake(NativeSocketConnection $client): bool
     {
         try {
+            $lease = OperatorRequestBarrier::sharedOperation(new MaintenanceModeService());
+        } catch (Throwable $error) {
+            error_log('Не удалось проверить барьер подключения WebSocket: ' . get_debug_type($error));
+            $lease = false;
+        }
+        if ($lease === false) {
+            $client->rejectHttp(503, 'Service Unavailable');
+            return false;
+        }
+        try {
+            return $this->processAdmittedHandshake($client);
+        } finally {
+            OperatorRequestBarrier::finishOperation($lease);
+        }
+    }
+
+    private function processAdmittedHandshake(NativeSocketConnection $client): bool
+    {
+        try {
             $handshake = SocketHandshake::tryParse($client->inputBuffer());
         } catch (Throwable $e) {
             error_log('Native WebSocket handshake parse failed: ' . $e->getMessage());
@@ -585,6 +611,35 @@ final class NativeMessengerServer
      * @param array<string,array<int,SocketConnection>>|null $connections
      */
     private function dispatchText(
+        SocketConnection $client,
+        string $message,
+        ?array $connections = null,
+        string $transport = 'websocket'
+    ): void
+    {
+        // Даже чтение диалога и временная активность могут обновлять БД.
+        // Не держим блокировку между сообщениями постоянного соединения.
+        try {
+            $lease = OperatorRequestBarrier::sharedOperation(new MaintenanceModeService());
+        } catch (Throwable $error) {
+            error_log('Не удалось проверить барьер WebSocket: ' . get_debug_type($error));
+            $lease = false;
+        }
+        if ($lease === false) {
+            $this->sendJson($client, [
+                'action' => 'MaintenanceMode',
+                'message' => 'Workspace временно недоступен из-за обслуживания.',
+            ]);
+            return;
+        }
+        try {
+            $this->dispatchAdmittedText($client, $message, $connections, $transport);
+        } finally {
+            OperatorRequestBarrier::finishOperation($lease);
+        }
+    }
+
+    private function dispatchAdmittedText(
         SocketConnection $client,
         string $message,
         ?array $connections = null,
@@ -794,6 +849,29 @@ final class NativeMessengerServer
     }
 
     private function tick(): void
+    {
+        try {
+            $lease = OperatorRequestBarrier::sharedOperation(new MaintenanceModeService());
+        } catch (Throwable $error) {
+            error_log('Не удалось проверить барьер фонового цикла WebSocket: ' . get_debug_type($error));
+            $lease = false;
+        }
+        if ($lease === false) {
+            // Закрытие транспорта не требует доступа к БД. Клиенты
+            // переподключатся после обслуживания с новым состоянием.
+            foreach ($this->clients as $client) {
+                $this->dropClient($client);
+            }
+            return;
+        }
+        try {
+            $this->tickAdmitted();
+        } finally {
+            OperatorRequestBarrier::finishOperation($lease);
+        }
+    }
+
+    private function tickAdmitted(): void
     {
         $now = microtime(true);
         $this->pollFallbackRevisionBridge($now);

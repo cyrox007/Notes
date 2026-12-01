@@ -43,6 +43,35 @@ final class OperatorRequestBarrier
     }
 
     /**
+     * Короткая разделяемая блокировка для фонового прохода или сообщения.
+     * false — обслуживание; null — внешнее состояние ещё не настроено.
+     * @return resource|false|null
+     */
+    public static function sharedOperation(MaintenanceModeService $maintenance)
+    {
+        if ($maintenance->state()['active']) return false;
+        $root = $maintenance->configuredStateRoot();
+        if ($root === null) return null;
+        $handle = self::open(self::lockPath($root));
+        try {
+            if (!flock($handle, LOCK_SH | LOCK_NB) || $maintenance->state()['active']) {
+                fclose($handle);
+                return false;
+            }
+            return $handle;
+        } catch (\Throwable $error) {
+            fclose($handle);
+            throw $error;
+        }
+    }
+
+    /** @param resource|null $handle */
+    public static function finishOperation($handle): void
+    {
+        if (is_resource($handle)) fclose($handle);
+    }
+
+    /**
      * Вызывается только после установки собственного маркера обслуживания.
      * Ограниченное ожидание не допускает зависания веб-операции.
      *
@@ -80,7 +109,7 @@ final class OperatorRequestBarrier
         } while (true);
 
         self::release($handle);
-        throw new RuntimeException('Активные веб-запросы не завершились; операция отменена до изменения данных');
+        throw new RuntimeException('Активные веб-запросы не завершились или работают фоновые операции; операция отменена до изменения данных');
     }
 
     /** @param resource $handle */
