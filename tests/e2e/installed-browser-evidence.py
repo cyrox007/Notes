@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlparse
 
 from selenium import webdriver
-from selenium.common.exceptions import StaleElementReferenceException, WebDriverException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -180,16 +180,35 @@ def check_pwa(driver, base, wait):
     scope = base + "/"
     worker = scope + "service-worker.js"
     driver.set_script_timeout(20)
-    wait.until(lambda d: d.execute_async_script("""
-        const done = arguments[arguments.length - 1];
-        if (!window.isSecureContext || !navigator.serviceWorker) return done(false);
-        navigator.serviceWorker.getRegistration(arguments[0]).then(registration => done(
-            registration?.scope === arguments[0] &&
-            registration.active?.state === 'activated' &&
-            registration.active.scriptURL === arguments[1] &&
-            navigator.serviceWorker.controller?.scriptURL === arguments[1]
-        ), () => done(false));
-    """, scope, worker))
+    # Диагностика не раскрывает URL с параметрами, токены или содержимое данных.
+    def worker_state(browser):
+        return browser.execute_async_script("""
+            const done = arguments[arguments.length - 1], scope = arguments[0], worker = arguments[1];
+            const panel = document.querySelector('[data-push-devices]');
+            const info = {
+                secure: window.isSecureContext, api: Boolean(navigator.serviceWorker),
+                panel: Boolean(panel), panelState: panel?.querySelector('[role=status]')?.dataset.state || null,
+                pushAPI: 'PushManager' in window, notificationAPI: 'Notification' in window,
+                scopeMatches: false, active: null, scriptMatches: false, controllerMatches: false
+            };
+            if (!info.api) return done(info);
+            navigator.serviceWorker.getRegistration(scope).then(registration => {
+                info.scopeMatches = registration?.scope === scope;
+                info.active = registration?.active?.state || null;
+                info.installing = registration?.installing?.state || null;
+                info.waiting = registration?.waiting?.state || null;
+                info.scriptMatches = registration?.active?.scriptURL === worker;
+                info.controllerMatches = navigator.serviceWorker.controller?.scriptURL === worker;
+                done(info);
+            }, error => done({...info, error: error.name}));
+        """, scope, worker)
+
+    try:
+        wait.until(lambda d: (lambda state: state["scopeMatches"] and state["active"] == "activated"
+            and state["scriptMatches"] and state["controllerMatches"])(worker_state(d)))
+    except TimeoutException:
+        print("PWA worker: " + json.dumps(worker_state(driver)), flush=True)
+        raise
     result = driver.execute_async_script("""
         const done = arguments[arguments.length - 1], scope = arguments[0];
         (async () => {
