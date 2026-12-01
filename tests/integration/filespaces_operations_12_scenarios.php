@@ -125,7 +125,10 @@ filespaceCheck($deleteAgain['replayed'] === true, 'повтор удаления
 
 $storedService = new \App\Services\Files\FileSpaceTransferService(
     $pdo, $access, new \Core\MutationCommandStore(), $originalRoot,
-    static fn (string $source, string $dest): bool => copy($source, $dest)
+    static function (string $source, string $dest) use ($pdo): bool {
+        filespaceCheck(!$pdo->inTransaction(), 'байты новой версии перемещаются до SQL-транзакции');
+        return copy($source, $dest);
+    }
 );
 $hidden = false;
 try {
