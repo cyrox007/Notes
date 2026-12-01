@@ -769,6 +769,26 @@
         "users"
       ],
       "scope": "Проверка метаданных через штатный префикс"
+    },
+    {
+      "id": "files.global.trash",
+      "module": "files",
+      "source": "modules/files/services/FileSpaceObjectService.php",
+      "method": "trash",
+      "source_methods": {
+        "trash": "33e203c8"
+      },
+      "expressions": [
+        "'SELECT n.id,n.uid,n.name,n.node_type,n.parent_id,n.created_by,n.version,n.deleted_at,\n                    n.storage_key,n.byte_size\n             FROM file_space_nodes n WHERE n.space_id=:space AND n.is_deleted=1\n             ORDER BY n.deleted_at DESC,n.id DESC LIMIT 300'"
+      ],
+      "substitutions": {},
+      "params": {
+        "space": "space"
+      },
+      "tables": [
+        "file_space_nodes"
+      ],
+      "scope": "Корзина общего пространства до пакетной проверки прав родителей"
     }
   ]
 }

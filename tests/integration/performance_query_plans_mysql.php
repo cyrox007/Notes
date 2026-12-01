@@ -285,6 +285,58 @@ function checkTrashGrowth(string $root, \Core\DatabaseManager $db, int $owner, i
         . ', последовательный эквивалент для 20=' . ($serialCount + 2) . " SQL\n";
 }
 
+/** Сравнение на одной и той же синтетической БД, без FORCE INDEX. */
+function indexExperiment(string $root, \Core\DatabaseManager $db, PDO $admin, \Core\DatabasePrefix $namespace, array $command, string $fixture, string $credentials): void
+{
+    runPlanCommand($root, ['tools/performance/prepare-users.php', '--count=1200', '--prefix=' . $fixture, '--output=' . $credentials]);
+    runPlanCommand($root, ['tools/performance/prepare-dataset.php', '--max-users=60', '--prefix=' . $fixture, '--large-registries=stand']);
+    $space = (int) $db->fetchValue("SELECT id FROM file_spaces WHERE uid='global'");
+    // Смешанный реестр активных и удалённых объектов; только одноразовая БД.
+    $db->execute(
+        "INSERT INTO file_space_nodes(uid,space_id,parent_id,node_type,name,created_by,is_deleted,deleted_at)
+         SELECT MD5(CONCAT('index-trash:',uid)),space_id,NULL,node_type,name,created_by,1,
+                DATE_SUB(UTC_TIMESTAMP(),INTERVAL MOD(id,720) HOUR)
+         FROM file_space_nodes WHERE space_id=? AND is_deleted=0 ORDER BY id LIMIT 900", [$space]
+    );
+    $db->execute("UPDATE notes SET is_deleted=1 WHERE MOD(id,5)=0");
+    $db->execute("UPDATE users SET is_active=0,account_status='inactive' WHERE MOD(id,10)=0");
+    // У первых трёх владельцев сохраняем действующие учётные записи.
+    $db->execute("UPDATE users SET is_active=1,account_status='active' WHERE LEFT(username,11)=? AND username IN (?,?,?)",
+        [$fixture,$fixture.'0001',$fixture.'0002',$fixture.'0003']);
+    $tables = ['notes','users','defects','file_space_nodes'];
+    foreach ($tables as $table) {
+        $admin->query('ANALYZE TABLE ' . $namespace->name($table))->fetchAll();
+    }
+    $baseline = json_decode(runPlanCommand($root, $command), true, 64, JSON_THROW_ON_ERROR);
+    checkPlans($baseline['valid'], 'Не получены исходные планы');
+    echo 'INDEX_BASELINE ' . json_encode(['table_rows'=>$baseline['table_rows'],'fixture_rows'=>$baseline['fixture_rows'],
+        'cases'=>array_map(static fn(array $case):array=>['estimated'=>$case['estimated'],'actual'=>$case['actual']], $baseline['cases'])],
+        JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
+    $candidates = [
+        ['notes','idx_notes_active_created','is_deleted,created_note,id',['notes.admin.list','notes.personal.first']],
+        ['users','idx_users_active_directory','is_active,account_status,firstname,lastname,username,id',['profile.directory','profile.search','tasks.board.people']],
+        ['defects','idx_defects_object_archive_status','object_id,is_archived,status,id',['defects.object','defects.registry','defects.search']],
+        ['file_space_nodes','idx_file_space_nodes_trash','space_id,is_deleted,deleted_at,id',['files.global.trash','files.global.root']],
+    ];
+    foreach ($candidates as [$table,$index,$columns,$cases]) {
+        $physical = $namespace->name($table);
+        $admin->exec("ALTER TABLE {$physical} ADD INDEX {$index} ({$columns})");
+        try {
+            $admin->query("ANALYZE TABLE {$physical}")->fetchAll();
+            foreach ($cases as $case) {
+                $after = json_decode(runPlanCommand($root, [...$command, '--case=' . $case]), true, 64, JSON_THROW_ON_ERROR);
+                checkPlans($after['valid'], 'Не получен план кандидата ' . $index);
+                echo 'INDEX_CANDIDATE ' . json_encode(['index'=>$index,'case'=>$case,
+                    'before'=>$baseline['cases'][$case], 'after'=>$after['cases'][$case]],
+                    JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
+            }
+        } finally {
+            $admin->exec("ALTER TABLE {$physical} DROP INDEX {$index}");
+            $admin->query("ANALYZE TABLE {$physical}")->fetchAll();
+        }
+    }
+}
+
 if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
     || getenv('DBNAME') !== 'workspace_sql_profile_test') {
     throw new RuntimeException('Проверка разрешена только в одноразовой БД CI');
@@ -373,6 +425,7 @@ try {
         checkCalendarLinkGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         checkCrewRevisionGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         checkTrashGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
+        indexExperiment($root, $db, $admin, $pdo->namespace, $command, $fixture, $credentials);
         echo 'DBPREFIX=' . $prefix . ': ' . count($first['cases'])
             . " планов, распределения, границы объектов и повторное наполнение подтверждены.\n";
     }
