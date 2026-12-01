@@ -242,11 +242,12 @@ final class SqlProfile
         }
         $settings = $this->pdo->query(
             "SHOW GLOBAL VARIABLES WHERE Variable_name IN
-             ('slow_query_log','log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements')"
+             ('general_log','slow_query_log','log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements')"
         )->fetchAll(PDO::FETCH_KEY_PAIR);
         $settings = array_change_key_case($settings, CASE_LOWER);
         ksort($settings);
-        if (($settings['slow_query_log'] ?? '') !== 'ON'
+        if (($settings['general_log'] ?? '') !== 'ON'
+            || ($settings['slow_query_log'] ?? '') !== 'ON'
             || ($settings['log_output'] ?? '') !== 'TABLE'
             || (float) ($settings['long_query_time'] ?? -1) !== 0.0
             || (int) ($settings['min_examined_row_limit'] ?? -1) !== 0
@@ -256,74 +257,182 @@ final class SqlProfile
         return $settings;
     }
 
-    /** Отдельный отчёт по журналу: не складывается со счётчиками Performance Schema. */
+    /** Проверяем режим и формат таблицы журнала; его включение — операция стенда. */
+    private function generalLogGuard(): void
+    {
+        if (getenv('PERF_SQL_LOG_DISPOSABLE') !== '1') {
+            throw new RuntimeException('General Log разрешён только на одноразовой БД');
+        }
+        if (strtoupper((string) $this->pdo->query('SELECT @@global.log_output')->fetchColumn()) !== 'TABLE') {
+            throw new RuntimeException('Для диагностики необходим General Log в формате TABLE');
+        }
+    }
+
+    /**
+     * Общий источник частоты. Запросы наблюдателя не имеют схемы по умолчанию.
+     * Raw hash нужен только для внутреннего сопоставления двух журналов;
+     * он, исходные SQL, thread_id и user_host никогда не входят в отчёт.
+     */
+    private function generalCommands(string $since, string $until): array
+    {
+        $this->generalLogGuard();
+        if (preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/D', $since) !== 1
+            || preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/D', $until) !== 1
+            || $since > $until) {
+            throw new RuntimeException('Некорректные границы диагностического журнала');
+        }
+        $stmt = $this->pdo->prepare(
+            "SELECT thread_id, SHA2(argument,256) AS raw_hash, command_type,
+                    CASE WHEN command_type <> 'Prepare' THEN STATEMENT_DIGEST(CONVERT(argument USING utf8mb4)) END AS digest,
+                    CASE WHEN command_type <> 'Prepare' THEN STATEMENT_DIGEST_TEXT(CONVERT(argument USING utf8mb4)) END AS template,
+                    COUNT(*) AS executions
+             FROM mysql.general_log
+             WHERE event_time >= ? AND event_time < ?
+               AND command_type IN ('Query','Execute','Prepare')
+               AND thread_id IN (
+                   SELECT DISTINCT thread_id FROM mysql.general_log
+                   WHERE command_type = 'Connect'
+                     AND LOCATE(CONCAT(' on ', ?, ' using '), CONVERT(argument USING utf8mb4)) > 0
+               )
+             GROUP BY thread_id, raw_hash, command_type, digest, template"
+        );
+        $stmt->execute([$since, $until, $this->schema]);
+        return $stmt->fetchAll();
+    }
+
+    /** Совместимый источник счётчиков для отдельных сценариев Files и «Дефектов». */
+    public function generalCounts(string $since): array
+    {
+        $until = (string) $this->pdo->query('SELECT CAST(NOW(6) AS CHAR)')->fetchColumn();
+        $rows = $this->loggedRows($this->generalCommands($since, $until));
+        return $this->logReport($rows, 'mysql.general_log');
+    }
+
+    /**
+     * Сопоставление по соединению и точному внутреннему отпечатку исходного SQL.
+     * Slow Log может содержать подготовку и выполнение одного выражения.
+     * General Log различает Prepare, Execute и Query; поэтому частоту берём
+     * только из него, а время — из однозначно соответствующих записей Slow Log.
+     */
     public function slowInterval(array $before, array $after): array
     {
-        // Проверяем ту же целостность интервала перед чтением журнала.
-        self::delta($before, $after);
+        $delta = self::delta($before, $after);
         $settings = $this->slowLogSettings();
         if (($before['slow_log_settings'] ?? null) !== $settings
             || ($after['slow_log_settings'] ?? null) !== $settings
             || $before['database'] !== hash('sha256', $this->schema)
             || $after['mysql_time'] < $before['mysql_time']) {
-            throw new RuntimeException('Настройки или время Slow Log изменились между снимками');
+            throw new RuntimeException('Настройки или время журналов изменились между снимками');
         }
 
-        // Не читаем sql_text или user_host в PHP: нормализацию выполняет
-        // SQL-парсер MySQL. Отдельно учитываем служебные записи протокола.
-        $where = ' WHERE db = ? AND start_time >= ? AND start_time < ?';
-        $params = [$this->schema, $before['mysql_time'], $after['mysql_time']];
-        $text = 'TRIM(CONVERT(sql_text USING utf8mb4))';
-        // В TABLE (в отличие от FILE) имя команды протокола может
-        // находиться в sql_text без префикса "administrator command:".
-        $admin = '(' . $text . " LIKE 'administrator command:%' OR " . $text
-            . " LIKE '# administrator command:%' OR " . $text
-            . " IN ('Sleep','Quit','Init DB','Query','Field List','Create DB','Drop DB','Refresh',"
-            . "'Shutdown','Statistics','Processlist','Connect','Kill','Debug','Ping','Time',"
-            . "'Delayed insert','Change user','Binlog Dump','Table Dump','Connect Out','Register Slave',"
-            . "'Prepare','Execute','Long Data','Close stmt','Reset stmt','Set option','Fetch','Daemon','Error','Reset Connection'))";
-        $count = $this->pdo->prepare(
-            'SELECT COUNT(*) AS all_rows, COALESCE(SUM(' . $admin . '),0) AS protocol_rows'
-            . ' FROM mysql.slow_log' . $where
-        );
-        $count->execute($params);
-        $counts = $count->fetch();
-        $count->closeCursor();
-
         $query = $this->pdo->prepare(
-            'SELECT STATEMENT_DIGEST(CONVERT(sql_text USING utf8mb4)) AS digest,
-                    STATEMENT_DIGEST_TEXT(CONVERT(sql_text USING utf8mb4)) AS template,
-                    COUNT(*) AS executions, SUM(TIME_TO_SEC(query_time))*1000 AS total_ms,
-                    AVG(TIME_TO_SEC(query_time))*1000 AS mean_ms,
+            'SELECT thread_id, SHA2(sql_text,256) AS raw_hash, COUNT(*) AS executions,
+                    SUM(TIME_TO_SEC(query_time))*1000 AS total_ms,
                     MAX(TIME_TO_SEC(query_time))*1000 AS max_ms,
                     SUM(TIME_TO_SEC(lock_time))*1000 AS lock_ms,
                     SUM(rows_examined) AS rows_examined, SUM(rows_sent) AS rows_sent
-             FROM mysql.slow_log' . $where . ' AND NOT (' . $admin . ')
-             GROUP BY digest, template'
+             FROM mysql.slow_log
+             WHERE db = ? AND start_time >= ? AND start_time < ?
+             GROUP BY thread_id, raw_hash'
         );
-        $query->execute($params);
-        $rows = [];
+        $query->execute([$this->schema, $before['mysql_time'], $after['mysql_time']]);
+        $timings = [];
         while ($row = $query->fetch()) {
-            if (preg_match('/^[a-f0-9]{64}$/iD', (string) $row['digest']) !== 1) {
-                throw new RuntimeException('Журнал содержит SQL без нормализованного отпечатка');
-            }
-            foreach (['executions','rows_examined','rows_sent'] as $key) {
-                $row[$key] = (int) $row[$key];
-            }
-            foreach (['total_ms','mean_ms','max_ms','lock_ms'] as $key) {
-                $row[$key] = round((float) $row[$key], 6);
-            }
-            $rows[] = $row;
+            $timings[$row['thread_id'] . ':' . $row['raw_hash']] = $row;
         }
         $query->closeCursor();
+        $rows = $this->loggedRows(
+            $this->generalCommands($before['mysql_time'], $after['mysql_time']), $timings
+        );
+        $report = $this->logReport($rows, 'mysql.general_log + mysql.slow_log');
+        $report['native_execute_global'] = $delta['native_execute_global'];
+        $report['native_count_matches'] = (string) $report['native_executions'] === $delta['native_execute_global'];
+        $report['valid'] = $report['native_count_matches'];
+        return $report;
+    }
+
+    /**
+     * Сводим источники только один раз. Не включаем Prepare в частоту.
+     * При неоднозначном сопоставлении сохраняем частоту, но не выдумываем время.
+     */
+    private function loggedRows(array $commands, array $timings = []): array
+    {
+        $groups = [];
+        foreach ($commands as $command) {
+            $key = $command['thread_id'] . ':' . $command['raw_hash'];
+            $groups[$key][] = $command;
+        }
+        $rows = [];
+        foreach ($groups as $key => $group) {
+            $count = 0;
+            $native = 0;
+            $prepare = 0;
+            $digest = null;
+            $template = null;
+            foreach ($group as $command) {
+                if ($command['command_type'] === 'Prepare') {
+                    $prepare += (int) $command['executions'];
+                    continue;
+                }
+                $count += (int) $command['executions'];
+                if ($command['command_type'] === 'Execute') {
+                    $native += (int) $command['executions'];
+                }
+                $digest = (string) $command['digest'];
+                $template = (string) $command['template'];
+            }
+            if ($count === 0) {
+                continue;
+            }
+            if (preg_match('/^[a-f0-9]{64}$/iD', (string) $digest) !== 1) {
+                throw new RuntimeException('Журнал содержит SQL без нормализованного отпечатка');
+            }
+            $rows[$digest] ??= [
+                'digest' => $digest, 'template' => $template,
+                'executions' => 0, 'native_executions' => 0, 'timed_executions' => 0,
+                'total_ms' => 0.0, 'max_ms' => null, 'lock_ms' => 0.0,
+                'rows_examined' => 0, 'rows_sent' => 0,
+            ];
+            $row = &$rows[$digest];
+            $row['executions'] += $count;
+            $row['native_executions'] += $native;
+            $timing = $timings[$key] ?? null;
+            if ($prepare === 0 && $timing !== null && (int) $timing['executions'] === $count) {
+                $row['timed_executions'] += $count;
+                foreach (['total_ms','lock_ms'] as $field) {
+                    $row[$field] += (float) $timing[$field];
+                }
+                foreach (['rows_examined','rows_sent'] as $field) {
+                    $row[$field] += (int) $timing[$field];
+                }
+                $row['max_ms'] = max($row['max_ms'] ?? 0, (float) $timing['max_ms']);
+            }
+            unset($row);
+        }
+        foreach ($rows as &$row) {
+            $row['mean_ms'] = $row['timed_executions'] > 0
+                ? round($row['total_ms'] / $row['timed_executions'], 6) : null;
+            foreach (['total_ms','lock_ms','max_ms','rows_examined','rows_sent'] as $field) {
+                $row[$field] = $row['timed_executions'] === 0 ? null : $row[$field];
+            }
+        }
+        unset($row);
+        return array_values($rows);
+    }
+
+    private function logReport(array $rows, string $source): array
+    {
         $executions = array_sum(array_column($rows, 'executions'));
+        $timed = array_sum(array_column($rows, 'timed_executions'));
         return [
-            'schema' => 1, 'source' => 'mysql.slow_log',
-            'scope' => 'выбранная схема, завершённые SQL в отдельном диагностическом интервале',
-            'coverage' => 'записи Slow Log; служебные записи протокола отдельно, не все команды обязаны журналироваться',
-            'valid' => $executions + (int) $counts['protocol_rows'] === (int) $counts['all_rows'],
-            'executions' => $executions, 'protocol_rows' => (int) $counts['protocol_rows'],
-            'total_ms' => round(array_sum(array_column($rows, 'total_ms')), 6),
+            'schema' => 1, 'source' => $source,
+            'scope' => 'соединения с выбранной схемой на одноразовом MySQL',
+            'coverage' => 'частота Query/Execute без Prepare; время только при однозначном сопоставлении',
+            'valid' => true, 'executions' => $executions,
+            'native_executions' => array_sum(array_column($rows, 'native_executions')),
+            'timed_executions' => $timed,
+            'untimed_executions' => $executions - $timed,
+            'total_ms' => $timed > 0 ? round(array_sum(array_column($rows, 'total_ms')), 6) : null,
             'unique_digests' => count($rows),
             'rankings' => self::rankings($rows), 'digests' => $rows,
         ];
@@ -337,7 +446,7 @@ final class SqlProfile
             if ($rows === [] || !array_key_exists($key, $rows[0])) {
                 continue;
             }
-            $sorted = $rows;
+            $sorted = array_values(array_filter($rows, static fn (array $row): bool => $row[$key] !== null));
             usort($sorted, static fn (array $a, array $b): int => ($b[$key] <=> $a[$key]) ?: strcmp($a['digest'], $b['digest']));
             $rankings[$key] = array_slice($sorted, 0, 20);
         }

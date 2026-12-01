@@ -25,16 +25,17 @@ $admin = new PDO('mysql:host=' . $config['hostname'] . ';port=' . $config['port'
     $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $settings = $admin->query(
     "SHOW GLOBAL VARIABLES WHERE Variable_name IN
-    ('slow_query_log','log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements')"
+    ('general_log','slow_query_log','log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements')"
 )->fetchAll(PDO::FETCH_KEY_PAIR);
 $settings = array_change_key_case($settings, CASE_LOWER);
-checkSqlProfile($settings['slow_query_log'] === 'OFF', 'Ожидался чистый одноразовый стенд');
+checkSqlProfile($settings['slow_query_log'] === 'OFF' && $settings['general_log'] === 'OFF', 'Ожидался чистый одноразовый стенд');
 try {
     $admin->exec("SET GLOBAL log_output='TABLE'");
     $admin->exec('SET GLOBAL long_query_time=0');
     $admin->exec('SET GLOBAL min_examined_row_limit=0');
     $admin->exec('SET GLOBAL log_slow_admin_statements=ON');
     $admin->exec('SET GLOBAL slow_query_log=ON');
+    $admin->exec('SET GLOBAL general_log=ON');
     foreach (['', 'stage2_'] as $prefix) {
         putenv('DBPREFIX=' . $prefix);
         $pdo = new \Core\PrefixPDO($dsn, $config['username'], $config['password'], [
@@ -59,7 +60,7 @@ try {
         $after = $profile->snapshot(true);
         $delta = SqlProfile::delta($before, $after);
         $logged = $profile->slowInterval($before, $after);
-        checkSqlProfile($logged['valid'], 'Журнал не дал целостного набора');
+        checkSqlProfile($logged['valid'], 'Журнал не подтвердил native Execute: ' . $logged['native_executions'] . '/' . $logged['native_execute_global']);
         checkSqlProfile($delta['valid'] && $delta['executions'] >= 3, 'Не получена достоверная статистика');
         checkSqlProfile((int) $delta['native_execute_global'] >= 3, 'Не учтены выполнения native prepared statements');
         checkSqlProfile(!str_contains(json_encode([$before, $after, $delta, $logged], JSON_THROW_ON_ERROR), $secret),
@@ -76,7 +77,11 @@ try {
             str_contains(strtolower($r['template']), 'content') && str_contains(strtolower($r['template']), 'where')
             && !str_contains(strtolower($r['template']), 'sleep') && str_starts_with(strtoupper($r['template']), 'SELECT'));
         checkSqlProfile(array_sum(array_column($loggedPrepared, 'executions')) === 3,
-            'Slow Log не подтвердил ровно три исполнения подготовленного шаблона');
+            'General Log не подтвердил ровно три исполнения подготовленного шаблона');
+        checkSqlProfile(array_sum(array_column($loggedPrepared, 'timed_executions')) === 3,
+            'Slow Log не подтвердил время трёх исполнений: ' . array_sum(array_column($loggedPrepared, 'timed_executions')));
+        $counts = $profile->generalCounts($before['mysql_time']);
+        checkSqlProfile($counts['native_executions'] === 3, 'Общий счётчик General Log не исключил Prepare');
         $slow = array_values(array_filter($rows, static fn (array $r): bool => str_contains(strtolower($r['template']), 'sleep')));
         checkSqlProfile(count($slow) === 1 && $slow[0]['mean_ms'] >= 10, 'Не выявлен медленный запрос mysqli');
         $commits = array_filter($rows, static fn (array $r): bool => strtoupper(trim($r['template'])) === 'COMMIT');
@@ -99,6 +104,7 @@ try {
         $profile->waitForQuiet();
     }
 } finally {
+    $admin->exec('SET GLOBAL general_log=OFF');
     $admin->exec('SET GLOBAL slow_query_log=OFF');
     $admin->exec('SET GLOBAL log_output=' . $admin->quote($settings['log_output']));
     $admin->exec('SET GLOBAL long_query_time=' . (float) $settings['long_query_time']);
@@ -106,5 +112,6 @@ try {
     $admin->exec('SET GLOBAL log_slow_admin_statements=' . ($settings['log_slow_admin_statements'] === 'ON' ? 'ON' : 'OFF'));
     // Уничтожаем сырые синтетические строки только на одноразовом CI.
     $admin->exec('TRUNCATE TABLE mysql.slow_log');
+    $admin->exec('TRUNCATE TABLE mysql.general_log');
 }
 echo "SQL-профиль MySQL 8.4: дельты, медленные запросы, DBPREFIX, изоляция и отсутствие параметров проверены.\n";

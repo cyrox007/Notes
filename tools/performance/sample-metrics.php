@@ -8,7 +8,7 @@ $root = \Core\CliRuntime::loadEnvironment();
 
 use Core\DatabaseManager;
 
-$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'before:', 'after:', 'help']);
+$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'since:', 'before:', 'after:', 'help']);
 if (isset($options['help'])) {
     echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--output=FILE]\n";
     echo "Пишет NDJSON с CPU/RAM/swap/process/storage/network/MySQL и очередями приложения.\n";
@@ -16,13 +16,17 @@ if (isset($options['help'])) {
     exit(0);
 }
 
-if (isset($options['sql-snapshot']) || isset($options['sql-delta'])) {
+if (isset($options['sql-snapshot']) || isset($options['sql-delta']) || isset($options['sql-general-counts'])) {
     require_once __DIR__ . '/SqlProfile.php';
     try {
-        if (isset($options['sql-snapshot'], $options['sql-delta'])) {
+        if (count(array_intersect(['sql-snapshot','sql-delta','sql-general-counts'], array_keys($options))) !== 1) {
             throw new InvalidArgumentException('Выберите один режим SQL-профиля');
         }
-        if (isset($options['sql-snapshot'])) {
+        if (isset($options['sql-general-counts'])) {
+            $profile = SqlProfile::connect();
+            $profile->waitForQuiet();
+            $result = $profile->generalCounts((string) ($options['since'] ?? ''));
+        } elseif (isset($options['sql-snapshot'])) {
             $profile = SqlProfile::connect();
             if (isset($options['sql-quiescent'])) {
                 $profile->waitForQuiet();

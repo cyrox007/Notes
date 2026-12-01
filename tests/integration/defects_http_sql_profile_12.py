@@ -28,18 +28,26 @@ def mysql(query):
     return result.stdout.strip().splitlines()
 
 
-def normalize(statement):
-    # Текст SQL не сохраняется: литералы и числовые значения заменяются.
-    sql = re.sub(r"'(?:\\.|''|[^'])*'", "?", statement)
-    sql = re.sub(r'"(?:\\.|""|[^"])*"', "?", sql)
-    sql = re.sub(r"\b\d+(?:\.\d+)?\b", "?", sql)
-    return " ".join(sql.split())[:320]
+def general_counts(started_at):
+    """Единый источник нормализованной статистики ядра Notes 1.3."""
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["php", str(root / "tools/performance/sample-metrics.php"),
+         "--sql-general-counts", "--since=" + started_at],
+        cwd=root, env={**os.environ, "PERF_FIXTURE_CONFIRM": "WORKSPACE_PERFORMANCE_ONLY",
+                       "PERF_ISOLATED_STAND": "1", "PERF_SQL_LOG_DISPOSABLE": "1"},
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    report = json.loads(result.stdout)
+    if not report["valid"]:
+        raise RuntimeError("Общий SQL-профиль недостоверен")
+    return report["digests"]
 
 
 def sql_family(statement):
     # Сначала скрываем значения: модуль «Дефекты» может упоминаться как
     # параметр системного UPDATE module_lifecycle, а не как SQL-таблица.
-    lower = normalize(statement).lower()
+    lower = statement.lower().replace('`', '')
     if "information_schema" in lower or "performance_schema" in lower:
         return "проверки_схемы"
     if re.search(r"\bdefects?\b|\bdefect_", lower):
@@ -54,38 +62,27 @@ def stamp():
 
 
 def recorded_queries(started_at):
-    # General Log используется ТОЛЬКО в одноразовой тестовой базе.
-    # На диск в артефактах не попадают значения SQL, пароли и токены.
-    query = (
-        "SELECT HEX(argument) FROM mysql.general_log"
-        f" WHERE event_time > '{started_at}'"
-        " AND command_type IN ('Query','Execute')"
-        " ORDER BY event_time"
-    )
     patterns = collections.Counter()
     families = collections.Counter()
     lifecycle_writes = 0
     lifecycle_reads = 0
     settings_reads = 0
     schema_reads = 0
-    for line in mysql(query):
-        sql = bytes.fromhex(line).decode("utf-8", errors="replace")
-        lower = sql.lower().strip()
-        if "mysql.general_log" in lower or "date_format(now(" in lower:
-            continue
-        # Взять только реально выполненные SQL-команды, без повторного счёта PREPARE.
-        family = sql_family(sql)
-        template = normalize(sql)
-        if re.match(r"^UPDATE `?module_lifecycle`?\b", template, re.IGNORECASE):
-            lifecycle_writes += 1
-        if re.match(r"^SELECT module_id,installed_version", template, re.IGNORECASE):
-            lifecycle_reads += 1
-        if template.lower().startswith("select setting_") and "system_settings" in template.lower():
-            settings_reads += 1
-        if "information_schema" in template.lower():
-            schema_reads += 1
-        families[family] += 1
-        patterns[(family, template)] += 1
+    for row in general_counts(started_at):
+        template = row["template"]
+        count = row["executions"]
+        family = sql_family(template)
+        normalized = template.replace(chr(96), "").lower()
+        if re.match(r"^update\s+module_lifecycle\b", normalized):
+            lifecycle_writes += count
+        if re.match(r"^select\s+module_id\s*,\s*installed_version", normalized):
+            lifecycle_reads += count
+        if normalized.startswith("select setting_") and "system_settings" in normalized:
+            settings_reads += count
+        if "information_schema" in normalized:
+            schema_reads += count
+        families[family] += count
+        patterns[(family, template)] += count
     ordered = sorted(patterns.items(), key=lambda item: -item[1])
     return {
         "SQL_операций": sum(families.values()),
@@ -126,7 +123,7 @@ def main():
         ("история", f"/api/defects/{fixture['known_defect_id']}/history?limit=10"),
     ]
     report = {
-        "описание": "SQL-операции HTTP-маршрутов: MySQL general_log в одноразовом стенде",
+        "описание": "SQL-операции HTTP-маршрутов: общий SQL-профиль 1.3 / General Log",
         "замер": "8 последовательных HTTP-запросов для каждого чтения; один — для записи",
         "маршруты": {},
     }
