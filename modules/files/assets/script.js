@@ -215,27 +215,44 @@ pageScope.onInit( function () {
         return `${Math.round((bytes / (1024 * 1024)) * 100) / 100} МБ`;
     }
 
-    function uploadSingleFile(file) {
-        return new Promise((resolve, reject) => {
-            if (effectiveUploadLimit > 0 && file.size > effectiveUploadLimit) {
-                const configured = formatUploadLimit(configuredUploadLimit);
-                const effective = formatUploadLimit(effectiveUploadLimit);
-                const suffix = configuredUploadLimit > effectiveUploadLimit
-                    ? ` Сервер сейчас допускает не более ${effective}, хотя в Workspace задано ${configured}.`
-                    : '';
-                reject(new Error(`Размер файла превышает допустимый лимит ${effective}.${suffix}`));
-                return;
+    async function uploadSingleFile(file) {
+        if (effectiveUploadLimit > 0 && file.size > effectiveUploadLimit) {
+            const configured = formatUploadLimit(configuredUploadLimit);
+            const effective = formatUploadLimit(effectiveUploadLimit);
+            const suffix = configuredUploadLimit > effectiveUploadLimit
+                ? ` Сервер сейчас допускает не более ${effective}, хотя в Workspace задано ${configured}.`
+                : '';
+            throw new Error(`Размер файла превышает допустимый лимит ${effective}.${suffix}`);
+        }
+
+        resetProgress(file.name);
+        showModal(modalUploadProgress);
+
+        // WebKit #319985: slice() может сохранить ссылку на дисковый файл.
+        // Safari и браузеры iOS получают Blob из прочитанных байтов.
+        // Остальные браузеры отправляют исходный File без копии в памяти.
+        const ua = navigator.userAgent;
+        const needsMemoryCopy = /AppleWebKit/.test(ua)
+            && (navigator.vendor === 'Apple Computer, Inc.' || /iPhone|iPad|iPod/.test(ua));
+        let body = file;
+        if (needsMemoryCopy) {
+            try {
+                body = new Blob([await file.arrayBuffer()], { type: file.type });
+            } catch (_) {
+                throw new Error('Не удалось прочитать файл для загрузки. Выберите его повторно.');
             }
-            const formData = new FormData();
-            // WebKit может потерять multipart-тело при сериализации File с диска
-            // (WebKit #319985). Blob-срез сохраняет байты без чтения всего файла
-            // в JS-память; исходное имя передаём явно.
-            formData.append('file', file.slice(0, file.size, file.type), file.name);
-            formData.append('parent_id', String(currentFolderId));
+            if (body.size !== file.size) {
+                throw new Error('Не удалось прочитать файл полностью. Выберите его повторно.');
+            }
+        }
+        // После асинхронного чтения нельзя отправлять файл из закрытого раздела.
+        if (pageScope.disposed) throw new DOMException('Загрузка отменена', 'AbortError');
 
-            resetProgress(file.name);
-            showModal(modalUploadProgress);
+        const formData = new FormData();
+        formData.append('file', body, file.name);
+        formData.append('parent_id', String(currentFolderId));
 
+        return new Promise((resolve, reject) => {
             const xhr = pageScope.xhr();
             xhr.open('POST', appPath('/files/upload/'), true);
             xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
@@ -262,6 +279,7 @@ pageScope.onInit( function () {
                 }
             };
             xhr.onerror = () => reject(new Error('Ошибка сети при загрузке'));
+            xhr.onabort = () => reject(new DOMException('Загрузка отменена', 'AbortError'));
             xhr.send(formData);
         });
     }
@@ -274,9 +292,11 @@ pageScope.onInit( function () {
             hideModal(modalUploadProgress);
             await refreshAfterMutation();
         } catch (error) {
-            hideModal(modalUploadProgress);
-            console.error('Upload failed:', error);
-            showError(error instanceof Error ? error.message : 'Ошибка при загрузке файла');
+            if (!pageScope.disposed) {
+                hideModal(modalUploadProgress);
+                console.error('Upload failed:', error);
+                showError(error instanceof Error ? error.message : 'Ошибка при загрузке файла');
+            }
         } finally {
             if (fileInput) fileInput.value = '';
         }
