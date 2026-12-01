@@ -44,6 +44,28 @@ final class FileSpaceAccessService
         return $space;
     }
 
+    /**
+     * Общий порядок блокировок для изменяющих команд: пространство → узел.
+     * Вложенная операция удерживает разделяемую блокировку пространства,
+     * не сериализуя независимые каталоги; корневые/перемещающие команды
+     * используют эксклюзивную блокировку.
+     */
+    public function lockSpaceVersion(int $spaceId, bool $exclusive): int
+    {
+        if (!$this->db->inTransaction()) {
+            throw new \LogicException('Блокировка пространства требует транзакцию');
+        }
+        $version = $this->db->fetchValue(
+            'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0 '
+            . ($exclusive ? 'FOR UPDATE' : 'LOCK IN SHARE MODE'),
+            [':id' => $spaceId]
+        );
+        if ($version === null) {
+            throw new DomainException('Файловое пространство недоступно', 404);
+        }
+        return (int) $version;
+    }
+
     /** @return array<string,mixed> */
     public function node(int $spaceId, int $nodeId, bool $includeDeleted = false): array
     {

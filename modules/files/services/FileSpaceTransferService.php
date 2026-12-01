@@ -185,8 +185,7 @@ final class FileSpaceTransferService
         $this->db->beginTransaction();
         try {
             $space = $this->access->space();
-            $lock = $this->db->prepare('SELECT id FROM file_spaces WHERE id=:id FOR UPDATE');
-            $lock->execute([':id' => (int) $space['id']]);
+            $lockedSpaceVersion = $this->access->lockSpaceVersion((int) $space['id'], true);
             $nodeQuery = $this->db->prepare(
                 'SELECT id,uid,space_id,parent_id,created_by,name,node_type,storage_key,version
                  FROM file_space_nodes
@@ -204,7 +203,7 @@ final class FileSpaceTransferService
             if (strtolower((string) pathinfo((string) $node['name'], PATHINFO_EXTENSION)) !== $upload['extension']) {
                 throw new InvalidArgumentException('При замене содержимого расширение файла должно оставаться прежним');
             }
-            $parentVersion = $this->lockContainer((int) $space['id'], $parent);
+            $parentVersion = $this->lockContainer((int) $space['id'], $parent, $lockedSpaceVersion);
             $receipt = $this->commands->acquire(
                 $this->db, 'user:' . $actorId, $commandId, 'files',
                 'files.file.replace', 'file_space_node', (string) $node['uid'], $hash
@@ -375,21 +374,18 @@ final class FileSpaceTransferService
         ];
     }
 
-    private function lockContainer(int $spaceId, ?int $parentId): int
+    private function lockContainer(int $spaceId, ?int $parentId, ?int $lockedSpaceVersion = null): int
     {
+        $spaceVersion = $lockedSpaceVersion ?? $this->access->lockSpaceVersion($spaceId, $parentId === null);
         if ($parentId === null) {
-            $stmt = $this->db->prepare(
-                'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0 FOR UPDATE'
-            );
-            $stmt->execute([':id' => $spaceId]);
-        } else {
-            $stmt = $this->db->prepare(
-                'SELECT version FROM file_space_nodes
-                 WHERE id=:id AND space_id=:space_id AND node_type="folder"
-                   AND is_deleted=0 FOR UPDATE'
-            );
-            $stmt->execute([':id' => $parentId, ':space_id' => $spaceId]);
+            return $spaceVersion;
         }
+        $stmt = $this->db->prepare(
+            'SELECT version FROM file_space_nodes
+             WHERE id=:id AND space_id=:space_id AND node_type="folder"
+               AND is_deleted=0 FOR UPDATE'
+        );
+        $stmt->execute([':id' => $parentId, ':space_id' => $spaceId]);
         $version = $stmt->fetchColumn();
         if ($version === false) {
             throw new DomainException('Папка не найдена', 404);

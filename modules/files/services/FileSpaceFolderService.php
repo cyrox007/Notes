@@ -527,19 +527,16 @@ final class FileSpaceFolderService
     /** @return array<string,mixed> */
     private function lockTarget(int $spaceId, ?int $folderId): array
     {
+        $spaceVersion = $this->access->lockSpaceVersion($spaceId, $folderId === null);
         if ($folderId === null) {
-            $query = $this->db->prepare(
-                'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0 FOR UPDATE'
-            );
-            $query->execute([':id' => $spaceId]);
-        } else {
-            $this->folder($spaceId, $folderId);
-            $query = $this->db->prepare(
-                'SELECT version FROM file_space_nodes WHERE id=:id
-                 AND space_id=:space_id AND node_type="folder" AND is_deleted=0 FOR UPDATE'
-            );
-            $query->execute([':id' => $folderId, ':space_id' => $spaceId]);
+            return ['version' => $spaceVersion];
         }
+        $this->folder($spaceId, $folderId);
+        $query = $this->db->prepare(
+            'SELECT version FROM file_space_nodes WHERE id=:id
+             AND space_id=:space_id AND node_type="folder" AND is_deleted=0 FOR UPDATE'
+        );
+        $query->execute([':id' => $folderId, ':space_id' => $spaceId]);
         $row = $query->fetch(PDO::FETCH_ASSOC);
         if (!is_array($row)) {
             throw new DomainException('Папка недоступна', 404);
