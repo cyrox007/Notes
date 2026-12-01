@@ -376,7 +376,9 @@ for ($i = 0; $i < 2; $i++) {
     checkUpgrade($repeated['applied'] === 0 && $repeated['pending'] === 0, 'Повторное применение изменило журнал');
     [$code, $output] = runCli($root, $i === 0);
     checkUpgrade($code === 0, 'CLI миграций: ' . $output);
-    UpdateMigrationPostcheck::assertComplete($output);
+    [$statusCode, $statusOutput] = runCli($root, true);
+    checkUpgrade($statusCode === 0, 'Статус CLI миграций: ' . $statusOutput);
+    UpdateMigrationPostcheck::assertComplete($statusOutput);
     checkUpgrade(snapshotDatabase($raw) === $afterIndex, 'Повтор изменил структуру или данные');
     checkUpgrade(hash_file('sha256', $filePath) === $fileHash, 'Изменился контрольный файл');
 }
