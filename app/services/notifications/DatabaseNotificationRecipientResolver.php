@@ -122,7 +122,9 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                     'SELECT 1 FROM dialogs d
                      JOIN user_to_dialogs m ON m.dialog_id=d.id AND m.user_id=:member AND m.is_deleted=0
                      JOIN messages msg ON msg.dialog_id=d.id AND msg.uid=:message AND msg.is_deleted=0
-                     WHERE d.uid=:dialog AND NOT EXISTS (
+                     WHERE d.uid=:dialog
+                       AND (m.muted_until IS NULL OR m.muted_until<=UTC_TIMESTAMP())
+                       AND NOT EXISTS (
                          SELECT 1 FROM message_user_deletions x WHERE x.message_id=msg.id AND x.user_id=:viewer
                      ) LIMIT 1',
                     [':dialog' => $dialog, ':message' => $message, ':member' => $userId, ':viewer' => $userId]
