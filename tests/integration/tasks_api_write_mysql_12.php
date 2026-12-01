@@ -143,6 +143,24 @@ namespace {
         }
         ensure($invalidStatusDenied, 'контроллер принял недопустимое состояние');
 
+        // Старые квитанции создания и изменения не открывают удалённый объект.
+        foreach ([
+            static fn () => $creator->create(11, 'task-create-command-001', ['title' => 'Новая задача', 'priority' => 'high']),
+            static fn () => $mutator->mutateOwned(11, $created['task_uid'], 1, 'task-update-command-001',
+                'task.api.update', ['title' => 'Исправлено']),
+        ] as $replay) {
+            $deniedReplay = false;
+            try { $replay(); } catch (RuntimeException) { $deniedReplay = true; }
+            ensure($deniedReplay, 'квитанция раскрыла удалённую задачу');
+        }
+        $db->execute('UPDATE tasks SET is_deleted=0,user_id=12 WHERE uid=:uid', [':uid'=>$created['task_uid']]);
+        try {
+            $creator->create(11, 'task-create-command-001', ['title' => 'Новая задача', 'priority' => 'high']);
+            throw new LogicException('повтор раскрыл задачу другого владельца');
+        } catch (DomainException $error) {
+            ensure($error->getCode() === 404, 'неверный отказ бывшему владельцу');
+        }
+
         $collision = false;
         try {
             $creator->create(11, 'task-create-command-001', ['title' => 'Иной запрос']);

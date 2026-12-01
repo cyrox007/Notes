@@ -188,4 +188,75 @@ notificationDeliveryAssert(
     'Удаление пользователя должно каскадно удалять его конфигурации каналов'
 );
 
+
+require_once $root . '/app/services/notifications/DatabaseNotificationRecipientResolver.php';
+$pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$db = \Core\DatabaseManager::forConnection($pdo);
+$pdo->exec("CREATE TABLE users(id INTEGER,is_active INTEGER,account_status TEXT,deletion_requested_at TEXT,anonymized_at TEXT);
+CREATE TABLE roles(id INTEGER,code TEXT);
+CREATE TABLE permissions(id INTEGER,code TEXT);
+CREATE TABLE user_roles(user_id INTEGER,role_id INTEGER);
+CREATE TABLE role_permissions(role_id INTEGER,permission_id INTEGER);
+INSERT INTO users VALUES(11,1,'active',NULL,NULL);
+INSERT INTO roles VALUES(1,'user');
+INSERT INTO permissions VALUES(1,'tasks.use'),(2,'calendar.use'),(3,'messenger.use'),(4,'admin.settings.manage');
+INSERT INTO user_roles VALUES(11,1);
+INSERT INTO role_permissions VALUES(1,1),(1,2),(1,3),(1,4);
+CREATE TABLE tasks(id INTEGER,uid TEXT,user_id INTEGER,is_deleted INTEGER,archived_at TEXT);
+INSERT INTO tasks VALUES(1,'task',11,0,NULL);
+CREATE TABLE task_boards(id INTEGER,owner_user_id INTEGER,is_archived INTEGER,audience TEXT);
+INSERT INTO task_boards VALUES(1,12,0,'members');
+CREATE TABLE task_board_items(id INTEGER,uid TEXT,board_id INTEGER,is_deleted INTEGER,archived_at TEXT);
+INSERT INTO task_board_items VALUES(1,'board-task',1,0,NULL);
+CREATE TABLE task_board_assignees(task_id INTEGER,user_id INTEGER);
+INSERT INTO task_board_assignees VALUES(1,11);
+CREATE TABLE task_board_members(board_id INTEGER,user_id INTEGER);
+INSERT INTO task_board_members VALUES(1,11);
+CREATE TABLE calendar_events(uid TEXT,owner_user_id INTEGER,status TEXT);
+INSERT INTO calendar_events VALUES('event',11,'active');
+CREATE TABLE dialogs(id INTEGER,uid TEXT);
+INSERT INTO dialogs VALUES(1,'dialog');
+CREATE TABLE user_to_dialogs(dialog_id INTEGER,user_id INTEGER,is_deleted INTEGER);
+INSERT INTO user_to_dialogs VALUES(1,11,0);
+CREATE TABLE messages(id INTEGER,uid TEXT,dialog_id INTEGER,is_deleted INTEGER);
+INSERT INTO messages VALUES(1,'message',1,0);
+CREATE TABLE message_user_deletions(message_id INTEGER,user_id INTEGER)");
+$resolver = new \App\Services\Notifications\DatabaseNotificationRecipientResolver($db);
+$job = ['id'=>10,'recipient_user_id'=>11,'channel'=>'email','recipient_eligible'=>true,'channel_enabled'=>true,
+    'source_name'=>'tasks','event_name'=>'tasks.overdue_repeat','payload_json'=>'{"task_uid":"task"}'];
+$board = array_replace($job,['event_name'=>'tasks.board_overdue_repeat','payload_json'=>'{"task_uid":"board-task"}']);
+$calendar = array_replace($job,['source_name'=>'calendar','event_name'=>'calendar.reminder_due','payload_json'=>'{"event_uid":"event"}']);
+$messenger = array_replace($job,['source_name'=>'messenger','event_name'=>'messenger.message_received',
+    'payload_json'=>'{"dialog_uid":"dialog","message_uid":"message"}']);
+$core = array_replace($job,['source_name'=>'core','event_name'=>'update.installed','payload_json'=>'{}']);
+foreach ([$job,$board,$calendar,$messenger,$core] as $entry) {
+    notificationDeliveryAssert($resolver->canDeliver($entry), 'доступное событие отвергнуто');
+}
+foreach ([
+    [$job,'DELETE FROM role_permissions WHERE permission_id=1','INSERT INTO role_permissions VALUES(1,1)'],
+    [$job,'UPDATE tasks SET user_id=12','UPDATE tasks SET user_id=11'],
+    [$board,'DELETE FROM task_board_members','INSERT INTO task_board_members VALUES(1,11)'],
+    [$board,'DELETE FROM task_board_assignees','INSERT INTO task_board_assignees VALUES(1,11)'],
+    [$calendar,"UPDATE calendar_events SET status='cancelled'","UPDATE calendar_events SET status='active'"],
+    [$messenger,'UPDATE user_to_dialogs SET is_deleted=1','UPDATE user_to_dialogs SET is_deleted=0'],
+    [$messenger,'INSERT INTO message_user_deletions VALUES(1,11)','DELETE FROM message_user_deletions'],
+    [$core,'DELETE FROM role_permissions WHERE permission_id=4','INSERT INTO role_permissions VALUES(1,4)'],
+    [$job,"UPDATE users SET account_status='blocked'","UPDATE users SET account_status='active'"],
+] as [$entry,$change,$restore]) {
+    $pdo->exec($change);
+    notificationDeliveryAssert(!$resolver->canDeliver($entry), 'отозванный доступ сохранился');
+    $freshQueue = new InMemoryNotificationDeliveryQueue([$entry]);
+    $freshWorker = new NotificationDeliveryWorker($freshQueue,[new TestEmailNotificationChannel()],null,$resolver->canDeliver(...));
+    $result = $freshWorker->run('fresh-check',20);
+    notificationDeliveryAssert($result['sent'] === 0 && $result['failed'] === 1
+        && $freshQueue->results[0]['code'] === 'recipient_ineligible', 'старый снимок получателя обошёл свежую проверку');
+    $pdo->exec($restore);
+}
+$failedQueue = new InMemoryNotificationDeliveryQueue([$job]);
+$failedWorker = new NotificationDeliveryWorker($failedQueue,[new TestEmailNotificationChannel()],null,
+    static fn (array $unused) => throw new RuntimeException('секрет диагностического исключения'));
+$failedStats = $failedWorker->run('failed-check',20);
+notificationDeliveryAssert($failedStats['retry'] === 1 && $failedStats['sent'] === 0
+    && !str_contains(json_encode($failedQueue->results), 'секрет'), 'ошибка проверки раскрыла данные или разрешила отправку');
+
 fwrite(STDOUT, "[OK] очередь и отказоустойчивость уведомлений 1.1.0\n");

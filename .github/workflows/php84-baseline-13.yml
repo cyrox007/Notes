@@ -77,6 +77,9 @@ jobs:
             'native_websocket_runtime_regressions.php',
             'notification_web_push_crypto_12.php',
             'notification_http_response_limit_12.php',
+            'notification_delivery_contract.php',
+            'tasks_api_tokens_12.php',
+            'tasks_read_api_12.php',
             'router_session_security_contract.php'
           )
           foreach ($test in $tests) {

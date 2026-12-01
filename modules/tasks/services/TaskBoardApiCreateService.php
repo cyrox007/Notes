@@ -65,17 +65,15 @@ final class TaskBoardApiCreateService
 
         $this->db->beginTransaction();
         try {
-            $boards = new TaskBoardService($this->db);
-            $board = $boards->boardForUser($actor, $boardUid);
+            // Тот же порядок блокировки, что у изменения состава участников.
+            $lock = $this->db->prepare('SELECT id FROM task_boards WHERE uid=:uid AND is_archived=0 FOR UPDATE');
+            $lock->execute([':uid' => $boardUid]);
+            if (!$lock->fetchColumn()) {
+                throw new DomainException('Доска недоступна', 404);
+            }
+            $board = (new TaskBoardService($this->db))->boardForUser($actor, $boardUid);
             if (empty($board['can_write'])) {
                 throw new DomainException('Недостаточно прав для создания задачи на доске', 403);
-            }
-            // Блокируем родительскую доску, чтобы изменение её состояния не обошло проверку ACL.
-            $lock = $this->db->prepare('SELECT id,is_archived FROM task_boards WHERE id=:id FOR UPDATE');
-            $lock->execute([':id' => (int) $board['id']]);
-            $current = $lock->fetch(\PDO::FETCH_ASSOC);
-            if (!$current || (int) $current['is_archived'] !== 0) {
-                throw new DomainException('Доска недоступна', 404);
             }
 
             $receipt = $this->commands->acquire(
@@ -84,6 +82,14 @@ final class TaskBoardApiCreateService
             );
             if (!$receipt['owner']) {
                 $response = $this->commands->storedResponse($receipt['record']);
+                $item = $this->db->fetchOne(
+                    'SELECT id FROM task_board_items WHERE uid=:uid AND board_id=:board
+                     AND is_deleted=0 AND archived_at IS NULL LIMIT 1 FOR UPDATE',
+                    [':uid' => (string) ($response['task_uid'] ?? ''), ':board' => (int) $board['id']]
+                );
+                if (!$item) {
+                    throw new DomainException('Задача недоступна', 404);
+                }
                 $this->db->endTransaction();
                 return $response;
             }
