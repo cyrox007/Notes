@@ -35,6 +35,8 @@ messengerNoticeApply($conn, $root . '/database/core_identity_schema.sql');
 messengerNoticeApply($conn, $root . '/database/access_control_schema.sql');
 messengerNoticeApply($conn, $root . '/database/notifications_schema.sql');
 messengerNoticeApply($conn, $root . '/database/messenger_module_schema.sql');
+messengerNoticeApply($conn, $root . '/database/module_lifecycle_schema.sql');
+messengerNoticeApply($conn, $root . '/database/migrations/20261201_messenger_notification_outbox.sql');
 
 $suffix = bin2hex(random_bytes(6));
 $insert = $conn->prepare(
@@ -81,6 +83,7 @@ require_once $root . '/core/DatabaseManager.php';
 require_once $root . '/modules/messenger/services/MessengerMessageNotificationPublisher.php';
 require_once $root . '/app/services/notifications/NotificationDeliveryWorker.php';
 require_once $root . '/modules/messenger/services/MessengerDialogStateService.php';
+require_once $root . '/app/services/notifications/NotificationDeliveryRuntime.php';
 
 \Core\DatabaseManager::resetInstance();
 $db = \Core\DatabaseManager::getInstance();
@@ -95,14 +98,27 @@ foreach ([$ids['recipient'], $ids['muted']] as $userId) {
     $db->execute("INSERT INTO notification_subscriptions(user_id,category,enabled,in_app_enabled,email_enabled)
         VALUES (:user,'messenger.messages',1,1,1)", [':user' => $userId]);
 }
-$saveMessage = static function (string $uid) use ($db, $dialogId, $ids): void {
-    // Непрозрачное тестовое содержимое: ни публикация, ни проверка доставки не читают его.
-    $db->execute("INSERT INTO messages(uid,dialog_id,from_user_id,message) VALUES (:uid,:dialog,:sender,:message)",
-        [':uid' => $uid, ':dialog' => $dialogId, ':sender' => $ids['sender'], ':message' => 'Очень секретный текст']);
+$saveMessage = static function (string $uid, bool $commit = true) use ($db, $dialogId, $ids, $publisher): int {
+    $db->beginTransaction();
+    try {
+        $db->execute("INSERT INTO messages(uid,dialog_id,from_user_id,message) VALUES (:uid,:dialog,:sender,:message)",
+            [':uid' => $uid, ':dialog' => $dialogId, ':sender' => $ids['sender'], ':message' => 'Очень секретный текст']);
+        $messageId = (int) $db->lastInsertId();
+        $publisher->enqueue($messageId);
+        $db->endTransaction($commit);
+        return $messageId;
+    } catch (Throwable $error) {
+        $db->endTransaction(false);
+        throw $error;
+    }
 };
-$saveMessage($messageUid);
-$first = $publisher->publish($ids['sender'],$dialogId,$dialogUid,$messageUid);
-messengerNoticeCheck($first === 1,'уведомить надо только активного незаглушенного получателя');
+$pendingCount = static fn (int $id): int => (int) $db->fetchValue(
+    'SELECT COUNT(*) FROM messenger_notification_outbox WHERE message_id=:message', [':message' => $id]);
+$firstId = $saveMessage($messageUid);
+messengerNoticeCheck($pendingCount($firstId) === 1, 'в транзакции должен сохраняться снимок только допустимых адресатов');
+$first = $publisher->drain(20, $firstId);
+messengerNoticeCheck($first['published'] === 1 && $pendingCount($firstId) === 0,
+    'публикация должна погасить исходящее событие');
 $events = $db->fetchAll(
     "SELECT id,idempotency_key,category,payload_json FROM notification_events
      WHERE event_name='messenger.message_received'
@@ -124,7 +140,7 @@ $serialized = json_encode($events[0], JSON_THROW_ON_ERROR);
 messengerNoticeCheck(!str_contains($serialized, 'Очень секретный текст')
     && !str_contains((string) $rows[0]['body'], 'Очень секретный текст'),
     'во внешней подсистеме запрещено передавать исходный текст');
-messengerNoticeCheck($publisher->publish($ids['sender'],$dialogId,$dialogUid,$messageUid) === 1
+messengerNoticeCheck($publisher->drain(20, $firstId)['published'] === 0
     && (int) $db->fetchValue('SELECT COUNT(*) FROM notifications WHERE event_id=:id',
        [':id'=>(int) $events[0]['id']]) === 1,
     'идемпотентность события сообщения не выдержана');
@@ -132,8 +148,8 @@ messengerNoticeCheck($publisher->publish($ids['sender'],$dialogId,$dialogUid,$me
 $db->execute('UPDATE user_to_dialogs SET muted_until=NULL WHERE dialog_id=:dialog AND user_id=:uid',
     [':dialog'=>$dialogId,':uid'=>$ids['muted']]);
 $newUid = '9cc00000-0000-4000-8000-' . str_pad(substr($suffix, 0, 12), 12, '0');
-$saveMessage($newUid);
-messengerNoticeCheck($publisher->publish($ids['sender'],$dialogId,$dialogUid,$newUid) === 2,
+$newId = $saveMessage($newUid);
+messengerNoticeCheck($pendingCount($newId) === 2 && $publisher->drain(20, $newId)['published'] === 2,
     'после снятия заглушения второй пользователь должен получить уведомление');
 
 
@@ -223,10 +239,113 @@ $db->execute('UPDATE messages SET is_deleted=0 WHERE id=:id', [':id' => $message
 $db->execute('DELETE FROM user_roles WHERE user_id=:user', [':user' => $ids['recipient']]);
 messengerNoticeCheck(!$resolver->canDeliver($nextJob), 'отозванное messenger.use по-прежнему запрещает доставку');
 
+// Сбой между записью и публикацией: новое сообщение уже сохранено, адресаты неизменны.
+$db->execute("INSERT IGNORE INTO user_roles(user_id,role_id) SELECT :user,id FROM roles WHERE code='user'",
+    [':user' => $ids['recipient']]);
+$db->execute('UPDATE user_to_dialogs SET muted_until=UTC_TIMESTAMP()+INTERVAL 1 DAY WHERE dialog_id=:dialog AND user_id=:user',
+    [':dialog' => $dialogId, ':user' => $ids['muted']]);
+$rolledUid = '9dd00000-0000-4000-8000-' . $suffix;
+$rolledId = $saveMessage($rolledUid, false);
+messengerNoticeCheck($pendingCount($rolledId) === 0
+    && $db->fetchValue('SELECT id FROM messages WHERE uid=:uid', [':uid' => $rolledUid]) === null,
+    'откат сообщения должен откатить исходящее событие');
+$recoveryUid = '9ee00000-0000-4000-8000-' . $suffix;
+$recoveryId = $saveMessage($recoveryUid);
+messengerNoticeCheck($pendingCount($recoveryId) === 1, 'исходящее событие должно пережить COMMIT без публикации');
+$db->execute('UPDATE user_to_dialogs SET is_deleted=0 WHERE dialog_id=:dialog AND user_id=:user',
+    [':dialog' => $dialogId, ':user' => $ids['removed']]);
+$db->execute('UPDATE user_to_dialogs SET muted_until=NULL WHERE dialog_id=:dialog AND user_id=:user',
+    [':dialog' => $dialogId, ':user' => $ids['muted']]);
+$realStore = new \App\Services\Notifications\DatabaseNotificationStore($db);
+$failingStore = new class($realStore) implements \App\Services\Notifications\NotificationStore {
+    public function __construct(private \App\Services\Notifications\DatabaseNotificationStore $store) {}
+    public function persist(\App\Services\Notifications\NotificationEvent $event): array
+    {
+        $this->store->persist($event);
+        throw new RuntimeException('Имитация остановки до подтверждения публикации');
+    }
+};
+$failingPublisher = new \App\Services\MessengerMessageNotificationPublisher(
+    $db, new \App\Services\Notifications\NotificationService($failingStore)
+);
+$failure = $failingPublisher->drain(20, $recoveryId);
+$recoveryKey = 'message:' . $recoveryUid . ':batch-0';
+messengerNoticeCheck($failure['failed'] === 1 && $pendingCount($recoveryId) === 1
+    && !$db->inTransaction()
+    && $db->fetchValue('SELECT id FROM notification_events WHERE idempotency_key=:key', [':key' => $recoveryKey]) === null
+    && (int) $db->fetchValue('SELECT attempts FROM messenger_notification_outbox WHERE message_id=:id',
+        [':id' => $recoveryId]) === 1,
+    'частичная публикация откатывается, событие остаётся с задержкой повтора');
+messengerNoticeCheck($failingPublisher->drain(20, $recoveryId)['failed'] === 0,
+    'до наступления срока повтор не выполняется');
+$db->execute("INSERT INTO module_lifecycle(module_id,installed_version,manifest_hash,configured_state,effective_state)
+    VALUES('messenger','test',:hash,'enabled','enabled')
+    ON DUPLICATE KEY UPDATE configured_state='enabled',effective_state='enabled'", [':hash' => str_repeat('0',64)]);
+$db->execute('UPDATE messenger_notification_outbox SET next_attempt_at=UTC_TIMESTAMP() WHERE message_id=:id',
+    [':id' => $recoveryId]);
+$runtime = new \App\Services\Notifications\NotificationDeliveryRuntime($db, $worker);
+$recovered = $runtime->run('messenger-recovery', 20);
+messengerNoticeCheck($recovered['sent'] === 1 && $pendingCount($recoveryId) === 0,
+    'штатный проход должен восстановить публикацию и доставку без нового сообщения');
+$recoveryEvent = (int) $db->fetchValue('SELECT id FROM notification_events WHERE idempotency_key=:key',
+    [':key' => $recoveryKey]);
+$recoveryRecipients = $db->fetchAll('SELECT recipient_user_id FROM notifications WHERE event_id=:event',
+    [':event' => $recoveryEvent]);
+messengerNoticeCheck(count($recoveryRecipients) === 1
+    && (int) $recoveryRecipients[0]['recipient_user_id'] === $ids['recipient'],
+    'новый участник и ранее заглушивший диалог не должны получать старое событие');
+$recoveryJob = $jobFor($recoveryUid, $ids['recipient']);
+// Повтор того же сохранённого конверта после сбоя подтверждения.
+$db->execute('INSERT INTO messenger_notification_outbox(message_id,recipient_user_id,occurred_at,next_attempt_at)
+    VALUES(:message,:user,UTC_TIMESTAMP(),UTC_TIMESTAMP())', [':message' => $recoveryId, ':user' => $ids['recipient']]);
+$runtime->run('messenger-replay', 20);
+messengerNoticeCheck($pendingCount($recoveryId) === 0
+    && $jobFor($recoveryUid, $ids['recipient'])['id'] === $recoveryJob['id']
+    && (int) $db->fetchValue('SELECT COUNT(*) FROM notifications WHERE event_id=:event', [':event' => $recoveryEvent]) === 1
+    && $runtime->run('messenger-empty', 20)['sent'] === 0,
+    'повтор не создаёт новое уведомление и не возобновляет доставленное задание');
+
+$db->execute('UPDATE user_to_dialogs SET is_deleted=1 WHERE dialog_id=:dialog AND user_id=:user',
+    [':dialog' => $dialogId, ':user' => $ids['removed']]);
+$db->execute('UPDATE user_to_dialogs SET muted_until=UTC_TIMESTAMP()+INTERVAL 1 DAY WHERE dialog_id=:dialog AND user_id=:user',
+    [':dialog' => $dialogId, ':user' => $ids['muted']]);
+$discardUid = '9ff00000-0000-4000-8000-' . $suffix;
+$discardId = $saveMessage($discardUid);
+$db->execute('UPDATE user_to_dialogs SET muted_until=UTC_TIMESTAMP()+INTERVAL 1 DAY WHERE dialog_id=:dialog AND user_id=:user',
+    [':dialog' => $dialogId, ':user' => $ids['recipient']]);
+messengerNoticeCheck($publisher->drain(20, $discardId)['discarded'] === 1
+    && $pendingCount($discardId) === 0
+    && $db->fetchValue('SELECT id FROM notification_events WHERE idempotency_key=:key',
+        [':key' => 'message:' . $discardUid . ':batch-0']) === null,
+    'отключение уведомлений после COMMIT отзывает исходящее событие до публикации');
+$db->execute('UPDATE user_to_dialogs SET muted_until=NULL WHERE dialog_id=:dialog AND user_id=:user',
+    [':dialog' => $dialogId, ':user' => $ids['recipient']]);
+
+// Проверка штатного сохранения, а не только тестового INSERT.
+putenv('MSG_SECRET_KEY=' . bin2hex(random_bytes(32)));
+require_once $root . '/core/Uuid.php';
+require_once $root . '/modules/messenger/handlers/MessengerCrypto.php';
+require_once $root . '/modules/messenger/services/MessengerService.php';
+$service = new \App\Services\MessengerService($db);
+$actualMessage = $service->sendMessage($userUids['sender'], $dialogUid, 'Штатная проверка исходящего события');
+messengerNoticeCheck(($actualMessage['message'] ?? null) === 'Штатная проверка исходящего события'
+    && $pendingCount((int) $actualMessage['id']) === 0,
+    'штатная отправка сохраняет сообщение и выполняет быстрый проход');
+$actualJob = $jobFor((string) $actualMessage['uid'], $ids['recipient']);
+messengerNoticeCheck($resolver->canDeliver($actualJob)
+    && !str_contains($actualJob['title'] . $actualJob['body'] . $actualJob['payload_json'], 'Штатная проверка исходящего события'),
+    'штатный путь создаёт нейтральное задание доставки');
+
 $serviceSource = (string) file_get_contents($root . '/modules/messenger/services/MessengerService.php');
-messengerNoticeCheck(str_contains($serviceSource,'new MessengerMessageNotificationPublisher($this->db)')
-    && str_contains($serviceSource,'$this->db->endTransaction(true);'),
-    'событие необходимо публиковать только после записи сообщения');
+$sendStart = strpos($serviceSource, 'public function sendMessage(');
+$sendEnd = strpos($serviceSource, 'public function editMessage(', $sendStart);
+$sendSource = substr($serviceSource, $sendStart, $sendEnd - $sendStart);
+$enqueueAt = strpos($sendSource, '$publisher->enqueue($messageId);');
+$commitAt = strpos($sendSource, '$this->db->endTransaction(true);');
+$drainAt = strpos($sendSource, '$publisher->drain(20, $messageId);');
+messengerNoticeCheck($enqueueAt !== false && $commitAt !== false && $drainAt !== false
+    && $enqueueAt < $commitAt && $commitAt < $drainAt,
+    'сохранение исходящего события должно предшествовать COMMIT, публикация выполняется после него');
 $ui = (string) file_get_contents($root . '/assets/js/notification-center.js');
 messengerNoticeCheck(str_contains($ui,"'messenger.messages': 'Новые сообщения Messenger'"),
     'пользователь должен иметь возможность заранее включить сообщения в каналах доставки');

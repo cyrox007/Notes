@@ -45,6 +45,7 @@ final class NotificationDeliveryRuntime
     /** @return array{claimed:int,sent:int,retry:int,failed:int} */
     public function run(string $workerId, int $limit = 20): array
     {
+        $this->publishPendingMessenger($limit);
         return $this->worker()->run($workerId, $limit);
     }
 
@@ -85,6 +86,27 @@ final class NotificationDeliveryRuntime
             ];
         } finally {
             $this->releaseHttpLock();
+        }
+    }
+
+    /** Штатные CLI и HTTP-проходы восстанавливают публикацию до доставки. */
+    private function publishPendingMessenger(int $limit): void
+    {
+        $path = dirname(__DIR__, 3) . '/modules/messenger/services/MessengerMessageNotificationPublisher.php';
+        if (!is_file($path) || $limit < 1 || $limit > 100) {
+            return;
+        }
+        try {
+            if ($this->db->fetchValue(
+                "SELECT 1 FROM module_lifecycle WHERE module_id='messenger' AND effective_state='enabled'"
+            ) === null) {
+                return;
+            }
+            require_once $path;
+            (new \App\Services\MessengerMessageNotificationPublisher($this->db))->drain($limit);
+        } catch (\Throwable) {
+            // Отказ источника не прерывает обработку остальных каналов и модулей.
+            error_log('Восстановление исходящих событий Messenger отложено');
         }
     }
 

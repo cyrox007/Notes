@@ -472,6 +472,7 @@ final class MessengerService
         $encrypted = MessengerCrypto::encrypt($message, $messageUid);
         $now = date('Y-m-d H:i:s');
 
+        $publisher = new MessengerMessageNotificationPublisher($this->db);
         $this->db->beginTransaction();
         try {
             $this->db->execute(
@@ -499,20 +500,18 @@ final class MessengerService
                 'UPDATE dialogs SET updated_at = :updated_at WHERE id = :id',
                 [':updated_at' => $now, ':id' => (int) $dialog['id']]
             );
+            $publisher->enqueue($messageId);
             $this->db->endTransaction(true);
         } catch (\Throwable $e) {
             $this->db->endTransaction(false);
             throw $e;
         }
 
-        // Содержимое сообщения не отправляется платформе уведомлений.
-        // Ошибка внешней подсистемы не отменяет уже сохранённое сообщение.
+        // Быстрый проход после COMMIT. При сбое исходящие записи остаются в БД.
         try {
-            (new MessengerMessageNotificationPublisher($this->db))->publish(
-                (int) $user['id'], (int) $dialog['id'], $dialogUid, $messageUid
-            );
-        } catch (\Throwable $error) {
-            error_log('Публикация уведомления Messenger: ' . $error::class);
+            $publisher->drain(20, $messageId);
+        } catch (\Throwable) {
+            error_log('Публикация уведомления Messenger отложена');
         }
 
         return $this->messageById($messageId);
