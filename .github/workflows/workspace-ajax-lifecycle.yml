@@ -2,7 +2,7 @@ name: 1.3 — браузерная регрессия всех модулей
 
 on:
   push:
-    branches: ['1.3']
+    branches: ['1.3', 'diagnostic/safari-workspace/**']
   pull_request:
     branches: ['1.3']
 
@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   workspace-ajax-lifecycle:
+    # Диагностическая ветка запускает только штатный Safari, без Linux-матрицы.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3'
     strategy:
       fail-fast: false
       matrix:
@@ -399,7 +401,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        prefix: ['', 'test_']
+        prefix: ${{ fromJSON(startsWith(github.ref, 'refs/heads/diagnostic/safari-workspace/') && '["test_"]' || '["","test_"]') }}
     env:
       DBPREFIX: ${{ matrix.prefix }}
     steps:
@@ -434,6 +436,9 @@ jobs:
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
           E2E_WEBDRIVER_BROWSER: safari
+          # Отдельный профиль проверяет приложение на штатном Safari, но не
+          # заменяет обязательный нативный выбор файла в полном PR-профиле.
+          E2E_WEBDRIVER_PROFILE: ${{ startsWith(github.ref, 'refs/heads/diagnostic/safari-workspace/') && 'files-memory' || 'full' }}
           E2E_BROWSER_RESULT_OUT: ${{ runner.temp }}/safari-evidence.json
         run: |
           set -euo pipefail
