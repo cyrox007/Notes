@@ -97,6 +97,60 @@ try {
         $bad = $after;
         $bad['overflow'] = (string) ((int) $after['overflow'] + 1);
         checkSqlProfile(!SqlProfile::delta($before, $bad)['valid'], 'Переполнение скрыто');
+        // Два независимых подключения: первый удерживает строку, второй
+        // получает реальный lock timeout после собственной частичной записи.
+        $locker = new \Core\PrefixPDO($dsn, $config['username'], $config['password'], [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        ]);
+        $db = \Core\DatabaseManager::forConnection($pdo);
+        $pdo->exec('SET SESSION innodb_lock_wait_timeout=1');
+        $locker->beginTransaction();
+        $locker->exec("UPDATE notes SET content='locked' WHERE id=1");
+        $attempts = 0;
+        try {
+            $db->retryRolledBackWrite(function () use ($db, $locker, &$attempts): void {
+                ++$attempts;
+                $db->beginTransaction();
+                try {
+                    $db->execute("INSERT INTO notes VALUES (2,'one write')");
+                    $db->execute("UPDATE notes SET content='retried' WHERE id=1");
+                    $db->endTransaction();
+                } catch (Throwable $error) {
+                    $db->endTransaction(false);
+                    if ($locker->inTransaction()) {
+                        $locker->rollBack();
+                    }
+                    throw $error;
+                }
+            });
+            checkSqlProfile($attempts === 2, 'Ожидался один повтор после реальной блокировки');
+            checkSqlProfile((int) $db->fetchValue('SELECT COUNT(*) FROM notes WHERE id=2') === 1,
+                'Частичная запись не откатилась или была продублирована');
+            $attempts = 0;
+            try {
+                $db->retryRolledBackWrite(function () use ($db, &$attempts): void {
+                    ++$attempts;
+                    $db->beginTransaction();
+                    try {
+                        $db->execute("INSERT INTO notes VALUES (2,'duplicate')");
+                        $db->endTransaction();
+                    } catch (Throwable $error) {
+                        $db->endTransaction(false);
+                        throw $error;
+                    }
+                });
+                throw new LogicException('Нарушение уникальности не передано вызывающему коду');
+            } catch (PDOException $error) {
+                checkSqlProfile($attempts === 1 && (int) ($error->errorInfo[1] ?? 0) === 1062,
+                    'Неповторяемая ошибка была повторена');
+            }
+        } finally {
+            if ($locker->inTransaction()) {
+                $locker->rollBack();
+            }
+            $locker = null;
+            $db = null;
+        }
         $statement = null;
         $mysqli->close();
         $pdo->exec('DROP TABLE notes');
