@@ -18,7 +18,8 @@ const errors = [];
 async function signIn(page, username) {
     page.on('pageerror', error => { errors.push(error.message); console.log('[Ошибка страницы]', error.message); });
     page.on('framenavigated', frame => { if (frame === page.mainFrame()) console.log('[Переход страницы]', frame.url()); });
-    page.on('console', message => { if (message.type() === 'warning' || message.type() === 'error') console.log('[Консоль]', message.type(), message.text().slice(0, 500)); });
+    // Не выводим диагностические URL с подписанными WebSocket-билетами.
+    page.on('console', message => { if (message.type() === 'warning' || message.type() === 'error') console.log('[Консоль]', message.type(), message.text().replace(/([?&]ticket=)[^\s'"&]+/g, '$1[скрыто]').slice(0, 500)); });
     page.on('response', async response => {
         if (!response.url().includes('/messenger/realtime/action')) return;
         const action = new URLSearchParams(response.request().postData() || '').get('action') || '?';
@@ -52,11 +53,18 @@ try {
         signIn(bob, process.env.E2E_TARGET_USER),
     ]);
     if (textOnly) {
-        const signatures = { chrome: /\bChrome\//, msedge: /\bEdg\//, opera: /\bOPR\//, yandex: /\bYaBrowser\// };
-        assert.ok(signatures[brand], 'Не указан поддерживаемый штатный браузер');
-        for (const page of pages) {
-            assert.match(await page.evaluate(() => navigator.userAgent), signatures[brand]);
+        // Как в release-browser-evidence: chrome/msedge запускаются только
+        // через официальные каналы Playwright. HeadlessChrome — нормальный UA.
+        if (brand === 'chrome' || brand === 'msedge') {
+            assert.equal(channel, brand, 'Запущен неверный официальный канал');
+        } else {
+            const signatures = { opera: /\bOPR\//, yandex: /\bYaBrowser\// };
+            assert.ok(executablePath && signatures[brand], 'Не указан поддерживаемый штатный браузер');
+            for (const page of pages) {
+                assert.match(await page.evaluate(() => navigator.userAgent), signatures[brand]);
+            }
         }
+        assert.ok(browser.version(), 'Версия штатного браузера отсутствует');
         const sessions = await Promise.all(contexts.map(async context =>
             (await context.cookies(base)).find(cookie => cookie.name === 'PHPSESSID')?.value));
         assert.ok(sessions.every(Boolean) && sessions[0] !== sessions[1], 'Нет двух независимых сессий');

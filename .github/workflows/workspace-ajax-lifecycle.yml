@@ -302,6 +302,25 @@ jobs:
             exit 1
           fi
 
+      - name: Проверить обмен сообщениями в штатных Chrome, Edge, Opera и Яндекс Браузере
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_MESSENGER_TEXT_ONLY: '1'
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/messenger-two-users-live-12.mjs
+          for channel in chrome msedge; do
+            E2E_MESSENGER_BRAND="$channel" E2E_BROWSER_CHANNEL="$channel" node tests/e2e/messenger-two-users-live-12.mjs
+          done
+          for browser in OPERA YANDEX; do
+            variable="E2E_${browser}_PATH"
+            test -n "${!variable:-}"
+            E2E_MESSENGER_BRAND="${browser,,}" E2E_CHROMIUM_PATH="${!variable}" node tests/e2e/messenger-two-users-live-12.mjs
+          done
+
       - name: Кросс-браузерная и мобильная проверка рабочего пространства
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
@@ -341,25 +360,6 @@ jobs:
           path: ${{ runner.temp }}/workspace-browser-evidence.json
           retention-days: 14
           if-no-files-found: error
-
-      - name: Проверить обмен сообщениями в штатных Chrome, Edge, Opera и Яндекс Браузере
-        if: env.E2E_BACKUP_FOCUSED != '1'
-        shell: bash
-        env:
-          E2E_ORIGIN: http://127.0.0.1:18093
-          E2E_BASE_PATH: /workspace
-          E2E_MESSENGER_TEXT_ONLY: '1'
-        run: |
-          set -euo pipefail
-          node --check tests/e2e/messenger-two-users-live-12.mjs
-          for channel in chrome msedge; do
-            E2E_MESSENGER_BRAND="$channel" E2E_BROWSER_CHANNEL="$channel" node tests/e2e/messenger-two-users-live-12.mjs
-          done
-          for browser in OPERA YANDEX; do
-            variable="E2E_${browser}_PATH"
-            test -n "${!variable:-}"
-            E2E_MESSENGER_BRAND="${browser,,}" E2E_CHROMIUM_PATH="${!variable}" node tests/e2e/messenger-two-users-live-12.mjs
-          done
 
       - name: Run all module AJAX lifecycle in Chromium
         if: env.E2E_BACKUP_FOCUSED != '1'
