@@ -75,6 +75,7 @@ require_once $root . '/app/services/RolePolicyService.php';
 require_once $root . '/modules/tasks/services/TaskBoardService.php';
 require_once $root . '/modules/tasks/services/TaskBoardVersionMutationService.php';
 require_once $root . '/modules/tasks/services/TaskVersionMutationService.php';
+require_once $root . '/modules/tasks/services/TaskOverdueReminderPublisher.php';
 require_once $root . '/modules/tasks/services/TaskNotificationActionService.php';
 require_once $root . '/app/services/notifications/NotificationService.php';
 require_once $root . '/app/services/notifications/DatabaseNotificationStore.php';
@@ -124,6 +125,8 @@ $eventId = null;
 $boardEventId = null;
 $ownerId = null;
 $assignedUid = null;
+$scheduledUid = null;
+$scheduledEventPrefix = null;
 try {
     $db->execute(
         "INSERT IGNORE INTO user_roles (user_id, role_id)
@@ -533,13 +536,87 @@ try {
     deliveryActionAssert(is_string($newToken) && $tokens->consume($userId, $newNotice, $newToken, NotificationActionTokenStore::BOARD_ACCEPT, 4)
         && $actions->acceptBoardTask($userId, $newNotice, 4)['success'] === true,
         'исполнитель принимает именно вновь назначенную задачу через штатную команду');
-    echo "Сквозная MySQL-проверка: назначение, откат, дедупликация, доставка и действия успешно\n";
+    // Запланированное напоминание должно работать даже без утренней сводки
+    // и независимо от календарного окна повторов просрочки.
+    $scheduledUid = bin2hex(random_bytes(16));
+    $scheduledEventPrefix = 'tasks:reminder:' . $scheduledUid . ':';
+    $db->execute("INSERT INTO tasks (uid,user_id,title,status,version) VALUES (:uid,:user,'Закрытый текст задачи','pending',1)",
+        [':uid' => $scheduledUid, ':user' => $userId]);
+    $scheduledTaskId = (int) $db->fetchValue('SELECT id FROM tasks WHERE uid=:uid', [':uid' => $scheduledUid]);
+    $localNow = new DateTimeImmutable('2026-10-22 14:15:00', new DateTimeZone(date_default_timezone_get()));
+    $due = $localNow->modify('-1 minute')->format('Y-m-d H:i:s');
+    $future = $localNow->modify('+1 day')->format('Y-m-d H:i:s');
+    $db->execute('INSERT INTO task_reminders (task_id,reminder_time) VALUES (:task,:time)', [':task' => $scheduledTaskId, ':time' => $due]);
+    $scheduledId = (int) $db->lastInsertId();
+    $db->execute('INSERT INTO task_reminders (task_id,reminder_time) VALUES (:task,:time)', [':task' => $scheduledTaskId, ':time' => $future]);
+    $futureId = (int) $db->lastInsertId();
+    $countScheduled = static fn (): int => (int) $db->fetchValue(
+        'SELECT COUNT(*) FROM notification_events WHERE idempotency_key LIKE :key', [':key' => $scheduledEventPrefix . '%']);
+    $scheduledPublisher = new \Modules\Tasks\TaskOverdueReminderPublisher($db, $publisher);
+    $db->execute('DELETE FROM user_roles WHERE user_id=:user', [':user' => $userId]);
+    $scheduledPublisher->run($localNow, 1);
+    deliveryActionAssert($countScheduled() === 0 && (int) $db->fetchValue('SELECT is_sent FROM task_reminders WHERE id=:id', [':id' => $scheduledId]) === 0,
+        'без tasks.use напоминание не публикуется и остаётся ожидающим');
+    $db->execute("INSERT IGNORE INTO user_roles (user_id,role_id) SELECT :user,id FROM roles WHERE code='user'", [':user' => $userId]);
+    // Искусственный сбой публикации не должен погасить расписание.
+    $failingStore = new class implements \App\Services\Notifications\NotificationStore {
+        public function persist(NotificationEvent $event): array
+        {
+            throw new RuntimeException('test_scheduled_failure');
+        }
+    };
+    $failedPublisher = new \Modules\Tasks\TaskOverdueReminderPublisher($db, new NotificationService($failingStore));
+    $failed = false;
+    try { $failedPublisher->run($localNow, 1); }
+    catch (RuntimeException $error) { $failed = $error->getMessage() === 'test_scheduled_failure'; }
+    deliveryActionAssert($failed && !$db->inTransaction() && $countScheduled() === 0
+        && (int) $db->fetchValue('SELECT is_sent FROM task_reminders WHERE id=:id', [':id' => $scheduledId]) === 0,
+        'сбой оставляет запланированное напоминание доступным для повтора');
+    $scheduledPublisher->run($localNow, 1);
+    $scheduledPublisher->run($localNow, 1);
+    deliveryActionAssert($countScheduled() === 1 && (int) $db->fetchValue('SELECT is_sent FROM task_reminders WHERE id=:id', [':id' => $scheduledId]) === 1
+        && (int) $db->fetchValue('SELECT is_sent FROM task_reminders WHERE id=:id', [':id' => $futureId]) === 0,
+        'наступившее напоминание публикуется однократно, будущее не затронуто');
+    $scheduledJob = $db->fetchOne(
+        "SELECT j.id,n.id AS notice_id,n.recipient_user_id,n.title,n.body,e.payload_json,e.event_name,e.source_name
+         FROM notification_delivery_jobs j JOIN notifications n ON n.id=j.notification_id
+         JOIN notification_events e ON e.id=n.event_id
+         WHERE e.idempotency_key LIKE :key AND j.channel='telegram'",
+        [':key' => $scheduledEventPrefix . '%']);
+    deliveryActionAssert($scheduledJob !== null && (int) $scheduledJob['recipient_user_id'] === $userId
+        && $scheduledJob['event_name'] === 'tasks.reminder_due'
+        && !str_contains($scheduledJob['title'] . $scheduledJob['body'] . $scheduledJob['payload_json'], 'Закрытый текст задачи'),
+        'уведомление и внешнее задание принадлежат владельцу, не содержат закрытого текста');
+    $scheduledNotice = (int) $scheduledJob['notice_id'];
+    deliveryActionAssert($recipientResolver->canDeliver($scheduledJob)
+        && $actions->openTarget($userId, $scheduledNotice)['query']['task'] === $scheduledUid,
+        'переход и доставка используют существующие объектные права');
+    $db->execute('UPDATE task_reminders SET reminder_time=:time WHERE id=:id', [':time' => $future, ':id' => $scheduledId]);
+    deliveryActionAssert(!$recipientResolver->canDeliver($scheduledJob), 'изменённое напоминание нельзя доставить по старому событию');
+    $db->execute('UPDATE task_reminders SET reminder_time=:time WHERE id=:id', [':time' => $due, ':id' => $scheduledId]);
+    $db->execute("UPDATE tasks SET status='completed' WHERE id=:id", [':id' => $scheduledTaskId]);
+    $scheduledPublisher->run($localNow->modify('+2 days'), 1);
+    deliveryActionAssert(!$recipientResolver->canDeliver($scheduledJob) && $countScheduled() === 1
+        && (int) $db->fetchValue('SELECT is_sent FROM task_reminders WHERE id=:id', [':id' => $futureId]) === 0,
+        'завершённая задача не порождает и не доставляет напоминания');
+    $db->execute("UPDATE tasks SET status='pending' WHERE id=:id", [':id' => $scheduledTaskId]);
+    $sentReminder = $worker->runJob('scheduled-reminder', (int) $scheduledJob['id']);
+    $reminderOutbound = end($telegram->received);
+    $reminderLink = (string) ($reminderOutbound['action_url'] ?? '');
+    $reminderToken = substr($reminderLink, strrpos($reminderLink, '=') + 1);
+    deliveryActionAssert($sentReminder['sent'] === 1
+        && $tokens->inspect($userId, $reminderToken, NotificationActionTokenStore::TASK_ACTIONS, 1) === $scheduledNotice,
+        'персональное напоминание поддерживает существующие действия');
+    echo "Сквозная MySQL-проверка: назначение и запланированные напоминания, очередь и действия успешно\n";
 } finally {
     if ($eventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $eventId]);
     }
     if ($boardEventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $boardEventId]);
+    }
+    if ($scheduledEventPrefix !== null) {
+        $db->execute('DELETE FROM notification_events WHERE idempotency_key LIKE :key', [':key' => $scheduledEventPrefix . '%']);
     }
     if ($assignedUid !== null) {
         $db->execute('DELETE FROM notification_events WHERE idempotency_key LIKE :key',

@@ -78,6 +78,18 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
         $payload = is_array($payload) ? $payload : [];
         $uid = $payload['task_uid'] ?? null;
         switch ($event) {
+            case 'tasks.reminder_due':
+                $reminderId = $payload['reminder_id'] ?? null;
+                $scheduled = $payload['reminder_time'] ?? null;
+                if ($source !== 'tasks' || !is_string($uid) || $uid === ''
+                    || !is_int($reminderId) || $reminderId < 1 || !is_string($scheduled)) return false;
+                return $this->db->fetchValue(
+                    "SELECT 1 FROM task_reminders r JOIN tasks t ON t.id=r.task_id
+                     WHERE r.id=:reminder AND r.reminder_time=:scheduled AND r.is_sent=1
+                       AND t.uid=:uid AND t.user_id=:user AND t.is_deleted=0
+                       AND t.archived_at IS NULL AND t.status NOT IN ('completed','cancelled') LIMIT 1",
+                    [':reminder' => $reminderId, ':scheduled' => $scheduled, ':uid' => $uid, ':user' => $userId]
+                ) !== null;
             case 'tasks.overdue_repeat':
                 if ($source !== 'tasks' || !is_string($uid) || $uid === '') return false;
                 return $this->db->fetchValue(
