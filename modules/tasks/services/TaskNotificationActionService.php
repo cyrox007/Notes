@@ -92,6 +92,11 @@ final class TaskNotificationActionService
 
     public const BOARD_EVENT = 'tasks.board_overdue_repeat';
 
+    public static function isBoardEvent(string $eventName): bool
+    {
+        return in_array($eventName, [self::BOARD_EVENT, 'tasks.board_assigned'], true);
+    }
+
     /** @return array{route:string,query:array<string,string>} */
     public function openTarget(int $userId, int $notificationId): array
     {
@@ -100,7 +105,7 @@ final class TaskNotificationActionService
         if ($uid === null) {
             throw new DomainException('Задача недоступна', 404);
         }
-        if (($notice['event_name'] ?? null) === self::BOARD_EVENT) {
+        if (self::isBoardEvent((string) ($notice['event_name'] ?? ''))) {
             $task = (new TaskBoardService($this->db))->taskForUser($userId, $uid);
             return ['route' => 'task_boards', 'query' => ['board' => (string) $task['board_uid'], 'task' => $uid]];
         }
@@ -111,7 +116,7 @@ final class TaskNotificationActionService
     public function boardVersion(int $userId, int $notificationId): ?int
     {
         $notice = $this->loadNotice($userId, $notificationId);
-        if (($notice['source_name'] ?? null) !== 'tasks' || ($notice['event_name'] ?? null) !== self::BOARD_EVENT) {
+        if (($notice['source_name'] ?? null) !== 'tasks' || !self::isBoardEvent((string) ($notice['event_name'] ?? ''))) {
             return null;
         }
         $uid = self::taskUidFromEvent($notice);
@@ -126,7 +131,7 @@ final class TaskNotificationActionService
     {
         $notice = $this->loadNotice($userId, $notificationId);
         $uid = self::taskUidFromEvent($notice);
-        if (($notice['event_name'] ?? null) !== self::BOARD_EVENT || $uid === null) {
+        if (!self::isBoardEvent((string) ($notice['event_name'] ?? '')) || $uid === null) {
             throw new DomainException('Для этого уведомления нет командного действия', 422);
         }
         return (new TaskBoardAcceptanceService($this->db))->accept(
@@ -169,7 +174,7 @@ final class TaskNotificationActionService
     private function loadPersonalTask(int $userId, array $notice, bool $allowArchived = false): array
     {
         $uid = self::taskUidFromEvent($notice);
-        if ($uid === null || ($notice['event_name'] ?? null) === self::BOARD_EVENT) {
+        if ($uid === null || self::isBoardEvent((string) ($notice['event_name'] ?? ''))) {
             throw new DomainException('Для этого уведомления нет действия по личной задаче', 422);
         }
 

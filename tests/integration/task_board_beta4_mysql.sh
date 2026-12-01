@@ -12,7 +12,8 @@ MYSQL=(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "-p$DB_PASS" "$DB_NAME")
 "${MYSQL[@]}" < database/messenger_schema.sql
 "${MYSQL[@]}" < database/access_control_schema.sql
 "${MYSQL[@]}" < database/migrations/20260915_role_module_policies.sql
-"${MYSQL[@]}" < database/task_boards_schema.sql
+"${MYSQL[@]}" < database/tasks_schema.sql
+"${MYSQL[@]}" < database/notifications_schema.sql
 
 DBHOST="$DB_HOST" DBPORT="$DB_PORT" DBUSER="$DB_USER" DBPASS="$DB_PASS" DBNAME="$DB_NAME" php <<'PHP'
 <?php
@@ -46,6 +47,7 @@ $db->execute('DELETE FROM task_board_items');
 $db->execute('DELETE FROM task_board_members');
 $db->execute('DELETE FROM task_boards');
 $db->execute('DELETE FROM role_module_policies');
+$db->execute('DELETE FROM notification_events');
 $db->execute('DELETE FROM users');
 
 $now = date('Y-m-d H:i:s');

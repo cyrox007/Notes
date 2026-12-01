@@ -42,6 +42,7 @@ deliveryActionSchema($mysql, $root . '/database/core_identity_schema.sql');
 deliveryActionSchema($mysql, $root . '/database/notifications_schema.sql');
 deliveryActionSchema($mysql, $root . '/database/tasks_schema.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20260915_rbac_foundation.sql');
+deliveryActionSchema($mysql, $root . '/database/migrations/20260915_role_module_policies.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261017_mutation_commands.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261020_notifications_max_channel.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261021_notification_action_tokens.sql');
@@ -72,6 +73,7 @@ require_once $root . '/core/MutationCommandStore.php';
 require_once $root . '/app/services/PermissionService.php';
 require_once $root . '/app/services/RolePolicyService.php';
 require_once $root . '/modules/tasks/services/TaskBoardService.php';
+require_once $root . '/modules/tasks/services/TaskBoardVersionMutationService.php';
 require_once $root . '/modules/tasks/services/TaskVersionMutationService.php';
 require_once $root . '/modules/tasks/services/TaskNotificationActionService.php';
 require_once $root . '/app/services/notifications/NotificationService.php';
@@ -121,6 +123,7 @@ $db = \Core\DatabaseManager::getInstance();
 $eventId = null;
 $boardEventId = null;
 $ownerId = null;
+$assignedUid = null;
 try {
     $db->execute(
         "INSERT IGNORE INTO user_roles (user_id, role_id)
@@ -323,6 +326,8 @@ try {
     );
     $ownerId = (int) $db->fetchValue('SELECT id FROM users WHERE username=:name', [':name' => 'board-owner-' . $suffix]);
     $db->execute("INSERT IGNORE INTO user_roles (user_id,role_id) SELECT :user,id FROM roles WHERE code='user'",
+        [':user' => $ownerId]);
+    $db->execute("INSERT IGNORE INTO user_roles (user_id,role_id) SELECT :user,id FROM roles WHERE code='user'",
         [':user' => $userId]);
     $db->execute("UPDATE tasks SET status='pending',version=version+1 WHERE uid=:uid", [':uid' => $taskUid]);
     $boardUid = bin2hex(random_bytes(16));
@@ -460,7 +465,75 @@ try {
     deliveryActionAssert((int) $db->fetchValue('SELECT version FROM task_board_items WHERE id=:id', [':id' => $itemId]) === 10
         && (int) $db->fetchValue('SELECT version FROM tasks WHERE uid=:uid', [':uid' => $taskUid]) === $personalVersion,
         'просмотр не создаёт версионных изменений');
-    echo "Сквозная MySQL-проверка: очередь, версия, перенос, принятие и открытие задачи успешно\n";
+    // Реальные операции назначения: событие и очередь сохраняются в транзакции задачи.
+    $db->execute("INSERT INTO task_board_members (board_id,user_id,role) VALUES (:board,:user,'member')", $membership);
+    $db->execute("INSERT INTO notification_subscriptions (user_id,category,enabled,telegram_enabled)
+        VALUES (:user,'tasks.reminders',1,1)", [':user' => $userId]);
+    $assignedUid = $boardService->createTask($ownerId, $boardUid, 'Назначение при создании', '', 'pending', 'medium', null, [$userId]);
+    $assignmentKey = 'tasks:board-assigned:' . $assignedUid . ':';
+    $countAssigned = static fn (): int => (int) $db->fetchValue(
+        "SELECT COUNT(*) FROM notification_events WHERE idempotency_key LIKE :key AND event_name='tasks.board_assigned'",
+        [':key' => $assignmentKey . '%']
+    );
+    deliveryActionAssert($countAssigned() === 1, 'создание с исполнителем публикует одно событие');
+    $assignmentJob = $db->fetchOne(
+        "SELECT j.id,n.id AS notice_id,n.recipient_user_id FROM notification_delivery_jobs j
+         JOIN notifications n ON n.id=j.notification_id
+         JOIN notification_events e ON e.id=n.event_id
+         WHERE e.idempotency_key=:key AND j.channel='telegram'",
+        [':key' => $assignmentKey . '1']
+    );
+    deliveryActionAssert($assignmentJob !== null && (int) $assignmentJob['recipient_user_id'] === $userId,
+        'подписанный исполнитель получает персональное задание доставки');
+    $assignedNotice = (int) $assignmentJob['notice_id'];
+    $assignmentSent = $worker->runJob('assigned-telegram', (int) $assignmentJob['id']);
+    $assignmentOutbound = end($telegram->received);
+    $assignmentLink = (string) ($assignmentOutbound['action_url'] ?? '');
+    $assignmentToken = substr($assignmentLink, strrpos($assignmentLink, '=') + 1);
+    deliveryActionAssert($assignmentSent['sent'] === 1
+        && $tokens->inspect($userId, $assignmentToken, NotificationActionTokenStore::BOARD_ACCEPT, 1) === $assignedNotice
+        && $actions->openTarget($userId, $assignedNotice)['query']['task'] === $assignedUid,
+        'новое событие поддерживает штатные действия принятия и открытия');
+    $recipientResolver = new \App\Services\Notifications\DatabaseNotificationRecipientResolver($db);
+    deliveryActionAssert($recipientResolver->canDeliver($assignmentOutbound), 'актуальное назначение допускает отправку');
+
+    $mutation = new \App\Services\Tasks\TaskBoardVersionMutationService($db);
+    $command = $mutation->mutate($ownerId, $assignedUid, 1, 'assign-same-' . $suffix, 'board.task.update',
+        ['assignee_ids' => [$userId]]);
+    deliveryActionAssert($command['version'] === 2 && $countAssigned() === 1,
+        'неизменный состав не создаёт повторное уведомление');
+    $removed = $mutation->mutate($ownerId, $assignedUid, 2, 'assign-remove-' . $suffix, 'board.task.update',
+        ['assignee_ids' => []]);
+    deliveryActionAssert($removed['version'] === 3 && $countAssigned() === 1
+        && !$recipientResolver->canDeliver($assignmentOutbound),
+        'удаление назначения не создаёт событие и блокирует отложенную отправку');
+    $assignmentTaskId = (int) $db->fetchValue('SELECT id FROM task_board_items WHERE uid=:uid', [':uid' => $assignedUid]);
+    $db->beginTransaction();
+    try {
+        \App\Services\TaskBoardService::replaceTaskAssigneesById($db, $assignmentTaskId, $assignedUid, $boardUid, 4, [$userId]);
+        deliveryActionAssert($db->inTransaction() && $countAssigned() === 2,
+            'событие не завершает внешнюю транзакцию');
+    } finally {
+        $db->endTransaction(false);
+    }
+    deliveryActionAssert($countAssigned() === 1
+        && (int) $db->fetchValue('SELECT COUNT(*) FROM task_board_assignees WHERE task_id=:task', [':task' => $assignmentTaskId]) === 0,
+        'откат назначения удаляет событие вместе с очередью');
+    $reassigned = $mutation->mutate($ownerId, $assignedUid, 3, 'assign-again-' . $suffix, 'board.task.update',
+        ['assignee_ids' => [$userId]]);
+    $replay = $mutation->mutate($ownerId, $assignedUid, 3, 'assign-again-' . $suffix, 'board.task.update',
+        ['assignee_ids' => [$userId]]);
+    deliveryActionAssert($reassigned['version'] === 4 && $replay['replayed'] === true && $countAssigned() === 2,
+        'повторное назначение после удаления публикуется ровно один раз');
+    $newNotice = (int) $db->fetchValue(
+        'SELECT n.id FROM notifications n JOIN notification_events e ON e.id=n.event_id WHERE e.idempotency_key=:key',
+        [':key' => $assignmentKey . '4']
+    );
+    $newToken = $tokens->issueForBoardTask($userId, $newNotice);
+    deliveryActionAssert(is_string($newToken) && $tokens->consume($userId, $newNotice, $newToken, NotificationActionTokenStore::BOARD_ACCEPT, 4)
+        && $actions->acceptBoardTask($userId, $newNotice, 4)['success'] === true,
+        'исполнитель принимает именно вновь назначенную задачу через штатную команду');
+    echo "Сквозная MySQL-проверка: назначение, откат, дедупликация, доставка и действия успешно\n";
 } finally {
     if ($eventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $eventId]);
@@ -468,7 +541,12 @@ try {
     if ($boardEventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $boardEventId]);
     }
+    if ($assignedUid !== null) {
+        $db->execute('DELETE FROM notification_events WHERE idempotency_key LIKE :key',
+            [':key' => 'tasks:board-assigned:' . $assignedUid . ':%']);
+    }
     if ($ownerId !== null && $ownerId > 0) {
+        $db->execute('DELETE FROM mutation_commands WHERE actor_key=:actor', [':actor' => 'user:' . $ownerId]);
         $db->execute('DELETE FROM users WHERE id = :id', [':id' => $ownerId]);
     }
     $db->execute('DELETE FROM mutation_commands WHERE actor_key = :actor', [':actor' => 'user:' . $userId]);

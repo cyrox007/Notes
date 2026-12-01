@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace App\Services\Notifications;
 
 use Core\DatabaseManager;
+use App\Services\Tasks\TaskNotificationActionService;
+
+require_once dirname(__DIR__, 3) . '/modules/tasks/services/TaskNotificationActionService.php';
 
 /**
  * Служебная проверка доступных действий без передачи внутреннего
@@ -57,7 +60,7 @@ final class NotificationActionAvailability
         $actions = [];
         foreach ($rows as $row) {
             $eventName = (string) ($row['event_name'] ?? '');
-            if (!str_starts_with($eventName, 'tasks.') || $eventName === 'tasks.board_overdue_repeat') {
+            if (!str_starts_with($eventName, 'tasks.') || TaskNotificationActionService::isBoardEvent($eventName)) {
                 continue;
             }
             $payload = json_decode((string) ($row['payload_json'] ?? ''), true);

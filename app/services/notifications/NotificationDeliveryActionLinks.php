@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace App\Services\Notifications;
 
 require_once __DIR__ . '/NotificationActionTokenStore.php';
+require_once dirname(__DIR__, 3) . '/modules/tasks/services/TaskNotificationActionService.php';
+
+use App\Services\Tasks\TaskNotificationActionService;
 
 /**
  * Выдаёт ссылку только персональному получателю при фактической отправке.
@@ -45,7 +48,7 @@ final class NotificationDeliveryActionLinks
         $job['target_path'] = $path . '?open=1';
         $job['open_url'] = $base . $job['target_path'];
 
-        $token = ($job['event_name'] ?? '') === 'tasks.board_overdue_repeat'
+        $token = TaskNotificationActionService::isBoardEvent((string) ($job['event_name'] ?? ''))
             ? $this->tokens->issueForBoardTask($userId, $notificationId)
             : $this->tokens->issueForTask($userId, $notificationId, $uid);
         if ($token === null) {

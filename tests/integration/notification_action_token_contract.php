@@ -66,6 +66,7 @@ tokenContract(str_contains($service, "public const BOARD_ACCEPT = 'accept_board_
     && str_contains($controller, 'NotificationActionTokenStore::BOARD_ACCEPT, $version')
     && str_contains($controller, '->acceptBoardTask($userId, $notificationId, $version)')
     && str_contains($taskActions, 'TaskBoardAcceptanceService($this->db)')
-    && str_contains($taskActions, "=== self::BOARD_EVENT"),
+    && str_contains($taskActions, 'self::isBoardEvent(')
+    && str_contains($taskActions, "'tasks.board_assigned'"),
     'Командное принятие имеет отдельную область, версию и штатную команду');
 echo "Одноразовый токен: срок, погашение, версия задачи и защита маршрута проверены\n";

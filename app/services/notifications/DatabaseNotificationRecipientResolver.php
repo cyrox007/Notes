@@ -85,6 +85,7 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                      AND is_deleted=0 AND archived_at IS NULL LIMIT 1',
                     [':uid' => $uid, ':user' => $userId]
                 ) !== null;
+            case 'tasks.board_assigned':
             case 'tasks.board_overdue_repeat':
                 if ($source !== 'tasks' || !is_string($uid) || $uid === '') return false;
                 return $this->db->fetchValue(

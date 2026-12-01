@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use App\Services\Notifications\DatabaseNotificationStore;
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
 use Core\DatabaseManager;
 use DomainException;
 use InvalidArgumentException;
@@ -391,7 +394,7 @@ final class TaskBoardService
                 ]
             );
             $taskId = (int) $this->db->lastInsertId();
-            $this->replaceTaskAssigneesById($taskId, $assigneeIds);
+            self::replaceTaskAssigneesById($this->db, $taskId, $uid, $boardUid, 1, $assigneeIds);
             $this->touchBoard((int) $board['id']);
             $this->db->endTransaction(true);
         } catch (Throwable $e) {
@@ -462,7 +465,18 @@ final class TaskBoardService
                 );
             }
             if ($assigneeIds !== null) {
-                $this->replaceTaskAssigneesById((int) $task['id'], $assigneeIds);
+                // Совместимый старый вызов тоже сериализует назначения и обновляет версию.
+                $version = $this->db->fetchValue(
+                    'SELECT version FROM task_board_items WHERE id=:id AND is_deleted=0 FOR UPDATE',
+                    [':id' => (int) $task['id']]
+                );
+                if ($version === null) {
+                    throw new DomainException('Задача недоступна', 404);
+                }
+                $this->db->execute('UPDATE task_board_items SET version=version+1 WHERE id=:id',
+                    [':id' => (int) $task['id']]);
+                self::replaceTaskAssigneesById($this->db, (int) $task['id'], $taskUid,
+                    (string) $task['board_uid'], (int) $version + 1, $assigneeIds);
             }
             $this->touchBoard((int) $board['id']);
             $this->db->endTransaction(true);
@@ -499,7 +513,7 @@ final class TaskBoardService
     }
 
     /** @return array<string,mixed> */
-    private function taskForUser(int $userId, string $taskUid): array
+    public function taskForUser(int $userId, string $taskUid): array
     {
         $this->ensureSchema();
         $row = $this->db->fetchOne(
@@ -606,15 +620,51 @@ final class TaskBoardService
     }
 
     /** @param list<int> $assigneeIds */
-    private function replaceTaskAssigneesById(int $taskId, array $assigneeIds): void
-    {
-        $this->db->execute('DELETE FROM task_board_assignees WHERE task_id = :task_id', [':task_id' => $taskId]);
-        foreach ($assigneeIds as $userId) {
-            $this->db->execute(
-                'INSERT INTO task_board_assignees (task_id,user_id,assigned_at) VALUES (:task_id,:user_id,:assigned_at)',
-                [':task_id' => $taskId, ':user_id' => $userId, ':assigned_at' => date('Y-m-d H:i:s')]
+    /**
+     * Сохраняет только разницу назначений и публикует событие в транзакции задачи.
+     * Вызывающий код уже проверил права и создал либо заблокировал элемент доски.
+     * @param list<int> $assigneeIds
+     */
+    public static function replaceTaskAssigneesById(
+        DatabaseManager $db, int $taskId, string $taskUid, string $boardUid,
+        int $version, array $assigneeIds
+    ): void {
+        if (!$db->inTransaction()) {
+            throw new \LogicException('Назначение требует транзакции задачи');
+        }
+        $rows = $db->fetchAll('SELECT user_id FROM task_board_assignees WHERE task_id=:task FOR UPDATE',
+            [':task' => $taskId]);
+        $previous = array_map(static fn(array $row): int => (int) $row['user_id'], $rows);
+        $added = array_values(array_diff($assigneeIds, $previous));
+        foreach (array_diff($previous, $assigneeIds) as $userId) {
+            $db->execute('DELETE FROM task_board_assignees WHERE task_id=:task AND user_id=:user',
+                [':task' => $taskId, ':user' => $userId]);
+        }
+        foreach ($added as $userId) {
+            $db->execute(
+                'INSERT INTO task_board_assignees (task_id,user_id,assigned_at) VALUES (:task,:user,CURRENT_TIMESTAMP)',
+                [':task' => $taskId, ':user' => $userId]
             );
         }
+        if ($added === []) {
+            return;
+        }
+        $root = dirname(__DIR__, 3);
+        require_once $root . '/app/services/notifications/NotificationService.php';
+        require_once $root . '/app/services/notifications/DatabaseNotificationStore.php';
+        (new NotificationService(new DatabaseNotificationStore($db)))->publish(new NotificationEvent(
+            name: 'tasks.board_assigned',
+            version: 1,
+            idempotencyKey: 'tasks:board-assigned:' . $taskUid . ':' . $version,
+            source: 'tasks',
+            category: 'tasks.reminders',
+            importance: NotificationEvent::IMPORTANCE_NORMAL,
+            title: 'Вам назначена командная задача',
+            body: 'Откройте задачу, чтобы ознакомиться с ней и при необходимости принять в работу.',
+            recipientUserIds: $added,
+            payload: ['task_uid' => $taskUid, 'board_uid' => $boardUid],
+            targetPath: '/tasks/boards?board=' . rawurlencode($boardUid) . '&task=' . rawurlencode($taskUid)
+        ));
     }
 
     private function touchBoard(int $boardId): void
