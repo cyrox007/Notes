@@ -240,6 +240,23 @@ final class DatabaseNotificationDeliveryQueue implements NotificationTargetedQue
         }
     }
 
+    /** Проверяем подписку непосредственно перед вызовом канала, а не при захвате пакета. */
+    public function subscriptionIsCurrent(array $job): bool
+    {
+        $userId = (int) ($job['recipient_user_id'] ?? 0);
+        $category = (string) ($job['category'] ?? '');
+        $column = self::SUBSCRIPTION_FLAGS[(string) ($job['channel'] ?? '')] ?? null;
+        if ($userId < 1 || $category === '' || $column === null) {
+            return false;
+        }
+
+        return $this->db->fetchValue(
+            'SELECT 1 FROM notification_subscriptions
+             WHERE user_id=:user AND category=:category AND enabled=1 AND ' . $column . '=1 LIMIT 1',
+            [':user' => $userId, ':category' => $category]
+        ) !== null;
+    }
+
     /** Суточная квота всей установки; ноль приостанавливает SMS. */
     public static function smsDailyLimit(): int
     {

@@ -130,6 +130,21 @@ final class NotificationDeliveryWorker
                 continue;
             }
 
+            if ($this->queue instanceof DatabaseNotificationDeliveryQueue) {
+                try {
+                    $subscribed = $this->queue->subscriptionIsCurrent($job);
+                } catch (Throwable) {
+                    $this->completeFailure($job, $workerId, 'subscription_check_failed',
+                        'Не удалось проверить актуальную подписку', true, $stats);
+                    continue;
+                }
+                if (!$subscribed) {
+                    $this->completeFailure($job, $workerId, 'subscription_revoked',
+                        'Подписка категории или канала отключена', false, $stats);
+                    continue;
+                }
+            }
+
             if ($channelName === 'sms' && $this->queue instanceof DatabaseNotificationDeliveryQueue) {
                 try {
                     $reserved = $this->queue->reserveSmsAttempt($jobId, $workerId);

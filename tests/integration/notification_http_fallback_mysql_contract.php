@@ -224,6 +224,9 @@ $db->execute("INSERT INTO notification_channel_configs
     VALUES ('sms',:user,:scope,'SMS quota test',1,JSON_OBJECT())",
     [':user' => $userId, ':scope' => $userId]);
 $smsConfig = (int) $db->lastInsertId();
+$db->execute("INSERT INTO notification_subscriptions(user_id,category,enabled,sms_enabled)
+    VALUES(:user,'system.health',1,1) ON DUPLICATE KEY UPDATE enabled=1,sms_enabled=1",
+    [':user' => $userId]);
 $smsIds = [];
 foreach ($db->fetchAll('SELECT id FROM notifications ORDER BY id') as $notice) {
     $db->execute("INSERT INTO notification_delivery_jobs
@@ -304,6 +307,102 @@ putenv('NOTIFICATION_SMS_DAILY_LIMIT');
 notificationHttpMysqlAssert(DatabaseNotificationDeliveryQueue::smsDailyLimit() === 100,
     'Старые установки получают безопасный конечный лимит по умолчанию');
 
+// Проверка актуальности подписки после постановки задания, до обращения к каналу.
+$db->execute("INSERT INTO notification_channel_configs(channel,owner_user_id,owner_scope,label,enabled,config_json)
+    VALUES('email',NULL,0,'Subscription test',1,JSON_OBJECT())");
+$emailConfig = (int) $db->lastInsertId();
+$db->execute("INSERT INTO notification_channel_configs(channel,owner_user_id,owner_scope,label,enabled,config_json)
+    VALUES('browser',:user,:scope,'Device subscription test',1,JSON_OBJECT())",
+    [':user' => $userId, ':scope' => $userId]);
+$browserConfig = (int) $db->lastInsertId();
+$makeNotice = static function (string $category, string $key) use ($db, $userId): int {
+    $db->execute("INSERT INTO notification_events(event_name,event_version,idempotency_key,source_name,category,importance,occurred_at,payload_json)
+        VALUES('system.subscription_test',1,:key,'system',:category,'normal',UTC_TIMESTAMP(),JSON_OBJECT())",
+        [':key' => $key, ':category' => $category]);
+    $eventId = (int) $db->lastInsertId();
+    $db->execute("INSERT INTO notifications(event_id,recipient_user_id,title,body) VALUES(:event,:user,'Тест','Тест')",
+        [':event' => $eventId, ':user' => $userId]);
+    return (int) $db->lastInsertId();
+};
+$makeJob = static function (int $notice, int $config, string $channel) use ($db, $userId): int {
+    $db->execute("INSERT INTO notification_delivery_jobs
+        (notification_id,channel_config_id,channel,recipient_ref,state,next_attempt_at)
+        VALUES(:notice,:config,:channel,:recipient,'pending','2000-01-01 00:00:00')",
+        [':notice' => $notice, ':config' => $config, ':channel' => $channel, ':recipient' => 'user:' . $userId]);
+    return (int) $db->lastInsertId();
+};
+$subscribe = static function (string $category) use ($db, $userId): void {
+    $db->execute("INSERT INTO notification_subscriptions(user_id,category,enabled,email_enabled,browser_enabled,sms_enabled)
+        VALUES(:user,:category,1,1,1,1)
+        ON DUPLICATE KEY UPDATE enabled=1,email_enabled=1,browser_enabled=1,sms_enabled=1",
+        [':user' => $userId, ':category' => $category]);
+};
+$channel = static fn (string $name) => new class($name) implements NotificationDeliveryChannel {
+    public int $calls = 0;
+    public function __construct(private string $channel) {}
+    public function name(): string { return $this->channel; }
+    public function deliver(array $job): NotificationDeliveryResult
+    {
+        ++$this->calls;
+        return NotificationDeliveryResult::sent('test_transport');
+    }
+};
+$mail = $channel('email');
+$browser = $channel('browser');
+$sms = $channel('sms');
+$subscriptionWorker = new NotificationDeliveryWorker(new DatabaseNotificationDeliveryQueue($db), [$mail,$browser,$sms]);
+$subscribe('system.subscription_test');
+$notice = $makeNotice('system.subscription_test', 'subscription-channel-off');
+$emailJob = $makeJob($notice, $emailConfig, 'email');
+$browserJob = $makeJob($notice, $browserConfig, 'browser');
+$smsJob = $makeJob($notice, $smsConfig, 'sms');
+$db->execute("UPDATE notification_subscriptions SET email_enabled=0,sms_enabled=0
+    WHERE user_id=:user AND category='system.subscription_test'", [':user' => $userId]);
+$quotaBefore = (int) $db->fetchValue('SELECT attempts FROM notification_sms_quota WHERE id=1');
+notificationHttpMysqlAssert($subscriptionWorker->runJob('subscription-mail-off',$emailJob)['failed'] === 1
+    && $mail->calls === 0, 'Отключённый канал не вызывает транспорт');
+notificationHttpMysqlAssert($subscriptionWorker->runJob('subscription-sms-off',$smsJob)['failed'] === 1
+    && $sms->calls === 0 && (int) $db->fetchValue('SELECT attempts FROM notification_sms_quota WHERE id=1') === $quotaBefore,
+    'Отозванная SMS не расходует квоту');
+notificationHttpMysqlAssert($subscriptionWorker->runJob('subscription-browser-on',$browserJob)['sent'] === 1
+    && $browser->calls === 1, 'Другой канал той же категории продолжает работать');
+notificationHttpMysqlAssert($db->fetchValue('SELECT last_result_code FROM notification_delivery_jobs WHERE id=:id',
+    [':id'=>$emailJob]) === 'subscription_revoked', 'Причина отзыва сохраняется в очереди');
+notificationHttpMysqlAssert((int) $db->fetchValue('SELECT COUNT(*) FROM notifications WHERE id=:id',
+    [':id'=>$notice]) === 1, 'Встроенное уведомление сохраняется');
+
+$subscribe('system.subscription_test');
+$categoryJob = $makeJob($makeNotice('system.subscription_test','subscription-category-off'),$emailConfig,'email');
+$db->execute("UPDATE notification_subscriptions SET enabled=0 WHERE user_id=:user AND category='system.subscription_test'",
+    [':user'=>$userId]);
+notificationHttpMysqlAssert($subscriptionWorker->runJob('subscription-category-off',$categoryJob)['failed'] === 1
+    && $mail->calls === 0, 'Отключение всей категории прекращает доставку');
+$subscribe('system.subscription_test');
+notificationHttpMysqlAssert($subscriptionWorker->runJob('subscription-no-replay',$categoryJob)['claimed'] === 0
+    && $mail->calls === 0, 'Отклонённое задание не оживает при повторном включении');
+
+$subscribe('diagnostics.email');
+$diagnosticJob = $makeJob($makeNotice('diagnostics.email','subscription-diagnostic'),$emailConfig,'email');
+$db->execute("DELETE FROM notification_subscriptions WHERE user_id=:user AND category='system.subscription_test'",
+    [':user'=>$userId]);
+$missingJob = $makeJob($makeNotice('system.subscription_test','subscription-missing'),$emailConfig,'email');
+notificationHttpMysqlAssert($subscriptionWorker->runJob('subscription-missing',$missingJob)['failed'] === 1
+    && $mail->calls === 0, 'Отсутствующая подписка запрещает доставку');
+notificationHttpMysqlAssert($subscriptionWorker->runJob('subscription-diagnostic',$diagnosticJob)['sent'] === 1
+    && $mail->calls === 1, 'Отдельная подписка диагностической отправки действует независимо');
+
+// Проверяем смену настроек после захвата: callback имитирует изменение непосредственно перед проверкой подписки.
+$subscribe('system.subscription_test');
+$lateJob = $makeJob($makeNotice('system.subscription_test','subscription-after-claim'),$emailConfig,'email');
+$lateWorker = new NotificationDeliveryWorker(new DatabaseNotificationDeliveryQueue($db),[$mail],null,
+    static function (array $job) use ($db,$userId): bool {
+        $db->execute("UPDATE notification_subscriptions SET enabled=0 WHERE user_id=:user AND category=:category",
+            [':user'=>$userId, ':category'=>$job['category']]);
+        return true;
+    });
+notificationHttpMysqlAssert($lateWorker->runJob('subscription-after-claim',$lateJob)['failed'] === 1
+    && $mail->calls === 1, 'Проверка должна видеть отзыв после захвата задания');
+
 DatabaseManager::resetInstance();
 $mysqli->close();
-fwrite(STDOUT, "[OK] MySQL HTTP fallback и общая квота SMS (два процесса)\n");
+fwrite(STDOUT, "[OK] MySQL HTTP fallback, квота SMS и актуальность подписок\n");
