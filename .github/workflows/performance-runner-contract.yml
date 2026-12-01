@@ -82,6 +82,7 @@ jobs:
           DBPASS: root
           PERF_FIXTURE_CONFIRM: WORKSPACE_PERFORMANCE_ONLY
           PERF_ISOLATED_STAND: '1'
+          PERF_SQL_LOG_DISPOSABLE: '1'
         run: php tests/integration/performance_sql_profile_mysql.php
 
       - name: Убедиться, что CI не подменяет эталонный нагрузочный стенд

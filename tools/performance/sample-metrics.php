@@ -8,11 +8,11 @@ $root = \Core\CliRuntime::loadEnvironment();
 
 use Core\DatabaseManager;
 
-$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'before:', 'after:', 'help']);
+$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'before:', 'after:', 'help']);
 if (isset($options['help'])) {
     echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--output=FILE]\n";
     echo "Пишет NDJSON с CPU/RAM/swap/process/storage/network/MySQL и очередями приложения.\n";
-    echo "SQL: --sql-snapshot [--sql-quiescent] или --sql-delta --before=FILE --after=FILE (или JSON из stdin).\n";
+    echo "SQL: --sql-snapshot [--sql-quiescent] или --sql-delta --before=FILE --after=FILE (или JSON из stdin); --sql-slow-log для отдельной диагностической пробы.\n";
     exit(0);
 }
 
@@ -27,7 +27,7 @@ if (isset($options['sql-snapshot']) || isset($options['sql-delta'])) {
             if (isset($options['sql-quiescent'])) {
                 $profile->waitForQuiet();
             }
-            $result = $profile->snapshot();
+            $result = $profile->snapshot(isset($options['sql-slow-log']));
         } else {
             if (isset($options['before'], $options['after'])) {
                 $before = json_decode((string) file_get_contents($options['before']), true, 64, JSON_THROW_ON_ERROR);
@@ -38,6 +38,10 @@ if (isset($options['sql-snapshot']) || isset($options['sql-delta'])) {
                 $after = $input['after'];
             }
             $result = SqlProfile::delta($before, $after);
+            if (isset($options['sql-slow-log'])) {
+                $result['slow_log'] = SqlProfile::connect()->slowInterval($before, $after);
+                $result['valid'] = $result['valid'] && $result['slow_log']['valid'];
+            }
         }
         \Core\CliRuntime::writeJson($result);
         exit(($result['valid'] ?? true) ? 0 : 2);

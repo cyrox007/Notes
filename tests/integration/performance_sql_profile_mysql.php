@@ -21,7 +21,21 @@ if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
 $profile = SqlProfile::connect();
 $config = \Core\Config::$db_connection;
 $dsn = 'mysql:host=' . $config['hostname'] . ';port=' . $config['port'] . ';dbname=' . $config['database'];
-foreach (['', 'stage2_'] as $prefix) {
+$admin = new PDO('mysql:host=' . $config['hostname'] . ';port=' . $config['port'],
+    $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$settings = $admin->query(
+    "SHOW GLOBAL VARIABLES WHERE Variable_name IN
+    ('slow_query_log','log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements')"
+)->fetchAll(PDO::FETCH_KEY_PAIR);
+$settings = array_change_key_case($settings, CASE_LOWER);
+checkSqlProfile($settings['slow_query_log'] === 'OFF', 'Ожидался чистый одноразовый стенд');
+try {
+    $admin->exec("SET GLOBAL log_output='TABLE'");
+    $admin->exec('SET GLOBAL long_query_time=0');
+    $admin->exec('SET GLOBAL min_examined_row_limit=0');
+    $admin->exec('SET GLOBAL log_slow_admin_statements=ON');
+    $admin->exec('SET GLOBAL slow_query_log=ON');
+    foreach (['', 'stage2_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new \Core\PrefixPDO($dsn, $config['username'], $config['password'], [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false,
@@ -30,7 +44,7 @@ foreach (['', 'stage2_'] as $prefix) {
         $config['database'], (int) $config['port']);
     $pdo->exec('CREATE TABLE notes (id INT PRIMARY KEY, content VARCHAR(100)) ENGINE=InnoDB');
     $pdo->exec("INSERT INTO notes VALUES (1,'synthetic')");
-    $before = $profile->snapshot();
+    $before = $profile->snapshot(true);
     $statement = $pdo->prepare('SELECT content FROM notes WHERE id = ? AND ? <> ?');
     $secret = 'SQL_PROFILE_SECRET_19281';
     foreach ([1, 2, 3] as $i) {
@@ -42,11 +56,13 @@ foreach (['', 'stage2_'] as $prefix) {
     $pdo->beginTransaction();
     $pdo->exec("UPDATE notes SET content='changed' WHERE id=1");
     $pdo->commit();
-    $after = $profile->snapshot();
+    $after = $profile->snapshot(true);
     $delta = SqlProfile::delta($before, $after);
+    $logged = $profile->slowInterval($before, $after);
+    checkSqlProfile($logged['valid'], 'Журнал не дал целостного набора');
     checkSqlProfile($delta['valid'] && $delta['executions'] >= 3, 'Не получена достоверная статистика');
     checkSqlProfile((int) $delta['native_execute_global'] >= 3, 'Не учтены выполнения native prepared statements');
-    checkSqlProfile(!str_contains(json_encode([$before, $after, $delta], JSON_THROW_ON_ERROR), $secret),
+    checkSqlProfile(!str_contains(json_encode([$before, $after, $delta, $logged], JSON_THROW_ON_ERROR), $secret),
         'Параметр запроса попал в артефакт');
     $rows = $delta['digests'];
     $prepared = array_values(array_filter($rows, static fn (array $r): bool =>
@@ -56,6 +72,11 @@ foreach (['', 'stage2_'] as $prefix) {
     // Не выдаём глобальный счётчик Execute за покрытие SQL-шаблонов.
     echo 'DBPREFIX=' . $prefix . ': native Execute=' . $delta['native_execute_global']
         . '; выполнения видимого подготовленного шаблона=' . array_sum(array_column($prepared, 'executions')) . PHP_EOL;
+    $loggedPrepared = array_filter($logged['digests'], static fn (array $r): bool =>
+        str_contains(strtolower($r['template']), 'content') && str_contains(strtolower($r['template']), 'where')
+        && !str_contains(strtolower($r['template']), 'sleep') && str_starts_with(strtoupper($r['template']), 'SELECT'));
+    checkSqlProfile(array_sum(array_column($loggedPrepared, 'executions')) === 3,
+        'Slow Log не подтвердил ровно три исполнения подготовленного шаблона');
     $slow = array_values(array_filter($rows, static fn (array $r): bool => str_contains(strtolower($r['template']), 'sleep')));
     checkSqlProfile(count($slow) === 1 && $slow[0]['mean_ms'] >= 10, 'Не выявлен медленный запрос mysqli');
     $commits = array_filter($rows, static fn (array $r): bool => strtoupper(trim($r['template'])) === 'COMMIT');
@@ -76,5 +97,13 @@ foreach (['', 'stage2_'] as $prefix) {
     $pdo->exec('DROP TABLE notes');
     $pdo = null;
     $profile->waitForQuiet();
+    }
+} finally {
+    $admin->exec('SET GLOBAL slow_query_log=OFF');
+    foreach (['log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements'] as $name) {
+        $admin->exec('SET GLOBAL ' . $name . '=' . $admin->quote($settings[$name]));
+    }
+    // Уничтожаем сырые синтетические строки только на одноразовом CI.
+    $admin->exec('TRUNCATE TABLE mysql.slow_log');
 }
 echo "SQL-профиль MySQL 8.4: дельты, медленные запросы, DBPREFIX, изоляция и отсутствие параметров проверены.\n";

@@ -27,7 +27,11 @@ if (!credentialPath || !fs.existsSync(credentialPath)) {
 const credentials = loadCredentials(credentialPath);
 const settings = resolveSettings(profile, mode, args);
 const sqlRouteOutput = args['sql-route-output'] ? path.resolve(String(args['sql-route-output'])) : null;
+const sqlSlowLog = args['sql-slow-log'] === true;
 const sqlRoutes = [];
+if (sqlSlowLog && (!sqlRouteOutput || process.env.PERF_SQL_LOG_DISPOSABLE !== '1')) {
+  fail('Slow Log разрешён только в последовательном режиме на одноразовом стенде.');
+}
 let sqlRouteErrors = 0;
 if (sqlRouteOutput && (mode !== 'smoke' || settings.nominalUsers !== 1
     || sqlRouteOutput === outputPath
@@ -634,7 +638,8 @@ function routeLabel(url) {
 }
 
 function sqlCommand(options, input) {
-  const result = spawnSync('php', [path.join(here, 'sample-metrics.php'), ...options], {
+  const result = spawnSync('php', [path.join(here, 'sample-metrics.php'), ...options,
+    ...(sqlSlowLog ? ['--sql-slow-log'] : [])], {
     input, encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024,
   });
   if (result.status !== 0 || result.error) throw new Error('Сбор SQL-профиля не завершился успешно.');
@@ -1252,6 +1257,7 @@ try {
     fs.writeFileSync(sqlRouteOutput, JSON.stringify({
       schema: 1, valid, commit_sha: process.env.PERF_COMMIT_SHA || 'unknown',
       coverage: 'Последовательные HTTP-интервалы на выделенном стенде; не причинная трассировка параллельной нагрузки',
+      slow_log_diagnostic: sqlSlowLog,
       errors: sqlRouteErrors, missing_operations: missing, routes: sqlRoutes,
     }, null, 2) + '\n', { mode: 0o600 });
     if (!valid) process.exitCode = 2;

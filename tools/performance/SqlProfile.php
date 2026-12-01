@@ -32,13 +32,21 @@ final class SqlProfile
         if (($config['driver'] ?? '') !== 'mysql') {
             throw new RuntimeException('SQL-профиль требует MySQL 8.4');
         }
+        // При необходимости отдельный наблюдатель с правами только на чтение.
+        $observer = getenv('PERF_SQL_DBUSER');
+        $observerPassword = getenv('PERF_SQL_DBPASS');
+        if (($observer === false) !== ($observerPassword === false) || $observer === '') {
+            throw new RuntimeException('Для наблюдателя задайте PERF_SQL_DBUSER и PERF_SQL_DBPASS вместе');
+        }
         $pdo = new PDO('mysql:host=' . $config['hostname'] . ';port=' . $config['port'] . ';charset=utf8mb4',
-            $config['username'], $config['password'], [
+            $observer === false ? $config['username'] : $observer,
+            $observerPassword === false ? $config['password'] : $observerPassword, [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
                 PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
                 PDO::ATTR_EMULATE_PREPARES => true,
                 PDO::ATTR_TIMEOUT => 5,
             ]);
+        $pdo->exec("SET time_zone = '+00:00'");
         return new self($pdo, $config['database']);
     }
 
@@ -64,7 +72,7 @@ final class SqlProfile
         throw new RuntimeException('Маршрут не изолирован: остались подключения приложения');
     }
 
-    public function snapshot(): array
+    public function snapshot(bool $slowLog = false): array
     {
         $server = $this->pdo->query(
             'SELECT @@global.performance_schema AS enabled, @@global.server_uuid AS server_id,
@@ -83,8 +91,7 @@ final class SqlProfile
             }
         }
         $status = $this->pdo->query(
-            "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status
-             WHERE VARIABLE_NAME IN ('Uptime','Performance_schema_digest_lost','Com_stmt_execute')"
+            "SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Performance_schema_digest_lost','Com_stmt_execute')"
         )->fetchAll(PDO::FETCH_KEY_PAIR);
         $status = array_change_key_case($status, CASE_LOWER);
         foreach (['uptime','performance_schema_digest_lost','com_stmt_execute'] as $name) {
@@ -117,9 +124,13 @@ final class SqlProfile
              SUM(ENABLED = 'YES' AND TIMED = 'YES') AS timed
              FROM performance_schema.setup_instruments WHERE NAME LIKE 'statement/%'"
         )->fetch();
+        $logSettings = $slowLog ? $this->slowLogSettings() : null;
+        $mysqlTime = (string) $this->pdo->query('SELECT CAST(NOW(6) AS CHAR)')->fetchColumn();
         return [
             'schema' => 1,
             'captured_at' => microtime(true),
+            'mysql_time' => $mysqlTime,
+            'slow_log_settings' => $logSettings,
             'server' => hash('sha256', (string) $server['server_id']),
             'database' => hash('sha256', $this->schema),
             'uptime' => (int) $status['uptime'],
@@ -200,12 +211,7 @@ final class SqlProfile
         }
         // Нельзя вычитать накопительные AVG/MAX/QUANTILE. Здесь рейтинг
         // медленных по среднему времени именно данного интервала.
-        $rankings = [];
-        foreach (['executions','mean_ms','total_ms','rows_examined','lock_ms','errors'] as $key) {
-            $sorted = $rows;
-            usort($sorted, static fn (array $a, array $b): int => ($b[$key] <=> $a[$key]) ?: strcmp($a['digest'], $b['digest']));
-            $rankings[$key] = array_slice($sorted, 0, 20);
-        }
+        $rankings = self::rankings($rows);
         return [
             'schema' => 1, 'source' => 'performance_schema.events_statements_summary_by_digest',
             'scope' => 'выбранная схема БД; не разделяет установки по DBPREFIX',
@@ -214,11 +220,119 @@ final class SqlProfile
             'interval_seconds' => round($elapsed, 3),
             'digest_lost_global' => $lost, 'overflow_global' => $overflow,
             'native_execute_global' => $native,
+            'prepared_template_coverage' => $native === '0' ? 'нет native Execute в интервале' : 'не подтверждено; требуется диагностический журнал',
             'instrumentation' => $after['instruments'],
             'executions' => array_sum(array_column($rows, 'executions')),
             'total_ms' => round(array_sum(array_column($rows, 'total_ms')), 6),
             'unique_digests' => count($rows),
             'rankings' => $rankings, 'digests' => $rows,
         ];
+    }
+
+    /**
+     * Дополнительный диагностический источник для native prepared statements.
+     * Не меняет глобальных настроек сервера и не читает исходный текст SQL в PHP.
+     * В журнале MySQL временно остаются исходные синтетические значения:
+     * разрешено только на одноразовом сервере с явным подтверждением.
+     */
+    private function slowLogSettings(): array
+    {
+        if (getenv('PERF_SQL_LOG_DISPOSABLE') !== '1') {
+            throw new RuntimeException('Slow Log разрешён только на одноразовой БД: PERF_SQL_LOG_DISPOSABLE=1');
+        }
+        $settings = $this->pdo->query(
+            "SHOW GLOBAL VARIABLES WHERE Variable_name IN
+             ('slow_query_log','log_output','long_query_time','min_examined_row_limit','log_slow_admin_statements')"
+        )->fetchAll(PDO::FETCH_KEY_PAIR);
+        $settings = array_change_key_case($settings, CASE_LOWER);
+        ksort($settings);
+        if (($settings['slow_query_log'] ?? '') !== 'ON'
+            || ($settings['log_output'] ?? '') !== 'TABLE'
+            || (float) ($settings['long_query_time'] ?? -1) !== 0.0
+            || (int) ($settings['min_examined_row_limit'] ?? -1) !== 0
+            || ($settings['log_slow_admin_statements'] ?? '') !== 'ON') {
+            throw new RuntimeException('Slow Log не настроен для отдельного диагностического испытания');
+        }
+        return $settings;
+    }
+
+    /** Отдельный отчёт по журналу: не складывается со счётчиками Performance Schema. */
+    public function slowInterval(array $before, array $after): array
+    {
+        // Проверяем ту же целостность интервала перед чтением журнала.
+        self::delta($before, $after);
+        $settings = $this->slowLogSettings();
+        if (($before['slow_log_settings'] ?? null) !== $settings
+            || ($after['slow_log_settings'] ?? null) !== $settings
+            || $before['database'] !== hash('sha256', $this->schema)
+            || $after['mysql_time'] < $before['mysql_time']) {
+            throw new RuntimeException('Настройки или время Slow Log изменились между снимками');
+        }
+
+        // Не читаем sql_text или user_host в PHP: нормализацию выполняет
+        // SQL-парсер MySQL. Отдельно учитываем служебные записи протокола.
+        $where = ' WHERE db = ? AND start_time >= ? AND start_time < ?';
+        $params = [$this->schema, $before['mysql_time'], $after['mysql_time']];
+        $admin = "CONVERT(sql_text USING utf8mb4) LIKE 'administrator command:%'";
+        $count = $this->pdo->prepare(
+            'SELECT COUNT(*) AS all_rows, COALESCE(SUM(' . $admin . '),0) AS protocol_rows'
+            . ' FROM mysql.slow_log' . $where
+        );
+        $count->execute($params);
+        $counts = $count->fetch();
+        $count->closeCursor();
+
+        $query = $this->pdo->prepare(
+            'SELECT STATEMENT_DIGEST(CONVERT(sql_text USING utf8mb4)) AS digest,
+                    STATEMENT_DIGEST_TEXT(CONVERT(sql_text USING utf8mb4)) AS template,
+                    COUNT(*) AS executions, SUM(TIME_TO_SEC(query_time))*1000 AS total_ms,
+                    AVG(TIME_TO_SEC(query_time))*1000 AS mean_ms,
+                    MAX(TIME_TO_SEC(query_time))*1000 AS max_ms,
+                    SUM(TIME_TO_SEC(lock_time))*1000 AS lock_ms,
+                    SUM(rows_examined) AS rows_examined, SUM(rows_sent) AS rows_sent
+             FROM mysql.slow_log' . $where . ' AND NOT (' . $admin . ')
+             GROUP BY digest, template'
+        );
+        $query->execute($params);
+        $rows = [];
+        while ($row = $query->fetch()) {
+            if (preg_match('/^[a-f0-9]{64}$/iD', (string) $row['digest']) !== 1) {
+                throw new RuntimeException('Журнал содержит SQL без нормализованного отпечатка');
+            }
+            foreach (['executions','rows_examined','rows_sent'] as $key) {
+                $row[$key] = (int) $row[$key];
+            }
+            foreach (['total_ms','mean_ms','max_ms','lock_ms'] as $key) {
+                $row[$key] = round((float) $row[$key], 6);
+            }
+            $rows[] = $row;
+        }
+        $query->closeCursor();
+        $executions = array_sum(array_column($rows, 'executions'));
+        return [
+            'schema' => 1, 'source' => 'mysql.slow_log',
+            'scope' => 'выбранная схема, завершённые SQL в отдельном диагностическом интервале',
+            'coverage' => 'записи Slow Log; служебные записи протокола отдельно, не все команды обязаны журналироваться',
+            'valid' => $executions + (int) $counts['protocol_rows'] === (int) $counts['all_rows'],
+            'executions' => $executions, 'protocol_rows' => (int) $counts['protocol_rows'],
+            'total_ms' => round(array_sum(array_column($rows, 'total_ms')), 6),
+            'unique_digests' => count($rows),
+            'rankings' => self::rankings($rows), 'digests' => $rows,
+        ];
+    }
+
+    /** Рейтинги из одного набора строк, без повторного сбора и нормализации. */
+    private static function rankings(array $rows): array
+    {
+        $rankings = [];
+        foreach (['executions','mean_ms','total_ms','rows_examined','lock_ms','errors','max_ms'] as $key) {
+            if ($rows === [] || !array_key_exists($key, $rows[0])) {
+                continue;
+            }
+            $sorted = $rows;
+            usort($sorted, static fn (array $a, array $b): int => ($b[$key] <=> $a[$key]) ?: strcmp($a['digest'], $b['digest']));
+            $rankings[$key] = array_slice($sorted, 0, 20);
+        }
+        return $rankings;
     }
 }
