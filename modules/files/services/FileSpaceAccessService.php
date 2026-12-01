@@ -67,7 +67,7 @@ final class FileSpaceAccessService
             throw new DomainException('Требуется авторизация', 401);
         }
         $user = $this->db->fetchOne(
-            "SELECT id,role FROM users WHERE id=:id
+            "SELECT id FROM users WHERE id=:id
              AND is_active=1 AND account_status='active' LIMIT 1",
             [':id' => $userId]
         );
@@ -90,9 +90,10 @@ final class FileSpaceAccessService
             'id' => $userId,
             'roles' => $ids,
             'groups' => $groups,
+            // Только действующие назначения ролей. Исторический users.role
+            // не возвращает отозванные административные полномочия.
             'is_admin' => in_array('admin', $codes, true)
-                || in_array('superadmin', $codes, true)
-                || in_array((int) $user['role'], [1, 111], true),
+                || in_array('superadmin', $codes, true),
         ];
     }
 

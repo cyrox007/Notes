@@ -110,6 +110,32 @@ filespaceCheck(!$access->decision($member, 'global', null, 'view')['allowed'],
 filespaceCheck($access->decision($admin, 'global', null, 'manage_acl')['allowed'],
     'администратор сохраняет восстановительный доступ');
 
+// Старое числовое значение не является назначенной ролью. Проверяем
+// тот же экземпляр сервиса до выдачи, после выдачи и после отзыва прав.
+$pdo->beginTransaction();
+try {
+    $pdo->prepare('UPDATE users SET role=111 WHERE id=:id')->execute([':id' => $reader]);
+    filespaceCheck(!$access->actor($reader)['is_admin']
+        && !$access->decision($reader, 'global', null, 'manage_acl')['allowed'],
+        'историческая роль 111 без назначения не даёт управление общими файлами');
+    $adminRole = (int) $pdo->query("SELECT id FROM roles WHERE code='admin'")->fetchColumn();
+    filespaceCheck($adminRole > 0, 'найдена системная роль администратора');
+    $pdo->prepare('INSERT INTO user_roles (user_id,role_id) VALUES (:id,:role)')
+        ->execute([':id' => $reader, ':role' => $adminRole]);
+    filespaceCheck($access->actor($reader)['is_admin']
+        && $access->decision($reader, 'global', null, 'manage_acl')['allowed'],
+        'действующее назначение роли даёт восстановительный доступ');
+    $pdo->prepare('DELETE FROM user_roles WHERE user_id=:id AND role_id=:role')
+        ->execute([':id' => $reader, ':role' => $adminRole]);
+    filespaceCheck(!$access->actor($reader)['is_admin']
+        && !$access->decision($reader, 'global', null, 'manage_acl')['allowed']
+        && (int) $pdo->query('SELECT role FROM users WHERE id=' . $reader)->fetchColumn() === 111,
+        'отзыв роли действует немедленно, несмотря на старое числовое поле');
+} finally {
+    $pdo->rollBack();
+}
+
+
 $grant = static function (?int $folderId, string $subject, int $subjectId,
     string $permission, string $effect, int $version, string $commandId,
     ?bool $inherit = null) use ($folders, $admin): array {

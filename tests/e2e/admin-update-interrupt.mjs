@@ -123,10 +123,23 @@ try {
   };
   handoff(result.continuation_url);
   for (let stepNumber = 0; stepNumber < 256; stepNumber += 1) {
-    const step = await postJson(page, stepUrl, {
+    const headers = {
       'X-Workspace-Update-Transaction': transactionId,
       'X-Workspace-Update-Token': token,
-    });
+    };
+    const busyDeadline = Date.now() + 20000;
+    let step;
+    do {
+      step = await postJson(page, stepUrl, headers);
+      // Продолжение может временно встретить блокировку предыдущего запроса.
+      // Повторяем только явный безопасный ответ той же транзакции, не
+      // начинаем новую операцию и не пропускаем конечные проверки отката.
+      if (step.status !== 409 || step.payload?.error !== 'operation_busy'
+          || step.payload?.retryable !== true
+          || step.payload?.transaction_id !== transactionId
+          || Date.now() >= busyDeadline) break;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    } while (true);
 
     if (!step.ok || !step.payload?.success || !step.payload?.result) {
       throw new Error(
