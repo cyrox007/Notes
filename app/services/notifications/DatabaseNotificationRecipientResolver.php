@@ -9,7 +9,6 @@ require_once __DIR__ . '/NotificationRecipientResolver.php';
 require_once dirname(__DIR__) . '/PermissionService.php';
 
 use App\Services\PermissionService;
-
 use Core\DatabaseManager;
 
 final class DatabaseNotificationRecipientResolver implements NotificationRecipientResolver
@@ -52,10 +51,6 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
         ));
     }
 
-    /**
-     * @param list<int> $userIds
-     * @return array{0:list<string>,1:array<string,int>}
-     */
     /**
      * Повторная проверка перед отправкой: захват задания не сохраняет право.
      * Для известных предметных событий читаются только признаки доступности,
@@ -130,6 +125,10 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
         }
     }
 
+    /**
+     * @param list<int> $userIds
+     * @return array{0:list<string>,1:array<string,int>}
+     */
     private function placeholders(array $userIds, string $prefix): array
     {
         $placeholders = [];

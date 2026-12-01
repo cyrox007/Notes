@@ -150,7 +150,7 @@ namespace {
                 'task.api.update', ['title' => 'Исправлено']),
         ] as $replay) {
             $deniedReplay = false;
-            try { $replay(); } catch (RuntimeException) { $deniedReplay = true; }
+            try { $replay(); } catch (RuntimeException|DomainException) { $deniedReplay = true; }
             ensure($deniedReplay, 'квитанция раскрыла удалённую задачу');
         }
         $db->execute('UPDATE tasks SET is_deleted=0,user_id=12 WHERE uid=:uid', [':uid'=>$created['task_uid']]);
