@@ -50,7 +50,7 @@ try {
     await link.click();
     await page.getByRole('heading', { name: 'Резервные копии и восстановление' }).waitFor();
     await page.getByText('Завершённых резервных копий пока нет.', { exact: true }).waitFor();
-    const create = page.locator('form[action$="/backups/create"]');
+    const create = page.locator('form[action$="/backups/create/"], form[action$="/backups/create"]');
     await create.locator('[name=current_password]').fill('неверный пароль');
     await submit(page, create, 'Неверный текущий пароль', 'error');
     assert.deepEqual(state().backups, []);
@@ -61,7 +61,7 @@ try {
     const id = copied.backups[0];
     assert.match(id, /^operator-\d{8}-\d{6}-[a-f0-9]{16}$/);
     const entry = () => page.locator('.admin-backups__entry').filter({ hasText: id });
-    const verify = () => entry().locator('form[action$="/backups/verify"]');
+    const verify = () => entry().locator('form[action$="/backups/verify/"], form[action$="/backups/verify"]');
     await submit(page, verify(), 'Контроль целостности копии пройден', 'success');
 
     // Каждая роль отправляет собственный CSRF, а не токен суперпользователя.
@@ -96,7 +96,7 @@ try {
         writeFileSync(copyFile, original);
     }
 
-    const restore = () => entry().locator('form[action$="/backups/restore"]');
+    const restore = () => entry().locator('form[action$="/backups/restore/"], form[action$="/backups/restore"]');
     await entry().locator('summary').click();
     await restore().locator('[name=current_password]').fill(password);
     await restore().locator('[name=confirmation]').fill('ВОССТАНОВИТЬ');
