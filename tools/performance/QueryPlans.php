@@ -38,11 +38,17 @@ final class QueryPlans
                 }
             }
             $sql = '';
+            $substitutions = $case['substitutions'];
+            if ($id === 'core.schema' && ($substitutions['$names'] ?? '') === '__owned_schema_names__') {
+                $namespace = new \Core\DatabasePrefix();
+                $tables = \Core\DatabaseOwnership::fromPackageRoot($root)->tables();
+                $substitutions['$names'] = implode(',', array_map(static fn(string $name): string => "'" . $namespace->name($name) . "'", $tables));
+            }
             foreach ($case['expressions'] as $expression) {
                 if (!str_contains($methods[$case['method']] ?? '', $expression)) {
                     throw new RuntimeException('SQL-выражение отсутствует в исходном методе: ' . $id);
                 }
-                $sql .= self::compile($expression, $case['substitutions']);
+                $sql .= self::compile($expression, $substitutions);
             }
             self::assertSelect($sql);
             $case['sql'] = $sql;

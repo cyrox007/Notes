@@ -43,11 +43,11 @@ final class MessengerActivityService
         );
     }
 
-    public function onlineUids(string $viewerUid, ?array $dialogIds = null): array
+    public function onlineUids(string $viewerUid, ?array $memberUids = null): array
     {
-        if ($dialogIds === []) return [];
+        if ($memberUids === []) return [];
         $params = [$viewerUid];
-        $filter = $this->dialogFilter($dialogIds, $params);
+        $filter = $this->memberFilter($memberUids, $params);
         return array_column($this->db->fetchAll(
             "SELECT DISTINCT u.uid FROM messenger_activity ma
              INNER JOIN users u ON u.id=ma.user_id AND u.is_active=1
@@ -60,11 +60,11 @@ final class MessengerActivityService
     }
 
     /** Last activity is shared only with current dialog members. */
-    public function lastSeenByUid(string $viewerUid, ?array $dialogIds = null): array
+    public function lastSeenByUid(string $viewerUid, ?array $memberUids = null): array
     {
-        if ($dialogIds === []) return [];
+        if ($memberUids === []) return [];
         $params = [$viewerUid];
-        $filter = $this->dialogFilter($dialogIds, $params);
+        $filter = $this->memberFilter($memberUids, $params);
         $rows=$this->db->fetchAll(
             "SELECT u.uid, UNIX_TIMESTAMP(MAX(ma.updated_at)) AS last_seen
              FROM messenger_activity ma
@@ -80,12 +80,12 @@ final class MessengerActivityService
         return $result;
     }
 
-    private function dialogFilter(?array $dialogIds, array &$params): string
+    private function memberFilter(?array $memberUids, array &$params): string
     {
-        if ($dialogIds === null) return '';
-        $ids = array_values(array_unique(array_map('intval', $dialogIds)));
+        if ($memberUids === null) return '';
+        $ids = array_values(array_unique(array_filter($memberUids, 'is_string')));
         array_push($params, ...$ids);
-        return ' AND me.dialog_id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')';
+        return ' AND u.uid IN (' . implode(',', array_fill(0, count($ids), '?')) . ')';
     }
 
     public function publish(string $userUid, string $dialogUid, string $activity, bool $active): void

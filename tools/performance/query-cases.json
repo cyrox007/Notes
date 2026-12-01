@@ -775,9 +775,11 @@
         "inspect": "d992a22d"
       },
       "expressions": [
-        "'SELECT t.table_name, c.column_name '\n                . 'FROM information_schema.tables t '\n                . 'LEFT JOIN information_schema.columns c '\n                . 'ON c.table_schema = t.table_schema '\n                . 'AND c.table_name = t.table_name '\n                . \"AND t.table_name = 'users' \"\n                . 'WHERE t.table_schema = DATABASE()'"
+        "'SELECT t.table_name, c.column_name '\n                . 'FROM information_schema.tables t '\n                . 'LEFT JOIN information_schema.columns c '\n                . 'ON c.table_schema = t.table_schema '\n                . 'AND c.table_name = t.table_name '\n                . \"AND t.table_name = 'users' \"\n                . 'WHERE t.table_schema = DATABASE()'\n                . ' AND t.table_name IN (' . $names . ')'"
       ],
-      "substitutions": {},
+      "substitutions": {
+        "$names": "__owned_schema_names__"
+      },
       "params": {},
       "tables": [
         "users"

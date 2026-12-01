@@ -41,6 +41,29 @@ final class MessengerService
         return $user;
     }
 
+    /** Справочник для создания чата и добавления в группу. */
+    public function contactPage(int $userId, int $page = 1, string $search = ''): array
+    {
+        $limit = ListQuery::PAGE_SIZE;
+        $page = ListQuery::pageNumber($page, $limit);
+        $search = mb_substr(trim($search), 0, 100);
+        $params = [$userId];
+        $where = '';
+        if ($search !== '') {
+            $where = " AND CONCAT_WS(' ',firstname,lastname,username) LIKE ? ESCAPE '!'";
+            $params[] = '%' . strtr($search, ['!'=>'!!', '%'=>'!%', '_'=>'!_']) . '%';
+        }
+        $rows = $this->db->fetchAll(
+            'SELECT uid,username,firstname,lastname,avatar FROM users WHERE id<>? AND is_active=1'
+            . $where . ' ORDER BY firstname,lastname,username,id LIMIT ' . ($limit + 1)
+            . ' OFFSET ' . (($page - 1) * $limit),
+            $params
+        );
+        $more = count($rows) > $limit;
+        if ($more) array_pop($rows);
+        return ['items'=>$rows, 'next_page'=>$more ? $page + 1 : null];
+    }
+
     /** @return list<array<string, mixed>> */
     public function listDialogs(string $userUid, ?int $offset = null, int $limit = 51, string $folder = 'all', ?string $dialogUid = null, bool $unreadOnly = false): array
     {

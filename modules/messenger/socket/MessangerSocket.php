@@ -75,9 +75,9 @@ final class MessangerSocket
                 throw new InvalidArgumentException('Неизвестный режим списка диалогов');
             }
 
-            $dialogIds = $scope === 'all' ? null : array_column($dialogs, 'dialog_id');
-            $online = array_fill_keys($this->activities->onlineUids($userUid, $dialogIds), true);
-            $lastSeen = $this->activities->lastSeenByUid($userUid, $dialogIds);
+            $memberUids = $scope === 'all' ? null : $this->participantUids($dialogs);
+            $online = array_fill_keys($this->activities->onlineUids($userUid, $memberUids), true);
+            $lastSeen = $this->activities->lastSeenByUid($userUid, $memberUids);
             foreach ($dialogs as &$dialog) {
                 $onlineCount = 0;
                 foreach ($dialog['participants'] ?? [] as $participant) {
@@ -108,6 +108,17 @@ final class MessangerSocket
         });
     }
 
+    private function participantUids(array $dialogs): array
+    {
+        $uids = [];
+        foreach ($dialogs as $dialog) {
+            foreach ($dialog['participants'] ?? [] as $participant) {
+                if (!empty($participant['uid'])) $uids[(string) $participant['uid']] = true;
+            }
+        }
+        return array_keys($uids);
+    }
+
     public function load(
         array $connections,
         SocketConnection $connection,
@@ -122,8 +133,9 @@ final class MessangerSocket
 
             $this->activities->touchPresence($userUid);
             $result = $this->messenger->getMessages($userUid, $dialogUid, $beforeId);
-            $online = array_fill_keys($this->activities->onlineUids($userUid), true);
-            $lastSeen = $this->activities->lastSeenByUid($userUid);
+            $memberUids = $this->participantUids([$result['dialog']]);
+            $online = array_fill_keys($this->activities->onlineUids($userUid, $memberUids), true);
+            $lastSeen = $this->activities->lastSeenByUid($userUid, $memberUids);
             $result['dialog']['online_count'] = count(array_filter($result['dialog']['participants'] ?? [], static fn(array $p): bool => isset($online[$p['uid'] ?? ''])));
             if (!empty($result['dialog']['partner']['uid'])) {
                 $result['dialog']['partner']['last_seen'] = $lastSeen[$result['dialog']['partner']['uid']] ?? null;

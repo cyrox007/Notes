@@ -420,6 +420,17 @@ function checkPagedRegistries(string $root, \Core\DatabaseManager $db, int $owne
             [$dialog,$owner,$i < 55 ? '2026-10-30 12:00:00' : null]);
     }
     $messenger = new \App\Services\MessengerService($db);
+    $firstContacts = $messenger->contactPage($owner);
+    $secondContacts = $messenger->contactPage($owner, 2);
+    checkPlans(count($firstContacts['items']) === 50 && $firstContacts['next_page'] === 2
+        && count($secondContacts['items']) === 50
+        && !array_intersect(array_column($firstContacts['items'],'uid'),array_column($secondContacts['items'],'uid')),
+        'Страницы контактов пересекаются или не ограничены');
+    checkPlans(!in_array($ownerUid,array_column($firstContacts['items'],'uid'),true),'В справочнике присутствует сам пользователь');
+    $needle = (string) $db->fetchValue('SELECT username FROM users WHERE id=?',[$outsider]);
+    $found = $messenger->contactPage($owner,1,$needle);
+    checkPlans(in_array($outsiderUid,array_column($found['items'],'uid'),true),'Контакт вне первой страницы не найден');
+    echo "Контакты Messenger: серверный поиск, две страницы, исключение себя подтверждены.\n";
     $reference = $messenger->listDialogs($ownerUid);
     foreach (['active','archive'] as $folder) {
         $expected = array_values(array_filter($reference, static fn(array $row): bool => ($row['archived_at'] !== null) === ($folder === 'archive')));

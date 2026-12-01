@@ -178,7 +178,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             });
             this.el.newChatButton?.addEventListener('click', () => this.openNewChatDialog());
             this.el.dialogRetry?.addEventListener('click', () => void this.loadInitialDialogs());
-            this.el.contactSearch?.addEventListener('input', () => this.filterContacts());
+            this.contactPicker = this.bindContactPicker(this.el.contactList, this.el.contactSearch,
+                document.getElementById('contact-more'));
             this.el.createChatButton?.addEventListener('click', () => this.createChat());
             this.el.chatBack?.addEventListener('click', () => this.root.classList.remove('messenger-app--chat-open'));
             [this.el.chatAvatar, this.el.chatIdentity].forEach((element) => {
@@ -1502,11 +1503,10 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             }
             if (!this.el.newChatDialog) return;
             this.el.newChatName.value = '';
-            this.el.contactSearch.value = '';
-            this.filterContacts();
             this.el.newChatDialog.querySelectorAll('.messenger-contact__checkbox').forEach((input) => {
                 input.checked = false;
             });
+            this.contactPicker?.reset();
             window.wspace.modalMotion.openDialog(this.el.newChatDialog);
         }
 
@@ -1514,12 +1514,85 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             if (this.el.newChatDialog?.open) window.wspace.modalMotion.closeDialog(this.el.newChatDialog);
         }
 
-        filterContacts() {
-            const query = (this.el.contactSearch?.value || '').trim().toLocaleLowerCase('ru');
-            this.el.contactList?.querySelectorAll('.messenger-contact').forEach((contact) => {
-                const value = (contact.dataset.contactSearch || '').toLocaleLowerCase('ru');
-                contact.hidden = Boolean(query) && !value.includes(query);
+        // Один интерфейс справочника для нового чата и редактирования группы.
+        bindContactPicker(list, search, more, groupMode = false, onChange = () => {}) {
+            if (!list || !search || !more) return null;
+            let nextPage = Number(more.dataset.nextPage) || null;
+            let term = '';
+            let sequence = 0;
+            let timer;
+            const append = (user) => {
+                const uid = String(user.uid || '');
+                if (!uid || [...list.querySelectorAll('input[type="checkbox"]')].some(input => input.value === uid)) return;
+                const label = document.createElement('label');
+                label.className = 'messenger-contact' + (groupMode ? ' messenger-group-add-contact' : '');
+                label.dataset.contactUid = uid;
+                const input = document.createElement('input');
+                input.type = 'checkbox';
+                input.className = 'messenger-contact__checkbox' + (groupMode ? ' messenger-group-add-checkbox' : '');
+                input.value = uid;
+                const avatar = this.createAvatar(this.displayUser(user), 'messenger-avatar messenger-avatar--small', user);
+                const identity = document.createElement('span');
+                identity.className = 'messenger-contact__identity';
+                const title = document.createElement('strong');
+                title.textContent = this.displayUser(user);
+                const sub = document.createElement('small');
+                sub.textContent = '@' + (user.username || '');
+                identity.append(title, sub);
+                label.append(input, avatar, identity);
+                list.append(label);
+            };
+            const load = async (page, replace) => {
+                const request = ++sequence;
+                more.disabled = true;
+                try {
+                    const query = new URLSearchParams({q:term,page:String(page)});
+                    const response = await pageScope.fetch('/messenger/contacts?' + query.toString(), {headers:{Accept:'application/json'}});
+                    const data = await response.json();
+                    if (request !== sequence) return;
+                    if (!response.ok || !data.success || !Array.isArray(data.items)) throw new Error('Не удалось загрузить пользователей');
+                    if (replace) {
+                        // Выбранные пользователи остаются доступны даже при новом поиске.
+                        for (const row of list.querySelectorAll('.messenger-contact')) {
+                            if (!row.querySelector('input:checked:not([disabled])')) row.remove();
+                        }
+                    }
+                    list.querySelector('.messenger-contact-list__empty')?.remove();
+                    for (const user of data.items) append(user);
+                    if (!list.querySelector('.messenger-contact')) {
+                        const empty = document.createElement('div');
+                        empty.className = 'messenger-contact-list__empty';
+                        empty.textContent = 'Нет доступных пользователей';
+                        list.append(empty);
+                    }
+                    nextPage = Number.isInteger(data.next_page) ? data.next_page : null;
+                    more.hidden = nextPage === null;
+                    onChange();
+                } catch (error) {
+                    if (request === sequence) this.showToast(error.message || 'Не удалось загрузить пользователей');
+                } finally {
+                    if (request === sequence) more.disabled = false;
+                }
+            };
+            search.addEventListener('input', () => {
+                clearTimeout(timer);
+                sequence++;
+                more.disabled = true;
+                timer = pageScope.setTimeout(() => {
+                    term = search.value.trim().slice(0,100);
+                    void load(1, true);
+                }, 250);
             });
+            more.addEventListener('click', () => {
+                if (nextPage !== null && !more.disabled) void load(nextPage, false);
+            });
+            return {reset: () => {
+                clearTimeout(timer);
+                if (term === '' && search.value === '') return;
+                search.value = '';
+                term = '';
+                void load(1, true);
+            }};
         }
 
         createChat() {
