@@ -12,6 +12,7 @@ use Core\UserActionLog;
 use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Defects\DefectsCapability;
 use Modules\Defects\Services\DefectReferenceService;
 use Modules\Defects\Services\DefectReferenceLifecycleService;
 use Modules\Defects\Services\DefectReferenceImportService;
@@ -76,13 +77,10 @@ final class DefectsApiController extends Controller
 
     public function show(Request $request, int $id): void
     {
-        $this->handle($request, 'defects.use', function () use ($request, $id): array {
-            $record = $this->registry()->detail($id);
+        $this->handle($request, 'defects.use', function (int $userId) use ($request, $id): array {
+            $record = (new DefectsCapability())->detail($id, $userId);
             if ($record === null) {
                 throw new DomainException('Дефект не найден', 404);
-            }
-            if ((int) ($record['is_archived'] ?? 0) === 1) {
-                (new PermissionService())->requirePermission((int) $request->session('user_id', 0), 'defects.manage');
             }
             return ['defect' => $record];
         });
@@ -90,13 +88,10 @@ final class DefectsApiController extends Controller
 
     public function history(Request $request, int $id): void
     {
-        $this->handle($request, 'defects.use', function () use ($request, $id): array {
-            $record = $this->registry()->detail($id);
+        $this->handle($request, 'defects.use', function (int $userId) use ($request, $id): array {
+            $record = (new DefectsCapability())->detail($id, $userId);
             if ($record === null) {
                 throw new DomainException('Дефект не найден', 404);
-            }
-            if ((int) ($record['is_archived'] ?? 0) === 1) {
-                (new PermissionService())->requirePermission((int) $request->session('user_id', 0), 'defects.manage');
             }
             return ['history' => $this->historyService()->list(
                 'defect', $id,
@@ -405,7 +400,12 @@ final class DefectsApiController extends Controller
     {
         try {
             $userId = (int) $request->session('user_id', 0);
-            (new PermissionService())->requirePermission($userId, $permission);
+            $permissions = new PermissionService();
+            // Управление не заменяет базовый доступ к модулю.
+            $permissions->requirePermission($userId, 'defects.use');
+            if ($permission !== 'defects.use') {
+                $permissions->requirePermission($userId, $permission);
+            }
             $this->respond(['status' => 'ok'] + $action($userId), $successStatus);
         } catch (DomainException $error) {
             $status = in_array($error->getCode(), [401, 403, 404, 409], true) ? $error->getCode() : 409;

@@ -111,7 +111,10 @@ try {
         'После подтверждённой записи вложения подпись не очищена');
     console.log('[OK] Вложение отправлено и доставлено после подтверждённой записи');
 
+    const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
+    assert.ok(selected[0] && selected[0] === selected[1], 'Открытый диалог не закреплён в адресе');
     await Promise.all([alice.reload(), bob.reload()]);
+    // История восстанавливается после свежей авторизации, без локального кэша.
     await displayed(alice, first);
     await displayed(alice, second);
     await displayed(alice, fileCaption);

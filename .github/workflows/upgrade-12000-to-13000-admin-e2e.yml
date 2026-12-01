@@ -453,6 +453,13 @@ jobs:
         if: failure()
         run: |
           DRILL=/tmp/workspace-1200-1300
+          # Выводим типы фатальных ошибок по всему тестовому журналу, не
+          # печатая сообщения исключений, SQL-параметры или содержимое запроса.
+          if [[ -f "$DRILL/app-http.log" ]]; then
+            grep -nE 'PHP (Fatal|Parse) error|Ошибка запуска Workspace|Uncaught ' "$DRILL/app-http.log" \
+              | sed -E 's/(PHP (Fatal|Parse) error|Ошибка запуска Workspace|Uncaught ).*/\1 [подробности скрыты]/' \
+              | tail -n 40 || true
+          fi
           tail -n 100 "$DRILL/app-http.log" 2>/dev/null || true
           tail -n 20 /tmp/workspace-organizer-startup.log 2>/dev/null || true
           if [[ -f "$E2E_APP_ROOT/core/SchemaReadiness.php" ]]; then

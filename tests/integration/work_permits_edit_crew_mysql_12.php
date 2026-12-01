@@ -77,6 +77,19 @@ wpAssert($crew[0]['employee_name'] === 'Иванов Иван Иванович',
 
 wpAssert($editor->save($created['id'], $userA, $update)['replayed'],
     'Повтор подтверждённой команды не создаёт второе изменение');
+
+// Имитация изменения владения при восстановлении данных.
+$db->execute('UPDATE work_permit_documents SET created_by_user_id=:owner WHERE id=:id',
+    [':owner'=>$userB, ':id'=>$created['id']]);
+try {
+    $editor->save($created['id'], $userA, $update);
+    throw new RuntimeException('Бывший владелец получил результат старой команды');
+} catch (DomainException $error) {
+    wpAssert($error->getCode() === 404, 'Владение проверяется раньше повтора');
+} finally {
+    $db->execute('UPDATE work_permit_documents SET created_by_user_id=:owner WHERE id=:id',
+        [':owner'=>$userA, ':id'=>$created['id']]);
+}
 wpAssert((int) $db->fetchValue(
     'SELECT COUNT(*) FROM work_permit_history WHERE document_id=:id AND event_type=\'draft_updated\'',
     [':id' => $created['id']]

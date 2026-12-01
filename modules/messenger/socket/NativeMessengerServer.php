@@ -362,7 +362,7 @@ final class NativeMessengerServer
                 continue;
             }
             try {
-                $client->flush();
+                $this->flushClient($client);
             } catch (Throwable $e) {
                 error_log(sprintf('Native WebSocket client write failure (%d): %s', $id, $e->getMessage()));
                 $this->dropClient($client);
@@ -833,12 +833,54 @@ final class NativeMessengerServer
         $client->closeWithCode(1008, 'Messenger unavailable');
     }
 
+    /** Проверяем право получателя непосредственно перед отправкой буфера. */
+    private function admitRecipient(NativeSocketConnection $client): bool
+    {
+        if (!$client->authenticated) {
+            return true; // До авторизации передаются только ответы рукопожатия HTTP.
+        }
+        if ($client->userId !== null && $this->canUseMessenger($client->userId)) {
+            return true;
+        }
+        // Нельзя завершать соединение обычным close с допередачей старого буфера.
+        // Уничтожение удаляет очередь и исключает соединение из рассылки.
+        $this->dropClient($client);
+        return false;
+    }
+
+    private function flushClient(NativeSocketConnection $client): void
+    {
+        if (!$client->authenticated) {
+            $client->flush();
+            return;
+        }
+        // Проверка прав читает БД: используем существующий короткий барьер
+        // обслуживания, чтобы не читать восстанавливаемые данные.
+        try {
+            $lease = OperatorRequestBarrier::sharedOperation(new MaintenanceModeService());
+        } catch (Throwable $error) {
+            error_log('Не удалось проверить барьер отправки WebSocket: ' . $error::class);
+            $lease = false;
+        }
+        if ($lease === false) {
+            $this->dropClient($client);
+            return;
+        }
+        try {
+            if ($this->admitRecipient($client)) {
+                $client->flush();
+            }
+        } finally {
+            OperatorRequestBarrier::finishOperation($lease);
+        }
+    }
+
     private function canUseMessenger(int $userId): bool
     {
         try {
             return (bool) ($this->messengerPermissionChecker)($userId);
         } catch (Throwable $e) {
-            error_log('Messenger permission evaluation failed: ' . $e->getMessage());
+            error_log('Не удалось проверить разрешение Messenger: ' . $e::class);
             return false;
         }
     }
@@ -916,7 +958,7 @@ final class NativeMessengerServer
                         unset($this->connections[$uid][$connectionId]);
                         continue;
                     }
-                    if ($connection->isClosing()) {
+                    if ($connection->isClosing() || !$this->admitRecipient($connection)) {
                         continue;
                     }
                     if ($connection->pingWithoutResponseCount >= 3) {

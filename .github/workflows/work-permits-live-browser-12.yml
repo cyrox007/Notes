@@ -1,7 +1,7 @@
-name: Наряды 1.2 — реальный HTTP, MySQL и две сессии
+name: Наряды 1.3 — реальный HTTP, MySQL и две сессии
 on:
   pull_request:
-    branches: ['1.2', 'fix/1.2-release-preparation']
+    branches: ['1.3']
     paths:
       - 'modules/work-permits/**'
       - 'tests/e2e/work-permits-live-*'
@@ -34,7 +34,7 @@ jobs:
       - name: Подготовить PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.4'
           extensions: mysqli, pdo_mysql, mbstring, sodium, fileinfo, gd
           coverage: none
       - name: Установить браузер и шрифт

@@ -271,7 +271,7 @@ try {
         16
     );
 
-    error_log("Ошибка запуска Workspace [{$incidentId}] {$exceptionClass}: {$e->getMessage()}");
+    error_log("Ошибка запуска Workspace [{$incidentId}] {$exceptionClass}");
     if (class_exists('Core\\ServiceLog', false)) {
         \Core\ServiceLog::emit(
             'bootstrap.failed',
@@ -280,7 +280,9 @@ try {
             [
                 'incident_id' => $incidentId,
                 'error_type' => $exceptionClass,
-                'message' => $e->getMessage(),
+                'error_code' => (string) $e->getCode(),
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
             ]
         );
     }

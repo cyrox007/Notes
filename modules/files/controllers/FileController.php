@@ -10,7 +10,7 @@ use App\Services\FileUploadLimitService;
 use App\Services\ListQuery;
 use App\Services\Files\FileUploadTypes;
 use App\Services\RolePolicyService;
-use App\Services\PermissionService;
+use App\Services\FileShareService;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
@@ -79,6 +79,13 @@ class FileController extends Controller
             ->first();
 
         if (!$folder) {
+            Router::getInstance()->redirect('files');
+            return;
+        }
+
+        try {
+            (new FileShareService())->assertActiveAncestors((array) $folder);
+        } catch (\DomainException) {
             Router::getInstance()->redirect('files');
             return;
         }
@@ -365,22 +372,26 @@ class FileController extends Controller
             ->where('is_deleted', '=', 0)
             ->first();
 
+        if ($file) {
+            try {
+                (new FileShareService())->assertActiveAncestors((array) $file);
+            } catch (\DomainException) {
+                $file = null;
+            }
+        }
         $this->serveFile($file);
     }
 
     public function publishedFile(Request $request, string $uid): void
     {
-        $viewer = $this->currentUser($request);
-        if (!$viewer || !(int) $viewer->is_active) {
-            http_response_code(403);
+        try {
+            $file = (new FileShareService())->resolvePublishedFile($uid, (int) $request->session('user_id', 0));
+        } catch (\DomainException $error) {
+            header('Cache-Control: private, no-store, max-age=0');
+            http_response_code($error->getCode() === 404 ? 404 : 403);
             return;
         }
-        $file = FileModel::select()->where('uid', '=', $uid)
-            ->where('is_profile_public', '=', 1)->where('is_deleted', '=', 0)->first();
-        // Публикация не сохраняет доступ после блокировки владельца
-        // или отзыва права использования файлового модуля.
-        $allowed = $file && (new PermissionService())->hasPermission((int) $file->user_id, 'files.use');
-        $this->serveFile($allowed ? $file : null);
+        $this->serveFile((object) $file);
     }
 
     private function serveFile(?object $file): void

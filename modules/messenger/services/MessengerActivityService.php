@@ -140,6 +140,8 @@ final class MessengerActivityService
             'SELECT u.uid AS user_uid, ma.activity
              FROM messenger_activity ma
              INNER JOIN users u ON u.id = ma.user_id
+             INNER JOIN user_to_dialogs member
+                ON member.dialog_id = ma.dialog_id AND member.user_id = ma.user_id AND member.is_deleted = 0
              WHERE ma.dialog_id = :dialog_id
                AND ma.activity <> "presence"
                AND ma.user_id <> :viewer_id

@@ -66,7 +66,7 @@ namespace {
         title VARCHAR(255) NOT NULL,description TEXT,
         status VARCHAR(30) NOT NULL DEFAULT 'pending',
         priority VARCHAR(20) NOT NULL DEFAULT 'medium',
-        due_date DATETIME NULL,is_deleted TINYINT NOT NULL DEFAULT 0,
+        due_date DATETIME NULL,archived_at DATETIME NULL,is_deleted TINYINT NOT NULL DEFAULT 0,
         version BIGINT UNSIGNED NOT NULL DEFAULT 1,
         created_at DATETIME NOT NULL,updated_at DATETIME NOT NULL
     ) ENGINE=InnoDB");
@@ -123,6 +123,14 @@ namespace {
         $db->execute('UPDATE task_board_members SET role=:role WHERE user_id=12', [':role' => 'manager']);
         $second = $service->create(12, $boardUid, 'board-create-command-002', ['title' => 'Следующая']);
         boardCheck($second['task_uid'] !== $created['task_uid'], 'новая команда не создала задачу');
+        $db->execute('UPDATE task_board_items SET is_deleted=1 WHERE uid=:uid', [':uid'=>$created['task_uid']]);
+        try {
+            $service->create(12, $boardUid, 'board-create-command-001', $input);
+            throw new LogicException('повтор раскрыл удалённый элемент доски');
+        } catch (DomainException $error) {
+            boardCheck($error->getCode() === 404, 'неверный отказ при повторе удалённой задачи');
+        }
+        $db->execute('UPDATE task_board_items SET is_deleted=0 WHERE uid=:uid', [':uid'=>$created['task_uid']]);
         $db->execute('UPDATE task_boards SET is_archived=1 WHERE id=1');
         $archived = false;
         try {

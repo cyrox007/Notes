@@ -74,11 +74,10 @@ final class GroupSocket
 
     public function remove_member(array $connections, SocketConnection $connection, string $userUid, array $payload = []): void
     {
-        $dialogUid = $this->requiredString($payload, 'dialog_uid');
-        $memberUid = $this->requiredString($payload, 'member_uid');
-        $before = $this->messenger->participantUids($userUid, $dialogUid);
-
-        $this->guard($connection, function () use ($connections, $userUid, $dialogUid, $memberUid, $before): void {
+        $this->guard($connection, function () use ($connections, $userUid, $payload): void {
+            $dialogUid = $this->requiredString($payload, 'dialog_uid');
+            $memberUid = $this->requiredString($payload, 'member_uid');
+            $before = $this->messenger->participantUids($userUid, $dialogUid);
             $this->groups->removeMember($userUid, $dialogUid, $memberUid);
             $this->sendToUser($connections, $memberUid, [
                 'action' => 'group_removed',
@@ -117,10 +116,9 @@ final class GroupSocket
 
     public function leave(array $connections, SocketConnection $connection, string $userUid, array $payload = []): void
     {
-        $dialogUid = $this->requiredString($payload, 'dialog_uid');
-        $before = $this->messenger->participantUids($userUid, $dialogUid);
-
-        $this->guard($connection, function () use ($connections, $userUid, $dialogUid, $before): void {
+        $this->guard($connection, function () use ($connections, $userUid, $payload): void {
+            $dialogUid = $this->requiredString($payload, 'dialog_uid');
+            $before = $this->messenger->participantUids($userUid, $dialogUid);
             $this->groups->leave($userUid, $dialogUid);
             $this->sendToUser($connections, $userUid, [
                 'action' => 'group_left',
@@ -136,10 +134,9 @@ final class GroupSocket
 
     public function delete_group(array $connections, SocketConnection $connection, string $userUid, array $payload = []): void
     {
-        $dialogUid = $this->requiredString($payload, 'dialog_uid');
-        $before = $this->messenger->participantUids($userUid, $dialogUid);
-
-        $this->guard($connection, function () use ($connections, $userUid, $dialogUid, $before): void {
+        $this->guard($connection, function () use ($connections, $userUid, $payload): void {
+            $dialogUid = $this->requiredString($payload, 'dialog_uid');
+            $before = $this->messenger->participantUids($userUid, $dialogUid);
             $this->groups->deleteGroup($userUid, $dialogUid);
             $this->broadcastKnown($connections, $before, [
                 'action' => 'group_deleted',
@@ -156,10 +153,9 @@ final class GroupSocket
         string $reason,
         callable $callback
     ): void {
-        $dialogUid = $this->requiredString($payload, 'dialog_uid');
-        $before = $this->messenger->participantUids($userUid, $dialogUid);
-
-        $this->guard($connection, function () use ($connections, $userUid, $dialogUid, $before, $reason, $callback): void {
+        $this->guard($connection, function () use ($connections, $userUid, $payload, $reason, $callback): void {
+            $dialogUid = $this->requiredString($payload, 'dialog_uid');
+            $before = $this->messenger->participantUids($userUid, $dialogUid);
             $callback($dialogUid);
             $after = $this->messenger->participantUids($userUid, $dialogUid);
             $recipients = array_values(array_unique(array_merge($before, $after)));

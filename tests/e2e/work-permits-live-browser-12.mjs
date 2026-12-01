@@ -201,6 +201,16 @@ try {
     assert.ok(id > 0, 'Новый наряд не получил номер');
     const otherOwner = await http(worker, 'GET', '/' + id);
     assert.equal(otherOwner.status, 404, 'Чужой документ виден работнику');
+    for (const layout of ['report', 'form']) {
+        const forbiddenPdf = await worker.context().request.get(base + apiPath + '/' + id + '/pdf?layout=' + layout);
+        assert.equal(forbiddenPdf.status(), 404, 'Работник скачал чужой PDF: ' + layout);
+    }
+    const foreignEdit = await http(worker, 'POST', '/' + id + '/edit', {
+        version: 1, command_id: cmd(), work_description: 'Недопустимое изменение',
+    });
+    assert.equal(foreignEdit.status, 404, 'Работник изменил чужой черновик');
+    const foreignIssue = await http(worker, 'POST', '/' + id + '/issue', { version: 1, command_id: cmd() });
+    assert.equal(foreignIssue.status, 403, 'Работник обошёл право выдачи');
 
     const updated = check(await http(first, 'POST', '/' + id + '/edit', {
         version: 1, command_id: cmd(),

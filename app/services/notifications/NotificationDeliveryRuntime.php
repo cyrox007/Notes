@@ -9,6 +9,7 @@ require_once __DIR__ . '/DatabaseNotificationDeliveryQueue.php';
 require_once __DIR__ . '/DatabaseNotificationEmailRecipientResolver.php';
 require_once __DIR__ . '/EnvironmentNotificationSecretResolver.php';
 require_once __DIR__ . '/NotificationDeliveryWorker.php';
+require_once __DIR__ . '/DatabaseNotificationRecipientResolver.php';
 require_once __DIR__ . '/SmtpNotificationChannel.php';
 require_once __DIR__ . '/SocketSmtpTransport.php';
 require_once __DIR__ . '/CurlNotificationHttpTransport.php';
@@ -118,7 +119,8 @@ final class NotificationDeliveryRuntime
             new NotificationDeliveryActionLinks(
                 new NotificationActionTokenStore($this->db),
                 $siteUrl === false ? '' : $siteUrl
-            )
+            ),
+            (new DatabaseNotificationRecipientResolver($this->db))->canDeliver(...)
         );
         return $this->worker;
     }

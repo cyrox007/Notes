@@ -184,7 +184,7 @@
         try {
             const headers = new Headers(options.headers || {});
             headers.set('Accept', 'text/html');
-            const response = await fetch(url, { ...options.fetch, headers, credentials: 'same-origin', signal: request.signal });
+            const response = await fetch(url, { ...options.fetch, headers, credentials: 'same-origin', cache: 'no-store', signal: request.signal });
             const type = response.headers.get('Content-Type') || '';
             if (!type.includes('text/html')) throw new Error(`Ожидалась страница, сервер вернул HTTP ${response.status}.`);
             if (ticket !== revision) return false;
@@ -254,6 +254,11 @@
         const target = form.getAttribute('target');
         if (!eligible(new URL(form.getAttribute('action') || location.href, location.href)) || form.hasAttribute('data-native-navigation') || target && target !== '_self') return;
         event.preventDefault(); void submit(form, event.submitter);
+    });
+    // BFCache хранит целый документ, а не HTTP-ответ. При восстановлении
+    // запрашиваем сервер заново вместо использования старых полномочий.
+    window.addEventListener('pageshow', event => {
+        if (event.persisted) location.reload();
     });
     window.addEventListener('popstate', event => {
         const target = location.href;

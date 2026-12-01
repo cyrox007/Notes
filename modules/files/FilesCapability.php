@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Modules\Files;
 
 use App\Services\PermissionService;
+use App\Services\FileShareService;
 use App\Services\RolePolicyService;
 use App\Services\StorageQuotaService;
 use Core\DatabaseManager;
@@ -44,19 +45,7 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
     /** @return list<array<string,mixed>> */
     public function publicProfileItems(int $userId, int $limit): array
     {
-        $limit = max(1, min(50, $limit));
-        return $this->db()->fetchAll(
-            "SELECT uid, name, extension, type, size, updated_at
-             FROM user_files
-             WHERE user_id = :user_id
-               AND is_deleted = 0
-               AND is_profile_public = 1
-               AND type <> 'folder'
-               AND uid IS NOT NULL
-             ORDER BY updated_at DESC
-             LIMIT " . $limit,
-            [':user_id' => $userId]
-        );
+        return (new FileShareService($this->db()))->publishedProfileItems($userId, $limit);
     }
 
     public function setProfileVisibility(int $userId, string $uid, bool $isPublic): void
@@ -64,6 +53,10 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
         $uid = trim($uid);
         if ($userId <= 0 || $uid === '' || strlen($uid) > 64) {
             throw new InvalidArgumentException('Некорректный объект публикации');
+        }
+
+        if ($isPublic && !(new PermissionService($this->db()))->hasPermission($userId, 'files.use')) {
+            throw new InvalidArgumentException('Публикация файла недоступна');
         }
 
         $id = $this->db()->fetchValue(
@@ -130,12 +123,13 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
         $params = [':user_id' => $userId];
         $where = "user_id = :user_id AND is_deleted = 0 AND type <> 'folder' AND uid IS NOT NULL";
         if ($query !== '') {
-            $where .= ' AND (name LIKE :query OR extension LIKE :query)';
-            $params[':query'] = '%' . $query . '%';
+            $where .= ' AND (name LIKE :query_name OR extension LIKE :query_extension)';
+            $params[':query_name'] = '%' . $query . '%';
+            $params[':query_extension'] = $params[':query_name'];
         }
 
         $rows = $this->db()->fetchAll(
-            'SELECT uid,name,extension,type,mime_type,size,updated_at
+            'SELECT id,user_id,parent_id,uid,name,extension,type,mime_type,size,updated_at
              FROM user_files
              WHERE ' . $where . '
              ORDER BY updated_at DESC, id DESC
@@ -143,6 +137,15 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
             $params
         );
 
+        $shares = new FileShareService($this->db());
+        $rows = array_values(array_filter($rows, static function (array $row) use ($shares): bool {
+            try {
+                $shares->assertActiveAncestors($row);
+                return true;
+            } catch (DomainException) {
+                return false;
+            }
+        }));
         return array_values(array_map(static fn (array $row): array => [
             'uid' => (string) $row['uid'],
             'name' => (string) $row['name'],
@@ -159,6 +162,7 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
     {
         $this->requireFilesUse($userId);
         $file = $this->ownedFile($userId, $uid);
+        (new FileShareService($this->db()))->assertActiveAncestors($file);
         $path = $this->resolveStoredPath((string) ($file['path'] ?? ''));
         if ($path === null || !is_file($path) || !is_readable($path)) {
             throw new RuntimeException('Файл отсутствует в защищённом хранилище');
@@ -197,6 +201,7 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
         }
 
         $file = $this->ownedFile($userId, $uid);
+        (new FileShareService($this->db()))->assertActiveAncestors($file);
         $path = $this->resolveStoredPath((string) ($file['path'] ?? ''));
         if ($path === null || !is_file($path)) {
             throw new RuntimeException('Файл отсутствует в защищённом хранилище');
@@ -260,31 +265,8 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
     /** @return array{token:string,expires_at:?string,file:array{uid:string,name:string,extension:string,type:string,mime_type:string,size:int,path:string}} */
     public function resolveWorkspaceFileShare(string $token): array
     {
-        $token = strtolower(trim($token));
-        if (preg_match('/^[a-f0-9]{64}$/D', $token) !== 1) {
-            throw new InvalidArgumentException('Некорректная ссылка');
-        }
-
-        $row = $this->db()->fetchOne(
-            "SELECT
-                fs.share_token,fs.expires_at,
-                uf.id,uf.uid,uf.user_id,uf.name,uf.extension,uf.type,uf.mime_type,uf.size,uf.path
-             FROM file_shares fs
-             INNER JOIN user_files uf ON uf.id = fs.file_id
-             WHERE fs.share_token = :share_token
-               AND fs.is_active = 1
-               AND (fs.expires_at IS NULL OR fs.expires_at >= :now)
-               AND uf.is_deleted = 0
-               AND uf.type <> 'folder'
-             LIMIT 1",
-            [':share_token' => $token, ':now' => date('Y-m-d H:i:s')]
-        );
-        if (!$row) {
-            throw new DomainException('Ссылка недействительна или истекла', 404);
-        }
-
-        $path = $this->resolveStoredPath((string) ($row['path'] ?? ''));
-        if ($path === null || !is_file($path) || !is_readable($path)) {
+        $row = (new FileShareService($this->db()))->resolveRoot($token);
+        if ($row['type'] === 'folder') {
             throw new DomainException('Файл недоступен', 404);
         }
 
@@ -298,7 +280,7 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
                 'type' => (string) ($row['type'] ?? 'file'),
                 'mime_type' => (string) ($row['mime_type'] ?? 'application/octet-stream'),
                 'size' => max(0, (int) ($row['size'] ?? 0)),
-                'path' => $path,
+                'path' => (string) $row['path'],
             ],
         ];
     }
@@ -319,7 +301,7 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
             throw new InvalidArgumentException('Некорректный идентификатор файла');
         }
         $row = $this->db()->fetchOne(
-            "SELECT id,uid,user_id,name,extension,type,mime_type,size,path
+            "SELECT id,uid,user_id,parent_id,name,extension,type,mime_type,size,path
              FROM user_files
              WHERE uid = :uid
                AND user_id = :user_id

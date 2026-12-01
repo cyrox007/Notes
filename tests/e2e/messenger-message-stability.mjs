@@ -45,7 +45,7 @@ try{
    const root=document.querySelector('#fixture');root.dataset.userUid=user;
    const app=new window.MessengerAppForTest(root);
    const tools=document.createElement('div');tools.className='messenger-composer__tools';tools.innerHTML='<button type="button" aria-label="Файл">Файл</button><button type="button" aria-label="Микрофон">Микрофон</button>';root.append(tools);
-   for(const name of ['renderDialogs','renderChatHeader','clearComposeContext','storeDialogCache','renderDialogSnapshotState','markCurrentRead','focusRequestedMessage','notifyTyping'])app[name]=()=>{};
+   for(const name of ['renderDialogs','renderChatHeader','clearComposeContext','renderDialogSnapshotState','markCurrentRead','focusRequestedMessage','notifyTyping'])app[name]=()=>{};
    app.sendEvent=()=>true;
    app.renderMessages=()=>{app.el.messageList.innerHTML='<div style="height:1000px">History</div>';};
    app.bindEvents();app.applyDialogs(uids.map(uid=>({uid,type:'private'})));window.stateApp=app;
@@ -62,7 +62,7 @@ try{
  await page.evaluate(()=>{stateApp.openDialog('a');stateApp.el.input.value='Черновик';stateApp.el.messageList.innerHTML='<div style="height:1000px">History</div>';stateApp.el.messageScroll.scrollTop=123;});
  await page.reload();await installStateFixture();
  assert.equal(await page.evaluate(()=>stateApp.currentDialog.uid),'a');
- assert.equal(await page.locator('#message-input').inputValue(),'Черновик');
+ assert.equal(await page.locator('#message-input').inputValue(),'','Открытый текст черновика не должен переживать перезагрузку');
  assert.equal(await page.locator('#message-list').getAttribute('aria-busy'),'true');
  await page.evaluate(()=>stateApp.applyMessages({dialog_uid:'b',messages:[]}));
  assert.equal(await page.locator('#message-list').getAttribute('aria-busy'),'true','A stale response must not clear loading');
@@ -76,8 +76,9 @@ try{
  assert.equal(await page.locator('#message-scroll').evaluate(el=>el.scrollTop),123,'Reading history must not be interrupted');
  await page.goto('https://state.test/?dialog=b');await installStateFixture();
  assert.equal(await page.evaluate(()=>stateApp.currentDialog.uid),'b');
- await page.goto('https://state.test/');await installStateFixture('other');
- assert.equal(await page.evaluate(()=>stateApp.currentDialog),null);
+ await page.goto('https://state.test/?dialog=b');await installStateFixture('other',['c']);
+ assert.equal(await page.evaluate(()=>stateApp.currentDialog),null,'Старый адрес не должен открывать недоступный диалог');
+ assert.equal(new URL(page.url()).searchParams.has('dialog'),false,'Недоступный идентификатор должен быть удалён из адреса');
  await page.evaluate(()=>{window.deletions=[];stateApp.sendEvent=(event,payload)=>{deletions.push({event,payload});return true;};stateApp.deleteMessage({uid:'mine',user:{uid:stateApp.userUid}});});
  assert.equal(await page.getByRole('radio',{name:'Только у меня',exact:true}).isChecked(),true);
  await page.getByRole('button',{name:'Отмена',exact:true}).click();await page.locator('.messenger-delete-dialog').waitFor({state:'detached'});
@@ -97,6 +98,6 @@ try{
  await page.evaluate(()=>{const tools=document.querySelector('.messenger-composer__tools');const footer=document.createElement('footer');footer.className='messenger-composer';tools.before(footer);footer.append(tools);const input=document.createElement('textarea');input.rows=1;footer.append(input);});
  assert.equal(await page.evaluate(()=>{const a=document.querySelector('.messenger-tools-toggle').getBoundingClientRect(),b=document.querySelector('.messenger-composer textarea').getBoundingClientRect();return Math.abs((a.top+a.bottom-b.top-b.bottom)/2)<2;}),true,'Composer toggle must be vertically centered');
  console.log('PASS: deletion scope in confirmation, safe default, cancel/Escape and centered composer toggle');
- console.log('PASS: reload restores dialog and draft at latest message; loading, late media layout, manual history scroll and user isolation preserved');
+ console.log('Проверено: свежая загрузка выбранного диалога без черновика, загрузка истории, прокрутка, изоляция пользователей');
  console.log('PASS: video node stays connected across receipt changes and prepend; actions above cards at 390/900/1440px');
 }finally{await browser.close();}

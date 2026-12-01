@@ -49,6 +49,10 @@ try {
     // Требуются отдельные строки подготовки рабочего места.
 }
 $issued = $lifecycle->issue($filled['id'], $userB, $issue);
+// Исторический сценарий использует фиксированные даты допусков и продления.
+// Время выдачи в рабочем сервисе берётся из БД: закрепляем его только в тестовой БД.
+$db->execute('UPDATE work_permit_issuances SET issued_at=:at WHERE document_id=:id',
+    [':at' => '2026-10-30 07:30:00', ':id' => $filled['id']]);
 wpAssert($issued['id'] === $filled['id'] && $issued['version'] === 3
     && $issued['state'] === 'issued' && !$issued['replayed'],
     'Выдача переводит черновик в выданное состояние');

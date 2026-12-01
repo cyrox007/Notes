@@ -8,7 +8,7 @@
       "source": "modules/notes/controllers/NoteController.php",
       "method": "index",
       "source_methods": {
-        "index": "2ab7f1c9"
+        "index": "7baddee3"
       },
       "expressions": [
         "'SELECT uid,notename,created_note,updated_note,content_type\n             FROM notes\n             WHERE ' . $personalWhereSql . '\n             ORDER BY ' . $query['sort_column'] . ' ' . $query['direction_sql'] . ', id DESC\n             LIMIT ' . (int) $query['limit'] . ' OFFSET ' . (int) $query['offset']"
@@ -34,7 +34,7 @@
       "source": "modules/notes/controllers/NoteController.php",
       "method": "index",
       "source_methods": {
-        "index": "2ab7f1c9"
+        "index": "7baddee3"
       },
       "expressions": [
         "'SELECT uid,notename,created_note,updated_note,content_type\n             FROM notes\n             WHERE ' . $personalWhereSql . '\n             ORDER BY ' . $query['sort_column'] . ' ' . $query['direction_sql'] . ', id DESC\n             LIMIT ' . (int) $query['limit'] . ' OFFSET ' . (int) $query['offset']"
@@ -61,7 +61,7 @@
       "source": "modules/notes/controllers/NoteController.php",
       "method": "index",
       "source_methods": {
-        "index": "2ab7f1c9"
+        "index": "7baddee3"
       },
       "expressions": [
         "'SELECT COUNT(*) FROM notes WHERE ' . $personalWhereSql"
@@ -84,7 +84,7 @@
       "source": "modules/notes/controllers/NoteController.php",
       "method": "index",
       "source_methods": {
-        "index": "2ab7f1c9"
+        "index": "7baddee3"
       },
       "expressions": [
         "'SELECT\n                    notes.uid,notes.notename,notes.created_note,notes.updated_note,notes.content_type,\n                    author.username AS author_username,author.id AS author_id\n                 FROM notes\n                 INNER JOIN users author ON author.id = notes.user_id\n                 WHERE ' . $allWhereSql . '\n                 ORDER BY ' . $query['sort_column'] . ' ' . $query['direction_sql'] . ', notes.id DESC\n                 LIMIT ' . (int) $query['limit'] . ' OFFSET ' . (int) $query['offset']"

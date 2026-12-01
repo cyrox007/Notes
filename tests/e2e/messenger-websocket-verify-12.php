@@ -12,9 +12,8 @@ require_once dirname(__DIR__, 2) . '/modules/messenger/handlers/MessengerCrypto.
 
 \Core\Environment::load(dirname(__DIR__, 2) . '/.env');
 $marker = trim((string) file_get_contents('/tmp/notes-messenger-12-marker'));
-$websocketMarker = trim((string) file_get_contents('/tmp/notes-messenger-12-websocket-marker'));
-if ($marker === '' || $marker !== $websocketMarker || !str_starts_with($marker, 'Messenger-12-')) {
-    throw new RuntimeException('Браузерная проверка WebSocket не завершилась');
+if ($marker === '' || !str_starts_with($marker, 'Messenger-12-')) {
+    throw new RuntimeException('Нет маркера исходной браузерной проверки');
 }
 
 $prefix = (string) (\Core\Environment::get('DBPREFIX') ?: '');
@@ -30,6 +29,60 @@ $pdo = new PDO(
     (string) \Core\Environment::get('DBPASS'),
     [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
 );
+
+// Изменение только одноразовых данных существующего стенда GitHub Actions.
+$mode = $argv[1] ?? '';
+if ($mode !== '') {
+    if (getenv('GITHUB_ACTIONS') !== 'true'
+        || \Core\Environment::get('DBHOST') !== '127.0.0.1'
+        || \Core\Environment::get('DBNAME') !== 'ajax_browser_lifecycle'
+        || !in_array($prefix, ['', 'test_'], true)) {
+        throw new RuntimeException('Изменение данных разрешено только в одноразовой БД испытания');
+    }
+    if (in_array($mode, ['--block-target', '--restore-target'], true)) {
+        $statement = $pdo->prepare('UPDATE ' . $prefix . 'users SET is_active=:active WHERE uid=:uid AND username=:name');
+        $statement->execute([
+            ':active' => $mode === '--block-target' ? 0 : 1,
+            ':uid' => 'ba5e0000-0000-4000-8000-000000000019',
+            ':name' => 'admin-target-user',
+        ]);
+        if ($statement->rowCount() !== 1) {
+            throw new RuntimeException('Не удалось изменить состояние проверочного аккаунта');
+        }
+        exit(0);
+    }
+    if (!in_array($mode, ['--attachment-dialog', '--restore-attachment'], true)) {
+        throw new RuntimeException('Неизвестный режим испытания');
+    }
+    $attachment = $pdo->query('SELECT a.id,m.dialog_id FROM ' . $prefix . 'messenger_attachments a '
+        . 'JOIN ' . $prefix . 'messages m ON m.id=a.message_id '
+        . 'JOIN ' . $prefix . 'users u ON u.id=a.uploader_user_id '
+        . "WHERE u.username='admin-lifecycle-user' AND a.is_deleted=0")->fetchAll(PDO::FETCH_ASSOC);
+    if (count($attachment) !== 1) {
+        throw new RuntimeException('Ожидается одно проверочное вложение');
+    }
+    $dialogId = (int) $attachment[0]['dialog_id'];
+    if ($mode === '--attachment-dialog') {
+        $statement = $pdo->prepare('SELECT d.id FROM ' . $prefix . 'dialogs d JOIN ' . $prefix . 'users u ON u.id=d.created_by '
+            . "WHERE d.uid=:uid AND d.type='group' AND u.username='admin-lifecycle-user'");
+        $statement->execute([':uid' => $argv[2] ?? '']);
+        $dialogId = (int) $statement->fetchColumn();
+        if ($dialogId <= 0) {
+            throw new RuntimeException('Проверочная группа не найдена');
+        }
+    }
+    $statement = $pdo->prepare('UPDATE ' . $prefix . 'messenger_attachments SET dialog_id=:dialog WHERE id=:id');
+    $statement->execute([':dialog' => $dialogId, ':id' => (int) $attachment[0]['id']]);
+    if ($statement->rowCount() !== 1) {
+        throw new RuntimeException('Не удалось изменить связь проверочного вложения');
+    }
+    exit(0);
+}
+
+$websocketMarker = trim((string) file_get_contents('/tmp/notes-messenger-12-websocket-marker'));
+if ($marker !== $websocketMarker) {
+    throw new RuntimeException('Браузерная проверка WebSocket не завершилась');
+}
 
 $rows = $pdo->query(
     'SELECT m.uid,m.message,m.message_type,m.dialog_id,u.username '

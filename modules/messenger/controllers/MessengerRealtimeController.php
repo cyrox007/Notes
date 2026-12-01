@@ -7,6 +7,7 @@ namespace App\Controllers;
 use App\Models\UserModel;
 use App\Services\MessengerActivityService;
 use App\Services\MessengerLongPollService;
+use App\Services\PermissionService;
 use App\Sockets\BufferedSocketConnection;
 use App\Sockets\NativeMessengerServer;
 use Core\Controller;
@@ -53,6 +54,9 @@ final class MessengerRealtimeController extends Controller
             return;
         }
 
+        if (!$this->canReturnEvents($user['id'])) {
+            return;
+        }
         $events = $connection->drainPayloads();
         $error = $this->actionError($action, $events);
         if ($error !== null) {
@@ -177,7 +181,7 @@ final class MessengerRealtimeController extends Controller
             return;
         }
 
-        if (connection_aborted() === 1) {
+        if (connection_aborted() === 1 || !$this->canReturnEvents($user['id'])) {
             return;
         }
 
@@ -205,6 +209,7 @@ final class MessengerRealtimeController extends Controller
                 'search' => htmlspecialchars_decode((string) $request->get('dialog_search', ''), ENT_QUOTES),
                 'offset' => $request->get('dialog_offset', 0),
                 'request_id' => (int) $request->get('dialog_request_id', 0),
+                'current_dialog_uid' => $dialogUid,
             ];
         }
         $actions = [
@@ -259,6 +264,10 @@ final class MessengerRealtimeController extends Controller
             }
         }
 
+        // Право могло измениться во время сбора событий и снимка активности.
+        if (!$this->canReturnEvents($user['id'])) {
+            return;
+        }
         $this->responseJson([
             'status' => 'ok',
             'transport' => 'long_poll',
@@ -268,6 +277,22 @@ final class MessengerRealtimeController extends Controller
             'activity_cursor' => $wait['activity_cursor'],
             'events' => $events,
         ]);
+    }
+
+    /** Не возвращаем накопленные события после отзыва права или ошибки проверки. */
+    private function canReturnEvents(int $userId): bool
+    {
+        try {
+            if ((new PermissionService())->hasPermission($userId, 'messenger.use')) {
+                return true;
+            }
+        } catch (\Throwable $error) {
+            error_log('Не удалось проверить разрешение Messenger: ' . $error::class);
+            $this->jsonFailure('Не удалось проверить право доступа', 503);
+            return false;
+        }
+        $this->jsonFailure('Доступ к Messenger отозван', 403);
+        return false;
     }
 
     /** @return array{id:int,uid:string}|null */

@@ -161,7 +161,7 @@ wpAssert(is_string($controller)
     && str_contains($controller, "get('layout', 'report')")
     && str_contains($controller, 'renderForm($document)')
     && str_contains($controller, 'render($document)')
-    && str_contains($controller, 'detail($id, $actor, $canManage)'),
+    && str_contains($controller, '(new WorkPermitsCapability())->draft($id, $actor)'),
     'Печатный макет отдельно выбирается при сохранении доступа и старого PDF');
 DatabaseManager::resetInstance();
 echo "Печатный макет: три графы, снимки, старые команды, обе стороны и PDF проверены\n";

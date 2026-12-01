@@ -53,6 +53,8 @@ final class MessangerSocket
             $scope = (string) ($payload['scope'] ?? 'all');
             $page = null;
             $notifications = null;
+            $currentUid = '';
+            $currentAvailable = null;
             $offset = 0;
             $folder = 'all';
             $search = '';
@@ -66,6 +68,11 @@ final class MessangerSocket
                 if ($scope === 'page') {
                     // Счётчик и уведомления не должны зависеть от видимой страницы.
                     $notifications = $this->messenger->listDialogs($userUid, null, 51, 'all', null, true);
+                    $currentUid = trim((string) ($payload['current_dialog_uid'] ?? ''));
+                    if ($currentUid !== '' && strlen($currentUid) <= 128) {
+                        $currentAvailable = in_array($currentUid, array_column($dialogs, 'uid'), true)
+                            || $this->messenger->listDialogs($userUid, 0, 1, 'all', $currentUid) !== [];
+                    }
                 }
             } elseif ($scope === 'open') {
                 $dialogs = $this->messenger->listDialogs($userUid, 0, 1, 'all', $this->requiredString($payload, 'dialog_uid'));
@@ -104,6 +111,8 @@ final class MessangerSocket
                 'next_offset' => $page['next_offset'] ?? null,
                 'request_id' => (int) ($payload['request_id'] ?? 0),
                 'notification_dialogs' => $notifications,
+                'current_dialog_uid' => $currentUid,
+                'current_dialog_available' => $currentAvailable,
             ]);
         });
     }

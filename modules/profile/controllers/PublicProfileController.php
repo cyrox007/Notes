@@ -14,12 +14,13 @@ final class PublicProfileController extends Controller
 {
     public function view(Request $request, string $uid): void
     {
+        header('Cache-Control: private, no-store, max-age=0');
         $db = DatabaseManager::getInstance();
         $currentUserId = (int) $request->session('user_id', 0);
         $layoutUser = $db->fetchOne(
             'SELECT id,uid,username,email,firstname,patronymic,lastname,phone,avatar,property,role,is_active
              FROM users
-             WHERE id = :id AND is_active = 1
+             WHERE id = :id AND is_active = 1 AND account_status = \'active\'
              LIMIT 1',
             [':id' => $currentUserId]
         );
@@ -42,7 +43,7 @@ final class PublicProfileController extends Controller
         $profile = $db->fetchOne(
             'SELECT id, uid, username, firstname, lastname, avatar, created_at
              FROM users
-             WHERE uid = :uid AND is_active = 1
+             WHERE uid = :uid AND is_active = 1 AND account_status = \'active\'
              LIMIT 1',
             [':uid' => $uid]
         );
@@ -61,7 +62,7 @@ final class PublicProfileController extends Controller
         $avatarUrl = !empty($profile['avatar'])
             ? '/profile/avatar/' . rawurlencode((string) $profile['uid']) . '?v=' . rawurlencode(substr(hash('sha256', (string) $profile['avatar']), 0, 12))
             : null;
-        $publicContent = (new ProfilePublicationService())->publicItems($profileId);
+        $publicContent = (new ProfilePublicationService())->publicItems($profileId, $currentUserId);
         $publicTotal = count($publicContent['notes']) + count($publicContent['tasks']) + count($publicContent['files']);
 
         $this->render_template('profile_page/public', [

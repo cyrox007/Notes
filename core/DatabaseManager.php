@@ -144,7 +144,7 @@ class DatabaseManager
             $this->log('[createConnection] Соединение успешно установлено', LogLevel::INFO);
             return $pdo;
         } catch (PDOException $e) {
-            $this->log('[createConnection] Ошибка подключения: ' . $e->getMessage(), LogLevel::ERROR);
+            $this->log('[createConnection] Ошибка подключения: ' . $e::class . ' / ' . $e->getCode(), LogLevel::ERROR);
             ServiceLog::emit(
                 'database.connection_failed',
                 'error',
@@ -219,7 +219,7 @@ class DatabaseManager
             if ($this->externalConnection || $this->pdo?->inTransaction()) {
                 throw $e;
             }
-            $this->log('[ensureConnection] Переподключение: ' . $e->getMessage(), LogLevel::WARNING);
+            $this->log('[ensureConnection] Переподключение: ' . $e::class . ' / ' . $e->getCode(), LogLevel::WARNING);
             ServiceLog::emit(
                 'database.connection_lost',
                 'warning',
@@ -354,7 +354,7 @@ class DatabaseManager
 
         $this->inTransaction = false;
         $this->transactionQueue = [];
-        $this->log('[commit] Откат: ' . $error->getMessage(), LogLevel::ERROR);
+        $this->log('[commit] Откат: ' . $error::class . ' / ' . $error->getCode(), LogLevel::ERROR);
         ServiceLog::emit(
             'database.transaction_failed',
             'error',
@@ -376,7 +376,7 @@ class DatabaseManager
         $this->inTransaction = false;
     }
 
-    public function execute(string $query, #[\SensitiveParameter] array $params = []): PDOStatement|int
+    public function execute(#[\SensitiveParameter] string $query, #[\SensitiveParameter] array $params = []): PDOStatement|int
     {
         $this->ensureConnection();
         $this->queryCount++;
@@ -384,7 +384,7 @@ class DatabaseManager
         $queryType = $this->queryType($query);
         if ($this->traceQueries) {
             $this->log(
-                "[execute] #{$this->queryCount} {$queryType}: " . $this->maskQuery($query, $params),
+                "[execute] #{$this->queryCount} " . $this->maskQuery($query, $params),
                 LogLevel::DEBUG
             );
         }
@@ -399,7 +399,7 @@ class DatabaseManager
                 'error',
                 'database',
                 [
-                    'query_type' => $queryType,
+                    'query_type' => DatabaseSqlInspector::diagnosticType($query),
                     'error_type' => $e::class,
                     'error_code' => (string) $e->getCode(),
                 ]
@@ -433,7 +433,7 @@ class DatabaseManager
      * потоковой обработки и операций с явными блокировками.
      * Для обычной выборки использовать fetchAll/fetchOne/fetchValue.
      */
-    public function prepare(string $query): DatabasePreparedStatement
+    public function prepare(#[\SensitiveParameter] string $query): DatabasePreparedStatement
     {
         $this->ensureConnection();
         $statement = $this->pdo->prepare($query);
@@ -443,7 +443,7 @@ class DatabaseManager
         return new DatabasePreparedStatement($this, $statement, $query);
     }
 
-    public function query(string $query): DatabasePreparedStatement
+    public function query(#[\SensitiveParameter] string $query): DatabasePreparedStatement
     {
         $statement = $this->prepare($query);
         $statement->execute();
@@ -453,14 +453,13 @@ class DatabaseManager
     /** Выполнение подготовленного выражения с общей диагностикой. */
     public function executePreparedStatement(
         PDOStatement $statement,
-        string $query,
+        #[\SensitiveParameter] string $query,
         #[\SensitiveParameter] ?array $parameters = null
     ): void {
         $this->queryCount++;
-        $type = $this->queryType($query);
         if ($this->traceQueries) {
             $this->log(
-                "[execute] #{$this->queryCount} {$type}: " . $this->maskQuery($query, $parameters ?? []),
+                "[execute] #{$this->queryCount} " . $this->maskQuery($query, $parameters ?? []),
                 LogLevel::DEBUG
             );
         }
@@ -474,7 +473,7 @@ class DatabaseManager
         } catch (Throwable $error) {
             ServiceLog::emit(
                 'database.query_failed', 'error', 'database',
-                ['query_type' => $type, 'error_type' => $error::class,
+                ['query_type' => DatabaseSqlInspector::diagnosticType($query), 'error_type' => $error::class,
                  'error_code' => (string) $error->getCode()]
             );
             throw $error;
@@ -498,7 +497,7 @@ class DatabaseManager
         return $this->pdo?->inTransaction() ?? false;
     }
 
-    public function fetchAll(string $query, #[\SensitiveParameter] array $params = []): array
+    public function fetchAll(#[\SensitiveParameter] string $query, #[\SensitiveParameter] array $params = []): array
     {
         $stmt = $this->execute($query, $params);
         if (!$stmt instanceof PDOStatement) {
@@ -508,7 +507,7 @@ class DatabaseManager
         return $stmt->fetchAll();
     }
 
-    public function fetchOne(string $query, #[\SensitiveParameter] array $params = []): ?array
+    public function fetchOne(#[\SensitiveParameter] string $query, #[\SensitiveParameter] array $params = []): ?array
     {
         $stmt = $this->execute($query, $params);
         if (!$stmt instanceof PDOStatement) {
@@ -519,7 +518,7 @@ class DatabaseManager
         return $row === false ? null : $row;
     }
 
-    public function fetchValue(string $query, #[\SensitiveParameter] array $params = []): mixed
+    public function fetchValue(#[\SensitiveParameter] string $query, #[\SensitiveParameter] array $params = []): mixed
     {
         $stmt = $this->execute($query, $params);
         if (!$stmt instanceof PDOStatement) {

@@ -44,7 +44,8 @@ final class TaskWriteApiController
         } catch (InvalidArgumentException $error) {
             $this->send(['error' => 'invalid_command', 'message' => $error->getMessage()], 422);
         } catch (DomainException $error) {
-            $this->send(['error' => 'policy_denied', 'message' => $error->getMessage()], 403);
+            $status = $error->getCode() === 404 ? 404 : 403;
+            $this->send(['error' => $status === 404 ? 'not_found' : 'policy_denied', 'message' => $error->getMessage()], $status);
         }
     }
 

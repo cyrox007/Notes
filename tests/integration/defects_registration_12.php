@@ -10,6 +10,8 @@ use Modules\Defects\Services\DefectRegistryService;
 
 $root = dirname(__DIR__, 2);
 require_once $root . '/core/DatabaseManager.php';
+require_once $root . '/app/services/PermissionService.php';
+require_once $root . '/modules/defects/DefectsCapability.php';
 require_once $root . '/modules/defects/services/DefectHistoryService.php';
 require_once $root . '/modules/defects/services/DefectPriorityPolicy.php';
 require_once $root . '/modules/defects/services/DefectRegistrationService.php';
@@ -230,4 +232,40 @@ try {
 defectsAssert($staleRejected, 'просроченная версия должна вызывать конфликт');
 defectsAssert(!$database->inTransaction(), 'конфликт закрытия не должен оставлять транзакцию');
 
-echo 'Регистрация дефектов: запись, идемпотентность, проверка ссылок и откат проверены' . PHP_EOL;
+// Минимальные реальные таблицы назначений; старое числовое поле роли не участвует.
+$pdo->exec("CREATE TABLE users(id INTEGER PRIMARY KEY,is_active INTEGER,account_status TEXT,role INTEGER);
+    CREATE TABLE roles(id INTEGER PRIMARY KEY,code TEXT);
+    CREATE TABLE permissions(id INTEGER PRIMARY KEY,code TEXT);
+    CREATE TABLE user_roles(user_id INTEGER,role_id INTEGER);
+    CREATE TABLE role_permissions(role_id INTEGER,permission_id INTEGER);
+    INSERT INTO users VALUES(7,1,'active',111),(8,1,'active',888),(9,1,'active',1),(10,0,'blocked',1);
+    INSERT INTO roles VALUES(1,'user'),(2,'manager'),(3,'manage_only'),(4,'superadmin');
+    INSERT INTO permissions VALUES(1,'defects.use'),(2,'defects.manage');
+    INSERT INTO role_permissions VALUES(1,1),(2,1),(2,2),(3,2);
+    INSERT INTO user_roles VALUES(7,1),(8,2),(9,3),(10,4)");
+$capability = new \Modules\Defects\DefectsCapability($database);
+$expectDenied = static function (callable $read, int $code): void {
+    try {
+        $read();
+        throw new RuntimeException('Недоступная операция вернула данные');
+    } catch (DomainException $error) {
+        defectsAssert($error->getCode() === $code, 'Неожиданный код отказа: ' . $error->getCode());
+    }
+};
+defectsAssert($capability->detail($first['id'], 7) !== null, 'Общий реестр доступен обычной роли');
+defectsAssert($capability->detail($first['id'], 8) !== null, 'Управляющий видит карточку другого автора');
+$expectDenied(static fn () => $capability->detail($first['id'], 9), 403);
+$expectDenied(static fn () => $capability->detail($first['id'], 10), 403);
+$expectDenied(static fn () => $capability->detail($first['id'], 0), 401);
+$pdo->exec('UPDATE defects SET is_archived=1 WHERE id=1');
+$expectDenied(static fn () => $capability->detail($first['id'], 7), 403);
+defectsAssert($capability->detail($first['id'], 8) !== null, 'Архив доступен управляющему');
+$expectDenied(static fn () => $register('command_1234567890AB', [5,4]), 404);
+$expectDenied(static fn () => $registry->close($first['id'], 1, 7, 'Заменён повреждённый изолятор', 'close_1234567890ABCDE', 'Иванов Иван', $actualClosedAt, 'Проверено после ремонта'), 404);
+$expectDenied(static fn () => $registry->close($first['id'], 2, 7, 'Повторное закрытие', 'close_archive_1234567890', 'Иванов Иван', $actualClosedAt), 404);
+$pdo->exec('UPDATE defects SET is_archived=0 WHERE id=1; DELETE FROM user_roles WHERE user_id=7');
+$expectDenied(static fn () => $capability->detail($first['id'], 7), 403);
+$pdo->exec('INSERT INTO user_roles VALUES(7,1)');
+defectsAssert($capability->detail($first['id'], 7) !== null, 'Право восстановлено без смены экземпляра');
+defectsAssert($register('command_1234567890AB')['replayed'], 'После восстановления карточки повтор идемпотентен');
+echo 'Регистрация, объектный доступ, отзыв права и защита архива проверены' . PHP_EOL;

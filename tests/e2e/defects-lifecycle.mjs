@@ -228,6 +228,11 @@ try {
     check((await correctResponse).status() === 200, 'Административное исправление вернуло ошибку');
     await page.locator('[data-defects-history-list]').getByText('Исправлена карточка администратором')
         .waitFor({ state: 'visible', timeout: 15000 });
+    const regularContext = await browser.newContext();
+    const regular = await regularContext.newPage();
+    observe(regular);
+    await login(regular, required('E2E_REGULAR_USER'));
+    await openWorkspace(regular);
     const archivePanel = page.locator('[data-defects-admin-archive]');
     await archivePanel.locator('[data-defects-admin-reason]').fill('Проверка контролируемого архива');
     const defectArchiveResponse = ajaxResponse(page, '/api/defects/' + first + '/archive');
@@ -241,10 +246,16 @@ try {
         return response.status === 200 && data.items.some(item => Number(item.id) === identifier);
     }, {url: base, identifier: first});
     check(archivedList, 'Архивная карточка отсутствует в реестре');
+    for (const route of ['/' + first, '/' + first + '/history', '/?status=all&archived=1']) {
+        const response = await regular.context().request.get(base + '/api/defects' + route);
+        check(response.status() === 403, 'Архив раскрыт обычному пользователю: ' + route);
+    }
     await archivePanel.locator('[data-defects-admin-reason]').fill('Восстановление после проверки');
     const defectRestoreResponse = ajaxResponse(page, '/api/defects/' + first + '/restore');
     await archivePanel.locator('[data-defects-admin-archive-action]').click();
     check((await defectRestoreResponse).status() === 200, 'Восстановление архива завершилось ошибкой');
+    const restoredDetail = await regular.context().request.get(base + '/api/defects/' + first);
+    check(restoredDetail.status() === 200, 'Общий реестр после восстановления ошибочно закрыт');
     await page.locator('[data-defects-history-list]').getByText('Карточка восстановлена из архива')
         .waitFor({ state: 'visible', timeout: 15000 });
     await archivePanel.locator('[data-defects-admin-reopen-action]').waitFor({ state: 'visible' });
@@ -325,11 +336,6 @@ try {
     await page.locator('[data-defects-loading]').waitFor({ state: 'hidden', timeout: 15000 });
     check(!(await page.locator('[data-defects-refresh]').isDisabled()), 'После сбоя зависло обновление');
 
-    const regularContext = await browser.newContext();
-    const regular = await regularContext.newPage();
-    observe(regular);
-    await login(regular, required('E2E_REGULAR_USER'));
-    await openWorkspace(regular);
     check(!(await regular.locator('[data-defects-reference-manager]').isVisible()),
         'Обычный пользователь получил административное управление');
     const denied = await regular.evaluate(async url =>

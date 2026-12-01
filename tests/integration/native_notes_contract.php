@@ -136,6 +136,8 @@ nativeNotesAssert(!str_contains($listJs, '{literal}'), 'notes-list.js still cont
 nativeNotesAssert(str_contains($listJs, "classList.toggle('visible'"), 'notes admin list toggle behavior is missing');
 
 $draftJs = (string) file_get_contents($moduleRoot . '/assets/notes-draft.js');
+nativeNotesAssert(!str_contains($draftJs, 'localStorage') && !str_contains($draftJs, 'sessionStorage'),
+    'Черновик заметки не должен сохраняться в открытом виде в браузерном хранилище');
 nativeNotesAssert(
     str_contains($draftJs, "submit.insertAdjacentElement('afterend', status)"),
     'draft status is still injected inside the save-button container'

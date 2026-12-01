@@ -71,14 +71,12 @@ function wsRuntimeMaskedFrame(int $opcode, string $payload, bool $fin = true): s
 function wsRuntimePrivateSet(object $object, string $property, mixed $value): void
 {
     $reflection = new ReflectionProperty($object, $property);
-    $reflection->setAccessible(true);
     $reflection->setValue($object, $value);
 }
 
 function wsRuntimeInvoke(object $object, string $method, mixed ...$args): mixed
 {
     $reflection = new ReflectionMethod($object, $method);
-    $reflection->setAccessible(true);
     return $reflection->invoke($object, ...$args);
 }
 
@@ -149,4 +147,35 @@ $response = (string) @fread($peer, 4096);
 wsRuntimeAssert(str_contains($response, 'HTTP/1.1 503 Service Unavailable'), 'handshake DB failure was not converted to HTTP 503');
 @fclose($peer);
 
-echo "[OK] native WebSocket runtime audit regressions\n";
+// Проверяем именно отправку буфера, а не только входящую команду.
+foreach (['разрешено', 'отозвано', 'ошибка проверки'] as $mode) {
+    [$stream, $peer] = wsRuntimeSocketPair();
+    $recipient = new NativeSocketConnection($stream);
+    $recipient->handshakeComplete = true;
+    $recipient->authenticated = true;
+    $recipient->uid = 'recipient';
+    $recipient->userId = 7;
+    $server = $serverReflection->newInstanceWithoutConstructor();
+    wsRuntimePrivateSet($server, 'clients', [$recipient->id() => $recipient]);
+    wsRuntimePrivateSet($server, 'connections', ['recipient' => [$recipient->id() => $recipient]]);
+    wsRuntimePrivateSet($server, 'messengerPermissionChecker', static function (int $userId) use ($mode): bool {
+        if ($mode === 'ошибка проверки') {
+            throw new RuntimeException('Имитация недоступной БД');
+        }
+        return $userId === 7 && $mode === 'разрешено';
+    });
+    $recipient->send('контрольный буфер');
+    wsRuntimeInvoke($server, 'flushClient', $recipient);
+    $wire = (string) @fread($peer, 4096);
+    if ($mode === 'разрешено') {
+        wsRuntimeAssert($wire === SocketFrameCodec::encodeText('контрольный буфер'), 'Разрешённый получатель не получил сообщение');
+        wsRuntimeAssert(!$recipient->isDestroyed(), 'Разрешённое соединение закрыто');
+    } else {
+        wsRuntimeAssert($wire === '', 'Недоступному получателю передан накопленный буфер');
+        wsRuntimeAssert($recipient->isDestroyed() && $recipient->pendingOutputBytes() === 0, 'Недоступное соединение не уничтожено');
+        wsRuntimeAssert((new ReflectionProperty($server, 'connections'))->getValue($server) === [], 'Недоступный получатель остался в рассылке');
+    }
+    $recipient->destroy();
+    @fclose($peer);
+}
+echo "[OK] Проверки транспорта WebSocket и отзыв права получателя\n";

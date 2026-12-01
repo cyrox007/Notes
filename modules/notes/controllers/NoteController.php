@@ -60,8 +60,10 @@ final class NoteController extends Controller
             $allWhere = ['notes.is_deleted = 0'];
             $allParams = [];
             if ($query['q'] !== '') {
-                $allWhere[] = '(notes.notename LIKE :q OR author.username LIKE :q OR author.email LIKE :q)';
-                $allParams[':q'] = '%' . $query['q'] . '%';
+                $allWhere[] = '(notes.notename LIKE :q_name OR author.username LIKE :q_user OR author.email LIKE :q_email)';
+                $allParams[':q_name'] = '%' . $query['q'] . '%';
+                $allParams[':q_user'] = $allParams[':q_name'];
+                $allParams[':q_email'] = $allParams[':q_name'];
             }
             $allWhereSql = implode(' AND ', $allWhere);
             $allTotal = (int) $db->fetchValue(

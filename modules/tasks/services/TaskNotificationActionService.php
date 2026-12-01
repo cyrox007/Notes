@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Tasks;
 
+use App\Services\PermissionService;
 use Core\DatabaseManager;
 use DomainException;
 use InvalidArgumentException;
@@ -25,6 +26,8 @@ final class TaskNotificationActionService
         if ($userId < 1 || $notificationId < 1) {
             throw new InvalidArgumentException('Недопустимый пользователь или уведомление');
         }
+
+        (new PermissionService($this->db))->requirePermission($userId, 'tasks.use');
 
         $notice = $this->db->fetchOne(
             'SELECT e.source_name, e.event_name, e.payload_json
