@@ -62,13 +62,14 @@ if ($mode === 'seed') {
     exit(0);
 }
 
-function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private): array
+function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private, bool $committed): array
 {
     $queries = [
         'users' => "SELECT uid,username,email,password_hash,firstname,lastname,role,is_active FROM users WHERE username='two-three-upgrade'",
         'roles' => "SELECT r.code FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE u.username='two-three-upgrade' ORDER BY r.code",
         'license' => "SELECT setting_key,setting_value FROM system_settings WHERE setting_key IN ('installation_id','workspace_license_token') ORDER BY setting_key",
-        'ledger' => 'SELECT migration,checksum FROM schema_migrations ORDER BY migration',
+        'ledger' => "SELECT migration,checksum FROM schema_migrations"
+            . " WHERE migration <> '20261201_file_shares_owner_created_index.sql' ORDER BY migration",
     ];
     // Независимое подключение: не позволяем SQL-фильтру обновлятора
     // скрыть отсутствующие таблицы от стендовой проверки.
@@ -92,7 +93,19 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
         ensureSignedFixture($rows !== [], 'Отсутствуют контрольные данные: ' . $key);
         $snapshot[$key] = hash('sha256', serialize($rows));
     }
-    ensureSignedFixture(count($db->query('SELECT migration FROM schema_migrations')->fetch_all()) === 71, 'Неполный исторический журнал');
+    $migration = '20261201_file_shares_owner_created_index.sql';
+    $ledger = $db->query('SELECT migration,checksum FROM schema_migrations')->fetch_all(MYSQLI_ASSOC);
+    ensureSignedFixture(count($ledger) === 71 + (int) $committed, 'Неверный размер журнала миграций');
+    $checksums = array_column($ledger, 'checksum', 'migration');
+    $table = $db->namespace->name('file_shares');
+    $index = $raw->query("SELECT COLUMN_NAME FROM information_schema.statistics
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$table}'
+          AND INDEX_NAME='idx_file_shares_owner_created' ORDER BY SEQ_IN_INDEX")->fetch_all(MYSQLI_NUM);
+    ensureSignedFixture(array_column($index, 0) === ($committed ? ['owner_user_id', 'created_at', 'id'] : []),
+        'Индекс публичных ссылок не соответствует результату обновления или отката');
+    ensureSignedFixture($committed
+        ? ($checksums[$migration] ?? null) === hash_file('sha256', dirname(__DIR__, 2) . '/database/migrations/' . $migration)
+        : !isset($checksums[$migration]), 'Запись миграции индекса не соответствует результату обновления или отката');
     ensureSignedFixture((int) $db->query("SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE u.username='two-three-upgrade' AND r.code='superadmin'")->fetch_row()[0] === 1, 'Утрачены права администратора');
     if ($prefix !== '') {
         ensureSignedFixture(($raw->query('SELECT marker FROM users WHERE id=1')->fetch_row()[0] ?? '') === 'Чужая таблица', 'Изменена чужая таблица');
@@ -103,7 +116,7 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
     return $snapshot;
 }
 
-$snapshot = stableSnapshot($db, $raw, $prefix, $private);
+$snapshot = stableSnapshot($db, $raw, $prefix, $private, $mode === 'committed');
 $path = $drill . '/stable-snapshot.json';
 if ($mode === 'snapshot') {
     file_put_contents($path, json_encode($snapshot, JSON_THROW_ON_ERROR), LOCK_EX);

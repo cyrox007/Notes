@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS `file_shares` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_file_shares_token` (`share_token`),
     KEY `idx_file_shares_owner_file` (`owner_user_id`, `file_id`, `is_active`),
+    KEY `idx_file_shares_owner_created` (`owner_user_id`, `created_at`, `id`),
     KEY `idx_file_shares_expiry` (`is_active`, `expires_at`),
     CONSTRAINT `fk_file_shares_file`
         FOREIGN KEY (`file_id`) REFERENCES `user_files` (`id`) ON DELETE CASCADE,
