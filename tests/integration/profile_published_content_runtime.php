@@ -17,6 +17,12 @@ namespace App\Helpers {class CryptMethods {public static function decrypt(string
 namespace {
     $r=dirname(__DIR__,2);
     require $r.'/core/ProfileContentProvider.php';
+    require $r.'/core/WorkspaceFileProvider.php';
+    require $r.'/core/ModuleCapabilityRegistry.php';
+    require $r.'/modules/files/services/FileShareService.php';
+    require $r.'/modules/files/FilesCapability.php';
+    require $r.'/modules/files/controllers/FileController.php';
+    require $r.'/modules/profile/services/ProfilePublicationService.php';
     require $r.'/core/WorkspaceNoteCreator.php';
     require $r.'/core/WorkspaceTaskCreator.php';
     require $r.'/core/AccountDeactivationGuard.php';
@@ -33,11 +39,13 @@ namespace {
       CREATE TABLE roles(id INTEGER,code TEXT);
       INSERT INTO roles VALUES(1,'user');
       CREATE TABLE permissions(id INTEGER,code TEXT);
-      INSERT INTO permissions VALUES(1,'notes.use'),(2,'tasks.use');
+      INSERT INTO permissions VALUES(1,'notes.use'),(2,'tasks.use'),(3,'files.use');
       CREATE TABLE user_roles(user_id INTEGER,role_id INTEGER);
       INSERT INTO user_roles VALUES(1,1),(2,1);
       CREATE TABLE role_permissions(role_id INTEGER,permission_id INTEGER);
-      INSERT INTO role_permissions VALUES(1,1),(1,2);
+      INSERT INTO role_permissions VALUES(1,1),(1,2),(1,3);
+      CREATE TABLE user_files(id INTEGER,uid TEXT,user_id INTEGER,parent_id INTEGER,name TEXT,extension TEXT,type TEXT,size INTEGER,updated_at TEXT,is_profile_public INTEGER,is_deleted INTEGER,mime_type TEXT,path TEXT);
+      INSERT INTO user_files VALUES(1,'folder',2,NULL,'Folder','','folder',0,'2026-01-01',0,0,'',''),(2,'file',2,1,'File','txt','document',4,'2026-01-01',1,0,'text/plain','');
       CREATE TABLE shared_notes(note_id INTEGER,owner_id INTEGER,shared_with_user_id INTEGER,share_token TEXT,access_type TEXT,is_active INTEGER,expires_at TEXT);
       INSERT INTO shared_notes VALUES(1,2,NULL,'token','view',1,NULL);
       CREATE TABLE notes(id INTEGER,uid TEXT,user_id INTEGER,notename TEXT,content TEXT,is_encrypted INTEGER,is_deleted INTEGER,is_profile_public INTEGER,content_type TEXT,created_note TEXT,updated_note TEXT);
@@ -113,7 +121,7 @@ namespace {
     $db->pdo->exec('INSERT INTO user_roles VALUES(2,1)');
     $cap->setProfileVisibility(2, 'note', true);
     $check($cap->resolvePublishedNote(1, 'note') !== null, 'Доступ не восстановился');
-    echo "Подтверждена единая проверка публикации заметки и вложений при изменении прав.\n";
+
 
     $tasks = new \Modules\Tasks\TasksCapability($db);
     $taskController = new \App\Controllers\TaskController();
@@ -137,7 +145,44 @@ namespace {
     }
     $tasks->setProfileVisibility(2, 'task', true);
     $check($tasks->resolvePublishedTask(1, 'task') !== null, 'Доступ к задаче не восстановлен');
-    echo "Подтверждена проверка публикации Tasks при изменении прав.\n";
 
-    echo "[OK] published notes/tasks, decryption, subtasks, isolated attachments, revocation, deletion and inactive/anonymous denial\n";
+
+    $registry = new \Core\ModuleCapabilityRegistry();
+    $registry->register('notes', 'workspace.notes', $cap);
+    $registry->register('tasks', 'workspace.tasks', $tasks);
+    $files = new \Modules\Files\FilesCapability();
+    $registry->register('files', 'workspace.files', $files);
+    $registry->seal();
+    $publications = new \App\Services\ProfilePublicationService($registry);
+    $shares = new \App\Services\FileShareService($db);
+    $check(array_map('count', $publications->publicItems(2, 1)) === ['notes'=>1,'tasks'=>1,'files'=>1], 'Не показаны разрешённые публикации');
+    $check($shares->resolvePublishedFile('file', 1)['id'] == 2, 'Разрешённый файл недоступен');
+    $db->pdo->exec("INSERT INTO roles VALUES(2,'limited'); INSERT INTO role_permissions VALUES(2,2); UPDATE user_roles SET role_id=2 WHERE user_id=1");
+    $check(array_map('count', $publications->publicItems(2, 1)) === ['notes'=>0,'tasks'=>1,'files'=>0], 'Заголовки раскрыты посетителю без права модуля');
+    $fileController = new \App\Controllers\FileController();
+    http_response_code(200); ob_start(); $fileController->publishedFile($request, 'file'); $body=ob_get_clean();
+    $check(http_response_code() === 403 && $body === '', 'Файл выдан посетителю без права');
+    $db->pdo->exec('UPDATE user_roles SET role_id=1 WHERE user_id=1');
+    foreach ([
+        ["UPDATE user_files SET is_deleted=1 WHERE id=1", "UPDATE user_files SET is_deleted=0 WHERE id=1"],
+        ["UPDATE user_files SET user_id=1 WHERE id=1", "UPDATE user_files SET user_id=2 WHERE id=1"],
+        ["UPDATE user_files SET parent_id=1 WHERE id=1", "UPDATE user_files SET parent_id=NULL WHERE id=1"],
+        ["UPDATE user_roles SET role_id=2 WHERE user_id=2", "UPDATE user_roles SET role_id=1 WHERE user_id=2"],
+    ] as [$change,$restore]) {
+        $db->pdo->exec($change);
+        $check($files->publicProfileItems(2, 10) === [], 'Скрытый файл попал в список публикаций');
+        $check($publications->publicItems(2, 1)['files'] === [], 'Скрытый файл попал в профиль');
+        $deny(fn () => $fileController->publishedFile($request, 'file'));
+        $db->pdo->exec($restore);
+    }
+    $db->pdo->exec('UPDATE user_roles SET role_id=2 WHERE user_id=2');
+    $files->setProfileVisibility(2, 'file', false);
+    try {
+        $files->setProfileVisibility(2, 'file', true);
+        throw new \RuntimeException('Публикация файла без разрешения принята');
+    } catch (\InvalidArgumentException) {}
+    $db->pdo->exec('UPDATE user_roles SET role_id=1 WHERE user_id=2');
+    $files->setProfileVisibility(2, 'file', true);
+    $check(count($files->publicProfileItems(2, 10)) === 1, 'Доступ к публикации не восстановлен');
+    echo "Проверены публикации заметок, задач и файлов, права владельца и посетителя, вложения и цепочка папок.\n";
 }

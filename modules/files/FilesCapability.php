@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Modules\Files;
 
 use App\Services\PermissionService;
+use App\Services\FileShareService;
 use App\Services\RolePolicyService;
 use App\Services\StorageQuotaService;
 use Core\DatabaseManager;
@@ -44,19 +45,7 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
     /** @return list<array<string,mixed>> */
     public function publicProfileItems(int $userId, int $limit): array
     {
-        $limit = max(1, min(50, $limit));
-        return $this->db()->fetchAll(
-            "SELECT uid, name, extension, type, size, updated_at
-             FROM user_files
-             WHERE user_id = :user_id
-               AND is_deleted = 0
-               AND is_profile_public = 1
-               AND type <> 'folder'
-               AND uid IS NOT NULL
-             ORDER BY updated_at DESC
-             LIMIT " . $limit,
-            [':user_id' => $userId]
-        );
+        return (new FileShareService($this->db()))->publishedProfileItems($userId, $limit);
     }
 
     public function setProfileVisibility(int $userId, string $uid, bool $isPublic): void
@@ -64,6 +53,10 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
         $uid = trim($uid);
         if ($userId <= 0 || $uid === '' || strlen($uid) > 64) {
             throw new InvalidArgumentException('Некорректный объект публикации');
+        }
+
+        if ($isPublic && !(new PermissionService($this->db()))->hasPermission($userId, 'files.use')) {
+            throw new InvalidArgumentException('Публикация файла недоступна');
         }
 
         $id = $this->db()->fetchValue(

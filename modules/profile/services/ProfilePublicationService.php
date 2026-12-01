@@ -11,11 +11,11 @@ use InvalidArgumentException;
 
 final class ProfilePublicationService
 {
-    /** @var array<string,array{capability:string,bucket:string}> */
+    /** @var array<string,array{capability:string,bucket:string,permission:string}> */
     private const TYPES = [
-        'note' => ['capability' => 'workspace.notes', 'bucket' => 'notes'],
-        'task' => ['capability' => 'workspace.tasks', 'bucket' => 'tasks'],
-        'file' => ['capability' => 'workspace.files', 'bucket' => 'files'],
+        'note' => ['capability' => 'workspace.notes', 'bucket' => 'notes', 'permission' => 'notes.use'],
+        'task' => ['capability' => 'workspace.tasks', 'bucket' => 'tasks', 'permission' => 'tasks.use'],
+        'file' => ['capability' => 'workspace.files', 'bucket' => 'files', 'permission' => 'files.use'],
     ];
 
     public function __construct(private ?ModuleCapabilityRegistry $capabilities = null)
@@ -64,7 +64,7 @@ final class ProfilePublicationService
      *   files:list<array<string,mixed>>
      * }
      */
-    public function publicItems(int $userId, int $limitPerType = 24): array
+    public function publicItems(int $userId, int $viewerId, int $limitPerType = 24): array
     {
         if ($userId <= 0) {
             throw new InvalidArgumentException('Некорректный пользователь');
@@ -77,7 +77,16 @@ final class ProfilePublicationService
             'files' => [],
         ];
 
+        // Заголовки публикаций и их количество тоже являются защищёнными данными.
+        $permissions = new PermissionService();
+        $viewerPermissions = $permissions->permissionsForUser($viewerId);
+        $ownerPermissions = $viewerId === $userId
+            ? $viewerPermissions : $permissions->permissionsForUser($userId);
         foreach (self::TYPES as $definition) {
+            if (!in_array($definition['permission'], $viewerPermissions, true)
+                || !in_array($definition['permission'], $ownerPermissions, true)) {
+                continue;
+            }
             $provider = $this->provider($definition['capability']);
             if ($provider !== null) {
                 $result[$definition['bucket']] = $provider->publicProfileItems($userId, $limit);
