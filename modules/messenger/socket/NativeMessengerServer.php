@@ -21,6 +21,10 @@ use Core\Version;
 use RuntimeException;
 use Throwable;
 
+// Эти два класса нужны также автономным проверкам без загрузчика приложения.
+require_once dirname(__DIR__, 3) . '/app/services/MaintenanceModeService.php';
+require_once dirname(__DIR__, 3) . '/core/OperatorRequestBarrier.php';
+
 /**
  * Vendor-free Messenger WebSocket runtime.
  *
