@@ -23,7 +23,7 @@ final class QueryPlans
                 || !preg_match('~^(?:modules|app|core)/[A-Za-z0-9_/-]+\.php$~D', $case['source'])) {
                 throw new RuntimeException('Некорректная запись реестра');
             }
-            $source = (string) file_get_contents($root . '/' . $case['source']);
+            $source = str_replace("\r\n", "\n", (string) file_get_contents($root . '/' . $case['source']));
             preg_match_all('~^[ \t]*(?:(?:public|protected|private)\s+)?(?:static\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(~m',
                 $source, $matches, PREG_OFFSET_CAPTURE);
             $methods = [];
