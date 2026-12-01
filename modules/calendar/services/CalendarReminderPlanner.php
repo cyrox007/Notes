@@ -32,8 +32,22 @@ final class CalendarReminderPlanner
             throw new InvalidArgumentException('Идентификатор события должен быть положительным');
         }
 
+        $this->db->beginTransaction();
+        try {
+            $count = $this->refreshLocked($eventId, $now);
+            $this->db->endTransaction(true);
+            return $count;
+        } catch (Throwable $error) {
+            $this->db->endTransaction(false);
+            throw $error;
+        }
+    }
+
+    private function refreshLocked(int $eventId, ?DateTimeImmutable $now): int
+    {
+        // Один снимок события и смещений; редактор блокирует ту же строку.
         $event = $this->db->fetchOne(
-            'SELECT id, starts_at_utc, timezone, recurrence_rule, status FROM calendar_events WHERE id = :id LIMIT 1',
+            'SELECT id, starts_at_utc, timezone, recurrence_rule, status FROM calendar_events WHERE id = :id FOR UPDATE',
             [':id' => $eventId]
         );
         if (!is_array($event) || (string) ($event['status'] ?? '') !== 'active') {

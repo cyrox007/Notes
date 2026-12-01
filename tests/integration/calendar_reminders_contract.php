@@ -88,7 +88,7 @@ $calendarSources = implode("\n", [$scheduler, $publisher, $capability, $provider
 calendarReminderAssert(str_contains($publisher, 'NotificationService'), 'Calendar должен публиковать через общий NotificationService');
 calendarReminderAssert(str_contains($publisher, "'calendar.reminder_due'"), 'Publisher должен использовать событие calendar.reminder_due');
 calendarReminderAssert(str_contains($publisher, "'calendar.reminders'"), 'Publisher должен использовать категорию UI calendar.reminders');
-calendarReminderAssert(str_contains($publisher, "'calendar.reminder:%s:%s:%d'"), 'Ключ идемпотентности должен различать экземпляр серии и смещение');
+calendarReminderAssert(str_contains($publisher, "'calendar.reminder:%s:%s:%d:r%d'"), 'Ключ идемпотентности должен различать экземпляр, смещение и запись расписания');
 calendarReminderAssert(str_contains($publisher, "'event_uid'"), 'Безопасный payload должен содержать только идентификатор события и метаданные времени');
 calendarReminderAssert(!str_contains($publisher, "'description'"), 'Publisher не должен отправлять описание события во внешний слой');
 calendarReminderAssert(!str_contains($publisher, 'secret_ref'), 'Calendar не должен читать ссылки на секреты каналов');

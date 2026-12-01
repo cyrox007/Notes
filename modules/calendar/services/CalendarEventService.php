@@ -127,7 +127,7 @@ final class CalendarEventService
         $this->db->beginTransaction();
         try {
             $row = $this->db->fetchOne(
-                "SELECT id FROM calendar_events WHERE owner_user_id = :user_id AND uid = :uid AND status = 'active' FOR UPDATE",
+                "SELECT id, starts_at_utc, timezone, recurrence_rule FROM calendar_events WHERE owner_user_id = :user_id AND uid = :uid AND status = 'active' FOR UPDATE",
                 [':user_id' => $userId, ':uid' => $this->normalizeUid($uid)]
             );
             if (!is_array($row)) {
@@ -153,10 +153,7 @@ final class CalendarEventService
                 ]
             );
             $this->replaceOffsets($eventId, $data['reminder_offsets']);
-            $this->db->execute(
-                "DELETE FROM calendar_reminders WHERE event_id = :event_id AND state = 'pending'",
-                [':event_id' => $eventId]
-            );
+            $this->pruneReminderSchedule($eventId, $row, $data);
             $this->db->endTransaction(true);
         } catch (Throwable $e) {
             $this->db->endTransaction(false);
@@ -189,7 +186,7 @@ final class CalendarEventService
             );
             $this->db->execute(
                 "UPDATE calendar_reminders SET state = 'expired', expired_at = :expired_at, last_error_code = NULL "
-                . "WHERE event_id = :event_id AND state = 'pending'",
+                . "WHERE event_id = :event_id AND state IN ('pending','published')",
                 [':expired_at' => $now, ':event_id' => $eventId]
             );
             $this->db->endTransaction(true);
@@ -197,6 +194,44 @@ final class CalendarEventService
             $this->db->endTransaction(false);
             throw $e;
         }
+    }
+
+    /** Удаляет только отозванные записи; неизменившиеся экземпляры серии сохраняют ID. */
+    private function pruneReminderSchedule(int $eventId, array $previous, array $data): void
+    {
+        if ((string) $previous['timezone'] !== $data['timezone']) {
+            // Отображаемое локальное время изменилось, поэтому прежнее уведомление неактуально.
+            $this->db->execute('DELETE FROM calendar_reminders WHERE event_id=:event_id',
+                [':event_id' => $eventId]);
+            return;
+        }
+        $this->db->execute(
+            'DELETE FROM calendar_reminders WHERE event_id=:event_id AND offset_seconds NOT IN
+             (SELECT offset_seconds FROM calendar_event_reminder_offsets WHERE event_id=:offset_event_id)',
+            [':event_id' => $eventId, ':offset_event_id' => $eventId]);
+        if ((string) $previous['starts_at_utc'] === $data['starts_at_utc']
+            && ($previous['recurrence_rule'] ?? null) === $data['recurrence_rule']) {
+            return;
+        }
+
+        $utc = new DateTimeZone('UTC');
+        $start = new DateTimeImmutable($data['starts_at_utc'], $utc);
+        $cursor = '1000-01-01 00:00:00';
+        do {
+            $rows = $this->db->fetchAll(
+                'SELECT DISTINCT occurrence_start_utc FROM calendar_reminders
+                 WHERE event_id=:event_id AND occurrence_start_utc>:cursor ORDER BY occurrence_start_utc LIMIT 100',
+                [':event_id' => $eventId, ':cursor' => $cursor]);
+            foreach ($rows as $row) {
+                $cursor = (string) $row['occurrence_start_utc'];
+                $occurrence = new DateTimeImmutable($cursor, $utc);
+                if ($this->recurrence->occurrences($start, $data['timezone'], $data['recurrence_rule'],
+                    $occurrence, $occurrence, 1) === []) {
+                    $this->db->execute('DELETE FROM calendar_reminders WHERE event_id=:event_id AND occurrence_start_utc=:occurrence',
+                        [':event_id' => $eventId, ':occurrence' => $cursor]);
+                }
+            }
+        } while (count($rows) === 100);
     }
 
     private function planSafely(int $eventId): void
