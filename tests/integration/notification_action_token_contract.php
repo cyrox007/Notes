@@ -54,4 +54,11 @@ tokenContract(str_contains($service, "hash('sha256', 'task-version:'")
     && str_contains($taskActions, '$version !== $expectedVersion')
     && str_contains($taskActions, '$expectedVersion ?? $version'),
     'Внешняя ссылка должна связывать выдачу, проверку и версионную команду');
+tokenContract(str_contains($service, "public const TASK_ACTIONS = 'task_actions'")
+    && str_contains($controller, 'NotificationActionTokenStore::TASK_ACTIONS, $version')
+    && str_contains($controller, "if (!\$consumed && \$action === 'complete_task')")
+    && str_contains($controller, 'TaskNotificationActionService::validatePostponeDate(')
+    && str_contains($controller, '->postpone($userId, $notificationId, $version, $dueDate)')
+    && str_contains($taskActions, "['due_date' => \$dueDate]"),
+    'Новый токен разрешает один выбор, старый токен не разрешает перенос');
 echo "Одноразовый токен: срок, погашение, версия задачи и защита маршрута проверены\n";

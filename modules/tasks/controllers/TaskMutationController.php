@@ -134,13 +134,19 @@ final class TaskMutationController extends Controller
             }
             $db = DatabaseManager::getInstance();
             $version = (new TaskNotificationActionService($db))->currentVersion($userId, $notificationId);
-            $match = (new NotificationActionTokenStore($db))
-                ->inspect($userId, $token, 'complete_task', $version);
+            $store = new NotificationActionTokenStore($db);
+            $match = $store->inspect($userId, $token, NotificationActionTokenStore::TASK_ACTIONS, $version);
+            $availableActions = ['complete_task', 'postpone_task'];
+            if ($match !== $notificationId) {
+                // Старый версионный токен разрешает только завершение.
+                $match = $store->inspect($userId, $token, 'complete_task', $version);
+                $availableActions = ['complete_task'];
+            }
             if ($match !== $notificationId) {
                 $this->json(['success' => false, 'message' => 'Ссылка истекла или задача изменилась'], 409);
                 return;
             }
-            $this->json(['success' => true, 'action' => 'complete_task']);
+            $this->json(['success' => true, 'action' => 'complete_task', 'actions' => $availableActions]);
         } catch (DomainException $error) {
             $status = in_array($error->getCode(), [404, 409, 422], true) ? $error->getCode() : 422;
             $this->json(['success' => false, 'message' => $error->getMessage()], $status);
@@ -158,15 +164,35 @@ final class TaskMutationController extends Controller
                 throw new InvalidArgumentException('Отсутствует токен подтверждения');
             }
 
+            $action = $request->rawPost('action', 'complete_task');
+            if (!in_array($action, ['complete_task', 'postpone_task'], true)) {
+                throw new InvalidArgumentException('Недопустимое действие уведомления');
+            }
+            $dueDate = null;
+            if ($action === 'postpone_task') {
+                $rawDate = $request->rawPost('due_date', '');
+                if (!is_string($rawDate)) {
+                    throw new InvalidArgumentException('Некорректный срок');
+                }
+                $dueDate = $this->dateTimeOrNull($rawDate);
+                TaskNotificationActionService::validatePostponeDate($dueDate ?? '');
+            }
+
             $db = DatabaseManager::getInstance();
             $actions = new TaskNotificationActionService($db);
             $version = $actions->currentVersion($userId, $notificationId);
             $store = new NotificationActionTokenStore($db);
-            if (!$store->consume($userId, $notificationId, $token, 'complete_task', $version)) {
+            $consumed = $store->consume($userId, $notificationId, $token, NotificationActionTokenStore::TASK_ACTIONS, $version);
+            if (!$consumed && $action === 'complete_task') {
+                $consumed = $store->consume($userId, $notificationId, $token, 'complete_task', $version);
+            }
+            if (!$consumed) {
                 throw new DomainException('Подтверждение истекло или уже использовано, либо задача изменилась', 409);
             }
 
-            $result = $actions->complete($userId, $notificationId, $version);
+            $result = $action === 'postpone_task'
+                ? $actions->postpone($userId, $notificationId, $version, $dueDate)
+                : $actions->complete($userId, $notificationId, $version);
             $this->json($result, ($result['success'] ?? false) === true ? 200 : 409);
         } catch (DomainException $error) {
             $status = in_array($error->getCode(), [404, 409, 422], true)

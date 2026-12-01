@@ -6,6 +6,7 @@ namespace App\Services\Tasks;
 
 use App\Services\PermissionService;
 use Core\DatabaseManager;
+use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
 
@@ -47,6 +48,41 @@ final class TaskNotificationActionService
         );
     }
 
+    /** @return array<string,mixed> */
+    public function postpone(int $userId, int $notificationId, int $expectedVersion, string $dueDate): array
+    {
+        $task = $this->loadTask($userId, $notificationId);
+        if ((int) $task['version'] !== $expectedVersion) {
+            throw new DomainException('Задача изменилась. Откройте актуальное уведомление', 409);
+        }
+        if (in_array($task['status'], ['completed', 'cancelled'], true)) {
+            throw new DomainException('Завершённую или отменённую задачу нельзя отложить', 409);
+        }
+        self::validatePostponeDate($dueDate);
+        if ($task['due_date'] !== null && $dueDate <= $task['due_date']) {
+            throw new InvalidArgumentException('Новый срок должен быть позже текущего');
+        }
+
+        return (new TaskVersionMutationService($this->db))->mutateOwned(
+            $userId,
+            (string) $task['uid'],
+            $expectedVersion,
+            'notification-task-postpone-' . $notificationId . '-v' . $expectedVersion,
+            'task.update',
+            ['due_date' => $dueDate]
+        );
+    }
+
+    /** DATETIME задачи использует календарное время установки, как обычная форма Tasks. */
+    public static function validatePostponeDate(string $dueDate): void
+    {
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $dueDate);
+        if (!$date instanceof DateTimeImmutable || $date->format('Y-m-d H:i:s') !== $dueDate
+            || $date <= new DateTimeImmutable('now')) {
+            throw new InvalidArgumentException('Укажите корректный срок в будущем');
+        }
+    }
+
     public function currentVersion(int $userId, int $notificationId): int
     {
         return (int) $this->loadTask($userId, $notificationId)['version'];
@@ -79,7 +115,7 @@ final class TaskNotificationActionService
         }
 
         $task = $this->db->fetchOne(
-            'SELECT uid, version, status, archived_at
+            'SELECT uid, version, status, archived_at, due_date
              FROM tasks
              WHERE uid = :uid AND user_id = :user AND is_deleted = 0
              LIMIT 1',
@@ -89,7 +125,7 @@ final class TaskNotificationActionService
             throw new DomainException('Задача больше не доступна', 404);
         }
         if ($task['archived_at'] !== null) {
-            throw new DomainException('Архивную задачу нельзя завершить из уведомления', 409);
+            throw new DomainException('Архивную задачу нельзя изменить из уведомления', 409);
         }
         return $task;
     }

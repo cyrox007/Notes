@@ -39,4 +39,11 @@ previewContract(!str_contains($javascript, 'localStorage')
     && !str_contains($javascript, 'sessionStorage'),
     'Одноразовый токен не сохраняется в браузерном хранилище');
 
+previewContract(str_contains($view, 'data-notification-action-select')
+    && str_contains($view, 'type="datetime-local"')
+    && str_contains($javascript, "allowedActions.includes('postpone_task')")
+    && str_contains($javascript, "body.set('due_date', dueDate.value)")
+    && str_contains($javascript, 'dueDate.reportValidity()')
+    && str_contains($javascript, 'if (submitted || button.disabled) return'),
+    'Перенос требует явного выбора срока, повторная отправка запрещена');
 echo "Безопасный предпросмотр внешнего подтверждения проверен\n";

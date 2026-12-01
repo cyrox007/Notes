@@ -9,16 +9,32 @@ ob_start();
 <section class="module-page-header module-page-header--tasks">
     <div>
         <h1>Подтверждение действия</h1>
-        <p>Проверьте действие перед завершением задачи. Открытие ссылки ничего не изменяет.</p>
+        <p>Выберите действие и подтвердите изменение задачи. Открытие ссылки ничего не изменяет.</p>
     </div>
 </section>
 <section class="tasks" data-notification-action-preview
          data-confirm-url="<?= $view->e($view->route('task_notification_confirm', ['notificationId' => $notificationId])) ?>"
          data-inspect-url="<?= $view->e($view->route('task_notification_inspect', ['notificationId' => $notificationId])) ?>">
     <div class="tasks__controls" style="max-width:600px">
-        <h2>Отметить задачу выполненной?</h2>
+        <h2>Действие с задачей</h2>
         <p>Действие применяется только к вашей задаче. После подтверждения вернуть одноразовую ссылку в рабочее состояние нельзя.</p>
         <p data-notification-action-feedback role="status" aria-live="polite">Проверяем ссылку…</p>
+        <div data-notification-action-choice hidden>
+            <label>
+                Действие
+                <select data-notification-action-select disabled>
+                    <option value="complete_task">Завершить задачу</option>
+                    <option value="postpone_task">Отложить задачу</option>
+                </select>
+            </label>
+            <div data-notification-action-date-group hidden>
+                <label>
+                    Новый срок
+                    <input type="datetime-local" data-notification-action-date disabled>
+                </label>
+                <p>Укажите срок позже текущего. Часовой пояс установки: <?= $view->e(date_default_timezone_get()) ?>.</p>
+            </div>
+        </div>
         <button class="filter-btn" type="button" data-notification-action-confirm disabled>Подтвердить выполнение</button>
         <a class="filter-btn" href="<?= $view->e($view->route('tasks')) ?>">Вернуться к задачам</a>
     </div>
@@ -26,7 +42,7 @@ ob_start();
 <?php
 $content = (string) ob_get_clean();
 echo $view->layout('core/base', [
-    'title' => 'Подтверждение выполнения задачи',
+    'title' => 'Подтверждение действия с задачей',
     'sitename' => $sitename ?? 'Workspace Organizer',
     'version' => $version ?? '',
     'base_url' => $baseUrl,

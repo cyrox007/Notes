@@ -15,6 +15,7 @@ use InvalidArgumentException;
 final class NotificationActionTokenStore
 {
     public const TTL_SECONDS = 900;
+    public const TASK_ACTIONS = 'task_actions';
 
     public function __construct(private ?DatabaseManager $db = null)
     {
@@ -24,6 +25,9 @@ final class NotificationActionTokenStore
     public function issue(int $userId, int $notificationId, string $action, ?int $expectedVersion = null): string
     {
         self::validateIdentity($userId, $notificationId, $action);
+        if ($action === self::TASK_ACTIONS && $expectedVersion === null) {
+            throw new InvalidArgumentException('Для внешних действий требуется версия задачи');
+        }
         $exists = $this->db->fetchValue(
             'SELECT id FROM notifications WHERE id = :notification AND recipient_user_id = :user LIMIT 1',
             [':notification' => $notificationId, ':user' => $userId]
@@ -53,13 +57,13 @@ final class NotificationActionTokenStore
         $version = $this->db->fetchValue(
             "SELECT version FROM tasks
              WHERE uid = :uid AND user_id = :user AND is_deleted = 0
-               AND archived_at IS NULL AND status <> 'completed' LIMIT 1",
+               AND archived_at IS NULL AND status NOT IN ('completed', 'cancelled') LIMIT 1",
             [':uid' => $uid, ':user' => $userId]
         );
         if ($version === null || (int) $version < 1) {
             return null;
         }
-        return $this->issue($userId, $notificationId, 'complete_task', (int) $version);
+        return $this->issue($userId, $notificationId, self::TASK_ACTIONS, (int) $version);
     }
 
     public function inspect(int $userId, string $token, string $action, ?int $expectedVersion = null): ?int
@@ -129,14 +133,14 @@ final class NotificationActionTokenStore
 
     private static function validateIdentity(int $userId, int $notificationId, string $action): void
     {
-        if ($userId < 1 || $notificationId < 1 || $action !== 'complete_task') {
+        if ($userId < 1 || $notificationId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS], true)) {
             throw new InvalidArgumentException('Недопустимое действие уведомления');
         }
     }
 
     private static function validateToken(int $userId, string $token, string $action): void
     {
-        if ($userId < 1 || $action !== 'complete_task'
+        if ($userId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS], true)
             || preg_match('/^[a-f0-9]{64}$/D', $token) !== 1) {
             throw new InvalidArgumentException('Недействительный формат подтверждения');
         }

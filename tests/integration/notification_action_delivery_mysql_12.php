@@ -41,6 +41,8 @@ function deliveryActionSchema(\Core\PrefixMysqli $mysql, string $file): void
 deliveryActionSchema($mysql, $root . '/database/core_identity_schema.sql');
 deliveryActionSchema($mysql, $root . '/database/notifications_schema.sql');
 deliveryActionSchema($mysql, $root . '/database/tasks_schema.sql');
+deliveryActionSchema($mysql, $root . '/database/migrations/20260915_rbac_foundation.sql');
+deliveryActionSchema($mysql, $root . '/database/migrations/20261017_mutation_commands.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261020_notifications_max_channel.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261021_notification_action_tokens.sql');
 
@@ -66,6 +68,10 @@ putenv('DBPASS=' . $pass);
 
 require_once $root . '/core/Config.php';
 require_once $root . '/core/DatabaseManager.php';
+require_once $root . '/core/MutationCommandStore.php';
+require_once $root . '/app/services/PermissionService.php';
+require_once $root . '/modules/tasks/services/TaskVersionMutationService.php';
+require_once $root . '/modules/tasks/services/TaskNotificationActionService.php';
 require_once $root . '/app/services/notifications/NotificationService.php';
 require_once $root . '/app/services/notifications/DatabaseNotificationStore.php';
 require_once $root . '/app/services/notifications/NotificationDeliveryActionLinks.php';
@@ -80,6 +86,7 @@ use App\Services\Notifications\DatabaseNotificationDeliveryQueue;
 use App\Services\Notifications\NotificationDeliveryWorker;
 use App\Services\Notifications\NotificationDeliveryChannel;
 use App\Services\Notifications\NotificationDeliveryResult;
+use App\Services\Tasks\TaskNotificationActionService;
 
 final class DeliveryActionCaptureChannel implements NotificationDeliveryChannel
 {
@@ -111,6 +118,11 @@ final class DeliveryActionCaptureChannel implements NotificationDeliveryChannel
 $db = \Core\DatabaseManager::getInstance();
 $eventId = null;
 try {
+    $db->execute(
+        "INSERT IGNORE INTO user_roles (user_id, role_id)
+         SELECT :user, id FROM roles WHERE code = 'user'",
+        [':user' => $userId]
+    );
     $taskUid = bin2hex(random_bytes(16));
     $db->execute(
         'INSERT INTO tasks (uid, user_id, title, version) VALUES (:uid, :user, :title, 7)',
@@ -203,36 +215,79 @@ try {
             $url, 'https://notes.example.test/tasks/notification/' . $expectedNotice . '/preview#token='
         ), 'адаптер не получил рабочую ссылку');
         $secret = substr($url, strrpos($url, '=') + 1);
-        deliveryActionAssert($tokens->inspect($userId, $secret, 'complete_task', 7) === $expectedNotice,
+        deliveryActionAssert($tokens->inspect($userId, $secret, NotificationActionTokenStore::TASK_ACTIONS, 7) === $expectedNotice,
             'выданная ссылка не открывается для получателя');
         $urls[] = $secret;
     }
     deliveryActionAssert(count(array_unique($urls)) === 3, 'повтор и два канала должны иметь независимые ссылки');
-    deliveryActionAssert($tokens->inspect($userId + 1, $urls[0], 'complete_task', 7) === null,
+    deliveryActionAssert($tokens->inspect($userId + 1, $urls[0], NotificationActionTokenStore::TASK_ACTIONS, 7) === null,
         'ссылка недоступна другому пользователю');
-    deliveryActionAssert($tokens->consume($userId, $expectedNotice, $urls[0], 'complete_task', 7),
+    deliveryActionAssert($tokens->consume($userId, $expectedNotice, $urls[0], NotificationActionTokenStore::TASK_ACTIONS, 7),
         'разрешение не удалось погасить');
-    deliveryActionAssert(!$tokens->consume($userId, $expectedNotice, $urls[0], 'complete_task', 7),
+    deliveryActionAssert(!$tokens->consume($userId, $expectedNotice, $urls[0], NotificationActionTokenStore::TASK_ACTIONS, 7),
         'разрешение допускает повторное погашение');
 
-    deliveryActionAssert($tokens->inspect($userId, $urls[1], 'complete_task') === null,
+    deliveryActionAssert($tokens->inspect($userId, $urls[1], NotificationActionTokenStore::TASK_ACTIONS) === null,
         'внешний токен нельзя проверить без версии задачи');
     $legacy = $tokens->issue($userId, $expectedNotice, 'complete_task');
     deliveryActionAssert($tokens->inspect($userId, $legacy, 'complete_task', 7) === null,
         'старый токен без версии не должен проходить внешнюю проверку');
+    $legacyVersioned = $tokens->issue($userId, $expectedNotice, 'complete_task', 7);
+    deliveryActionAssert($tokens->inspect($userId, $legacyVersioned, 'complete_task', 7) === $expectedNotice
+        && $tokens->inspect($userId, $legacyVersioned, NotificationActionTokenStore::TASK_ACTIONS, 7) === null
+        && !$tokens->consume($userId, $expectedNotice, $legacyVersioned, NotificationActionTokenStore::TASK_ACTIONS, 7),
+        'старый версионный токен разрешает только завершение');
     $db->execute(
         'UPDATE tasks SET version = version + 1 WHERE uid = :uid AND user_id = :user',
         [':uid' => $taskUid, ':user' => $userId]
     );
-    deliveryActionAssert($tokens->inspect($userId, $urls[1], 'complete_task', 8) === null
-        && !$tokens->consume($userId, $expectedNotice, $urls[1], 'complete_task', 8)
-        && !$tokens->consume($userId, $expectedNotice, $urls[2], 'complete_task', 8),
+    deliveryActionAssert($tokens->inspect($userId, $urls[1], NotificationActionTokenStore::TASK_ACTIONS, 8) === null
+        && !$tokens->consume($userId, $expectedNotice, $urls[1], NotificationActionTokenStore::TASK_ACTIONS, 8)
+        && !$tokens->consume($userId, $expectedNotice, $urls[2], NotificationActionTokenStore::TASK_ACTIONS, 8),
         'ссылки двух каналов должны устареть после изменения задачи');
     $fresh = $tokens->issueForTask($userId, $expectedNotice, $taskUid);
-    deliveryActionAssert(is_string($fresh) && $tokens->inspect($userId, $fresh, 'complete_task', 8) === $expectedNotice
-        && $tokens->consume($userId, $expectedNotice, $fresh, 'complete_task', 8)
-        && !$tokens->consume($userId, $expectedNotice, $fresh, 'complete_task', 8),
+    deliveryActionAssert(is_string($fresh) && $tokens->inspect($userId, $fresh, NotificationActionTokenStore::TASK_ACTIONS, 8) === $expectedNotice
+        && $tokens->consume($userId, $expectedNotice, $fresh, NotificationActionTokenStore::TASK_ACTIONS, 8)
+        && !$tokens->consume($userId, $expectedNotice, $fresh, NotificationActionTokenStore::TASK_ACTIONS, 8),
         'новая ссылка работает только для актуальной версии и погашается один раз');
+    // Выполняем реальную штатную версионную команду после погашения ссылки.
+    $actions = new TaskNotificationActionService($db);
+    deliveryActionAssert($actions->currentVersion($userId, $expectedNotice) === 8,
+        'версия доступной личной задачи должна совпадать');
+    $later = date('Y-m-d H:i:s', time() + 86400);
+    $laterAgain = date('Y-m-d H:i:s', time() + 172800);
+    $result = $actions->postpone($userId, $expectedNotice, 8, $later);
+    $task = $db->fetchOne(
+        'SELECT due_date, version, status FROM tasks WHERE uid = :uid AND user_id = :user',
+        [':uid' => $taskUid, ':user' => $userId]
+    );
+    deliveryActionAssert(($result['success'] ?? false) === true && $task !== null
+        && $task['due_date'] === $later && (int) $task['version'] === 9 && $task['status'] === 'pending',
+        'перенос должен изменить только срок и версию, не статус');
+    foreach ([$later, '2000-01-01 00:00:00', '2027-02-31 00:00:00'] as $invalidDate) {
+        $rejected = false;
+        try {
+            $actions->postpone($userId, $expectedNotice, 9, $invalidDate);
+        } catch (InvalidArgumentException) {
+            $rejected = true;
+        }
+        deliveryActionAssert($rejected, 'некорректный, прошедший или не более поздний срок запрещён');
+    }
+    $staleRejected = false;
+    try {
+        $actions->postpone($userId, $expectedNotice, 8, $laterAgain);
+    } catch (DomainException $error) {
+        $staleRejected = $error->getCode() === 409;
+    }
+    deliveryActionAssert($staleRejected, 'изменение между проверкой токена и командой должно отклоняться');
+    $db->execute('DELETE FROM user_roles WHERE user_id = :user', [':user' => $userId]);
+    $denied = false;
+    try {
+        $actions->postpone($userId, $expectedNotice, 9, $laterAgain);
+    } catch (DomainException $error) {
+        $denied = $error->getCode() === 403;
+    }
+    deliveryActionAssert($denied, 'после отзыва права перенос запрещён');
     $db->execute(
         "UPDATE tasks SET status = 'completed', version = version + 1 WHERE uid = :uid AND user_id = :user",
         [':uid' => $taskUid, ':user' => $userId]
@@ -259,6 +314,7 @@ try {
     if ($eventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $eventId]);
     }
+    $db->execute('DELETE FROM mutation_commands WHERE actor_key = :actor', [':actor' => 'user:' . $userId]);
     $db->execute('DELETE FROM users WHERE id = :id', [':id' => $userId]);
     \Core\DatabaseManager::resetInstance();
 }
