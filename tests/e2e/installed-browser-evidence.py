@@ -1,4 +1,4 @@
-"""Проверка штатных Firefox/Safari через общий интерфейс WebDriver."""
+"""Проверка штатного Mozilla Firefox через WebDriver."""
 import json
 import os
 import platform
@@ -20,9 +20,6 @@ def require(condition, message):
 
 
 def make_driver(browser):
-    if browser == "safari":
-        require(platform.system() == "Darwin", "Safari требует macOS")
-        return webdriver.Safari()
     require(browser == "firefox", "Неизвестный штатный браузер")
     options = webdriver.FirefoxOptions()
     options.add_argument("-headless")
@@ -51,7 +48,7 @@ def interactable(wait, locator):
     return wait.until(locate)
 
 
-def check_files(driver, base, wait, memory=False):
+def check_files(driver, base, wait):
     driver.get(base + "/files/")
     stamp = str(time.time_ns())
     folder_name = "WebDriver folder " + stamp
@@ -64,8 +61,7 @@ def check_files(driver, base, wait, memory=False):
     with TemporaryDirectory() as temp_dir:
         file_path = Path(temp_dir) / file_name
         file_path.write_text(file_content, encoding="utf-8")
-        # На macOS временный каталог может быть доступен через символическую
-        # ссылку. Передаём SafariDriver канонический путь существующего файла.
+        # Передаём драйверу канонический путь существующего файла.
         file_path = file_path.resolve(strict=True)
         driver.execute_script("""
             window.__notesFileProbe = {changeSeen: false};
@@ -80,18 +76,7 @@ def check_files(driver, base, wait, memory=False):
             }, {capture: true});
         """, file_name, file_path.stat().st_size)
         try:
-            if memory:
-                # Реальный Safari и штатный обработчик Files; искусственный
-                # File проверяет приложение отдельно от дефекта SafariDriver.
-                driver.execute_script("""
-                    const input = document.getElementById('file-input');
-                    const transfer = new DataTransfer();
-                    transfer.items.add(new File([arguments[1]], arguments[0], {type:'text/plain'}));
-                    input.files = transfer.files;
-                    input.dispatchEvent(new Event('change', {bubbles:true}));
-                """, file_name, file_content)
-            else:
-                driver.find_element(By.ID, "file-input").send_keys(str(file_path))
+            driver.find_element(By.ID, "file-input").send_keys(str(file_path))
             file_id = wait.until(lambda d: d.execute_script("""
                 return [...document.querySelectorAll('.file-manager__item')]
                     .find(el => el.querySelector('.file-manager__item-name')?.textContent.trim() === arguments[0])
@@ -113,10 +98,10 @@ def check_files(driver, base, wait, memory=False):
               .catch(() => done({http: 0, text: ''}));
         """, base + "/files/get/", file_id)
         require(downloaded == {"http": 200, "text": file_content}, "Содержимое скачанного файла не совпадает")
-    return ["folder-create", "file-upload-download-memory" if memory else "file-upload-download"]
+    return ["folder-create", "file-upload-download"]
 
 
-def check_workspace(driver, base, profile="full"):
+def check_workspace(driver, base):
     # Повторяется только поиск DOM во время перерисовки, не команда записи.
     wait = WebDriverWait(driver, 20, ignored_exceptions=(StaleElementReferenceException,))
     driver.set_window_size(1366, 768)
@@ -127,10 +112,6 @@ def check_workspace(driver, base, profile="full"):
     wait.until(EC.visibility_of_element_located((By.ID, "main-content")))
     require("/auth/login" not in driver.current_url, "Вход не выполнен")
     require(driver.get_cookie("PHPSESSID") is not None, "Нет авторизованной сессии")
-    if profile == "files-memory":
-        require(driver.capabilities.get("browserName", "").lower() == "safari", "Диагностический профиль требует Safari")
-        return ["login"] + check_files(driver, base, wait, memory=True)
-    require(profile == "full", "Неизвестный профиль WebDriver")
     modules = {
         "/notes/": ".notes",
         "/tasks/": ".tasks",
@@ -195,13 +176,12 @@ def main():
         caps = driver.capabilities
         require(str(caps.get("browserName", "")).lower() == browser, "Запущен другой браузер")
         require(bool(caps.get("browserVersion")), "Не установлена версия браузера")
-        profile = os.environ.get("E2E_WEBDRIVER_PROFILE", "full")
-        checks = check_workspace(driver, base, profile)
+        checks = check_workspace(driver, base)
         result = {
             "status": "ok", "browser": caps["browserName"],
             "version": caps["browserVersion"], "os": platform.platform(),
-            "mode": "installed-browser-webdriver", "profile": profile,
-            "nativeFileSelection": "not-tested" if profile == "files-memory" else "passed",
+            "mode": "installed-browser-webdriver", "profile": "full",
+            "nativeFileSelection": "passed",
             "dbprefix": os.environ.get("DBPREFIX", ""),
             "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
             "checks": checks,

@@ -11,10 +11,13 @@ const password = process.env.E2E_PASSWORD || 'ReleaseEvidencePass123!';
 const cookieOut = process.env.E2E_COOKIE_OUT || '/tmp/release-evidence-cookie.txt';
 const resultOut = process.env.E2E_BROWSER_RESULT_OUT || '/tmp/release-browser-evidence.json';
 
+// Старые релизные профили остаются неизменными. Для 1.3 используется
+// утверждённая матрица без Safari/WebKit; мобильные ширины сохраняются.
+const branded = process.env.E2E_BRANDED_BROWSERS === '1';
 const scenarios = [
   { name: 'chromium-desktop', launcher: chromium, context: { viewport: { width: 1366, height: 768 } } },
   { name: 'firefox-desktop', launcher: firefox, context: { viewport: { width: 1366, height: 768 } } },
-  { name: 'webkit-desktop', launcher: webkit, context: { viewport: { width: 1366, height: 768 } } },
+  ...(!branded ? [{ name: 'webkit-desktop', launcher: webkit, context: { viewport: { width: 1366, height: 768 } } }] : []),
   {
     name: 'chromium-mobile-390',
     launcher: chromium,
@@ -22,16 +25,15 @@ const scenarios = [
     context: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2 },
   },
   {
-    name: 'webkit-mobile-412',
-    launcher: webkit,
+    name: branded ? 'chromium-mobile-412' : 'webkit-mobile-412',
+    launcher: branded ? chromium : webkit,
     mobile: true,
     context: { viewport: { width: 412, height: 915 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2 },
   },
 ];
 
-// Исторический профиль сохраняет пять сценариев. В 1.3 дополнительно
-// проверяем официальные браузеры, не подменяя отсутствующий пакет Chromium.
-const branded = process.env.E2E_BRANDED_BROWSERS === '1';
+// Исторический профиль сохраняет пять сценариев. В 1.3 проверяем также
+// официальные браузеры, не подменяя отсутствующий пакет Chromium.
 const blocked = [];
 if (branded) {
   const desktop = { viewport: { width: 1366, height: 768 } };

@@ -44,6 +44,8 @@ Workspace Organizer — self-hosted PHP-приложение для корпор
 
 ## Требования
 
+**Браузеры 1.3:** целевые настольные браузеры — актуальные Google Chrome, Microsoft Edge, Mozilla Firefox, Opera и Яндекс Браузер; мобильный веб-интерфейс проверяется на Chromium (Android). **Apple Safari (macOS/iOS) официально не поддерживается.** Совместимость с браузерами на WebKit, включая соответствующие конфигурации iOS/iPadOS, не гарантируется. Safari исключён из обязательной приёмки; доступ к приложению не блокируется. Поддержка целевых конфигураций подтверждается испытаниями конкретного выпуска.
+
 - PHP `8.4+` — технический минимум линии 1.3; для публичной эксплуатации используйте поддерживаемую ветку PHP.
 - БД: MySQL `8.0+` или MariaDB `10.5+`; CI проверяет MySQL 8.4 и MariaDB 10.11;
 - PHP extensions: `mysqli`, `pdo_mysql`, `mbstring`, `ctype`, `fileinfo`, `sodium`, `openssl`, `zlib`, `gd`; доступны `ini_get`/`getenv`/`putenv`, рабочие PHP-сессии и upload temp;
