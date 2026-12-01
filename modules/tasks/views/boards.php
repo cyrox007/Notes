@@ -10,6 +10,10 @@ $selected = isset($selectedBoard) && is_array($selectedBoard) ? $selectedBoard :
 $taskRows = isset($boardTasks) && is_array($boardTasks) ? $boardTasks : [];
 $memberRows = isset($boardMembers) && is_array($boardMembers) ? $boardMembers : [];
 $activeUserRows = isset($activeUsers) && is_array($activeUsers) ? $activeUsers : [];
+$candidateRows = is_array($boardCandidates ?? null) ? $boardCandidates : [];
+$pickerMore = is_array($pickerMore ?? null) ? $pickerMore : [];
+$taskPages = is_array($taskPages ?? null) ? $taskPages : [];
+$taskMore = is_array($taskMore ?? null) ? $taskMore : [];
 $policies = isset($boardPolicies) && is_array($boardPolicies) ? $boardPolicies : [];
 $statsData = isset($boardStats) && is_array($boardStats) ? $boardStats : [];
 $operational = isset($boardOperational) && is_array($boardOperational) ? $boardOperational : null;
@@ -24,13 +28,9 @@ $canCreateBoards = !empty($policies['can_create_shared_boards']);
 $canAssignTasks = !empty($policies['can_assign_tasks']);
 $maxBoardMembers = max(0, (int) ($policies['max_board_members'] ?? 0));
 $statusLabels = ['pending' => 'Запланировано', 'studying' => 'Изучение', 'in_progress' => 'В работе', 'review' => 'Проверка', 'completed' => 'Завершено'];
-$memberIds = [];
-foreach ($memberRows as $member) {
-    if (is_array($member)) $memberIds[(int) ($member['id'] ?? 0)] = (string) ($member['board_role'] ?? 'member');
-}
 $page = max(1, (int) ($boardsPage ?? 1));
 $hasNextPage = !empty($boardsHasNextPage);
-$boardHref = static function (string $uid, int $page = 1) use ($view): string {
+$boardHref = static function (string $uid, int $page = 1, array $columns = []) use ($view): string {
     $query = [];
     if ($uid !== '') {
         $query['board'] = $uid;
@@ -38,12 +38,18 @@ $boardHref = static function (string $uid, int $page = 1) use ($view): string {
     if ($page > 1) {
         $query['page'] = $page;
     }
+    foreach ($columns as $status => $columnPage) {
+        if ($columnPage > 1) $query['task_page_' . $status] = $columnPage;
+    }
     $url = $view->route('task_boards');
     return $query === [] ? $url : $url . '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
 };
+$pickerUrl = static function (string $kind) use ($view, $selectedUid): string {
+    return $view->route('task_board_picker') . '?' . http_build_query(['kind'=>$kind,'board'=>$selectedUid], '', '&', PHP_QUERY_RFC3986);
+};
 ob_start();
 ?>
-<section class="task-boards-page">
+<section class="task-boards-page" data-board-paged="<?= in_array(true, $taskMore, true) || max([1, ...array_values($taskPages)]) > 1 ? '1' : '0' ?>">
     <header class="task-boards-hero">
         <div><span class="admin-page__eyebrow">Совместная работа</span><h1>Общие доски задач</h1><p>Доски для выбранной команды или для всех активных пользователей Workspace.</p></div>
         <div class="task-boards-hero__actions">
@@ -74,10 +80,10 @@ ob_start();
         <?php if ($page > 1 || $hasNextPage): ?>
             <nav class="task-board-actions-row" aria-label="Страницы досок">
                 <?php if ($page > 1): ?>
-                    <a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page - 1)) ?>">Назад</a>
+                    <a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page - 1, $taskPages)) ?>">Назад</a>
                 <?php endif; ?>
                 <?php if ($hasNextPage): ?>
-                    <a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page + 1)) ?>">Далее</a>
+                    <a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page + 1, $taskPages)) ?>">Далее</a>
                 <?php endif; ?>
             </nav>
         <?php endif; ?>
@@ -92,12 +98,13 @@ ob_start();
                 <label class="task-board-field"><span>Кому доступна</span><select name="audience" id="task-board-audience"><option value="members">Выбранным пользователям</option><option value="all_active">Всем активным пользователям</option></select></label>
                 <div class="task-board-field task-board-field--wide task-board-members-block" id="task-board-member-picker">
                     <span>Участники</span>
-                    <div class="task-board-users">
+                    <div class="task-board-users" data-board-picker="create">
                         <?php foreach ($activeUserRows as $member): ?>
                             <?php if (!is_array($member) || (int) ($member['id'] ?? 0) === (int) ($currentUser['id'] ?? 0)) { continue; } ?>
                             <label class="task-board-user"><input type="checkbox" name="member_ids[]" value="<?= $view->e($member['id'] ?? '') ?>"><span><strong><?= $view->e($member['firstname'] ?? '') ?> <?= $view->e($member['lastname'] ?? '') ?></strong><small>@<?= $view->e($member['username'] ?? '') ?></small></span></label>
                         <?php endforeach; ?>
                     </div>
+                    <?php if (!empty($pickerMore['create'])): ?><button type="button" class="task-board-button" data-picker-next="2" data-picker-url="<?= $view->e($pickerUrl('create')) ?>" data-picker-kind="create">Ещё пользователи</button><?php endif; ?>
                     <?php if ($maxBoardMembers > 0): ?><small class="task-board-hint">Лимит роли: до <?= $maxBoardMembers ?> участников вместе с владельцем.</small><?php endif; ?>
                 </div>
                 <div class="task-board-actions-row"><button class="task-board-button task-board-button--primary" type="submit"><i class="fa fa-plus" aria-hidden="true"></i> Создать доску</button></div>
@@ -154,12 +161,14 @@ ob_start();
                     <label class="task-board-field"><span>Приоритет</span><select name="priority"><option value="low">Низкий</option><option value="medium" selected>Средний</option><option value="high">Высокий</option><option value="urgent">Срочный</option></select></label>
                     <label class="task-board-field task-board-field--wide"><span>Описание</span><textarea name="description" rows="3" maxlength="10000"></textarea></label>
                     <?php if ($canAssignTasks): ?>
-                        <div class="task-board-field task-board-field--wide"><span>Исполнители</span><div class="task-board-users">
+                        <div class="task-board-field task-board-field--wide"><span>Исполнители</span><div class="task-board-users" data-board-picker="assignees">
                             <?php foreach ($memberRows as $member): ?>
                                 <?php if (!is_array($member)) { continue; } ?>
                                 <label class="task-board-user"><input type="checkbox" name="assignee_ids[]" value="<?= $view->e($member['id'] ?? '') ?>"><span><strong><?= $view->e($member['firstname'] ?? '') ?> <?= $view->e($member['lastname'] ?? '') ?></strong><small>@<?= $view->e($member['username'] ?? '') ?></small></span></label>
                             <?php endforeach; ?>
-                        </div></div>
+                        </div>
+                            <?php if (!empty($pickerMore['assignees'])): ?><button type="button" class="task-board-button" data-picker-next="2" data-picker-url="<?= $view->e($pickerUrl('assignees')) ?>" data-picker-kind="assignees">Ещё исполнители</button><?php endif; ?>
+                        </div>
                     <?php endif; ?>
                     <div class="task-board-actions-row"><button class="task-board-button task-board-button--primary" type="submit">Добавить задачу</button></div>
                 </form>
@@ -171,25 +180,29 @@ ob_start();
                 <div class="task-board-section-title"><div><h2>Участники доски</h2><div class="task-board-hint">Владелец остаётся участником всегда. Существующие роли сохраняются; новые пользователи получают роль участника. Руководителей может исключить только владелец.</div></div></div>
                 <form action="<?= $view->e($view->route('task_board_members', ['uid' => $selectedUid])) ?>" method="post">
                     <?= $view->csrfInput() ?>
-                    <div class="task-board-users">
-                        <?php foreach ($activeUserRows as $candidate): ?>
+                    <input type="hidden" name="paged_members" value="1">
+                    <div class="task-board-users" data-board-picker="members" data-owner-role="<?= $view->e($selected['access_role'] ?? '') ?>">
+                        <?php foreach ($candidateRows as $candidate): ?>
                             <?php $candidateId = is_array($candidate) ? (int) ($candidate['id'] ?? 0) : 0; if (!is_array($candidate) || $candidateId === (int) ($selected['owner_user_id'] ?? 0)) { continue; } ?>
-                            <?php $memberRole = $memberIds[$candidateId] ?? null;
+                            <input type="hidden" name="visible_member_ids[]" value="<?= $view->e($candidateId) ?>">
+                            <?php $memberRole = $candidate['board_role'] ?? null;
                             $protectedManager = $memberRole === 'manager' && ($selected['access_role'] ?? '') !== 'owner'; ?>
                             <label class="task-board-user"><input type="checkbox" name="member_ids[]" value="<?= $view->e($candidateId) ?>" <?= $memberRole !== null ? 'checked' : '' ?> <?= $protectedManager ? 'disabled' : '' ?>><span><strong><?= $view->e($candidate['firstname'] ?? '') ?> <?= $view->e($candidate['lastname'] ?? '') ?></strong><small>@<?= $view->e($candidate['username'] ?? '') ?><?= $memberRole !== null ? ' · ' . $view->e(['manager' => 'Руководитель', 'viewer' => 'Наблюдатель', 'member' => 'Участник'][$memberRole] ?? 'Участник') : '' ?></small></span></label>
                         <?php endforeach; ?>
                     </div>
+                    <?php if (!empty($pickerMore['members'])): ?><button type="button" class="task-board-button" data-picker-next="2" data-picker-url="<?= $view->e($pickerUrl('members')) ?>" data-picker-kind="members">Ещё пользователи</button><?php endif; ?>
                     <div class="task-board-actions-row task-board-actions-row--spaced"><button class="task-board-button task-board-button--primary" type="submit">Сохранить состав</button></div>
                 </form>
             </section>
         <?php endif; ?>
 
         <section class="task-board-panel">
-            <div class="task-board-section-title"><div><h2>Задачи доски</h2><div class="task-board-hint">Перетаскивайте карточки между колонками — статус сохранится на сервере.</div></div></div>
+            <div class="task-board-section-title"><div><h2>Задачи доски</h2><div class="task-board-hint">Перетаскивайте карточки между колонками — статус сохранится на сервере. Счётчики сверху учитывают всю доску; в колонке показаны карточки текущей страницы.</div></div></div>
             <div class="task-board-columns" id="shared-task-board">
                 <?php foreach ($statusLabels + ['archive' => 'Архив'] as $statusCode => $statusLabel): ?>
                     <?php $tasksForStatus = array_values(array_filter($taskRows, static fn ($row): bool => is_array($row) && ($statusCode === 'archive' ? !empty($row['archived_at']) : (empty($row['archived_at']) && (string) ($row['status'] ?? '') === $statusCode)))); ?>
-                    <?php if ($statusCode === 'archive'): ?><details class="task-board-archive"><summary>Архив · <?= count($tasksForStatus) ?></summary><?php endif; ?>
+                    <?php $columnPage = max(1, (int) ($taskPages[$statusCode] ?? 1)); ?>
+                    <?php if ($statusCode === 'archive'): ?><details class="task-board-archive"<?= $columnPage > 1 ? ' open' : '' ?>><summary>Архив · <?= (int) ($statsData['archive'] ?? count($tasksForStatus)) ?></summary><?php endif; ?>
                     <div class="<?= $statusCode === 'archive' ? 'task-board-archive-content' : 'task-board-column' ?>" data-status="<?= $view->e($statusCode === 'archive' ? '' : $statusCode) ?>">
                         <div class="task-board-column__head"><h3><?= $view->e($statusLabel) ?></h3><span class="task-board-pill"><?= count($tasksForStatus) ?></span></div>
                         <div class="task-board-column__items">
@@ -217,6 +230,13 @@ ob_start();
                                 </article>
                             <?php endforeach; ?>
                         </div>
+                        <?php if ($columnPage > 1 || !empty($taskMore[$statusCode])): ?>
+                            <nav class="task-board-actions-row" aria-label="Страницы: <?= $view->e($statusLabel) ?>">
+                                <?php if ($columnPage > 1): ?><a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page, array_replace($taskPages, [$statusCode=>$columnPage-1]))) ?>">Назад</a><?php endif; ?>
+                                <span><?= $columnPage ?></span>
+                                <?php if (!empty($taskMore[$statusCode])): ?><a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page, array_replace($taskPages, [$statusCode=>$columnPage+1]))) ?>">Далее</a><?php endif; ?>
+                            </nav>
+                        <?php endif; ?>
                     </div>
                     <?php if ($statusCode === 'archive'): ?></details><?php endif; ?>
                 <?php endforeach; ?>

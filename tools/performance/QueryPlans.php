@@ -207,7 +207,7 @@ final class QueryPlans
             'dialog' => (int) $dialog, 'space' => (int) $space, 'object' => (int) $object,
             'service' => (int) $service, 'task_id' => (int) $task['id'], 'task_created' => $task['created_at'],
             'message_id' => (int) $message, 'search' => '%Performance%', 'user_search' => '%' . $prefix . '%',
-            'now' => gmdate('Y-m-d H:i:s'), 'open' => 'open',
+            'now' => gmdate('Y-m-d H:i:s'), 'open' => 'open', 'pending' => 'pending',
             'month_start' => gmdate('Y-m-d H:i:s', time() - 86400 * 15),
             'month_end' => gmdate('Y-m-d H:i:s', time() + 86400 * 15),
             'year_start' => gmdate('Y-m-d H:i:s', time() - 86400 * 180),

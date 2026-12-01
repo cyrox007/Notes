@@ -182,16 +182,20 @@
       "id": "tasks.board.items",
       "module": "tasks",
       "source": "modules/tasks/services/TaskBoardService.php",
-      "method": "listTasks",
+      "method": "taskRows",
       "source_methods": {
-        "listTasks": "7f972f8c"
+        "taskRows": "8691fee6"
       },
       "expressions": [
-        "\"SELECT i.*,creator.username AS creator_username\n             FROM task_board_items i\n             INNER JOIN users creator ON creator.id = i.creator_user_id\n             WHERE i.board_id = :board_id AND i.is_deleted = 0\n             ORDER BY FIELD(i.status,'pending','studying','in_progress','review','completed'),i.updated_at DESC,i.id DESC\""
+        "\"SELECT i.*,creator.username AS creator_username\n             FROM task_board_items i\n             INNER JOIN users creator ON creator.id = i.creator_user_id\n             WHERE i.board_id = :board_id AND i.is_deleted = 0\" . $filter .\n            \" ORDER BY FIELD(i.status,'pending','studying','in_progress','review','completed'),i.updated_at DESC,i.id DESC\" . $pagination"
       ],
-      "substitutions": {},
+      "substitutions": {
+        "$filter": " AND i.archived_at IS NULL AND i.status=:column",
+        "$pagination": " LIMIT 31 OFFSET 0"
+      },
       "params": {
-        "board_id": "board"
+        "board_id": "board",
+        "column": "pending"
       },
       "tables": [
         "task_board_items",
@@ -205,12 +209,15 @@
       "source": "modules/tasks/services/TaskBoardService.php",
       "method": "activeUsers",
       "source_methods": {
-        "activeUsers": "9b86a3e3"
+        "activeUsers": "722a382d"
       },
       "expressions": [
-        "\"SELECT id,uid,username,firstname,lastname\n             FROM users\n             WHERE is_active = 1 AND account_status = 'active'\n             ORDER BY firstname ASC,lastname ASC,username ASC,id ASC\""
+        "\"SELECT id,uid,username,firstname,lastname\n             FROM users\n             WHERE is_active = 1 AND account_status = 'active'\" . $exclude .\n             \" ORDER BY firstname ASC,lastname ASC,username ASC,id ASC\" . $pagination"
       ],
-      "substitutions": {},
+      "substitutions": {
+        "$exclude": "",
+        "$pagination": " LIMIT 51 OFFSET 0"
+      },
       "params": {},
       "tables": [
         "users"
@@ -271,12 +278,15 @@
       "source": "modules/files/services/FileShareService.php",
       "method": "folderView",
       "source_methods": {
-        "folderView": "2ce17464"
+        "folderView": "7f5f0303"
       },
       "expressions": [
-        "'SELECT id,uid,parent_id,name,extension,type,mime_type,size,updated_at '\n            . 'FROM user_files WHERE user_id = :user_id AND parent_id = :parent_id AND is_deleted = 0 '\n            . 'ORDER BY type DESC,name ASC'"
+        "'SELECT id,uid,parent_id,name,extension,type,mime_type,size,updated_at '\n            . 'FROM user_files WHERE user_id = :user_id AND parent_id = :parent_id AND is_deleted = 0 '\n            . 'ORDER BY type DESC,name ASC,id ASC LIMIT ' . (ListQuery::PAGE_SIZE + 1) . ' OFFSET ' . $offset"
       ],
-      "substitutions": {},
+      "substitutions": {
+        "(ListQuery::PAGE_SIZE + 1)": 51,
+        "$offset": 0
+      },
       "params": {
         "user_id": "owner",
         "parent_id": "folder"

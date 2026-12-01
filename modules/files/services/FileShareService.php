@@ -170,7 +170,7 @@ final class FileShareService
     }
 
     /** @return array{root:array<string,mixed>,current:array<string,mixed>,items:list<array<string,mixed>>,breadcrumb:list<array<string,mixed>>} */
-    public function folderView(string $token, ?string $folderUid = null): array
+    public function folderView(string $token, ?string $folderUid = null, int $page = 1): array
     {
         $root = $this->resolveRoot($token);
         if ((string) $root['type'] !== 'folder') {
@@ -186,17 +186,25 @@ final class FileShareService
             $current = $candidate;
         }
 
+        $page = ListQuery::pageNumber($page);
+        $offset = ($page - 1) * ListQuery::PAGE_SIZE;
         $items = $this->db()->fetchAll(
             'SELECT id,uid,parent_id,name,extension,type,mime_type,size,updated_at '
             . 'FROM user_files WHERE user_id = :user_id AND parent_id = :parent_id AND is_deleted = 0 '
-            . 'ORDER BY type DESC,name ASC',
+            . 'ORDER BY type DESC,name ASC,id ASC LIMIT ' . (ListQuery::PAGE_SIZE + 1) . ' OFFSET ' . $offset,
             [':user_id' => (int) $root['user_id'], ':parent_id' => (int) $current['id']]
         );
 
+        $hasMore = count($items) > ListQuery::PAGE_SIZE;
+        if ($hasMore) {
+            array_pop($items);
+        }
         return [
             'root' => $root,
             'current' => $current,
             'items' => $items,
+            'page' => $page,
+            'has_more' => $hasMore,
             'breadcrumb' => $this->sharedBreadcrumb((int) $root['id'], $current),
         ];
     }

@@ -7,6 +7,9 @@ $currentUser = isset($user) && is_array($user) ? $user : [];
 $access = isset($workspaceAccess) && is_array($workspaceAccess) ? $workspaceAccess : [];
 $fileItems = isset($files) && is_array($files) ? $files : [];
 $currentFolder = isset($current_folder) && is_array($current_folder) ? $current_folder : null;
+$page = max(1, (int) ($filesPage ?? 1));
+$hasNext = !empty($filesHasNextPage);
+$folderHref = $currentFolder === null ? $view->route('files') : $view->route('files_folder', ['folderId' => (int) $currentFolder['id']]);
 $crumbs = isset($breadcrumb) && is_array($breadcrumb) ? $breadcrumb : [];
 $canShareFiles = !empty($can_share_files);
 $maxUploadBytes = max(0, (int) ($max_upload_bytes ?? 0));
@@ -137,7 +140,7 @@ ob_start();
         <?php if ($fileItems === []): ?>
             <div class="file-manager__empty">
                 <i class="fa fa-folder-open-o" aria-hidden="true"></i>
-                <strong>Папка пуста</strong>
+                <strong><?= $page > 1 ? 'На этой странице файлов нет' : 'Папка пуста' ?></strong>
                 <p>Создайте папку или загрузите файл, чтобы начать.</p>
             </div>
         <?php else: ?>
@@ -183,6 +186,13 @@ ob_start();
                     </div>
                 <?php endforeach; ?>
             </div>
+        <?php endif; ?>
+        <?php if ($page > 1 || $hasNext): ?>
+            <nav class="file-manager__toolbar" aria-label="Страницы файлов">
+                <?php if ($page > 1): ?><a class="file-manager__btn file-manager__btn--secondary" href="<?= $view->e($folderHref . '?page=' . ($page - 1)) ?>">Назад</a><?php endif; ?>
+                <span>Страница <?= $page ?></span>
+                <?php if ($hasNext): ?><a class="file-manager__btn file-manager__btn--secondary" href="<?= $view->e($folderHref . '?page=' . ($page + 1)) ?>">Далее</a><?php endif; ?>
+            </nav>
         <?php endif; ?>
     </div>
 </div>

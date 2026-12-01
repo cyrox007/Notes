@@ -8,6 +8,15 @@ use Core\Request;
 
 final class ListQuery
 {
+    public const PAGE_SIZE = 50;
+
+    public static function pageNumber(mixed $value, int $limit = self::PAGE_SIZE): int
+    {
+        return filter_var($value, FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 1, 'max_range' => intdiv(PHP_INT_MAX, $limit)],
+        ]) ?: 1;
+    }
+
     /** @var list<int> */
     private const LIMITS = [10, 20, 50];
 
@@ -26,9 +35,9 @@ final class ListQuery
             $q = mb_substr($q, 0, 100);
         }
 
-        $page = max(1, (int) $request->get('page', 1));
         $requestedLimit = (int) $request->get('limit', $defaultLimit);
         $limit = in_array($requestedLimit, self::LIMITS, true) ? $requestedLimit : $defaultLimit;
+        $page = self::pageNumber($request->get('page', 1), $limit);
         $sort = (string) $request->get('sort', $defaultSort);
         if (!array_key_exists($sort, $sortColumns)) {
             $sort = $defaultSort;

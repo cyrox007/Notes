@@ -89,6 +89,7 @@ final class TasksRuntimeProvider implements ModuleRuntimeProvider
             ->add('POST', '/day-order', [TaskDayOrderController::class, 'move'], [LoginRequared::class, RequireTasksUse::class, CSRFMiddleware::class], 'task_day_order')
             ->add('POST', '/', [TaskController::class, 'create'], [LoginRequared::class, RequireTasksUse::class, EnforceTaskCreatePolicy::class], 'task_create')
             ->add('GET', '/boards', [TaskBoardController::class, 'index'], [LoginRequared::class, RequireTasksUse::class], 'task_boards')
+            ->add('GET', '/boards/picker', [TaskBoardController::class, 'picker'], [LoginRequared::class, RequireTasksUse::class], 'task_board_picker')
             ->add('POST', '/boards', [TaskBoardController::class, 'createBoard'], [LoginRequared::class, RequireTasksUse::class, CSRFMiddleware::class], 'task_board_create')
             ->add('POST', '/boards/{str:uid}/members', [TaskBoardController::class, 'saveMembers'], [LoginRequared::class, RequireTasksUse::class, CSRFMiddleware::class], 'task_board_members')
             ->add('POST', '/boards/{str:uid}/tasks', [TaskBoardController::class, 'createTask'], [LoginRequared::class, RequireTasksUse::class, CSRFMiddleware::class], 'task_board_task_create')

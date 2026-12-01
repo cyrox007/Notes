@@ -34,7 +34,17 @@ final class TaskBoardApiController
             return;
         }
 
-        $boards = (new TaskBoardService(DatabaseManager::getInstance()))->listBoards($owner);
+        $rawPage = $request->get('page', '1');
+        $page = filter_var($rawPage, FILTER_VALIDATE_INT, [
+            'options'=>['min_range'=>1, 'max_range'=>intdiv(PHP_INT_MAX, TaskBoardService::BOARD_PAGE_SIZE)],
+        ]);
+        if ($page === false) {
+            $this->respond(['error'=>'invalid_parameter', 'message'=>'Некорректная страница досок'], 422);
+            return;
+        }
+        $boards = (new TaskBoardService(DatabaseManager::getInstance()))->listBoards($owner, $page);
+        $hasMore = count($boards) > TaskBoardService::BOARD_PAGE_SIZE;
+        if ($hasMore) array_pop($boards);
         $items = array_map(static fn (array $board): array => [
             'uid' => (string) $board['uid'],
             'name' => (string) $board['name'],
@@ -44,7 +54,9 @@ final class TaskBoardApiController
             'task_count' => (int) $board['task_count'],
             'updated_at' => (string) $board['updated_at'],
         ], $boards);
-        $this->respond(['api_version' => 'v1', 'items' => $items], 200);
+        $this->respond(['api_version' => 'v1', 'items' => $items, 'page'=>$page,
+            'limit'=>TaskBoardService::BOARD_PAGE_SIZE, 'has_more'=>$hasMore,
+            'next_page'=>$hasMore ? $page + 1 : null], 200);
     }
 
     public function tasks(Request $request, string $boardUid): void

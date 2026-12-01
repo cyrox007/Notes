@@ -353,7 +353,7 @@ function checkIndexPlans(string $root, \Core\DatabaseManager $db, PDO $admin, \C
     $expect = [
         'profile.directory' => ['idx_users_active_directory',40],
         'profile.search' => ['idx_users_active_directory',40],
-        'tasks.board.people' => ['idx_users_active_directory',null],
+        'tasks.board.people' => ['idx_users_active_directory',51],
         'files.global.trash' => ['idx_file_space_nodes_trash',300],
         'files.global.root' => ['idx_file_space_nodes_parent',80],
     ];
@@ -374,6 +374,106 @@ function checkIndexPlans(string $root, \Core\DatabaseManager $db, PDO $admin, \C
             JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
     }
     echo 'Индексы: чистая схема, две попытки миграции, сохранность данных и планы без FORCE INDEX подтверждены.' . PHP_EOL;
+}
+
+/** Проверяем границы пользовательских реестров на неизменном большом наборе. */
+function checkPagedRegistries(string $root, \Core\DatabaseManager $db, int $owner, int $outsider): void
+{
+    require_once $root . '/modules/tasks/services/TaskBoardService.php';
+    require_once $root . '/modules/files/services/FileShareService.php';
+    $boards = new \App\Services\TaskBoardService($db);
+    $first = $boards->listBoards($owner, 1);
+    $second = $boards->listBoards($owner, 2);
+    checkPlans(count($first) === 51 && count($second) >= 10, 'Нет второй страницы досок');
+    array_pop($first);
+    $all = [...array_column($first,'id'),...array_column($second,'id')];
+    checkPlans(count($all) === count(array_unique($all)), 'Дубли досок');
+    checkPlans(!array_intersect($all,array_column($boards->listBoards($outsider,1),'id')), 'Раскрыта чужая доска');
+    $board = $db->fetchOne("SELECT b.id,b.uid FROM task_boards b JOIN task_board_items i ON i.board_id=b.id
+        WHERE b.owner_user_id=? GROUP BY b.id,b.uid ORDER BY COUNT(*) DESC LIMIT 1", [$owner]);
+    $uid = $board['uid'];
+    $allTasks = $boards->listTasks($owner,$uid);
+    $pages = [];
+    foreach (['pending','studying','in_progress','review','completed','archive'] as $status) {
+        $pages[$status] = 1;
+    }
+    $first = $boards->listTaskPages($owner,$uid,$pages);
+    checkPlans(count($first['items']) <= 180 && array_sum($first['counts']) === count($allTasks),
+        'Доска не ограничена или статистика посчитана по странице');
+    $seen = [];
+    foreach ($pages as $status => $page) {
+        $expected = array_values(array_filter($allTasks, static fn(array $item): bool =>
+            $status === 'archive' ? $item['archived_at'] !== null : $item['archived_at'] === null && $item['status'] === $status));
+        $ids = [];
+        do {
+            $data = $boards->listTaskPages($owner,$uid,[$status=>$page]);
+            $part = array_filter($data['items'], static fn(array $item): bool =>
+                $status === 'archive' ? $item['archived_at'] !== null : $item['archived_at'] === null && $item['status'] === $status);
+            checkPlans(count($part) <= 30, 'Переполнена колонка');
+            array_push($ids,...array_column($part,'id'));
+            $page++;
+        } while ($data['has_more'][$status]);
+        checkPlans($ids === array_column($expected,'id'), 'Потеря, дубли или порядок в колонке ' . $status);
+        array_push($seen,...$ids);
+    }
+    checkPlans(count($seen) === count(array_unique($seen)), 'Карточка повторяется в разных колонках');
+    try {
+        $boards->listTaskPages($outsider,$uid,[]);
+        throw new RuntimeException('Чужая доска доступна по странице');
+    } catch (DomainException $error) {
+        checkPlans($error->getCode() === 404,'Неожиданный отказ ACL');
+    }
+    $first = $boards->activeUsers(1,$owner);
+    $second = $boards->activeUsers(2,$owner);
+    array_pop($first);
+    checkPlans(count($first) === 50 && count($second) === 51
+        && !array_intersect(array_column($first,'id'),array_column($second,'id')), 'Дубли справочника');
+    $candidates = $boards->memberCandidates($owner,$uid,1);
+    checkPlans(count($candidates) === 51,'Не ограничен список кандидатов');
+    $original = $db->fetchAll('SELECT user_id,role FROM task_board_members WHERE board_id=? ORDER BY user_id',[(int)$board['id']]);
+    // Пустая видимая страница не должна удалить ни одного участника.
+    $boards->replaceMembers($owner,$uid,[],[]);
+    checkPlans($db->fetchAll('SELECT user_id,role FROM task_board_members WHERE board_id=? ORDER BY user_id',[(int)$board['id']]) === $original,
+        'Сохранение страницы удалило невидимых участников');
+
+    $folder = $db->fetchOne("SELECT id,uid FROM user_files WHERE user_id=? AND type='folder'
+        AND parent_id IS NULL ORDER BY (SELECT COUNT(*) FROM user_files c WHERE c.parent_id=user_files.id) DESC,id LIMIT 1",[$owner]);
+    // Временное право на чтение публичной ссылки. Только одноразовая БД.
+    $db->execute("INSERT IGNORE INTO user_roles(user_id,role_id) SELECT ?,id FROM roles WHERE code='superadmin'",[$owner]);
+    $token = bin2hex(random_bytes(32));
+    $db->execute('INSERT INTO file_shares(file_id,owner_user_id,share_token,is_active) VALUES (?,?,?,1)',[(int)$folder['id'],$owner,$token]);
+    try {
+        $shares = new \App\Services\FileShareService($db);
+        $expected = $db->fetchAll('SELECT id FROM user_files WHERE user_id=? AND parent_id=? AND is_deleted=0 ORDER BY type DESC,name ASC,id ASC',[$owner,(int)$folder['id']]);
+        checkPlans(count($expected) >= 1000,'Нет крупной публичной папки');
+        $ids = [];
+        $page = 1;
+        do {
+            $data = $shares->folderView($token,null,$page++);
+            checkPlans(count($data['items']) <= 50,'Переполнена публичная папка');
+            array_push($ids,...array_column($data['items'],'id'));
+        } while ($data['has_more']);
+        checkPlans($ids === array_column($expected,'id'),'Потеря, дубли или порядок файлов');
+        $foreign = $db->fetchValue("SELECT uid FROM user_files WHERE user_id=? AND type='folder' LIMIT 1",[$outsider]);
+        if ($foreign) {
+            try {
+                $shares->folderView($token,(string)$foreign,2);
+                throw new RuntimeException('Публичная ссылка раскрыла чужую папку');
+            } catch (DomainException $error) {
+                checkPlans($error->getCode() === 404,'Неожиданный отказ ACL файлов');
+            }
+        }
+        $db->execute('UPDATE file_shares SET is_active=0 WHERE share_token=?',[$token]);
+        try {
+            $shares->folderView($token,null,2);
+            throw new RuntimeException('Отозванная ссылка сохранила доступ к странице');
+        } catch (DomainException $error) {
+            checkPlans($error->getCode() === 404,'Неожиданный отказ отзыва ссылки');
+        }
+    } finally {
+        $db->execute('DELETE FROM file_shares WHERE share_token=?',[$token]);
+    }
+    echo "Пагинация: доски, шесть колонок, кандидаты, сохранение состава и публичная папка проверены.\n";
 }
 
 if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
@@ -465,6 +565,7 @@ try {
         checkCrewRevisionGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         checkTrashGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         checkIndexPlans($root, $db, $admin, $pdo->namespace, $command, $fixture, $credentials);
+        checkPagedRegistries($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         echo 'DBPREFIX=' . $prefix . ': ' . count($first['cases'])
             . " планов, распределения, границы объектов и повторное наполнение подтверждены.\n";
     }
