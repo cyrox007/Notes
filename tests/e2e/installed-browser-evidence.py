@@ -328,6 +328,12 @@ def check_workspace(driver, base):
           .catch(() => done({http: 0, status: 'error'}));
     """, base + "/api/notifications/push/status")
     require(push == {"http": 200, "status": "ok"}, "Статус Push не получен")
+    # Marionette WebDriver Refresh использует LOAD_FLAGS_BYPASS_CACHE.
+    # После принудительной перезагрузки контроллер Service Worker намеренно
+    # отсутствует (Mozilla #2088101). Проверяем PWA при обычном переходе,
+    # не отменяя проверку истории Messenger после принудительной перезагрузки.
+    driver.get(base + "/notes/")
+    wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".notes")))
     pwa_checks = check_pwa(driver, base, wait) + check_logout(driver, base, wait)
     return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "note-save", "private-draft-storage"] + file_checks + messenger_checks + ["push-status"] + pwa_checks
 
