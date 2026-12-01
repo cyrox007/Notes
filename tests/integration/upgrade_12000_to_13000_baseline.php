@@ -120,10 +120,10 @@ $storage = (string) getenv('UPGRADE_TEST_STORAGE');
 checkUpgrade(PHP_VERSION_ID >= 80400 && getenv('CI') === 'true', 'Испытание разрешено только в CI на PHP 8.4+');
 checkUpgrade($dbName === 'workspace_upgrade_13_test' && $host === '127.0.0.1', 'Требуется отдельная одноразовая локальная БД');
 checkUpgrade(in_array($prefix, ['', 'nt13_'], true), 'Неизвестный тестовый DBPREFIX');
-checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'backup', 'restore', 'verify'], true), 'Не задан опубликованный источник или режим');
+checkUpgrade(is_string($source) && $source !== $root && in_array($phase, ['prepare', 'backup', 'restore', 'verify-source', 'verify'], true), 'Не задан опубликованный источник или режим');
 checkUpgrade($storage !== '' && is_dir(dirname($storage)) && !is_link($storage), 'Не задан отдельный каталог испытания');
 
-$runtime = in_array($phase, ['restore', 'verify'], true) ? $root : $source;
+$runtime = in_array($phase, ['restore', 'verify-source', 'verify'], true) ? $root : $source;
 require_once $runtime . '/core/ModuleManifest.php';
 require_once $runtime . '/core/DatabaseOwnership.php';
 require_once $runtime . '/core/InstallerDatabaseService.php';
@@ -353,6 +353,11 @@ checkUpgrade($initial === $withoutLedger, 'Подготовка журнала �
 $checked = $preflight->check($db, 12000);
 checkUpgrade($checked['ledger_present'] && array_column($checked['pending_migrations'], 'name') === [$newMigration],
     'Предварительная проверка не выделила единственную новую миграцию');
+if ($phase === 'verify-source') {
+    checkUpgrade(snapshotDatabase($raw) === $tracked, 'Проверка миграции изменила исходную БД');
+    echo 'Исходный журнал готов, миграция индекса ожидает обновления.', PHP_EOL;
+    exit(0);
+}
 $applied = $runner->run(false, 12000);
 checkUpgrade($applied['applied'] === 1 && $applied['pending'] === 0, 'Не применена миграция индекса');
 $fileShares = $db->namespace->name('file_shares');
