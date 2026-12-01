@@ -224,7 +224,7 @@ $targetManifest = new MigrationManifest($root);
 $targetOwnership = DatabaseOwnership::fromPackageRoot($root);
 $newMigration = '20261201_file_shares_owner_created_index.sql';
 checkUpgrade([...$names, $newMigration] === $targetManifest->names(), 'Неизвестные новые SQL-миграции');
-checkUpgrade($sourceSelected === $targetOwnership->migrationNamesInCanonicalOrder($names), 'Изменился состав миграций модулей');
+checkUpgrade([...$sourceSelected, $newMigration] === $targetOwnership->migrationNamesInCanonicalOrder($targetManifest->names()), 'Изменился состав миграций модулей');
 checkUpgrade($sourceOwnership->tables() === $targetOwnership->tables(), 'Изменился состав таблиц');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
