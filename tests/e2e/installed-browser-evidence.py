@@ -5,6 +5,7 @@ import platform
 import subprocess
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -60,6 +61,47 @@ def check_workspace(driver, base):
     driver.find_element(By.CSS_SELECTOR, "#create-task-modal button[type='submit']").click()
     wait.until(lambda d: any(title in el.text for el in d.find_elements(By.CSS_SELECTOR, ".task-item")))
     require(driver.execute_script("return window.__notesWebDriverMarker") == marker, "AJAX перезагрузил документ")
+    # Используем те же реальные формы и селекторы, что и в AJAX-испытании.
+    driver.get(base + "/notes/")
+    note_name = "WebDriver note " + str(time.time_ns())
+    wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".notes__create input[name='notename']"))).send_keys(note_name)
+    driver.find_element(By.CSS_SELECTOR, ".notes__create button[type='submit']").click()
+    editor = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "form.note__edit textarea[name='content']")))
+    editor.send_keys("Закрытый тестовый текст " + note_name)
+    wait.until(lambda d: "только в открытом редакторе" in d.find_element(By.CSS_SELECTOR, ".note-draft-status").text)
+    require(driver.execute_script(
+        "return !Object.keys(localStorage).some(k => k.startsWith('workspace.note.draft:'))"
+    ), "Приватный черновик попал в localStorage")
+    driver.find_element(By.XPATH, "//form[contains(@class,'note__edit')]//button[normalize-space()='Сохранить текст']").click()
+    wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".note-draft-status").text == "Все изменения сохранены на сервере")
+
+    driver.get(base + "/files/")
+    stamp = str(time.time_ns())
+    folder_name = "WebDriver folder " + stamp
+    wait.until(EC.element_to_be_clickable((By.ID, "btn-create-folder"))).click()
+    wait.until(EC.visibility_of_element_located((By.ID, "folder-name-input"))).send_keys(folder_name)
+    driver.find_element(By.CSS_SELECTOR, "#modal-create-folder .modal-ok").click()
+    wait.until(lambda d: any(folder_name in el.text for el in d.find_elements(By.CSS_SELECTOR, ".file-manager__item")))
+    file_name = "webdriver-" + stamp + ".txt"
+    file_content = "Проверка содержимого " + stamp
+    with TemporaryDirectory() as temp_dir:
+        file_path = Path(temp_dir) / file_name
+        file_path.write_text(file_content, encoding="utf-8")
+        driver.find_element(By.ID, "file-input").send_keys(str(file_path))
+        file_item = wait.until(lambda d: next(
+            (el for el in d.find_elements(By.CSS_SELECTOR, ".file-manager__item")
+             if file_name in el.text), False
+        ))
+        file_id = file_item.get_attribute("data-id")
+        require(bool(file_id), "У загруженного файла отсутствует идентификатор")
+        downloaded = driver.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            fetch(arguments[0] + encodeURIComponent(arguments[1]) + '/', {credentials: 'same-origin', cache: 'no-store'})
+              .then(async r => done({http: r.status, text: await r.text()}))
+              .catch(() => done({http: 0, text: ''}));
+        """, base + "/files/get/", file_id)
+        require(downloaded == {"http": 200, "text": file_content}, "Содержимое скачанного файла не совпадает")
+
     push = driver.execute_async_script("""
         const done = arguments[arguments.length - 1];
         fetch(arguments[0], {credentials: 'same-origin'})
@@ -67,7 +109,7 @@ def check_workspace(driver, base):
           .catch(() => done({http: 0, status: 'error'}));
     """, base + "/api/notifications/push/status")
     require(push == {"http": 200, "status": "ok"}, "Статус Push не получен")
-    return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "push-status"]
+    return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "note-save", "private-draft-storage", "folder-create", "file-upload-download", "push-status"]
 
 
 def main():

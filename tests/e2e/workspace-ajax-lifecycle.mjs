@@ -72,6 +72,18 @@ try {
     await page.locator('#folder-name-input').fill(`AJAX folder ${stamp}`);
     await page.locator('#modal-create-folder .modal-ok').click();
     await page.locator('.file-manager__item').filter({ hasText: `AJAX folder ${stamp}` }).waitFor();
+    const fileName = `ajax-${stamp}.txt`;
+    const fileContent = `Проверка содержимого ${stamp}`;
+    await page.locator('#file-input').setInputFiles({ name: fileName, mimeType: 'text/plain', buffer: Buffer.from(fileContent, 'utf8') });
+    const fileItem = page.locator('.file-manager__item').filter({ has: page.getByText(fileName, { exact: true }) });
+    await fileItem.waitFor();
+    const fileId = await fileItem.getAttribute('data-id');
+    assert.ok(fileId, 'У загруженного файла отсутствует идентификатор');
+    const downloaded = await page.evaluate(async url => {
+        const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+        return { status: response.status, text: await response.text() };
+    }, base + '/files/get/' + encodeURIComponent(fileId) + '/');
+    assert.deepEqual(downloaded, { status: 200, text: fileContent }, 'Содержимое скачанного файла не совпадает');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
     await visit('profile');
     await page.locator('.profile__edit_user-info').click();

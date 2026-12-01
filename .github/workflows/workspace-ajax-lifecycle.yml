@@ -74,7 +74,12 @@ jobs:
             local name="$1" key="$2" uri="$3" component="$4" package="$5"
             curl --fail --silent --show-error --location --max-time 60 "$key" | sudo gpg --dearmor --yes -o "/usr/share/keyrings/notes-${name}.gpg"
             printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/notes-%s.gpg] %s stable %s\n' "$name" "$uri" "$component" | sudo tee "/etc/apt/sources.list.d/notes-${name}.list" >/dev/null
-            sudo apt-get -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/notes-${name}.list" -o Dir::Etc::sourceparts="-" update
+            # Обновление одного репозитория не должно удалять индексы Ubuntu:
+            # иначе APT не найдёт системные зависимости браузера.
+            sudo apt-get --no-list-cleanup -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/notes-${name}.list" -o Dir::Etc::sourceparts="-" update
+            if [[ "$name" == "opera" ]]; then
+              apt-cache policy libqt5core5a libqt5gui5 libqt5widgets5 opera-stable
+            fi
             sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$package"
           )
           if install_browser opera https://deb.opera.com/archive.key https://deb.opera.com/opera-stable/ non-free opera-stable; then
