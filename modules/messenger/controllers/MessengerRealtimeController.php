@@ -216,8 +216,10 @@ final class MessengerRealtimeController extends Controller
             ];
         }
         $actions = [];
-        if ($scope !== 'page') {
-            $actions[] = ['DialogStateSocket:list', $scope === 'notifications' ? ['scope'=>'muted'] : []];
+        if ($scope === 'notifications') {
+            $actions[] = ['DialogStateSocket:list', ['scope'=>'muted']];
+        } elseif ($scope !== 'page') {
+            $actions[] = ['DialogStateSocket:list', []];
         }
         $actions[] = $dialogPayload === [] ? ['MessangerSocket:get_dialogs', []] : ['MessangerSocket:get_dialogs', $dialogPayload];
         if ($dialogUid !== '') {

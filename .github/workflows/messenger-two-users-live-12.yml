@@ -67,6 +67,7 @@ jobs:
           node --check modules/admin/assets/admin-page.js
           node --check modules/admin/assets/admin-settings-nav.js
           node --check tests/e2e/admin-lifecycle.mjs
+          node tests/integration/messenger_transport_parity_runtime.mjs
           grep -Fq '"mode": "isolated"' modules/admin/module.json
           grep -Fq 'RequireAdminAccess::class' modules/admin/AdminRuntimeProvider.php
           grep -Fq 'RequireAdminUsersManage::class' modules/admin/AdminRuntimeProvider.php

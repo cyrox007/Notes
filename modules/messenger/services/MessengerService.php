@@ -166,6 +166,7 @@ final class MessengerService
             $members = $participants[$dialogId] ?? [];
             $row['participants'] = $members;
             $row['unread_count'] = (int) ($row['unread_count'] ?? 0);
+            $row['muted'] = !empty($row['muted_until']) && strtotime((string) $row['muted_until']) > time();
 
             if ($row['type'] === 'private') {
                 $partner = null;
@@ -202,7 +203,7 @@ final class MessengerService
 
             unset($row['last_message']);
             if ($summaryOnly) {
-                $row = array_intersect_key($row, array_flip(['uid','title','unread_count','last_message_preview','muted_until']));
+                $row = array_intersect_key($row, array_flip(['uid','title','unread_count','last_message_preview','muted_until','muted']));
             }
         }
         unset($row);

@@ -54,8 +54,7 @@
         }
 
         function showDialogUpdate(dialog) {
-            if (!dialog?.uid || isMuted(dialog.uid) ||
-                (dialog.muted_until && Date.parse(String(dialog.muted_until).replace(' ', 'T')) > Date.now())) return;
+            if (!dialog?.uid || isMuted(dialog.uid) || dialog.muted === true) return;
 
             const title = String(dialog.title || 'Мессенджер').trim() || 'Мессенджер';
             const text = String(dialog.last_message_preview || '').replace(/\s+/g, ' ').trim();

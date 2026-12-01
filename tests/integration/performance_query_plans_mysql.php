@@ -420,14 +420,24 @@ function checkPagedRegistries(string $root, \Core\DatabaseManager $db, int $owne
     checkPlans($trashIds === $expectedTrash, 'Потеря, дубли или утечка ACL корзины');
     echo 'Корзина: ' . count($trashIds) . " доступных объектов без дублей.\n";
     require_once $root . '/modules/messenger/services/MessengerService.php';
+    require_once $root . '/modules/messenger/handlers/MessengerCrypto.php';
     $ownerUid = (string) $db->fetchValue('SELECT uid FROM users WHERE id=?', [$owner]);
     $outsiderUid = (string) $db->fetchValue('SELECT uid FROM users WHERE id=?', [$outsider]);
+    $sender = (int) $db->fetchValue('SELECT id FROM users WHERE id<>? AND id<>? AND is_active=1 ORDER BY id LIMIT 1',[$owner,$outsider]);
+    checkPlans($sender > 0,'Нет синтетического отправителя');
+    $mutedUid = '';
     for ($i = 0; $i < 110; $i++) {
         $uid = \Core\Uuid::v4();
         $db->execute("INSERT INTO dialogs(uid,type,name,created_by) VALUES (?,'group',?,?)", [$uid, 'Пагинация диалогов ' . $i, $owner]);
         $dialog = (int) $db->fetchValue('SELECT id FROM dialogs WHERE uid=?', [$uid]);
-        $db->execute("INSERT INTO user_to_dialogs(dialog_id,user_id,role,archived_at) VALUES (?,?,'owner',?)",
-            [$dialog,$owner,$i < 55 ? '2026-10-30 12:00:00' : null]);
+        $db->execute("INSERT INTO user_to_dialogs(dialog_id,user_id,role,archived_at,muted_until) VALUES (?,?,'owner',?,?)",
+            [$dialog,$owner,$i < 55 ? '2026-10-30 12:00:00' : null,$i === 0 ? date('Y-m-d H:i:s',time()+3600) : null]);
+        if ($i === 0) $mutedUid = $uid;
+        // Больше одного пакета непрочитанных; отправитель должен иметь членство.
+        $db->execute("INSERT INTO user_to_dialogs(dialog_id,user_id,role) VALUES (?,?,'member')",[$dialog,$sender]);
+        $messageUid = \Core\Uuid::v4();
+        $db->execute('INSERT INTO messages(uid,dialog_id,from_user_id,message) VALUES (?,?,?,?)',
+            [$messageUid,$dialog,$sender,\App\Helpers\MessengerCrypto::encrypt('Проверка сводки '.$i,$messageUid)]);
     }
     $messenger = new \App\Services\MessengerService($db);
     $firstContacts = $messenger->contactPage($owner);
@@ -451,8 +461,15 @@ function checkPagedRegistries(string $root, \Core\DatabaseManager $db, int $owne
     $unreadFull = $messenger->listDialogs($ownerUid,null,51,'all',null,true);
     $compact = $messenger->notificationDialogs($ownerUid);
     $expectedCompact = array_map(static fn(array $row): array => array_intersect_key($row,
-        array_flip(['uid','title','unread_count','last_message_preview','muted_until'])), $unreadFull);
-    checkPlans($compact === $expectedCompact,'Сводка уведомлений отличается от полной выдачи');
+        array_flip(['uid','title','unread_count','last_message_preview','muted_until','muted'])), $unreadFull);
+    checkPlans(count($compact) > 100 && $compact === $expectedCompact,'Сводка уведомлений отличается от полной выдачи или не проверен второй пакет');
+    $muted = array_column($stateService->listStates($ownerUid,true),null,'dialog_uid');
+    $compactByUid = array_column($compact,null,'uid');
+    checkPlans(isset($muted[$mutedUid]) && $compactByUid[$mutedUid]['muted'] === true,
+        'Непрочитанный чат с отключёнными уведомлениями потерял состояние');
+    $preview = $messenger->dialogPage($ownerUid,0,'all','Проверка сводки 109');
+    checkPlans(count($preview['items']) === 1 && $preview['items'][0]['last_message_preview'] === 'Проверка сводки 109',
+        'Поиск по расшифрованному предпросмотру не работает');
     checkPlans(array_sum(array_column($compact,'unread_count')) === array_sum(array_column($reference,'unread_count')),
         'Глобальный счётчик зависит от страницы');
     echo 'Сводка Messenger: ' . count($reference) . ' диалогов, ' . count($compact) . " непрочитанных, без состава групп.\n";

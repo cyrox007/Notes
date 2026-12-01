@@ -78,7 +78,7 @@ final class MessangerSocket
                         $current ??= $this->messenger->listDialogs($userUid, 0, 1, 'all', $currentUid)[0] ?? null;
                         $currentAvailable = $current !== null;
                         if ($currentAvailable) {
-                            $currentState = array_intersect_key($current, array_flip(['pinned_at','archived_at','muted_until']));
+                            $currentState = array_intersect_key($current, array_flip(['pinned_at','archived_at','muted_until','muted']));
                         }
                     }
                 }

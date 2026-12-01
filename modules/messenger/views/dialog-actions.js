@@ -30,7 +30,7 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
                 pinned_at: row.pinned_at || null,
                 archived: Boolean(row.archived_at),
                 archived_at: row.archived_at || null,
-                muted: Boolean(row.muted_until) && Date.parse(String(row.muted_until).replace(' ', 'T')) > Date.now(),
+                muted: Boolean(row.muted),
                 muted_until: row.muted_until || null
             } : null;
             return state || states.get(dialogUid) || {
@@ -228,7 +228,7 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
                     const current = app.currentDialog?.uid === data.dialog_uid ? app.currentDialog : null;
                     for (const target of [row,current]) {
                         if (!target) continue;
-                        for (const key of ['pinned_at','archived_at','muted_until']) {
+                        for (const key of ['pinned_at','archived_at','muted_until','muted']) {
                             if (Object.hasOwn(data,key)) target[key] = data[key];
                         }
                     }
