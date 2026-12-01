@@ -267,6 +267,29 @@ final class DefectsApiController extends Controller
         }, heavy: true);
     }
 
+    public function enqueueImport(Request $request, string $action): void
+    {
+        $this->handle($request, 'defects.manage', function (int $actor) use ($request, $action): array {
+            $hash = $request->rawPost('expected_hash');
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+            return ['job_id' => DefectReportJobQueue::forInstallation()->enqueueImport(
+                $actor, 'import-' . $action, $this->uploadedText($request), is_string($hash) ? $hash : null
+            )];
+        }, 202);
+    }
+
+    public function importJob(Request $request, string $id): void
+    {
+        $this->handle($request, 'defects.manage', static function (int $actor) use ($id): array {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+            return DefectReportJobQueue::forInstallation()->status($actor, $id, import: true);
+        });
+    }
+
     private function uploadedText(Request $request): string
     {
         $file = $request->file('file');

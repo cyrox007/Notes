@@ -188,10 +188,30 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
         $('[data-defects-count-closed]').textContent = String(count('closed'));
         $('[data-defects-count-overdue]').textContent = String(report.overdue || 0);
     };
+    const waitForJob = async (path, active) => {
+        const deadline = Date.now() + 90000;
+        while (active() && Date.now() < deadline) {
+            const job = await request(path);
+            if (!active()) return null;
+            if (job.state === 'ready') return job;
+            if (job.state !== 'queued') throw new Error('Фоновое задание завершилось ошибкой');
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+        if (active()) throw new Error('Задание ещё выполняется. Проверьте результат позже.');
+        return null;
+    };
     const summaryLoad = async (sequence) => {
         const query = new URLSearchParams({ ...queryFilters(false), status: 'all', area_limit: '1' });
-        const { report } = await request(api + '/report?' + query);
-        if (sequence === state.sequence) showSummary(report);
+        if (root.dataset.backgroundReports !== '1') {
+            const { report } = await request(api + '/report?' + query);
+            if (sequence === state.sequence) showSummary(report);
+            return;
+        }
+
+        const { job_id: jobId } = await request(api + '/report-jobs?' + query, {});
+        const job = await waitForJob(api + '/report-jobs/' + encodeURIComponent(jobId),
+            () => root.isConnected && sequence === state.sequence);
+        if (job) showSummary(job.report);
     };
     const isOverdue = (item) => item.status === 'open'
         && new Date(String(item.due_at).replace(' ', 'T') + 'Z').getTime() < Date.now();
@@ -299,7 +319,13 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
             if (!results.querySelector('[data-defect-id]')) {
                 results.append(element('p', 'defects-empty', 'По выбранным условиям записей нет'));
             }
-            if (reset) await summaryLoad(sequence);
+            if (reset && root.dataset.backgroundReports === '1') {
+                void summaryLoad(sequence).catch(error => {
+                    if (root.isConnected && sequence === state.sequence) feedbackMessage(errorText(error), true);
+                });
+            } else if (reset) {
+                await summaryLoad(sequence);
+            }
         } catch (error) {
             if (sequence === state.sequence) feedbackMessage(errorText(error), true);
         } finally {
@@ -1013,12 +1039,21 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
             const body = new FormData();
             body.append('file', file.files[0]);
             if (expectedHash) body.append('expected_hash', expectedHash);
-            const response = await pageScope.fetch(api + '/import/' + action, {
+            const background = root.dataset.backgroundReports === '1';
+            const route = background ? '/import-jobs/' : '/import/';
+            const response = await pageScope.fetch(api + route + action, {
                 method: 'POST', credentials: 'same-origin',
                 headers: { Accept: 'application/json', 'X-CSRF-Token': csrf?.value || '' }, body,
             });
             const result = await response.json();
             if (!response.ok || result.status !== 'ok') throw new Error(result.message || 'Ошибка импорта');
+            if (background) {
+                output.textContent = 'Импорт поставлен в очередь';
+                const job = await waitForJob(api + '/import-jobs/' + encodeURIComponent(result.job_id),
+                    () => root.isConnected);
+                if (!job) throw new DOMException('Страница закрыта', 'AbortError');
+                return job.result;
+            }
             return result;
         };
         previewButton.addEventListener('click', async () => {

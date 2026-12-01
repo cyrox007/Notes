@@ -41,6 +41,21 @@ final class DefectReportJobQueue
                 throw new \InvalidArgumentException('Некорректный фильтр фонового отчёта');
             }
         }
+        return $this->enqueueJob($actor, 'report', compact('filters', 'after', 'limit'));
+    }
+
+    public function enqueueImport(int $actor, string $kind, string $contents, ?string $hash): string
+    {
+        if ($actor < 1 || !in_array($kind, ['import-preview', 'import-apply'], true)
+            || strlen($contents) < 1 || strlen($contents) > 524288
+            || ($kind === 'import-apply' && (!is_string($hash) || !hash_equals(hash('sha256', $contents), $hash)))) {
+            throw new \InvalidArgumentException('Некорректный файл импорта или изменившийся хэш');
+        }
+        return $this->enqueueJob($actor, $kind, ['contents' => base64_encode($contents), 'hash' => $hash]);
+    }
+
+    private function enqueueJob(int $actor, string $kind, array $payload): string
+    {
         $lock = $this->lock('queue');
         if ($lock === null) {
             throw new DomainException('Очередь отчётов занята', 429);
@@ -56,7 +71,7 @@ final class DefectReportJobQueue
                 }
                 ++$active;
                 if ($job['actor'] === $actor && $job['state'] === 'queued') {
-                    if ($job['filters'] === $filters && $job['after'] === $after && $job['limit'] === $limit) {
+                    if (($job['kind'] ?? 'report') === $kind && $this->payload($job) === $payload) {
                         return $job['id'];
                     }
                     throw new DomainException('Для пользователя уже поставлен отчёт', 429);
@@ -68,7 +83,7 @@ final class DefectReportJobQueue
             $id = bin2hex(random_bytes(16));
             $this->write($this->path($id), [
                 'id' => $id, 'actor' => $actor, 'state' => 'queued', 'expires' => time() + self::LIFETIME,
-                'filters' => $filters, 'after' => $after, 'limit' => $limit,
+                'kind' => $kind, 'payload' => $payload,
             ]);
             return $id;
         } finally {
@@ -76,18 +91,19 @@ final class DefectReportJobQueue
         }
     }
 
-    public function status(int $actor, string $id): array
+    public function status(int $actor, string $id, bool $import = false): array
     {
         $path = $this->path($id);
         $job = is_file($path) ? $this->read($path) : null;
-        if ($job === null || $job['actor'] !== $actor || $job['expires'] <= time()) {
+        if ($job === null || $job['actor'] !== $actor || $job['expires'] <= time()
+            || (($job['kind'] ?? 'report') !== 'report') !== $import) {
             throw new DomainException('Отчёт не найден', 404);
         }
-        return ['state' => $job['state'], 'report' => $job['report'] ?? null];
+        return ['state' => $job['state'], ($import ? 'result' : 'report') => $job['report'] ?? null];
     }
 
-    /** @param callable(int,array,int,int):array $report */
-    public function runOne(callable $report): bool
+    /** @param callable(int,string,array):array $process */
+    public function runOne(callable $process): bool
     {
         $lock = $this->lock('worker');
         if ($lock === null) {
@@ -105,12 +121,13 @@ final class DefectReportJobQueue
                     continue;
                 }
                 try {
-                    $job['report'] = $report($job['actor'], $job['filters'], $job['after'], $job['limit']);
+                    $job['report'] = $process($job['actor'], $job['kind'] ?? 'report', $this->payload($job));
                     $job['state'] = 'ready';
                 } catch (Throwable $error) {
                     $job['state'] = 'failed';
                     error_log('Defect report job failed: ' . $error::class);
                 }
+                unset($job['payload'], $job['filters'], $job['after'], $job['limit']);
                 $job['expires'] = time() + self::LIFETIME;
                 $this->write($path, $job);
                 return true;
@@ -119,6 +136,12 @@ final class DefectReportJobQueue
         } finally {
             fclose($lock);
         }
+    }
+
+    private function payload(array $job): array
+    {
+        // Accept reports queued by the previous release.
+        return $job['payload'] ?? ['filters' => $job['filters'], 'after' => $job['after'], 'limit' => $job['limit']];
     }
 
     private function path(string $id): string

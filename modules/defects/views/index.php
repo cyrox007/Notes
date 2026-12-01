@@ -6,7 +6,7 @@ declare(strict_types=1);
 $baseUrl = rtrim((string) ($base_url ?? ''), '/');
 ob_start();
 ?>
-<div id="defects-workspace" class="defects-workspace ui-form" data-base-url="<?= $view->e($baseUrl) ?>">
+<div id="defects-workspace" class="defects-workspace ui-form" data-base-url="<?= $view->e($baseUrl) ?>" data-background-reports="<?= getenv('DEFECTS_BACKGROUND_REPORTS') === '1' ? '1' : '0' ?>">
     <?= $csrf_input ?? '' ?>
     <header class="module-page-header defects-heading">
         <div>
