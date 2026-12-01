@@ -137,15 +137,44 @@ final class FileSpaceObjectService
     /** @return list<array<string,mixed>> */
     public function trash(int $actorId): array
     {
-        $space = $this->access->space();
-        $stmt = $this->db->prepare(
+        return $this->visibleTrash($actorId, $this->trashRows((int) $this->access->space()['id'], 0));
+    }
+
+    /** @return array{items:list<array<string,mixed>>,next_offset:?int} */
+    public function trashPage(int $actorId, int $offset = 0): array
+    {
+        if ($offset < 0 || $offset > PHP_INT_MAX - 300) {
+            throw new InvalidArgumentException('Некорректная позиция корзины');
+        }
+        // Смещение учитывает скрытые строки, но их содержимое не передаётся.
+        $rows = $this->trashRows((int) $this->access->space()['id'], $offset);
+        $visible = array_column($this->visibleTrash($actorId, $rows), null, 'id');
+        $items = [];
+        foreach ($rows as $i => $row) {
+            if (!isset($visible[(int) $row['id']])) {
+                continue;
+            }
+            if (count($items) === 50) {
+                return ['items' => $items, 'next_offset' => $offset + $i];
+            }
+            $items[] = $visible[(int) $row['id']];
+        }
+        return ['items' => $items, 'next_offset' => count($rows) === 300 ? $offset + 300 : null];
+    }
+
+    private function trashRows(int $spaceId, int $offset): array
+    {
+        return $this->db->fetchAll(
             'SELECT n.id,n.uid,n.name,n.node_type,n.parent_id,n.created_by,n.version,n.deleted_at,
                     n.storage_key,n.byte_size
              FROM file_space_nodes n WHERE n.space_id=:space AND n.is_deleted=1
-             ORDER BY n.deleted_at DESC,n.id DESC LIMIT 300'
+             ORDER BY n.deleted_at DESC,n.id DESC LIMIT 300 OFFSET ' . $offset,
+            [':space' => $spaceId]
         );
-        $stmt->execute([':space' => (int) $space['id']]);
-        $nodes = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    private function visibleTrash(int $actorId, array $nodes): array
+    {
         $parentIds = array_values(array_unique(array_map(
             static fn (array $node): ?int => $node['parent_id'] === null ? null : (int) $node['parent_id'],
             $nodes

@@ -382,6 +382,33 @@ function checkPagedRegistries(string $root, \Core\DatabaseManager $db, int $owne
     require_once $root . '/modules/tasks/services/TaskBoardService.php';
     require_once $root . '/modules/files/services/FileShareService.php';
     $boards = new \App\Services\TaskBoardService($db);
+    $access = new \App\Services\Files\FileSpaceAccessService($db);
+    $objects = new \App\Services\Files\FileSpaceObjectService($db, $access);
+    $spaceId = (int) $access->space()['id'];
+    $allTrash = $db->fetchAll('SELECT id,parent_id FROM file_space_nodes WHERE space_id=? AND is_deleted=1 ORDER BY deleted_at DESC,id DESC', [$spaceId]);
+    checkPlans(count($allTrash) > 300, 'Недостаточно данных корзины');
+    $expectedTrash = [];
+    foreach (array_chunk($allTrash, 300) as $batch) {
+        $parents = $access->restoreContainerVersions($owner, array_values(array_unique(array_map(
+            static fn(array $row): ?int => $row['parent_id'] === null ? null : (int) $row['parent_id'], $batch
+        ), SORT_REGULAR)));
+        foreach ($batch as $row) {
+            $key = $row['parent_id'] === null ? 'root' : 'node:' . $row['parent_id'];
+            if (isset($parents[$key])) $expectedTrash[] = (int) $row['id'];
+        }
+    }
+    $trashIds = [];
+    $offset = 0;
+    do {
+        $page = $objects->trashPage($owner, $offset);
+        checkPlans(count($page['items']) <= 50, 'Переполнение страницы корзины');
+        array_push($trashIds, ...array_column($page['items'], 'id'));
+        $next = $page['next_offset'];
+        checkPlans($next === null || $next > $offset, 'Цикл страниц корзины');
+        $offset = $next;
+    } while ($offset !== null);
+    checkPlans($trashIds === $expectedTrash, 'Потеря, дубли или утечка ACL корзины');
+    echo 'Корзина: ' . count($trashIds) . " доступных объектов без дублей.\n";
     $first = $boards->listBoards($owner, 1);
     $second = $boards->listBoards($owner, 2);
     checkPlans(count($first) === 51 && count($second) >= 10, 'Нет второй страницы досок');
