@@ -82,14 +82,18 @@ try {
     $service = new \Core\ServiceLog($temp . '/service-events.jsonl', $root);
     $service->record('database.fixture', 'error', 'database', [
         'message' => 'EXCEPTION-MUST-NOT-LEAK', 'error_code' => '23000',
-        'nested' => ['apiKey' => 'KEY-MUST-NOT-LEAK', 'safe' => 'visible'],
+        'query_type' => 'SELECT', 'query_count' => 3,
+        'nested' => ['apiKey' => 'KEY-MUST-NOT-LEAK', 'APIKey' => 'ACRONYM-MUST-NOT-LEAK',
+            'DBPASS' => 'DBPASS-MUST-NOT-LEAK', 'safe' => 'visible'],
         'url' => '/files?ticket=URL-MUST-NOT-LEAK',
     ]);
     $serviceBytes = (string) file_get_contents($service->path());
-    foreach (['EXCEPTION-MUST-NOT-LEAK','KEY-MUST-NOT-LEAK','URL-MUST-NOT-LEAK'] as $secret) {
+    foreach (['EXCEPTION-MUST-NOT-LEAK','KEY-MUST-NOT-LEAK','URL-MUST-NOT-LEAK','ACRONYM-MUST-NOT-LEAK','DBPASS-MUST-NOT-LEAK'] as $secret) {
         observabilityAssert(!str_contains($serviceBytes, $secret), 'сервисный журнал раскрыл секрет');
     }
-    observabilityAssert(str_contains($serviceBytes, '23000') && str_contains($serviceBytes, 'visible'),
+    observabilityAssert(str_contains($serviceBytes, '23000') && str_contains($serviceBytes, 'visible')
+        && ($service->tail()[0]['context']['query_type'] ?? '') === 'SELECT'
+        && ($service->tail()[0]['context']['query_count'] ?? null) === 3,
         'сервисный журнал потерял структурированную диагностику');
     file_put_contents($service->path(), json_encode(['schema'=>1,'event'=>'legacy.fixture','context'=>[
         'message'=>'LEGACY-MUST-NOT-LEAK','error_code'=>'fixture']]) . PHP_EOL, FILE_APPEND);
@@ -99,6 +103,8 @@ try {
     // Реальные SQLite-операции через DatabaseManager и UserActionLog, без внешнего сервера.
     $pdo = PDO::connect('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
     $pdo->createFunction('NOW', static fn (int $precision): string => '2026-12-01 00:00:00', 1);
+    $previousErrorLog = ini_get('error_log');
+    ini_set('error_log', $temp . '/database-runtime.log');
     $db = \Core\DatabaseManager::forConnection($pdo, true);
     $db->execute('CREATE TABLE users(id INTEGER,uid TEXT,username TEXT)');
     $db->execute("INSERT INTO users VALUES(7,'fixture-user','fixture')");
@@ -125,6 +131,10 @@ try {
         'диагностика БД раскрыла значения или потеряла тип операции');
     observabilityAssert(!str_contains(\Core\DatabaseSqlInspector::diagnosticQuery('UNRECOGNIZEDSECRETVALUE',[]),'UNRECOGNIZEDSECRETVALUE'),
         'неизвестный SQL-токен попал в диагностику');
+    $runtimeBytes = (string) file_get_contents($temp . '/database-runtime.log');
+    ini_set('error_log', (string) $previousErrorLog);
+    observabilityAssert(!str_contains($runtimeBytes, 'MUST-NOT-LEAK') && str_contains($runtimeBytes,'SELECT'),
+        'штатный вывод PHP раскрыл SQL-параметры');
     unset($audit,$db,$pdo);
 
     $lines = array_values(array_filter(explode("\n", trim($raw))));

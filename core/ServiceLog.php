@@ -22,7 +22,7 @@ final class ServiceLog
     private const MAX_FILE_BYTES = 5242880;
     private const MAX_CONTEXT_ITEMS = 40;
     private const LEVELS = ['info', 'warning', 'error', 'critical'];
-    private const SENSITIVE_KEY = '/(?:^|_)(password|passphrase|secret|token|authorization|cookie|csrf|session|license|credential|credentials|ticket|private_key|api_key|message|content|body|payload|sql|query|params|parameters|exception|trace|request_path)(?:$|_)/i';
+    private const SENSITIVE_KEY = '/(?:^|_)(password|passwd|passphrase|pwd|dbpass|secret|token|accesstoken|refreshtoken|clientsecret|authorization|cookie|csrf|session|license|credential|credentials|ticket|private_key|privatekey|api_key|apikey|message|content|body|payload|sql|query|params|parameters|exception|trace|request_path)(?:$|_)/i';
 
     private string $path;
     private string $appRoot;
@@ -82,8 +82,13 @@ final class ServiceLog
     public static function isSensitiveContextKey(string $key): bool
     {
         // Проверяем исходное имя до обрезки; учитываем camelCase и разделители.
+        $key = preg_replace('/([A-Z]+)([A-Z][a-z])/', '$1_$2', $key) ?? $key;
         $key = preg_replace('/([a-z0-9])([A-Z])/', '$1_$2', $key) ?? $key;
         $key = strtolower(preg_replace('/[^a-zA-Z0-9]+/', '_', $key) ?? $key);
+        // Эти поля содержат технические метаданные, а не тело SQL/сообщения.
+        if (in_array($key, ['query_type', 'query_count', 'message_type', 'message_uid', 'message_id', 'payload_size'], true)) {
+            return false;
+        }
         return preg_match(self::SENSITIVE_KEY, $key) === 1;
     }
 
