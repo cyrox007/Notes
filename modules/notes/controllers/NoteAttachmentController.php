@@ -289,6 +289,9 @@ final class NoteAttachmentController extends Controller
             $this->notFound();
             return;
         }
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         $size = filesize($path);
         if ($size === false || $size <= 0) {
             $this->notFound();

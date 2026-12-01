@@ -23,7 +23,10 @@ $transfers = new FileSpaceTransferService(
     $access,
     new \Core\MutationCommandStore(),
     $privateRoot,
-    static fn (string $source, string $destination): bool => copy($source, $destination)
+    static function (string $source, string $destination) use ($pdo): bool {
+        filespaceCheck(!$pdo->inTransaction(), 'байты загрузки перемещаются до SQL-транзакции');
+        return copy($source, $destination);
+    }
 );
 
 filespaceCheck(!$access->decision($member, 'global', null, 'upload')['allowed'],
@@ -64,6 +67,8 @@ $stale = $transfers->upload(
 );
 filespaceCheck($stale['error'] === 'version_conflict' && $stale['current_version'] === 8,
     'устаревшая вкладка не загружает файл в изменённый каталог');
+filespaceCheck(count(glob($privateRoot . '/file_spaces/global/*') ?: []) === 1,
+    'повтор и конфликт удаляют временные байты, оставляя ровно один файл');
 
 $download = $transfers->download($reader, $fileId);
 filespaceCheck($download['name'] === 'Инструкция.txt'

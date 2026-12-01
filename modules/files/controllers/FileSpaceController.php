@@ -28,10 +28,12 @@ final class FileSpaceController extends Controller
             $service = $this->service();
             $catalog = $service->browse($actorId, $folderId, (string) $request->get('cursor', ''));
             $rules = $catalog['can_manage'] ? $service->rules($actorId, $folderId) : [];
+            $trashOffset = filter_var($request->get('trash_offset', 0), FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => PHP_INT_MAX - 300]]);
+            if ($trashOffset === false) { throw new InvalidArgumentException('Некорректная позиция корзины'); }
             $trash = (new FileSpaceObjectService(
                 DatabaseManager::getInstance(),
                 new FileSpaceAccessService(DatabaseManager::getInstance())
-            ))->trash($actorId);
+            ))->trashPage($actorId, $trashOffset);
             $db = DatabaseManager::getInstance();
             $roles = $catalog['can_manage']
                 ? $db->fetchAll('SELECT id,code,name FROM roles ORDER BY name,id') : [];
@@ -49,7 +51,10 @@ final class FileSpaceController extends Controller
                 'can_admin_files' => (new FileSpaceAccessService(DatabaseManager::getInstance()))
                     ->actor($actorId)['is_admin'],
                 'acl_rules' => $rules,
-                'trash_items' => $trash,
+                'trash_items' => $trash['items'],
+                'trash_next_offset' => $trash['next_offset'],
+                'trash_offset' => $trashOffset,
+                'catalog_cursor' => (string) $request->get('cursor', ''),
                 'available_roles' => $roles,
                 'available_groups' => $groups,
                 'available_users' => $users,

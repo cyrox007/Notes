@@ -56,23 +56,34 @@ window.wspace.page.register('modules/messenger/views/forwarding.js', (pageScope)
 
         const list = document.createElement('div');
         list.className = 'messenger-forward-dialog__list';
-        surface.append(header, searchWrap, list);
+        const navigation = document.createElement('nav');
+        navigation.setAttribute('aria-label','Страницы чатов для пересылки');
+        const previous = document.createElement('button');
+        const next = document.createElement('button');
+        for (const [button,label] of [[previous,'Назад'],[next,'Далее']]) {
+            button.type = 'button';
+            button.className = 'messenger-secondary-button';
+            button.textContent = label;
+            navigation.append(button);
+        }
+        navigation.hidden = true;
+        surface.append(header, searchWrap, list, navigation);
         modal.append(surface);
         pageScope.append(modal);
 
         let pendingMessageUid = null;
+        let destinationOffset = 0;
+        let destinationHistory = [];
+        let destinationNext = null;
+        let destinationRequest = 0;
+        let destinationTimer;
 
         const dialogTitle = (dialog) => dialog.type === 'saved'
             ? 'Сохранённые сообщения'
             : (dialog.title || dialog.name || 'Диалог');
 
-        const renderDestinations = () => {
-            const query = search.value.trim().toLocaleLowerCase('ru');
-            const dialogs = (app.dialogs || []).filter((dialog) => {
-                const value = `${dialogTitle(dialog)} ${dialog.last_message_preview || ''}`.toLocaleLowerCase('ru');
-                return !query || value.includes(query);
-            });
-
+        const renderDestinations = (dialogs) => {
+            const query = search.value.trim();
             list.replaceChildren();
             if (dialogs.length === 0) {
                 const empty = document.createElement('div');
@@ -118,9 +129,49 @@ window.wspace.page.register('modules/messenger/views/forwarding.js', (pageScope)
             });
         };
 
-        search.addEventListener('input', renderDestinations);
+        const loadDestinations = async () => {
+            const request = ++destinationRequest;
+            previous.disabled = next.disabled = true;
+            try {
+                const payload = await app.performHttpEvent('MessangerSocket:get_dialogs', {
+                    scope:'forward', offset:destinationOffset, search:search.value.trim().slice(0,160)
+                });
+                if (request !== destinationRequest || !pendingMessageUid) return;
+                const page = payload?.events?.find(e => e.action === 'get_dialogs' && e.scope === 'forward');
+                if (!page) throw new Error('Не получена страница');
+                destinationNext = Number.isInteger(page.next_offset) ? page.next_offset : null;
+                renderDestinations(Array.isArray(page.dialogs) ? page.dialogs : []);
+                navigation.hidden = !destinationHistory.length && destinationNext === null;
+                previous.disabled = !destinationHistory.length;
+                next.disabled = destinationNext === null;
+            } catch (_) {
+                if (request === destinationRequest && pendingMessageUid) app.showToast('Не удалось загрузить список чатов');
+            }
+        };
+        search.addEventListener('input', () => {
+            clearTimeout(destinationTimer);
+            destinationRequest++;
+            destinationTimer = setTimeout(() => {
+                destinationOffset = 0;
+                destinationHistory = [];
+                void loadDestinations();
+            },250);
+        });
+        previous.addEventListener('click', () => {
+            if (!destinationHistory.length) return;
+            destinationOffset = destinationHistory.pop();
+            void loadDestinations();
+        });
+        next.addEventListener('click', () => {
+            if (destinationNext === null) return;
+            destinationHistory.push(destinationOffset);
+            destinationOffset = destinationNext;
+            void loadDestinations();
+        });
         modal.addEventListener('close', () => {
             pendingMessageUid = null;
+            destinationRequest++;
+            clearTimeout(destinationTimer);
             search.value = '';
         });
 
@@ -128,7 +179,12 @@ window.wspace.page.register('modules/messenger/views/forwarding.js', (pageScope)
             pendingMessageUid = message?.uid || null;
             if (!pendingMessageUid) return;
             search.value = '';
-            renderDestinations();
+            destinationOffset = 0;
+            destinationHistory = [];
+            destinationNext = null;
+            list.replaceChildren();
+            navigation.hidden = true;
+            void loadDestinations();
             if (!modal.open) window.wspace.modalMotion.openDialog(modal);
             requestAnimationFrame(() => search.focus());
         };

@@ -8,6 +8,9 @@ $current = isset($current_folder) && is_array($current_folder) ? $current_folder
 $items = isset($files) && is_array($files) ? $files : [];
 $crumbs = isset($breadcrumb) && is_array($breadcrumb) ? $breadcrumb : [];
 $token = (string) ($share_token ?? '');
+$page = max(1, (int) ($filesPage ?? 1));
+$hasNext = !empty($filesHasNextPage);
+$folderHref = $view->route('files_shared_folder', ['token' => $token, 'uid' => (string) ($current['uid'] ?? '')]);
 $title = (string) ($current['name'] ?? $root['name'] ?? 'Общая папка');
 ?>
 <!doctype html>
@@ -43,7 +46,7 @@ $title = (string) ($current['name'] ?? $root['name'] ?? 'Общая папка')
     </nav>
 
     <?php if ($items === []): ?>
-        <section class="public-share__empty"><i class="fa fa-folder-open-o" aria-hidden="true"></i><strong>Папка пуста</strong></section>
+        <section class="public-share__empty"><i class="fa fa-folder-open-o" aria-hidden="true"></i><strong><?= $page > 1 ? 'На этой странице файлов нет' : 'Папка пуста' ?></strong></section>
     <?php else: ?>
         <section class="public-share__grid">
             <?php foreach ($items as $item): ?>
@@ -63,6 +66,13 @@ $title = (string) ($current['name'] ?? $root['name'] ?? 'Общая папка')
                 </a>
             <?php endforeach; ?>
         </section>
+    <?php endif; ?>
+    <?php if ($page > 1 || $hasNext): ?>
+        <nav class="public-share__breadcrumb" aria-label="Страницы файлов">
+            <?php if ($page > 1): ?><a href="<?= $view->e($folderHref . '?page=' . ($page - 1)) ?>">Назад</a><?php endif; ?>
+            <span>Страница <?= $page ?></span>
+            <?php if ($hasNext): ?><a href="<?= $view->e($folderHref . '?page=' . ($page + 1)) ?>">Далее</a><?php endif; ?>
+        </nav>
     <?php endif; ?>
 </main>
 </body>

@@ -43,22 +43,28 @@ final class MessengerActivityService
         );
     }
 
-    public function onlineUids(string $viewerUid): array
+    public function onlineUids(string $viewerUid, ?array $memberUids = null): array
     {
+        if ($memberUids === []) return [];
+        $params = [$viewerUid];
+        $filter = $this->memberFilter($memberUids, $params);
         return array_column($this->db->fetchAll(
             "SELECT DISTINCT u.uid FROM messenger_activity ma
              INNER JOIN users u ON u.id=ma.user_id AND u.is_active=1
              INNER JOIN user_to_dialogs member ON member.dialog_id=ma.dialog_id AND member.user_id=u.id AND member.is_deleted=0
              INNER JOIN user_to_dialogs me ON me.dialog_id=ma.dialog_id AND me.is_deleted=0
              INNER JOIN users viewer ON viewer.id=me.user_id
-             WHERE viewer.uid=:uid AND ma.activity='presence' AND ma.expires_at>CURRENT_TIMESTAMP(3)",
-            [':uid' => $viewerUid]
+             WHERE viewer.uid=? AND ma.activity='presence' AND ma.expires_at>CURRENT_TIMESTAMP(3)" . $filter,
+            $params
         ), 'uid');
     }
 
     /** Last activity is shared only with current dialog members. */
-    public function lastSeenByUid(string $viewerUid): array
+    public function lastSeenByUid(string $viewerUid, ?array $memberUids = null): array
     {
+        if ($memberUids === []) return [];
+        $params = [$viewerUid];
+        $filter = $this->memberFilter($memberUids, $params);
         $rows=$this->db->fetchAll(
             "SELECT u.uid, UNIX_TIMESTAMP(MAX(ma.updated_at)) AS last_seen
              FROM messenger_activity ma
@@ -66,12 +72,20 @@ final class MessengerActivityService
              INNER JOIN user_to_dialogs member ON member.dialog_id=ma.dialog_id AND member.user_id=u.id AND member.is_deleted=0
              INNER JOIN user_to_dialogs me ON me.dialog_id=ma.dialog_id AND me.is_deleted=0
              INNER JOIN users viewer ON viewer.id=me.user_id AND viewer.is_active=1
-             WHERE viewer.uid=:uid AND ma.activity='presence' GROUP BY u.uid",
-            [':uid'=>$viewerUid]
+             WHERE viewer.uid=? AND ma.activity='presence'" . $filter . ' GROUP BY u.uid',
+            $params
         );
         $result=[];
         foreach ($rows as $row) $result[(string)$row['uid']]=(int)$row['last_seen'];
         return $result;
+    }
+
+    private function memberFilter(?array $memberUids, array &$params): string
+    {
+        if ($memberUids === null) return '';
+        $ids = array_values(array_unique(array_filter($memberUids, 'is_string')));
+        array_push($params, ...$ids);
+        return ' AND u.uid IN (' . implode(',', array_fill(0, count($ids), '?')) . ')';
     }
 
     public function publish(string $userUid, string $dialogUid, string $activity, bool $active): void

@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS `users` (
     UNIQUE KEY `uq_users_username` (`username`),
     UNIQUE KEY `uq_users_email` (`email`),
     KEY `idx_users_active` (`is_active`),
+    KEY `idx_users_active_directory` (`is_active`, `account_status`, `firstname`, `lastname`, `username`, `id`),
     KEY `idx_users_purge` (`purge_after`, `anonymized_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

@@ -20,6 +20,78 @@ window.wspace.page.register('modules/tasks/assets/task-boards.js', (pageScope) =
         audience?.addEventListener('change', syncAudience);
         syncAudience();
 
+        // Один JSON-параметр защищает большие формы от max_input_vars PHP.
+        const editForm = root.querySelector('[data-board-picker="members"]')?.closest('form');
+        editForm?.addEventListener('formdata', event => {
+            const data = event.formData;
+            data.set('member_selection', JSON.stringify({
+                members: data.getAll('member_ids[]'),
+                visible: data.getAll('visible_member_ids[]')
+            }));
+            data.delete('member_ids[]');
+            data.delete('visible_member_ids[]');
+        });
+
+        // Дозагрузка не заменяет DOM: отмеченные значения остаются в форме.
+        root.querySelectorAll('[data-picker-next]').forEach(button => {
+            button.addEventListener('click', async () => {
+                const kind = button.dataset.pickerKind;
+                const list = button.closest('form')?.querySelector('[data-board-picker="' + kind + '"]');
+                if (!list || button.disabled) return;
+                button.disabled = true;
+                try {
+                    const url = new URL(button.dataset.pickerUrl, location.href);
+                    url.searchParams.set('page', button.dataset.pickerNext);
+                    const response = await pageScope.fetch(url.toString(), {headers:{Accept:'application/json'}});
+                    const data = await response.json();
+                    if (!response.ok || data.success !== true || !Array.isArray(data.items)) {
+                        throw new Error(data.message || 'Не удалось загрузить список');
+                    }
+                    const name = kind === 'assignees' ? 'assignee_ids[]' : 'member_ids[]';
+                    const known = new Set([...list.querySelectorAll('input[type="checkbox"]')].map(input => input.value));
+                    for (const user of data.items) {
+                        const id = String(user.id);
+                        if (!/^[1-9][0-9]*$/.test(id) || known.has(id)) continue;
+                        known.add(id);
+                        const label = document.createElement('label');
+                        label.className = 'task-board-user';
+                        const input = document.createElement('input');
+                        input.type = 'checkbox';
+                        input.name = name;
+                        input.value = id;
+                        if (kind === 'members') {
+                            input.checked = !!user.board_role;
+                            input.disabled = user.board_role === 'manager' && list.dataset.ownerRole !== 'owner';
+                            const visible = document.createElement('input');
+                            visible.type = 'hidden';
+                            visible.name = 'visible_member_ids[]';
+                            visible.value = id;
+                            list.appendChild(visible);
+                        }
+                        const text = document.createElement('span');
+                        const title = document.createElement('strong');
+                        title.textContent = [user.firstname,user.lastname].filter(Boolean).join(' ');
+                        const subtitle = document.createElement('small');
+                        const roles = {manager:'Руководитель',viewer:'Наблюдатель',member:'Участник'};
+                        subtitle.textContent = '@' + (user.username || '') + (kind === 'members' && user.board_role ? ' · ' + (roles[user.board_role] || 'Участник') : '');
+                        text.append(title, subtitle);
+                        label.append(input, text);
+                        list.appendChild(label);
+                    }
+                    if (data.has_more && Number.isInteger(data.next_page)) {
+                        button.dataset.pickerNext = String(data.next_page);
+                    } else {
+                        button.remove();
+                    }
+                    syncAudience();
+                } catch (error) {
+                    window.alert(error.message || 'Не удалось загрузить список');
+                } finally {
+                    button.disabled = false;
+                }
+            });
+        });
+
         let dragged = null;
         const placeholder = document.createElement('div');
         placeholder.className = 'task-board-drop-placeholder';
@@ -159,6 +231,10 @@ window.wspace.page.register('modules/tasks/assets/task-boards.js', (pageScope) =
                     });
                     delete card.dataset.lastMoveSignature;
                     delete card.dataset.lastMoveCommand;
+                    if (root.dataset.boardPaged === '1') {
+                        pageScope.refresh();
+                        return;
+                    }
                     column.querySelector('.task-board-column__items')?.appendChild(card);
                     const select = card.querySelector('select[name="status"]');
                     if (select) select.value = status;

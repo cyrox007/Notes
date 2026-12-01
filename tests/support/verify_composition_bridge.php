@@ -48,7 +48,7 @@ try {
     $positive = $check();
     // Кандидат содержит и штатную миграцию Files, и новый стендовый модуль.
     // Проверяем точный состав и контрольные суммы, а не только количество.
-    $expectedPending = ['20261201_file_shares_owner_created_index.sql', $migration];
+    $expectedPending = ['20261201_file_shares_owner_created_index.sql', '20261201_users_active_directory_index.sql', '20261201_file_space_nodes_trash_index.sql', $migration];
     $actualPending = array_column($positive['pending_migrations'], 'name');
     bridgeAssert($positive['pending'] === count($expectedPending) && $actualPending === $expectedPending,
         'Мост не выделил точный список новых миграций: ' . implode(', ', $actualPending));

@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS file_space_nodes (
     UNIQUE KEY uq_file_space_nodes_uid (uid),
     KEY idx_file_space_nodes_parent (space_id,parent_id,is_deleted,name),
     KEY idx_file_space_nodes_creator (space_id,created_by),
+    KEY idx_file_space_nodes_trash (space_id,is_deleted,deleted_at,id),
     CONSTRAINT fk_file_space_nodes_space FOREIGN KEY (space_id) REFERENCES file_spaces(id) ON DELETE CASCADE,
     CONSTRAINT fk_file_space_nodes_parent FOREIGN KEY (parent_id) REFERENCES file_space_nodes(id) ON DELETE RESTRICT,
     CONSTRAINT fk_file_space_nodes_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,

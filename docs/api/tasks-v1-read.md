@@ -65,7 +65,7 @@
 
 Маршруты принимают **только** действительный сервисный ключ. Доступ пользователя и его роль на доске проверяются при каждом запросе, независимо от разрешений ключа.
 
-- `GET /api/v1/task-boards` — доступные доски с названием, ролью (`owner`, `manager`, `member`, `viewer`), числом участников и задач; нужен ключ `tasks.read` или `tasks.write`.
+- `GET /api/v1/task-boards?page=1` — доступные доски с названием, ролью (`owner`, `manager`, `member`, `viewer`), числом участников и задач; нужен ключ `tasks.read` или `tasks.write`. Выдача по 50 досок (сортировка по времени изменения и ID по убыванию). Поля `items` и `api_version` сохранены; для полного обхода используйте `has_more`, `next_page`, `page` и `limit`. Некорректная страница возвращает 422.
 - `GET /api/v1/task-boards/{boardUid}/tasks?limit=30&after_id=0` — выдача задач только доступной доски. Максимум 100 записей, продолжение через `next_after_id`, внутренние идентификаторы элементов не отображаются; доступ `viewer` разрешает чтение.
 - `PATCH /api/v1/task-board-items/{taskUid}` — атомарная команда изменения через `TaskBoardVersionMutationService`, требуется `tasks.write`, `command_id` и `expected_version`. Пример тела: `{"command_id":"board-change-0001","expected_version":1,"status":"in_progress"}`. Допустимы поля штатного сервиса (`title`, `description`, `status`, `priority`, `due_date`, `archived`, `assignee_ids`, `delete`) с проверками ролей и политики назначения.
 

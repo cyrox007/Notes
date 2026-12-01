@@ -8,7 +8,7 @@ $activeSection = in_array($section ?? '', ['documents', 'journal', 'references']
     ? $section : 'documents';
 ob_start();
 ?>
-<main class="wp-journal ui-form" data-wp-section="<?= $view->e($activeSection) ?>" data-work-permits data-base-url="<?= $view->e($baseUrl) ?>" data-wp-can-manage="<?= !empty($can_manage_references) ? '1' : '0' ?>">
+<main class="wp-journal ui-form" data-wp-section="<?= $view->e($activeSection) ?>" data-work-permits data-background-jobs="<?= getenv('WORKSPACE_BACKGROUND_JOBS') === '1' ? '1' : '0' ?>" data-base-url="<?= $view->e($baseUrl) ?>" data-wp-can-manage="<?= !empty($can_manage_references) ? '1' : '0' ?>">
     <?= $csrf_input ?? '' ?>
     <header class="module-page-header">
         <h1>Журнал нарядов допусков и распоряжений</h1>

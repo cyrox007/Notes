@@ -16,7 +16,7 @@ final class MessengerDialogStateService
     }
 
     /** @return list<array<string,mixed>> */
-    public function listStates(string $userUid): array
+    public function listStates(string $userUid, bool $mutedOnly = false): array
     {
         $rows = $this->db->fetchAll(
             'SELECT
@@ -27,7 +27,8 @@ final class MessengerDialogStateService
              FROM users u
              INNER JOIN user_to_dialogs utd ON utd.user_id = u.id AND utd.is_deleted = 0
              INNER JOIN dialogs d ON d.id = utd.dialog_id
-             WHERE u.uid = :user_uid AND u.is_active = 1',
+             WHERE u.uid = :user_uid AND u.is_active = 1'
+             . ($mutedOnly ? ' AND utd.muted_until > CURRENT_TIMESTAMP()' : ''),
             [':user_uid' => $userUid]
         );
 
@@ -40,6 +41,21 @@ final class MessengerDialogStateService
         unset($row);
 
         return $rows;
+    }
+
+    /** @return array{active:int,archive:int} */
+    public function folderCounts(string $userUid): array
+    {
+        $row = $this->db->fetchOne(
+            'SELECT COALESCE(SUM(utd.archived_at IS NULL),0) AS active_count,
+                    COALESCE(SUM(utd.archived_at IS NOT NULL),0) AS archive_count
+             FROM users u
+             INNER JOIN user_to_dialogs utd ON utd.user_id=u.id AND utd.is_deleted=0
+             INNER JOIN dialogs d ON d.id=utd.dialog_id
+             WHERE u.uid=:uid AND u.is_active=1',
+            [':uid'=>$userUid]
+        );
+        return ['active'=>(int)($row['active_count'] ?? 0),'archive'=>(int)($row['archive_count'] ?? 0)];
     }
 
     /** @return array<string,mixed> */

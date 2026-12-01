@@ -78,6 +78,10 @@ ob_start();
             <span class="messenger-dialog-skeleton"></span>
         </div>
         <div class="messenger-dialogs" id="dialog-list" aria-live="polite" hidden></div>
+        <nav id="dialog-pagination" aria-label="Страницы диалогов" hidden>
+            <button type="button" class="messenger-secondary-button" id="dialog-previous">Назад</button>
+            <button type="button" class="messenger-secondary-button" id="dialog-next">Далее</button>
+        </nav>
         <div class="messenger-list__empty" id="dialog-list-empty" hidden>
             <i class="fa fa-comments-o" aria-hidden="true"></i>
             <strong id="dialog-list-empty-title">Диалогов пока нет</strong>
@@ -181,6 +185,7 @@ ob_start();
                 <div class="messenger-contact-list__empty">Нет доступных пользователей</div>
             <?php endif; ?>
         </div>
+        <button class="messenger-secondary-button" id="contact-more" type="button" data-next-page="<?= (int) ($contacts_next_page ?? 0) ?>"<?= empty($contacts_next_page) ? ' hidden' : '' ?>>Ещё пользователи</button>
         <footer><button class="messenger-secondary-button" value="cancel">Отмена</button><button class="messenger-primary-button" id="create-chat-button" type="button">Создать чат</button></footer>
     </form>
 </dialog>
@@ -266,6 +271,7 @@ ob_start();
                 <section class="messenger-group-section"><h3>Участники</h3><div class="messenger-group-members" id="group-member-list"></div></section>
                 <section class="messenger-group-section" id="group-add-section">
                     <h3>Добавить участников</h3>
+                    <div class="messenger-search messenger-search--modal"><input id="group-contact-search" type="search" autocomplete="off" placeholder="Найти пользователя" aria-label="Найти пользователя"></div>
                     <div class="messenger-group-add-list" id="group-add-contact-list">
                         <?php if ($contactRows !== []): ?>
                             <?php foreach ($contactRows as $contact): ?>
@@ -299,6 +305,7 @@ ob_start();
                             <div class="messenger-contact-list__empty">Нет доступных пользователей</div>
                         <?php endif; ?>
                     </div>
+                    <button class="messenger-secondary-button" id="group-contact-more" type="button" data-next-page="<?= (int) ($contacts_next_page ?? 0) ?>"<?= empty($contacts_next_page) ? ' hidden' : '' ?>>Ещё пользователи</button>
                     <div class="messenger-group-section__footer"><button class="messenger-primary-button" id="group-add-button" type="button">Добавить выбранных</button></div>
                 </section>
                 <section class="messenger-group-section messenger-group-danger-row">

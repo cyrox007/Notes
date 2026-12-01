@@ -168,11 +168,14 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
                     if (item.kind === 'permit' && item.state !== 'draft') {
                         const link = document.createElement('a');
                         link.textContent = 'Скачать PDF';
+                        link.dataset.wpPdf = String(item.id);
                         link.href = api + '/' + Number(item.id) + '/pdf';
                         link.setAttribute('download', 'naryad-' + Number(item.id) + '.pdf');
                         row.append(link);
                         const preview = document.createElement('a');
                         preview.textContent = 'Макет бланка для сверки';
+                        preview.dataset.wpPdf = String(item.id);
+                        preview.dataset.wpLayout = 'form';
                         preview.href = api + '/' + Number(item.id) + '/pdf?layout=form';
                         row.append(preview);
                     }

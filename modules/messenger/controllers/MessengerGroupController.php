@@ -73,6 +73,9 @@ final class MessengerGroupController extends Controller
         header('Content-Type: ' . (string) $avatar['mime_type']);
         header('Content-Length: ' . $size);
         header('Content-Disposition: inline; filename="group-avatar"');
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         readfile($path);
         exit;
     }

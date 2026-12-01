@@ -182,12 +182,24 @@ final class WorkPermitChangeService
             'SELECT id,previous_version,changed_at,reason FROM work_permit_crew_revisions
              WHERE document_id=:id ORDER BY id ASC', [':id' => $documentId]
         );
-        foreach ($revisions as &$revision) {
-            $revision['members'] = $this->db->fetchAll(
-                'SELECT role,employee_id,employee_name,electrical_group
-                 FROM work_permit_crew_revision_members WHERE revision_id=:id
-                 ORDER BY role,employee_id', [':id' => $revision['id']]
+        $members = [];
+        if ($revisions !== []) {
+            // Один проход по снимкам конкретного документа, не по каждой ревизии.
+            $rows = $this->db->fetchAll(
+                'SELECT m.revision_id,m.role,m.employee_id,m.employee_name,m.electrical_group
+                 FROM work_permit_crew_revision_members m
+                 JOIN work_permit_crew_revisions r ON r.id=m.revision_id
+                 WHERE r.document_id=:id ORDER BY m.revision_id,m.role,m.employee_id',
+                [':id' => $documentId]
             );
+            foreach ($rows as $row) {
+                $revisionId = $row['revision_id'];
+                unset($row['revision_id']);
+                $members[$revisionId][] = $row;
+            }
+        }
+        foreach ($revisions as &$revision) {
+            $revision['members'] = $members[$revision['id']] ?? [];
         }
         unset($revision);
         return [

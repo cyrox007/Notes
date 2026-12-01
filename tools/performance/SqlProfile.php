@@ -73,6 +73,129 @@ final class SqlProfile
         throw new RuntimeException('Маршрут не изолирован: остались подключения приложения');
     }
 
+    /**
+     * Диагностическая выборка завершённых транзакций из кольцевого буфера MySQL.
+     * Серверная область (не одна схема), только выделенный синтетический стенд.
+     * READ WRITE — режим доступа, а не доказательство фактической записи.
+     */
+    public function transactionHistory(): array
+    {
+        $capacity = (int) $this->pdo->query(
+            'SELECT @@global.performance_schema_events_transactions_history_long_size'
+        )->fetchColumn();
+        $consumers = $this->pdo->query(
+            "SELECT NAME, ENABLED FROM performance_schema.setup_consumers
+             WHERE NAME IN ('global_instrumentation','thread_instrumentation',
+                            'events_transactions_current','events_transactions_history_long',
+                            'events_statements_current','events_statements_history_long')"
+        )->fetchAll(PDO::FETCH_KEY_PAIR);
+        foreach (['global_instrumentation', 'thread_instrumentation',
+                  'events_transactions_current', 'events_transactions_history_long',
+                  'events_statements_current', 'events_statements_history_long'] as $name) {
+            if (($consumers[$name] ?? null) !== 'YES') {
+                throw new RuntimeException('Отключён источник статистики транзакций: ' . $name);
+            }
+        }
+        $instrument = $this->pdo->query(
+            "SELECT COUNT(*) FROM performance_schema.setup_instruments
+             WHERE NAME='transaction' AND ENABLED='YES' AND TIMED='YES'"
+        )->fetchColumn();
+        if ((int) $instrument !== 1 || $capacity < 1 || $capacity > 100000) {
+            throw new RuntimeException('Требуется инструмент transaction с таймером и буфер 1..100000');
+        }
+        // Признак фактической изменяющей команды: успешный DML с
+        // ROWS_AFFECTED > 0, вложенный в наблюдаемую транзакцию.
+        // Отсутствие такой строки не доказывает отсутствие записей:
+        // история statements может быть вытеснена или инструмент отключён.
+        $statementCapacity = (int) $this->pdo->query(
+            'SELECT @@global.performance_schema_events_statements_history_long_size'
+        )->fetchColumn();
+        if ($statementCapacity < 1 || $statementCapacity > 100000) {
+            throw new RuntimeException('Требуется буфер истории операторов 1..100000');
+        }
+        $writes = [];
+        $writeRows = $this->pdo->query(
+            "SELECT DISTINCT THREAD_ID, NESTING_EVENT_ID, EVENT_NAME
+             FROM performance_schema.events_statements_history_long
+             WHERE NESTING_EVENT_TYPE='TRANSACTION' AND ROWS_AFFECTED>0
+               AND COALESCE(MYSQL_ERRNO,0)=0
+               AND EVENT_NAME IN ('statement/sql/insert','statement/sql/insert_select',
+                                  'statement/sql/update','statement/sql/update_multi',
+                                  'statement/sql/delete','statement/sql/delete_multi',
+                                  'statement/sql/replace','statement/sql/replace_select','statement/com/Execute')"
+        );
+        while ($row = $writeRows->fetch()) {
+            $key = $row['THREAD_ID'] . ':' . $row['NESTING_EVENT_ID'];
+            if ($row['EVENT_NAME'] === 'statement/com/Execute') {
+                $writes[$key] ??= 'observed_native_rows_affected';
+            } else {
+                $writes[$key] = 'observed_dml';
+            }
+        }
+        $writeRows->closeCursor();
+        $stmt = $this->pdo->query(
+            'SELECT THREAD_ID, EVENT_ID, AUTOCOMMIT, ACCESS_MODE, STATE, TIMER_WAIT,
+                    THREAD_ID = PS_CURRENT_THREAD_ID() AS observer
+             FROM performance_schema.events_transactions_history_long'
+        );
+        $groups = [];
+        $writeGroups = [];
+        $seen = 0;
+        $untimed = 0;
+        while ($row = $stmt->fetch()) {
+            ++$seen;
+            if ((int) $row['observer'] === 1) {
+                continue;
+            }
+            if ($row['TIMER_WAIT'] === null) {
+                ++$untimed;
+                continue;
+            }
+            $mode = $row['AUTOCOMMIT'] === 'YES' ? 'autocommit' : 'explicit';
+            $access = $row['ACCESS_MODE'] === 'READ ONLY' ? 'read_only' : 'read_write';
+            $state = $row['STATE'] === 'COMMITTED' ? 'committed' : 'rolled_back';
+            $milliseconds = (float) $row['TIMER_WAIT'] / 1e9;
+            $groups[$mode][$access][$state][] = $milliseconds;
+            $evidence = $writes[$row['THREAD_ID'] . ':' . $row['EVENT_ID']] ?? 'unknown';
+            $writeGroups[$mode][$evidence][$state][] = $milliseconds;
+        }
+        $result = [];
+        foreach ($groups as $mode => $accesses) {
+            foreach ($accesses as $access => $states) {
+                foreach ($states as $state => $times) {
+                    $result[$mode][$access][$state] = self::durationSummary($times);
+                }
+            }
+        }
+        $writeResult = [];
+        foreach ($writeGroups as $mode => $evidences) {
+            foreach ($evidences as $evidence => $states) {
+                foreach ($states as $state => $times) {
+                    $writeResult[$mode][$evidence][$state] = self::durationSummary($times);
+                }
+            }
+        }
+        return [
+            'schema' => 1, 'source' => 'performance_schema.events_transactions_history_long',
+            'scope' => 'isolated_server', 'captured_at' => gmdate(DATE_ATOM),
+            'capacity' => $capacity, 'buffer_rows' => $seen, 'buffer_full' => $seen >= $capacity,
+            'untimed_rows' => $untimed, 'complete_interval' => false, 'groups' => $result,
+            'statement_capacity' => $statementCapacity, 'write_evidence_groups' => $writeResult,
+        ];
+    }
+
+    private static function durationSummary(array $times): array
+    {
+        sort($times, SORT_NUMERIC);
+        $count = count($times);
+        $percentile = static fn (float $p): float => round($times[(int) ceil($count * $p) - 1], 6);
+        return [
+            'count' => $count, 'sum_ms' => round(array_sum($times), 6),
+            'p50_ms' => $percentile(0.50), 'p95_ms' => $percentile(0.95),
+            'p99_ms' => $percentile(0.99), 'max_ms' => round($times[$count - 1], 6),
+        ];
+    }
+
     public function snapshot(bool $slowLog = false): array
     {
         $server = $this->pdo->query(

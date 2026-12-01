@@ -54,12 +54,13 @@ final class FileSpaceObjectService
             throw new RuntimeException('Для операции с файлом нужна отдельная транзакция');
         }
 
+        // Неблокирующее чтение до BEGIN не создаёт старый read view.
+        $space = $this->access->space();
         $this->db->beginTransaction();
         try {
-            $space = $this->access->space();
             // Единая блокировка пространства сериализует перемещения и исключает
             // циклы, даже если два участника одновременно двигают родительские папки.
-            $this->lockSpace((int) $space['id']);
+            $this->access->lockSpaceVersion((int) $space['id'], true);
             $node = $this->lockedNode((int) $space['id'], $nodeId);
             $parentId = $node['parent_id'] === null ? null : (int) $node['parent_id'];
             $this->assertAllowed($actorId, $node, $action, $parentId, $data);
@@ -137,39 +138,58 @@ final class FileSpaceObjectService
     /** @return list<array<string,mixed>> */
     public function trash(int $actorId): array
     {
-        $space = $this->access->space();
-        $stmt = $this->db->prepare(
+        return $this->visibleTrash($actorId, $this->trashRows((int) $this->access->space()['id'], 0));
+    }
+
+    /** @return array{items:list<array<string,mixed>>,next_offset:?int} */
+    public function trashPage(int $actorId, int $offset = 0): array
+    {
+        if ($offset < 0 || $offset > PHP_INT_MAX - 300) {
+            throw new InvalidArgumentException('Некорректная позиция корзины');
+        }
+        // Смещение учитывает скрытые строки, но их содержимое не передаётся.
+        $rows = $this->trashRows((int) $this->access->space()['id'], $offset);
+        $visible = array_column($this->visibleTrash($actorId, $rows), null, 'id');
+        $items = [];
+        foreach ($rows as $i => $row) {
+            if (!isset($visible[(int) $row['id']])) {
+                continue;
+            }
+            if (count($items) === 50) {
+                return ['items' => $items, 'next_offset' => $offset + $i];
+            }
+            $items[] = $visible[(int) $row['id']];
+        }
+        return ['items' => $items, 'next_offset' => count($rows) === 300 ? $offset + 300 : null];
+    }
+
+    private function trashRows(int $spaceId, int $offset): array
+    {
+        return $this->db->fetchAll(
             'SELECT n.id,n.uid,n.name,n.node_type,n.parent_id,n.created_by,n.version,n.deleted_at,
                     n.storage_key,n.byte_size
              FROM file_space_nodes n WHERE n.space_id=:space AND n.is_deleted=1
-             ORDER BY n.deleted_at DESC,n.id DESC LIMIT 300'
+             ORDER BY n.deleted_at DESC,n.id DESC LIMIT 300 OFFSET ' . $offset,
+            [':space' => $spaceId]
         );
-        $stmt->execute([':space' => (int) $space['id']]);
-        $items = [];
-        $parents = [];
+    }
 
-        // За один просмотр корзины права и версия одинакового родителя
-        // вычисляются однажды. Между HTTP-запросами результаты не сохраняются.
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $node) {
+    private function visibleTrash(int $actorId, array $nodes): array
+    {
+        $parentIds = array_values(array_unique(array_map(
+            static fn (array $node): ?int => $node['parent_id'] === null ? null : (int) $node['parent_id'],
+            $nodes
+        ), SORT_REGULAR));
+        try {
+            $parents = $this->access->restoreContainerVersions($actorId, $parentIds);
+        } catch (DomainException) {
+            return [];
+        }
+        $items = [];
+        foreach ($nodes as $node) {
             $parent = $node['parent_id'] === null ? null : (int) $node['parent_id'];
             $parentKey = $parent === null ? 'root' : 'node:' . $parent;
-            if (!array_key_exists($parentKey, $parents)) {
-                try {
-                    $rights = $this->access->decisions(
-                        $actorId, 'global', $parent, ['view', 'restore']
-                    );
-                    if (!$rights['view']['allowed'] || !$rights['restore']['allowed']) {
-                        $parents[$parentKey] = null;
-                    } else {
-                        $parents[$parentKey] = $this->containerVersion(
-                            (int) $space['id'], $parent
-                        );
-                    }
-                } catch (DomainException) {
-                    $parents[$parentKey] = null;
-                }
-            }
-            if ($parents[$parentKey] === null) {
+            if (!isset($parents[$parentKey])) {
                 continue;
             }
             $items[] = [
@@ -367,23 +387,19 @@ final class FileSpaceObjectService
     private function containerVersion(int $spaceId, ?int $parent): int
     {
         $stmt = $this->db->prepare($parent === null
-            ? 'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0'
-            : 'SELECT version FROM file_space_nodes WHERE id=:id AND node_type="folder" AND is_deleted=0');
-        $stmt->execute([':id' => $parent ?? $spaceId]);
+            ? 'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0 FOR UPDATE'
+            : 'SELECT version FROM file_space_nodes WHERE id=:id AND space_id=:space
+               AND node_type="folder" AND is_deleted=0 FOR UPDATE');
+        $params = [':id' => $parent ?? $spaceId];
+        if ($parent !== null) {
+            $params[':space'] = $spaceId;
+        }
+        $stmt->execute($params);
         $v = $stmt->fetchColumn();
         if ($v === false) {
             throw new DomainException('Родительская папка недоступна', 404);
         }
         return (int) $v;
-    }
-
-    private function lockSpace(int $id): void
-    {
-        $stmt = $this->db->prepare('SELECT id FROM file_spaces WHERE id=:id FOR UPDATE');
-        $stmt->execute([':id' => $id]);
-        if ($stmt->fetchColumn() === false) {
-            throw new DomainException('Пространство недоступно', 404);
-        }
     }
 
     /** @return array<string,mixed> */

@@ -165,10 +165,6 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         };
 
         const openDialogResult = (dialogUid) => {
-            if (!app.dialogMap.has(dialogUid)) {
-                app.showToast('Диалог больше недоступен');
-                return;
-            }
             window.wspace.modalMotion.closeDialog(dialog);
             app.openDialog(dialogUid);
         };
@@ -176,10 +172,6 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         const locateMessage = (message) => {
             const messageId = Number(message?.id || 0);
             if (!message?.dialog_uid || !message?.uid || !messageId) return;
-            if (!app.dialogMap.has(message.dialog_uid)) {
-                app.showToast('Диалог больше недоступен');
-                return;
-            }
 
             pendingLocate = {
                 dialog_uid: message.dialog_uid,

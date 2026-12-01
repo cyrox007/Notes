@@ -63,6 +63,9 @@ final class FileSpaceTransferController extends Controller
             header('Content-Disposition: attachment; filename="' . $ascii
                 . '"; filename*=UTF-8' . "''" . rawurlencode($name));
             header('Content-Length: ' . $file['size']);
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
             readfile($file['path']);
         } catch (DomainException|InvalidArgumentException $error) {
             http_response_code($this->status($error, 404));

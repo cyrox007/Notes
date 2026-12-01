@@ -73,6 +73,9 @@ try {
 
     $operationStarted = microtime(true);
     $mode = (string) $config['mode'];
+    if ($mode === 'mixed_upload_rename') {
+        $mode = $workerId % 2 === 0 ? 'upload' : 'rename';
+    }
     $actor = (int) $config['actor'];
     $version = (int) $config['version'];
     $parentVersion = (int) ($config['parent_version'] ?? 1);
@@ -80,11 +83,13 @@ try {
     $commandId = (string) ($config['command_id'] ?? ($prefix . '-worker-' . $workerId));
     $result = match ($mode) {
         'upload', 'replay_upload' => $transfer->upload(
-            $actor, (int) $config['folder_id'], $file, $version, $commandId, 1048576
+            $actor, (int) $config['folder_id'], $file,
+            $config['mode'] === 'mixed_upload_rename' ? $parentVersion : $version, $commandId, 1048576
         ),
         'rename' => $objects->mutate(
             $actor, $nodeId, 'rename', $version, $parentVersion, $commandId,
-            ['name' => 'Параллельный-' . $workerId . '.txt']
+            ['name' => ($config['mode'] === 'mixed_upload_rename' ? 'Смешанный-' : 'Параллельный-')
+                . $workerId . '.txt']
         ),
         'move' => $objects->mutate(
             $actor, $nodeId, 'move', $version, $parentVersion, $commandId,

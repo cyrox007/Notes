@@ -58,10 +58,14 @@ final class FileSpaceTransferService
             throw new RuntimeException('Загрузка общего файла требует отдельную транзакцию');
         }
 
-        $createdPath = null;
-        $this->db->beginTransaction();
+        // Предварительная проверка не заменяет проверку под блокировкой.
+        // Перенос байтов может копировать данные между файловыми системами.
+        $this->access->require($actorId, 'global', $parentId, 'upload');
+        $staged = $this->stageUpload($upload);
+        $keepStaged = false;
         try {
             $space = $this->access->space();
+            $this->db->beginTransaction();
             $version = $this->lockContainer((int) $space['id'], $parentId);
             $this->access->require($actorId, 'global', $parentId, 'upload');
             $receipt = $this->commands->acquire(
@@ -88,16 +92,7 @@ final class FileSpaceTransferService
             }
 
             $this->assertFreeName((int) $space['id'], $parentId, $upload['name']);
-            $directory = $this->directory(true);
-            $storageKey = bin2hex(random_bytes(24)) . '.' . $upload['extension'];
-            $createdPath = $directory . DIRECTORY_SEPARATOR . $storageKey;
-            $moved = $this->moveFile !== null
-                ? ($this->moveFile)($upload['temporary_path'], $createdPath)
-                : move_uploaded_file($upload['temporary_path'], $createdPath);
-            if (!$moved || !is_file($createdPath) || is_link($createdPath)) {
-                throw new RuntimeException('Не удалось безопасно сохранить загруженный файл');
-            }
-            @chmod($createdPath, 0600);
+            $storageKey = $staged['key'];
 
             $uid = bin2hex(random_bytes(16));
             $stmt = $this->db->prepare(
@@ -143,16 +138,21 @@ final class FileSpaceTransferService
                 'replayed' => false,
             ];
             $this->finish($receipt, $result, $nextVersion, MutationCommandStore::STATUS_APPLIED);
+            // При неизвестном результате COMMIT нельзя удалять файл,
+            // на который уже могла появиться подтверждённая ссылка в БД.
+            $keepStaged = true;
             $this->db->endTransaction();
             return $result;
         } catch (Throwable $error) {
             if ($this->db->inTransaction()) {
                 $this->db->endTransaction(false);
-            }
-            if ($createdPath !== null && is_file($createdPath)) {
-                @unlink($createdPath);
+                $keepStaged = false;
             }
             throw $error;
+        } finally {
+            if (!$keepStaged) {
+                $this->discardStaged($staged['path']);
+            }
         }
     }
 
@@ -180,13 +180,16 @@ final class FileSpaceTransferService
         if ($this->db->inTransaction()) {
             throw new RuntimeException('Замена общего файла требует отдельную транзакцию');
         }
-        $newPath = null;
+        $preflightSpace = $this->access->space();
+        $preflightNode = $this->access->node((int) $preflightSpace['id'], $fileId);
+        $this->assertReplaceAllowed($actorId, $fileId, $preflightNode, $upload['extension']);
+        $staged = $this->stageUpload($upload);
+        $keepStaged = false;
         $oldPath = null;
-        $this->db->beginTransaction();
         try {
             $space = $this->access->space();
-            $lock = $this->db->prepare('SELECT id FROM file_spaces WHERE id=:id FOR UPDATE');
-            $lock->execute([':id' => (int) $space['id']]);
+            $this->db->beginTransaction();
+            $lockedSpaceVersion = $this->access->lockSpaceVersion((int) $space['id'], true);
             $nodeQuery = $this->db->prepare(
                 'SELECT id,uid,space_id,parent_id,created_by,name,node_type,storage_key,version
                  FROM file_space_nodes
@@ -194,17 +197,12 @@ final class FileSpaceTransferService
             );
             $nodeQuery->execute([':id' => $fileId, ':space' => (int) $space['id']]);
             $node = $nodeQuery->fetch(PDO::FETCH_ASSOC);
-            if (!is_array($node) || $node['node_type'] !== 'file') {
+            if (!is_array($node)) {
                 throw new DomainException('Файл не найден или недоступен', 404);
             }
             $parent = $node['parent_id'] === null ? null : (int) $node['parent_id'];
-            $this->access->require($actorId, 'global', $fileId, 'view');
-            $own = $node['created_by'] !== null && (int) $node['created_by'] === $actorId;
-            $this->access->require($actorId, 'global', $fileId, $own ? 'replace_own' : 'replace_others');
-            if (strtolower((string) pathinfo((string) $node['name'], PATHINFO_EXTENSION)) !== $upload['extension']) {
-                throw new InvalidArgumentException('При замене содержимого расширение файла должно оставаться прежним');
-            }
-            $parentVersion = $this->lockContainer((int) $space['id'], $parent);
+            $this->assertReplaceAllowed($actorId, $fileId, $node, $upload['extension']);
+            $parentVersion = $this->lockContainer((int) $space['id'], $parent, $lockedSpaceVersion);
             $receipt = $this->commands->acquire(
                 $this->db, 'user:' . $actorId, $commandId, 'files',
                 'files.file.replace', 'file_space_node', (string) $node['uid'], $hash
@@ -228,16 +226,8 @@ final class FileSpaceTransferService
                 return $result;
             }
 
-            $directory = $this->directory(true);
-            $key = bin2hex(random_bytes(24)) . '.' . $upload['extension'];
-            $newPath = $directory . DIRECTORY_SEPARATOR . $key;
-            $moved = $this->moveFile !== null
-                ? ($this->moveFile)($upload['temporary_path'], $newPath)
-                : move_uploaded_file($upload['temporary_path'], $newPath);
-            if (!$moved || is_link($newPath) || !is_file($newPath)) {
-                throw new RuntimeException('Не удалось безопасно записать новую версию файла');
-            }
-            @chmod($newPath, 0600);
+            $directory = $staged['directory'];
+            $key = $staged['key'];
 
             $oldKey = (string) $node['storage_key'];
             if (preg_match('/^[a-f0-9]{48}\.[a-z0-9]{1,12}$/D', $oldKey) === 1) {
@@ -269,15 +259,18 @@ final class FileSpaceTransferService
                 'parent_version' => $nextParent, 'replayed' => false,
             ];
             $this->finish($receipt, $result, $expectedVersion + 1, MutationCommandStore::STATUS_APPLIED);
+            $keepStaged = true;
             $this->db->endTransaction();
         } catch (Throwable $error) {
             if ($this->db->inTransaction()) {
                 $this->db->endTransaction(false);
-            }
-            if ($newPath !== null && is_file($newPath)) {
-                @unlink($newPath);
+                $keepStaged = false;
             }
             throw $error;
+        } finally {
+            if (!$keepStaged) {
+                $this->discardStaged($staged['path']);
+            }
         }
 
         // Старое содержимое можно удалить только после успешной фиксации нового.
@@ -329,6 +322,53 @@ final class FileSpaceTransferService
         ];
     }
 
+    /** @param array<string,mixed> $node */
+    private function assertReplaceAllowed(int $actorId, int $fileId, array $node, string $extension): void
+    {
+        if ($node['node_type'] !== 'file') {
+            throw new DomainException('Файл не найден или недоступен', 404);
+        }
+        $this->access->require($actorId, 'global', $fileId, 'view');
+        $own = $node['created_by'] !== null && (int) $node['created_by'] === $actorId;
+        $this->access->require($actorId, 'global', $fileId, $own ? 'replace_own' : 'replace_others');
+        if (strtolower((string) pathinfo((string) $node['name'], PATHINFO_EXTENSION)) !== $extension) {
+            throw new InvalidArgumentException('При замене содержимого расширение файла должно оставаться прежним');
+        }
+    }
+
+    /**
+     * Сохраняет байты под случайным приватным ключом до взятия блокировок БД.
+     * Без записи file_space_nodes этот ключ недоступен через download.
+     *
+     * @return array{directory:string,key:string,path:string}
+     */
+    private function stageUpload(array $upload): array
+    {
+        $directory = $this->directory(true);
+        $key = bin2hex(random_bytes(24)) . '.' . $upload['extension'];
+        $path = $directory . DIRECTORY_SEPARATOR . $key;
+        try {
+            $moved = $this->moveFile !== null
+                ? ($this->moveFile)($upload['temporary_path'], $path)
+                : move_uploaded_file($upload['temporary_path'], $path);
+            if (!$moved || is_link($path) || !is_file($path)) {
+                throw new RuntimeException('Не удалось безопасно сохранить загруженный файл');
+            }
+            @chmod($path, 0600);
+            return ['directory' => $directory, 'key' => $key, 'path' => $path];
+        } catch (Throwable $error) {
+            $this->discardStaged($path);
+            throw $error;
+        }
+    }
+
+    private function discardStaged(string $path): void
+    {
+        if ((is_file($path) || is_link($path)) && !@unlink($path)) {
+            error_log('Не удалось очистить неподтверждённый общий файл: ' . basename($path));
+        }
+    }
+
     /** @param array<string,mixed> $file @return array{name:string,size:int,mime_type:string,extension:string,sha256:string,temporary_path:string} */
     private function inspectUpload(array $file, int $maxBytes): array
     {
@@ -375,21 +415,18 @@ final class FileSpaceTransferService
         ];
     }
 
-    private function lockContainer(int $spaceId, ?int $parentId): int
+    private function lockContainer(int $spaceId, ?int $parentId, ?int $lockedSpaceVersion = null): int
     {
+        $spaceVersion = $lockedSpaceVersion ?? $this->access->lockSpaceVersion($spaceId, $parentId === null);
         if ($parentId === null) {
-            $stmt = $this->db->prepare(
-                'SELECT version FROM file_spaces WHERE id=:id AND is_archived=0 FOR UPDATE'
-            );
-            $stmt->execute([':id' => $spaceId]);
-        } else {
-            $stmt = $this->db->prepare(
-                'SELECT version FROM file_space_nodes
-                 WHERE id=:id AND space_id=:space_id AND node_type="folder"
-                   AND is_deleted=0 FOR UPDATE'
-            );
-            $stmt->execute([':id' => $parentId, ':space_id' => $spaceId]);
+            return $spaceVersion;
         }
+        $stmt = $this->db->prepare(
+            'SELECT version FROM file_space_nodes
+             WHERE id=:id AND space_id=:space_id AND node_type="folder"
+               AND is_deleted=0 FOR UPDATE'
+        );
+        $stmt->execute([':id' => $parentId, ':space_id' => $spaceId]);
         $version = $stmt->fetchColumn();
         if ($version === false) {
             throw new DomainException('Папка не найдена', 404);

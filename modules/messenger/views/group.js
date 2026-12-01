@@ -332,7 +332,7 @@ window.wspace.page.register('modules/messenger/views/group.js', (pageScope) => {
             });
         };
 
-        const renderAddCandidates = () => {
+        const renderAddCandidates = (reset = true) => {
             if (!el.addList || !group) return;
             const memberUids = new Set((group.members || []).map((member) => member.uid));
             let visible = 0;
@@ -342,13 +342,16 @@ window.wspace.page.register('modules/messenger/views/group.js', (pageScope) => {
                 const hidden = !uid || memberUids.has(uid);
                 contact.hidden = hidden;
                 if (checkbox) {
-                    checkbox.checked = false;
+                    if (reset || hidden) checkbox.checked = false;
                     checkbox.disabled = hidden;
                 }
                 if (!hidden) visible += 1;
             });
             el.addButton.disabled = visible === 0;
         };
+
+        const contactPicker = app.bindContactPicker(el.addList, document.getElementById('group-contact-search'),
+            document.getElementById('group-contact-more'), true, () => renderAddCandidates(false));
 
         function renderGroup() {
             if (!group) return;
@@ -365,6 +368,10 @@ window.wspace.page.register('modules/messenger/views/group.js', (pageScope) => {
             el.nameInput.disabled = !canManage;
             el.saveName.hidden = !canManage;
             el.addSection.hidden = !canManage;
+            if (canManage && group.dialog_uid !== el.addSection.dataset.dialogUid) {
+                el.addSection.dataset.dialogUid = group.dialog_uid;
+                contactPicker?.reset();
+            }
             el.leaveButton.hidden = group.current_role === 'owner';
             el.deleteButton.hidden = group.current_role !== 'owner';
             el.deleteButton.disabled = false;

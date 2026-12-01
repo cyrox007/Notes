@@ -41,11 +41,58 @@ final class MessengerService
         return $user;
     }
 
+    /** Справочник для создания чата и добавления в группу. */
+    public function contactPage(int $userId, int $page = 1, string $search = ''): array
+    {
+        $limit = ListQuery::PAGE_SIZE;
+        $page = ListQuery::pageNumber($page, $limit);
+        $search = mb_substr(trim($search), 0, 100);
+        $params = [$userId];
+        $where = '';
+        if ($search !== '') {
+            $where = " AND CONCAT_WS(' ',firstname,lastname,username) LIKE ? ESCAPE '!'";
+            $params[] = '%' . strtr($search, ['!'=>'!!', '%'=>'!%', '_'=>'!_']) . '%';
+        }
+        $rows = $this->db->fetchAll(
+            'SELECT uid,username,firstname,lastname,avatar FROM users WHERE id<>? AND is_active=1'
+            . $where . ' ORDER BY firstname,lastname,username,id LIMIT ' . ($limit + 1)
+            . ' OFFSET ' . (($page - 1) * $limit),
+            $params
+        );
+        $more = count($rows) > $limit;
+        if ($more) array_pop($rows);
+        return ['items'=>$rows, 'next_page'=>$more ? $page + 1 : null];
+    }
+
     /** @return list<array<string, mixed>> */
-    public function listDialogs(string $userUid): array
+    public function listDialogs(string $userUid, ?int $offset = null, int $limit = 51, string $folder = 'all', ?string $dialogUid = null, bool $unreadOnly = false, bool $summaryOnly = false): array
     {
         $user = $this->getUserByUid($userUid);
         $userId = (int) $user['id'];
+        $where = match ($folder) {
+            'active' => ' AND utd.archived_at IS NULL',
+            'archive' => ' AND utd.archived_at IS NOT NULL',
+            'all' => '',
+            default => throw new InvalidArgumentException('Некорректная папка диалогов'),
+        };
+        $params = [
+            ':unread_user_id' => $userId,
+            ':unread_hidden_user_id' => $userId,
+            ':last_hidden_user_id' => $userId,
+            ':member_user_id' => $userId,
+        ];
+        if ($dialogUid !== null) {
+            $where .= ' AND d.uid = :dialog_uid';
+            $params[':dialog_uid'] = $dialogUid;
+        }
+        $having = $unreadOnly ? ' HAVING unread_count > 0' : '';
+        $pageSql = '';
+        if ($offset !== null) {
+            if ($offset < 0 || $offset > PHP_INT_MAX - 300) {
+                throw new InvalidArgumentException('Некорректная позиция списка диалогов');
+            }
+            $pageSql = ' LIMIT ' . max(1, min(300, $limit)) . ' OFFSET ' . $offset;
+        }
 
         $rows = $this->db->fetchAll(
             'SELECT
@@ -56,6 +103,9 @@ final class MessengerService
                 d.avatar,
                 d.updated_at,
                 utd.role,
+                utd.pinned_at,
+                utd.archived_at,
+                utd.muted_until,
                 utd.last_read_message_id,
                 (
                     SELECT COUNT(*)
@@ -95,22 +145,20 @@ final class MessengerService
              )
              LEFT JOIN users lu ON lu.id = lm.from_user_id
              WHERE utd.user_id = :member_user_id
-               AND utd.is_deleted = 0
+               AND utd.is_deleted = 0' . $where . $having . '
              ORDER BY COALESCE(utd.pinned_at, "1000-01-01 00:00:00") DESC,
-                      COALESCE(lm.created_at, d.updated_at) DESC',
-            [
-                ':unread_user_id' => $userId,
-                ':unread_hidden_user_id' => $userId,
-                ':last_hidden_user_id' => $userId,
-                ':member_user_id' => $userId,
-            ]
+                      COALESCE(lm.created_at, d.updated_at) DESC,d.id DESC' . $pageSql,
+            $params
         );
 
         if ($rows === []) {
             return [];
         }
 
-        $dialogIds = array_map(static fn (array $row): int => (int) $row['dialog_id'], $rows);
+        // Для уведомлений имена участников групп не нужны; частный чат
+        // сохраняет прежний способ определения имени собеседника.
+        $participantRows = $summaryOnly ? array_filter($rows, static fn(array $row): bool => $row['type'] === 'private') : $rows;
+        $dialogIds = array_map(static fn (array $row): int => (int) $row['dialog_id'], $participantRows);
         $participants = $this->participantsForDialogIds($dialogIds);
 
         foreach ($rows as &$row) {
@@ -118,6 +166,7 @@ final class MessengerService
             $members = $participants[$dialogId] ?? [];
             $row['participants'] = $members;
             $row['unread_count'] = (int) ($row['unread_count'] ?? 0);
+            $row['muted'] = !empty($row['muted_until']) && strtotime((string) $row['muted_until']) > time();
 
             if ($row['type'] === 'private') {
                 $partner = null;
@@ -153,10 +202,50 @@ final class MessengerService
             }
 
             unset($row['last_message']);
+            if ($summaryOnly) {
+                $row = array_intersect_key($row, array_flip(['uid','title','unread_count','last_message_preview','muted_until','muted']));
+            }
         }
         unset($row);
 
         return $rows;
+    }
+
+    /** Только данные, необходимые счётчику и уведомлениям; все непрочитанные без обрезания. */
+    public function notificationDialogs(string $userUid): array
+    {
+        $items = [];
+        $offset = 0;
+        do {
+            $part = $this->listDialogs($userUid, $offset, 100, 'all', null, true, true);
+            array_push($items, ...$part);
+            $offset += count($part);
+        } while (count($part) === 100);
+        return $items;
+    }
+
+    /** @return array{items:list<array<string,mixed>>,next_offset:?int} */
+    public function dialogPage(string $userUid, int $offset, string $folder, string $search = ''): array
+    {
+        $search = trim($search);
+        if (mb_strlen($search) > 160) {
+            throw new InvalidArgumentException('Поисковый запрос слишком длинный');
+        }
+        // Текст предпросмотра хранится зашифрованным. Проверяем его после
+        // расшифровки, но не загружаем весь реестр для поиска.
+        $limit = $search === '' ? 51 : 300;
+        $rows = $this->listDialogs($userUid, $offset, $limit, $folder);
+        $items = [];
+        foreach ($rows as $index => $row) {
+            if ($search !== '' && mb_stripos(($row['title'] ?? '') . ' ' . ($row['last_message_preview'] ?? ''), $search) === false) {
+                continue;
+            }
+            if (count($items) === 50) {
+                return ['items' => $items, 'next_offset' => $offset + $index];
+            }
+            $items[] = $row;
+        }
+        return ['items' => $items, 'next_offset' => count($rows) === $limit ? $offset + count($rows) : null];
     }
 
     /** @return array<string, mixed> */

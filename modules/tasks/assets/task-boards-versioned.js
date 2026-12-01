@@ -100,6 +100,10 @@ window.wspace.page.register('modules/tasks/assets/task-boards-versioned.js', (pa
                     return;
                 }
                 if (body.has('status')) {
+                    if (root.dataset.boardPaged === '1') {
+                        pageScope.refresh();
+                        return;
+                    }
                     const status = String(result.current?.status || body.get('status'));
                     const select = card.querySelector('select[name="status"]');
                     if (select) select.dataset.serverStatus = status;

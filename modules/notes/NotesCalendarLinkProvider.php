@@ -43,16 +43,35 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
 
     public function resolveCalendarLinkTarget(int $userId, string $uid): array
     {
-        $this->requireAccess($userId);
-        $row = $this->database()->fetchOne(
-            'SELECT uid,notename,updated_note FROM notes '
-            . 'WHERE uid = :uid AND user_id = :user_id AND is_deleted = 0 LIMIT 1',
-            [':uid' => $this->normalizeUid($uid), ':user_id' => $userId]
-        );
-        if (!is_array($row)) {
-            throw new DomainException('Заметка не найдена или недоступна', 404);
+        $targets = $this->resolveCalendarLinkTargets($userId, [$uid]);
+        return $targets[trim($uid)] ?? throw new DomainException('Заметка не найдена или недоступна', 404);
+    }
+
+    public function resolveCalendarLinkTargets(int $userId, array $uids): array
+    {
+        if ($uids === []) {
+            return [];
         }
-        return $this->target($row);
+        $this->requireAccess($userId);
+        $uids = array_values(array_unique(array_map($this->normalizeUid(...), $uids)));
+        $targets = [];
+        foreach (array_chunk($uids, 100) as $batch) {
+            // Сохраняем запрошенный UID и сравнение по collation таблицы:
+            // возвращённый канонический UID может отличаться регистром.
+            $requested = implode(' UNION ALL ', array_fill(0, count($batch), 'SELECT ? AS requested_uid'));
+            $rows = $this->database()->fetchAll(
+                "SELECT requested.requested_uid,target.uid,target.notename,target.updated_note
+                 FROM notes target
+                 JOIN (" . $requested . ") requested
+                   ON target.uid = CONVERT(requested.requested_uid USING utf8mb4) COLLATE utf8mb4_unicode_ci
+                 WHERE target.user_id = ? AND target.is_deleted = 0",
+                [...$batch, $userId]
+            );
+            foreach ($rows as $row) {
+                $targets[(string) $row['requested_uid']] = $this->target($row);
+            }
+        }
+        return $targets;
     }
 
     private function requireAccess(int $userId): void

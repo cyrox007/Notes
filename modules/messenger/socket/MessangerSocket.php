@@ -6,6 +6,7 @@ namespace App\Sockets;
 
 use App\Models\DialogModel;
 use App\Services\MessengerActivityService;
+use App\Services\MessengerDialogStateService;
 use App\Services\MessengerService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
@@ -48,13 +49,54 @@ final class MessangerSocket
         string $userUid,
         array $payload = []
     ): void {
-        $this->guard($connection, function () use ($connections, $connection, $userUid): void {
+        $this->guard($connection, function () use ($connections, $connection, $userUid, $payload): void {
             $this->activities->touchPresence($userUid);
-            $online = array_fill_keys($this->activities->onlineUids($userUid), true);
-            $lastSeen = $this->activities->lastSeenByUid($userUid);
-            $dialogs = $this->messenger->listDialogs($userUid);
+            $scope = (string) ($payload['scope'] ?? 'all');
+            $page = null;
+            $notifications = null;
+            $currentUid = '';
+            $currentAvailable = null;
+            $currentState = null;
+            $folderCounts = null;
+            $offset = 0;
+            $folder = 'all';
+            $search = '';
+            if ($scope === 'page' || $scope === 'forward') {
+                $offset = filter_var($payload['offset'] ?? 0, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => PHP_INT_MAX - 300]]);
+                if ($offset === false) throw new InvalidArgumentException('Некорректная позиция списка диалогов');
+                $folder = $scope === 'forward' ? 'all' : (string) ($payload['folder'] ?? 'active');
+                $search = (string) ($payload['search'] ?? '');
+                $page = $this->messenger->dialogPage($userUid, $offset, $folder, $search);
+                $dialogs = $page['items'];
+                if ($scope === 'page') {
+                    // Счётчик и уведомления не должны зависеть от видимой страницы.
+                    $notifications = $this->messenger->notificationDialogs($userUid);
+                    $folderCounts = (new MessengerDialogStateService($this->db))->folderCounts($userUid);
+                    $currentUid = trim((string) ($payload['current_dialog_uid'] ?? ''));
+                    if ($currentUid !== '' && strlen($currentUid) <= 128) {
+                        $current = array_column($dialogs, null, 'uid')[$currentUid] ?? null;
+                        $current ??= $this->messenger->listDialogs($userUid, 0, 1, 'all', $currentUid)[0] ?? null;
+                        $currentAvailable = $current !== null;
+                        if ($currentAvailable) {
+                            $currentState = array_intersect_key($current, array_flip(['pinned_at','archived_at','muted_until','muted']));
+                        }
+                    }
+                }
+            } elseif ($scope === 'notifications') {
+                $dialogs = $this->messenger->notificationDialogs($userUid);
+            } elseif ($scope === 'open') {
+                $dialogs = $this->messenger->listDialogs($userUid, 0, 1, 'all', $this->requiredString($payload, 'dialog_uid'));
+            } elseif ($scope === 'all') {
+                $dialogs = $this->messenger->listDialogs($userUid);
+            } else {
+                throw new InvalidArgumentException('Неизвестный режим списка диалогов');
+            }
 
+            $memberUids = $scope === 'all' ? null : $this->participantUids($dialogs);
+            $online = array_fill_keys($this->activities->onlineUids($userUid, $memberUids), true);
+            $lastSeen = $this->activities->lastSeenByUid($userUid, $memberUids);
             foreach ($dialogs as &$dialog) {
+                if ($scope === 'notifications') continue;
                 $onlineCount = 0;
                 foreach ($dialog['participants'] ?? [] as $participant) {
                     $participantUid = (string) ($participant['uid'] ?? '');
@@ -73,8 +115,30 @@ final class MessangerSocket
             $this->send($connection, [
                 'action' => 'get_dialogs',
                 'dialogs' => $dialogs,
+                'scope' => $scope,
+                'offset' => $offset,
+                'folder' => $folder,
+                'search' => $search,
+                'next_offset' => $page['next_offset'] ?? null,
+                'request_id' => (int) ($payload['request_id'] ?? 0),
+                'notification_dialogs' => $notifications,
+                'current_dialog_uid' => $currentUid,
+                'current_dialog_available' => $currentAvailable,
+                'current_dialog_state' => $currentState,
+                'folder_counts' => $folderCounts,
             ]);
         });
+    }
+
+    private function participantUids(array $dialogs): array
+    {
+        $uids = [];
+        foreach ($dialogs as $dialog) {
+            foreach ($dialog['participants'] ?? [] as $participant) {
+                if (!empty($participant['uid'])) $uids[(string) $participant['uid']] = true;
+            }
+        }
+        return array_keys($uids);
     }
 
     public function load(
@@ -91,8 +155,9 @@ final class MessangerSocket
 
             $this->activities->touchPresence($userUid);
             $result = $this->messenger->getMessages($userUid, $dialogUid, $beforeId);
-            $online = array_fill_keys($this->activities->onlineUids($userUid), true);
-            $lastSeen = $this->activities->lastSeenByUid($userUid);
+            $memberUids = $this->participantUids([$result['dialog']]);
+            $online = array_fill_keys($this->activities->onlineUids($userUid, $memberUids), true);
+            $lastSeen = $this->activities->lastSeenByUid($userUid, $memberUids);
             $result['dialog']['online_count'] = count(array_filter($result['dialog']['participants'] ?? [], static fn(array $p): bool => isset($online[$p['uid'] ?? ''])));
             if (!empty($result['dialog']['partner']['uid'])) {
                 $result['dialog']['partner']['last_seen'] = $lastSeen[$result['dialog']['partner']['uid']] ?? null;
