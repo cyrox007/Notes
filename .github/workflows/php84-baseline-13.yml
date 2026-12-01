@@ -194,3 +194,100 @@ jobs:
           DBNAME: notes_backup_ci
           DBPREFIX: ${{ matrix.prefix }}
         run: php -d max_execution_time=0 tests/integration/admin_backup_12.php
+
+
+  operator-backups-windows:
+    name: "Резервирование Windows / PHP 8.4 / ${{ matrix.prefix_label }}"
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - prefix: ""
+            prefix_label: "без префикса"
+          - prefix: "test_"
+            prefix_label: "DBPREFIX=test_"
+    env:
+      DBHOST: 127.0.0.1
+      DBPORT: '3307'
+      DBUSER: root
+      DBPASS: ''
+      DBNAME: notes_backup_ci
+      DBPREFIX: ${{ matrix.prefix }}
+    steps:
+      - name: Получить исходники
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Подготовить PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mysqli, pdo_mysql, sodium, mbstring, fileinfo, gd
+          coverage: none
+      - name: Запустить отдельный экземпляр MySQL 8.4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '8.4.13'
+          $archive = Join-Path $env:RUNNER_TEMP "mysql-$version-winx64.zip"
+          $homeDir = Join-Path $env:RUNNER_TEMP "mysql-$version-winx64"
+          $dataDir = Join-Path $env:RUNNER_TEMP 'notes-backup-mysql-data'
+          $log = Join-Path $env:RUNNER_TEMP 'notes-backup-mysql.log'
+          if (Test-Path $dataDir) { throw 'Каталог одноразовой БД уже существует' }
+          Invoke-WebRequest "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-$version-winx64.zip" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm MD5).Hash.ToLowerInvariant() -ne '7b94489d5524dea9b27097068bea25a8') {
+            throw 'Контрольная сумма официального архива MySQL не совпала'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $server = Join-Path $homeDir 'bin\mysqld.exe'
+          $client = Join-Path $homeDir 'bin\mysql.exe'
+          & $server --no-defaults --version
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось запустить MySQL' }
+          & $server --no-defaults --initialize-insecure "--basedir=$homeDir" "--datadir=$dataDir" --console
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить одноразовый каталог MySQL' }
+          $process = Start-Process -FilePath $server -ArgumentList @(
+            '--no-defaults', "--basedir=$homeDir", "--datadir=$dataDir",
+            '--bind-address=127.0.0.1', '--port=3307', '--mysqlx=OFF', "--log-error=$log"
+          ) -PassThru
+          "NOTES_MYSQL_PID=$($process.Id)" >> $env:GITHUB_ENV
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            if ($process.HasExited) { break }
+            $result = & $client --no-defaults --protocol=TCP --host=127.0.0.1 --port=3307 --user=root --batch --skip-column-names --execute='SELECT VERSION()' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $result -match '^8\.4\.13(?:$|[-+])') {
+              $ready = $true
+              break
+            }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $ready) {
+            if (Test-Path $log) { Get-Content $log }
+            throw 'MySQL 8.4.13 не готов на отдельном порту'
+          }
+          & $client --no-defaults --protocol=TCP --host=127.0.0.1 --port=3307 --user=root --execute='CREATE DATABASE notes_backup_ci CHARACTER SET utf8mb4'
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать одноразовую БД' }
+      - name: Выполнить существующий сценарий резервирования и восстановления
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((php -r "echo PHP_OS_FAMILY;") -ne 'Windows') { throw 'Требуется PHP под Windows' }
+          php -d max_execution_time=0 tests/integration/admin_backup_12.php
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Журнал MySQL при ошибке
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'notes-backup-mysql.log'
+          if (Test-Path $log) { Get-Content $log }
+      - name: Остановить одноразовый экземпляр MySQL
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:NOTES_MYSQL_PID -match '^\d+$') {
+            $process = Get-Process -Id ([int] $env:NOTES_MYSQL_PID) -ErrorAction SilentlyContinue
+            if ($process -and $process.ProcessName -eq 'mysqld') {
+              Stop-Process -Id $process.Id -Force
+            }
+          }

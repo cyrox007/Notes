@@ -28,7 +28,7 @@ final class OperatorRequestBarrier
         }
         $path = self::lockPath($root);
         if (is_resource(self::$requestLease)) {
-            return self::$requestPath === $path;
+            return self::samePath(self::$requestPath, $path);
         }
         $handle = self::open($path);
         if (!flock($handle, LOCK_SH | LOCK_NB)) {
@@ -89,7 +89,7 @@ final class OperatorRequestBarrier
         }
         $path = self::lockPath($root);
         $ownRequest = is_resource(self::$requestLease);
-        if ($ownRequest && self::$requestPath !== $path) {
+        if ($ownRequest && !self::samePath(self::$requestPath, $path)) {
             throw new RuntimeException('Каталог блокировки запроса не совпадает с обслуживанием');
         }
         $handle = $ownRequest ? self::$requestLease : self::open($path);
@@ -129,6 +129,12 @@ final class OperatorRequestBarrier
         fclose($handle);
     }
 
+    private static function samePath(?string $first, string $second): bool
+    {
+        if ($first === null) return false;
+        return PHP_OS_FAMILY === 'Windows' ? strcasecmp($first, $second) === 0 : $first === $second;
+    }
+
     private static function lockPath(string $root): string
     {
         if (!is_dir($root) && !@mkdir($root, 0700, true) && !is_dir($root)) {
@@ -137,7 +143,12 @@ final class OperatorRequestBarrier
         if (is_link($root)) {
             throw new RuntimeException('Каталог блокировки запросов не может быть ссылкой');
         }
-        return rtrim($root, '/\\') . '/.operator-http.lock';
+        $resolved = realpath($root);
+        if (!is_string($resolved) || !is_dir($resolved)) {
+            throw new RuntimeException('Не удалось определить общий каталог блокировки запросов');
+        }
+        // Канонический путь исключает расхождение разделителей в Windows.
+        return rtrim(str_replace('\\', '/', $resolved), '/') . '/.operator-http.lock';
     }
 
     /** @return resource */
