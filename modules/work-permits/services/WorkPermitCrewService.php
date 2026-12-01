@@ -61,14 +61,25 @@ final class WorkPermitCrewService
         sort($memberIds, SORT_NUMERIC);
         $selected['member'] = $memberIds;
 
+        $employeeIds = array_values(array_unique(array_merge(...array_values($selected))));
+        if ($employeeIds === []) {
+            return [];
+        }
+
+        $placeholders = implode(',', array_fill(0, count($employeeIds), '?'));
+        $employees = [];
+        foreach ($this->db->fetchAll(
+            'SELECT id,name,electrical_group FROM work_permit_employees
+             WHERE organization_id=? AND is_archived=0 AND id IN (' . $placeholders . ')',
+            [$organizationId, ...$employeeIds]
+        ) as $employee) {
+            $employees[(int) $employee['id']] = $employee;
+        }
+
         $result = [];
-        foreach ($selected as $role => $employeeIds) {
-            foreach ($employeeIds as $employeeId) {
-                $employee = $this->db->fetchOne(
-                    'SELECT id,name,electrical_group FROM work_permit_employees
-                     WHERE id=:id AND organization_id=:organization AND is_archived=0 LIMIT 1',
-                    [':id' => $employeeId, ':organization' => $organizationId]
-                );
+        foreach ($selected as $role => $roleEmployeeIds) {
+            foreach ($roleEmployeeIds as $employeeId) {
+                $employee = $employees[$employeeId] ?? null;
                 if ($employee === null) {
                     throw new DomainException('Сотрудник отсутствует, архивирован или принадлежит другой организации', 409);
                 }

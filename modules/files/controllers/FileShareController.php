@@ -24,7 +24,14 @@ final class FileShareController extends Controller
             return;
         }
 
-        $shares = (new FileShareService())->listOwnerShares($userId);
+        $page = filter_var($request->get('page', 1), FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 1, 'max_range' => intdiv(PHP_INT_MAX, FileShareService::OWNER_SHARE_PAGE_SIZE)],
+        ]) ?: 1;
+        $shares = (new FileShareService())->listOwnerShares($userId, $page);
+        $hasNextPage = count($shares) > FileShareService::OWNER_SHARE_PAGE_SIZE;
+        if ($hasNextPage) {
+            array_pop($shares);
+        }
         foreach ($shares as &$share) {
             $share['share_url'] = $this->viewContext->route('files_shared', ['token' => (string) $share['share_token']]);
         }
@@ -33,6 +40,8 @@ final class FileShareController extends Controller
         $this->render_template('@files/shares', [
             'user' => $user,
             'shares' => $shares,
+            'sharesPage' => $page,
+            'sharesHasNextPage' => $hasNextPage,
         ]);
     }
 

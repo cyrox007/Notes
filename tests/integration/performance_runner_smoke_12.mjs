@@ -33,11 +33,19 @@ let transferSequence = 100000;
 let transferUploads = 0;
 let transferDownloads = 0;
 let transferDeletes = 0;
+const messengerWriters = new Set();
+const defects = new Map();
 
 const server = http.createServer(async (req, res) => {
   const cookie = req.headers.cookie || '';
   const sessionId = /(?:^|;\s*)sid=([^;]+)/.exec(cookie)?.[1] || '';
-  const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+  const requestedPath = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+  if (!requestedPath.startsWith('/workspace/')) {
+    errors.push('Запрос вышел за базовый путь приложения');
+    res.writeHead(404).end();
+    return;
+  }
+  const pathname = requestedPath.slice('/workspace'.length);
 
   if (pathname === '/auth/login/' || pathname === '/auth/login') {
     if (req.method === 'GET') {
@@ -63,20 +71,70 @@ const server = http.createServer(async (req, res) => {
     state.authorized = true;
     authenticated.add(sessionId);
     loginCount++;
-    res.writeHead(302, { Location: '/' }).end();
+    res.writeHead(302, { Location: '/workspace/' }).end();
     return;
   }
 
   const state = sessions.get(sessionId);
   if (!state?.authorized) {
     errors.push('Рабочий запрос без собственной авторизованной сессии');
-    res.writeHead(302, { Location: '/auth/login/' }).end();
+    res.writeHead(302, { Location: '/workspace/auth/login/' }).end();
     return;
   }
   authorizedCalls++;
   if (req.method !== 'GET' && req.headers['x-csrf-token'] !== state.csrf) {
     errors.push('Изменяющая команда без CSRF');
     res.writeHead(403).end();
+    return;
+  }
+  if (req.method === 'POST' && pathname === '/api/defects/') {
+    const data = JSON.parse(await readBody(req));
+    if (data.object_id !== 17 || data.service_ids?.join(',') !== '23,31'
+        || !data.description?.startsWith('perf-defect-') || !data.command_id) {
+      errors.push('Неверные испытательные данные дефекта');
+      res.writeHead(422).end();
+      return;
+    }
+    const id = defects.size + 1;
+    defects.set(id, { sessionId, marker: data.description, commandId: data.command_id, version: 1 });
+    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', defect: { id, replayed: false } }));
+    return;
+  }
+  const closeDefect = /^\/api\/defects\/(\d+)\/close$/.exec(pathname);
+  if (req.method === 'POST' && closeDefect) {
+    const data = JSON.parse(await readBody(req));
+    const id = Number(closeDefect[1]);
+    const defect = defects.get(id);
+    if (defect?.sessionId !== sessionId || data.version !== defect.version
+        || data.completed_work !== defect.marker || data.command_id === defect.commandId) {
+      errors.push('Закрытие дефекта не использовало собственный ID и версию');
+      res.writeHead(409).end();
+      return;
+    }
+    defect.version++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', defect: { id, version: defect.version, replayed: false } }));
+    return;
+  }
+  if (req.method === 'POST' && pathname === '/messenger/realtime/action') {
+    const form = new URLSearchParams(await readBody(req));
+    const data = JSON.parse(form.get('data'));
+    const dialog = { uid: 'saved-' + sessionId };
+    let event;
+    if (form.get('action') === 'ForwardSocket:saved') {
+      event = { action: 'saved_dialog', dialog };
+    } else if (form.get('action') === 'MessangerSocket:message_send'
+        && data.dialog_uid === dialog.uid && /^perf-message-\d+-\d+$/.test(data.message)) {
+      messengerWriters.add(sessionId);
+      event = { action: 'send_message', dialog_uid: dialog.uid, message: { uid: data.message } };
+    } else {
+      errors.push('Команда Messenger не привязана к собственному диалогу');
+      res.writeHead(400).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', events: [event] }));
     return;
   }
   if (req.method === 'GET' && pathname === '/api/v1/tasks') {
@@ -93,7 +151,7 @@ const server = http.createServer(async (req, res) => {
     const body = new URLSearchParams(await readBody(req));
     const version = Number(body.get('expected_version'));
     const status = body.get('status');
-    if (!/^perf-task-[0-9]+-[0-9]+$/.test(body.get('command_id') || '')
+    if (!/^perf-task-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.get('command_id') || '')
         || !['in_progress', 'review'].includes(status)) {
       errors.push('Неверная изменяющая команда Tasks');
       res.writeHead(422).end();
@@ -196,6 +254,16 @@ const server = http.createServer(async (req, res) => {
     res.end('<input name="csrf_token" value="' + state.csrf + '">');
     return;
   }
+  if (req.method === 'DELETE' && pathname.startsWith('/api/calendar/events/')) {
+    if (req.headers['content-type'] || (await readBody(req)).length > 0) {
+      errors.push('Удаление события Calendar отправило JSON-заголовок или тело');
+      res.writeHead(400).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok' }));
+    return;
+  }
   if (req.method === 'POST' && pathname === '/api/calendar/events/') {
     res.writeHead(201, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ event: { uid: 'event-' + Date.now() } }));
@@ -234,7 +302,7 @@ try {
     if (error) reject(error);
     else resolve();
   }));
-  const target = 'http://127.0.0.1:' + server.address().port;
+  const target = 'http://127.0.0.1:' + server.address().port + '/workspace';
   const options = [
     '--mode=smoke',
     '--profile=tools/performance/profile-1.2.json',
@@ -310,6 +378,7 @@ try {
   assert.ok([...sessions.values()].every(item => (item.folders?.size || 0) === 0),
     'После испытания остались синтетические папки');
   assert.equal(filesReport.requests.errors, 0, 'Ошибки файловой записи: ' + filesRun.transcript);
+  assert.deepEqual(filesReport.acceptance.requirements.all_operations_exercised.missing, []);
   assert.equal(filesReport.acceptance.passed, false);
   assert.deepEqual(errors, []);
 
@@ -339,8 +408,65 @@ try {
     'После испытания остались содержимое или метаданные файлов');
   assert.equal(transferReport.requests.errors, 0,
     'Ошибка передачи: ' + transferRun.transcript);
+  assert.deepEqual(transferReport.acceptance.requirements.all_operations_exercised.missing, []);
   assert.equal(transferReport.acceptance.passed, false);
   assert.deepEqual(errors, []);
+
+  const messengerProfilePath = path.join(temporary, 'messenger-profile.json');
+  const messengerReportPath = path.join(temporary, 'messenger-report.json');
+  const messengerProfile = JSON.parse(fs.readFileSync(
+    path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'
+  ));
+  assert.ok(messengerProfile.operations.some(op => op.name === 'messenger_saved_send' && op.kind === 'write'));
+  messengerProfile.operations = [{ name: 'messenger_saved_send', kind: 'write', weight: 100 }];
+  fs.writeFileSync(messengerProfilePath, JSON.stringify(messengerProfile));
+  const messengerRun = await run([
+    '--mode=smoke',
+    '--profile=' + messengerProfilePath,
+    '--base-url=' + target,
+    '--credentials=' + credentialsFile,
+    '--output=' + messengerReportPath,
+    '--users=3', '--ramp=1', '--steady=3',
+  ], { PERF_MODE: 'smoke' });
+  assert.equal(messengerRun.code, 2, messengerRun.transcript);
+  const messengerReport = JSON.parse(fs.readFileSync(messengerReportPath, 'utf8'));
+  assert.equal(messengerWriters.size, 3, 'Messenger не подтвердил запись тремя независимыми сессиями');
+  assert.equal(messengerReport.requests.errors, 0, messengerRun.transcript);
+  assert.deepEqual(errors, []);
+
+  const defectsProfilePath = path.join(temporary, 'defects-profile.json');
+  const defectsReportPath = path.join(temporary, 'defects-report.json');
+  const defectsFixturePath = path.join(temporary, 'defects-fixture.json');
+  const defectsProfile = JSON.parse(fs.readFileSync(path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'));
+  assert.ok(defectsProfile.operations.some(op => op.name === 'defects_create_close' && op.kind === 'write'));
+  defectsProfile.operations = [{ name: 'defects_create_close', kind: 'write', weight: 100 }];
+  fs.writeFileSync(defectsProfilePath, JSON.stringify(defectsProfile));
+  fs.writeFileSync(defectsFixturePath, JSON.stringify({ object_id: 17, service_ids: [23, 31] }));
+  const defectsRun = await run([
+    '--mode=smoke',
+    '--profile=' + defectsProfilePath,
+    '--base-url=' + target,
+    '--credentials=' + credentialsFile,
+    '--defects-fixture=' + defectsFixturePath,
+    '--output=' + defectsReportPath,
+    '--users=3', '--ramp=1', '--steady=3',
+  ], { PERF_MODE: 'smoke' });
+  assert.equal(defectsRun.code, 2, defectsRun.transcript);
+  const defectsReport = JSON.parse(fs.readFileSync(defectsReportPath, 'utf8'));
+  assert.equal(defectsReport.requests.errors, 0, defectsRun.transcript);
+  assert.equal(new Set([...defects.values()].map(defect => defect.sessionId)).size, 3);
+  assert.ok([...defects.values()].every(defect => defect.version === 2));
+  assert.deepEqual(errors, []);
+
+  const duplicateCredentials = path.join(temporary, 'duplicate.ndjson');
+  fs.writeFileSync(duplicateCredentials, [users[0], { ...users[0], username: users[0].username.toUpperCase() }]
+    .map(item => JSON.stringify(item)).join('\n'), { mode: 0o600 });
+  const duplicate = await run([
+    '--mode=smoke', '--profile=' + messengerProfilePath, '--base-url=' + target,
+    '--credentials=' + duplicateCredentials, '--users=2',
+  ], { PERF_MODE: 'smoke' });
+  assert.notEqual(duplicate.code, 0);
+  assert.match(duplicate.transcript, /уникальные непустые логины/);
 
   const denied = await run([
     '--mode=full',
@@ -351,7 +477,7 @@ try {
   ], { PERF_MODE: 'full', PERF_FIXTURE_CONFIRM: '', PERF_ISOLATED_STAND: '' });
   assert.notEqual(denied.code, 0);
   assert.match(denied.transcript, /изолированном стенде/);
-  console.log('Пробный HTTP-прогон, запись Tasks, файловые операции и передача содержимого с очисткой проверены.');
+  console.log('Пробный HTTP-прогон, запись Tasks, файловые операции, передача содержимого с очисткой, отправка Messenger и закрытие дефектов проверены.');
 } finally {
   await new Promise(resolve => server.close(resolve));
   fs.rmSync(temporary, { recursive: true, force: true });

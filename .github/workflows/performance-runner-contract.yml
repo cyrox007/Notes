@@ -2,14 +2,18 @@ name: Контракт эталонного нагрузочного стенд�
 
 on:
   pull_request:
-    branches: ['1.1', '1.2']
+    branches: ['1.1', '1.2', '1.3']
     paths:
       - 'tools/performance/**'
       - 'tests/integration/performance_runner_contract.php'
+      - 'tests/integration/performance_sql_profile_mysql.php'
+      - 'tests/integration/performance_sql_profile.py'
+      - 'tests/integration/defects_http_sql_profile_12.py'
+      - 'tests/integration/filespaces_http_sql_profile_12.py'
       - 'tests/integration/performance_runner_smoke_12.mjs'
       - '.github/workflows/performance-runner-contract.yml'
   push:
-    branches: ['1.1', '1.2', 'perf/1.1-1000-users-runner-*', 'perf/1.1-reference-baseline-*', 'test/1.2-reference-capacity-*']
+    branches: ['1.1', '1.2', '1.3', 'perf/1.1-1000-users-runner-*', 'perf/1.1-reference-baseline-*', 'test/1.2-reference-capacity-*']
     paths:
       - 'tools/performance/**'
       - 'tests/integration/performance_runner_contract.php'
@@ -23,9 +27,27 @@ jobs:
     name: Проверить нагрузочный runner
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: workspace_sql_profile_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -proot"
+          --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
       - name: Получить исходный код
         uses: actions/checkout@v4
+
+      - name: Настроить PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+          extensions: pdo_mysql, mysqli
 
       - name: Проверить PHP-синтаксис
         run: |
@@ -34,6 +56,8 @@ jobs:
           php -l tools/performance/prepare-dataset.php
           php -l tools/performance/collect-environment.php
           php -l tools/performance/sample-metrics.php
+          php -l tools/performance/SqlProfile.php
+          php -l tests/integration/performance_sql_profile_mysql.php
           php -l tests/integration/performance_runner_contract.php
 
       - name: Проверить Node.js и shell-синтаксис
@@ -43,6 +67,9 @@ jobs:
           node --check tests/integration/performance_runner_smoke_12.mjs
           bash -n tools/performance/run-reference.sh
 
+      - name: Проверить общие Python-адаптеры SQL
+        run: python3 -m py_compile tests/integration/performance_sql_profile.py tests/integration/defects_http_sql_profile_12.py tests/integration/filespaces_http_sql_profile_12.py
+
       - name: Проверить профиль и статический контракт
         run: |
           set -euo pipefail
@@ -50,6 +77,19 @@ jobs:
 
       - name: Проверить настоящие HTTP-сеансы генератора на локальном стенде
         run: node tests/integration/performance_runner_smoke_12.mjs
+
+      - name: Проверить реальные SQL-отпечатки MySQL 8.4
+        env:
+          DBDRIVER: mysql
+          DBHOST: 127.0.0.1
+          DBPORT: 3306
+          DBNAME: workspace_sql_profile_test
+          DBUSER: root
+          DBPASS: root
+          PERF_FIXTURE_CONFIRM: WORKSPACE_PERFORMANCE_ONLY
+          PERF_ISOLATED_STAND: '1'
+          PERF_SQL_LOG_DISPOSABLE: '1'
+        run: php tests/integration/performance_sql_profile_mysql.php
 
       - name: Убедиться, что CI не подменяет эталонный нагрузочный стенд
         run: |

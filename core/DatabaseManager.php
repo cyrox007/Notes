@@ -31,6 +31,8 @@ enum LogLevel: string
  */
 class DatabaseManager
 {
+    private const LOG_PRIORITIES = ['DEBUG' => 10, 'INFO' => 20, 'WARNING' => 30, 'ERROR' => 40];
+
     private static ?self $instance = null;
     private ?PDO $pdo = null;
 
@@ -44,11 +46,16 @@ class DatabaseManager
 
     public readonly bool $enableLogging;
     public readonly int $maxLogLength;
+    private readonly int $minLogPriority;
+    private readonly bool $traceQueries;
 
     private function __construct(bool $enableLogging = true, int $maxLogLength = 100, ?PDO $connection = null)
     {
         $this->enableLogging = $enableLogging;
         $this->maxLogLength = $maxLogLength;
+        $level = strtoupper(trim((string) getenv('LOG_LEVEL')));
+        $this->minLogPriority = self::LOG_PRIORITIES[$level] ?? self::LOG_PRIORITIES['INFO'];
+        $this->traceQueries = $enableLogging && $this->minLogPriority <= self::LOG_PRIORITIES['DEBUG'];
         $this->log('[DatabaseManager] Инициализация соединения', LogLevel::INFO);
         $this->pdo = $connection ?? $this->createConnection();
         $this->externalConnection = $connection !== null;
@@ -96,7 +103,10 @@ class DatabaseManager
             return;
         }
 
-        $levelString = $level instanceof LogLevel ? $level->value : $level;
+        $levelString = $level instanceof LogLevel ? $level->value : strtoupper($level);
+        if ((self::LOG_PRIORITIES[$levelString] ?? self::LOG_PRIORITIES['INFO']) < $this->minLogPriority) {
+            return;
+        }
         $timestamp = date('Y-m-d H:i:s.v');
         $truncated = strlen($message) > $this->maxLogLength
             ? substr($message, 0, $this->maxLogLength) . '...'
@@ -372,7 +382,7 @@ class DatabaseManager
         $this->queryCount++;
 
         $queryType = $this->queryType($query);
-        if ($this->enableLogging) {
+        if ($this->traceQueries) {
             $this->log(
                 "[execute] #{$this->queryCount} " . $this->maskQuery($query, $params),
                 LogLevel::DEBUG
@@ -381,7 +391,7 @@ class DatabaseManager
 
         try {
             $stmt = $this->pdo->prepare($query);
-            $started = $this->enableLogging ? microtime(true) : null;
+            $started = $this->traceQueries ? microtime(true) : null;
             $stmt->execute($params);
         } catch (Throwable $e) {
             ServiceLog::emit(
@@ -447,14 +457,14 @@ class DatabaseManager
         #[\SensitiveParameter] ?array $parameters = null
     ): void {
         $this->queryCount++;
-        if ($this->enableLogging) {
+        if ($this->traceQueries) {
             $this->log(
                 "[execute] #{$this->queryCount} " . $this->maskQuery($query, $parameters ?? []),
                 LogLevel::DEBUG
             );
         }
         try {
-            $started = $this->enableLogging ? microtime(true) : null;
+            $started = $this->traceQueries ? microtime(true) : null;
             if ($parameters === null) {
                 $statement->execute();
             } else {

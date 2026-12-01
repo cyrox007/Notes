@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -24,11 +26,26 @@ if (!credentialPath || !fs.existsSync(credentialPath)) {
 
 const credentials = loadCredentials(credentialPath);
 const settings = resolveSettings(profile, mode, args);
-if (mode === 'full') {
+const sqlRouteOutput = args['sql-route-output'] ? path.resolve(String(args['sql-route-output'])) : null;
+const sqlSlowLog = args['sql-slow-log'] === true;
+const sqlRoutes = [];
+if (sqlSlowLog && (!sqlRouteOutput || process.env.PERF_SQL_LOG_DISPOSABLE !== '1')) {
+  fail('Slow Log разрешён только в последовательном режиме на одноразовом стенде.');
+}
+let sqlRouteErrors = 0;
+if (sqlRouteOutput && (mode !== 'smoke' || settings.nominalUsers !== 1
+    || sqlRouteOutput === outputPath
+    || process.env.PERF_FIXTURE_CONFIRM !== 'WORKSPACE_PERFORMANCE_ONLY'
+    || process.env.PERF_ISOLATED_STAND !== '1')) {
+  fail('SQL-профиль маршрутов требует smoke, одного пользователя, отдельного файла и подтверждённого стенда.');
+}
+if (mode === 'full' || mode === 'baseline') {
   if (process.env.PERF_FIXTURE_CONFIRM !== 'WORKSPACE_PERFORMANCE_ONLY'
       || process.env.PERF_ISOLATED_STAND !== '1') {
-    fail('Полный тест разрешён только на явно подтверждённом изолированном стенде.');
+    fail('Нагрузочный тест разрешён только на явно подтверждённом изолированном стенде.');
   }
+}
+if (mode === 'full') {
   if (settings.nominalUsers < 1000 || settings.peakUsers < 1200
       || settings.rampSeconds < 300 || settings.steadySeconds < 1800
       || settings.soakSeconds < 7200 || settings.peakSeconds < 300
@@ -39,6 +56,10 @@ if (mode === 'full') {
 if (credentials.length < settings.maxUsers) {
   fail(`Недостаточно учётных записей: нужно ${settings.maxUsers}, доступно ${credentials.length}.`);
 }
+
+const defectsFixture = profile.operations.some(op => op.name === 'defects_create_close')
+  ? loadDefectsFixture(args['defects-fixture'] || process.env.PERF_DEFECTS_FIXTURE)
+  : null;
 
 const target = new URL(baseUrl);
 const agents = {
@@ -103,14 +124,15 @@ async function runVirtualUser(vu) {
   }
   metrics.recordSessionReady();
   try {
-    while (!stopping && vu.enabled) {
-      const op = chooseOperation(profile.operations);
+    const pending = sqlRouteOutput ? [...profile.operations] : null;
+    while (!stopping && vu.enabled && (!pending || pending.length > 0)) {
+      const op = pending ? pending.shift() : chooseOperation(profile.operations);
       try {
         await executeOperation(vu, op);
       } catch (error) {
         metrics.recordTransportFailure(error);
       }
-      await sleep(randomInt(settings.thinkMinMs, settings.thinkMaxMs));
+      if (!pending) await sleep(randomInt(settings.thinkMinMs, settings.thinkMaxMs));
     }
   } finally {
     metrics.recordSessionInactive();
@@ -187,6 +209,8 @@ async function executeOperation(vu, op) {
       return filesTransferCycle(vu, op);
     case 'files_spaces':
       return measuredRequest(vu, op, 'GET', '/files/spaces/global/');
+    case 'messenger_saved_send':
+      return sendSavedMessage(vu, op);
     case 'messenger_page':
       return measuredRequest(vu, op, 'GET', '/messenger/');
     case 'notifications_count':
@@ -197,6 +221,8 @@ async function executeOperation(vu, op) {
       return measuredRequest(vu, op, 'GET', '/messenger/realtime/poll?wait_seconds=1');
     case 'defects_list':
       return measuredRequest(vu, op, 'GET', '/api/defects/?status=open&limit=40');
+    case 'defects_create_close':
+      return createAndCloseDefect(vu, op);
     case 'defects_report':
       return measuredRequest(vu, op, 'GET', '/api/defects/report?status=all&area_limit=10');
     case 'calendar_create':
@@ -208,6 +234,93 @@ async function executeOperation(vu, op) {
     default:
       throw new Error(`Неизвестная операция профиля: ${op.name}`);
   }
+}
+
+function loadDefectsFixture(file) {
+  if (!file) fail('Операция defects_create_close требует JSON-файл PERF_DEFECTS_FIXTURE.');
+  const fixture = loadJson(file);
+  const isId = value => Number.isSafeInteger(value) && value > 0;
+  if (!isId(fixture?.object_id) || !Array.isArray(fixture.service_ids)
+      || !fixture.service_ids.length || !fixture.service_ids.every(isId)) {
+    fail('В PERF_DEFECTS_FIXTURE нужны object_id и service_ids испытательных справочников.');
+  }
+  return fixture;
+}
+
+async function createAndCloseDefect(vu, op) {
+  const marker = 'perf-defect-' + randomUUID();
+  const created = await measuredRequest(vu, op, 'POST', '/api/defects/', {
+    headers: jsonHeaders(vu),
+    body: JSON.stringify({
+      object_id: defectsFixture.object_id,
+      service_ids: defectsFixture.service_ids,
+      description: marker,
+      priority: 'normal',
+      discovered_at: new Date().toISOString(),
+      registered_by_name: 'Нагрузочное испытание',
+      command_id: randomUUID(),
+    }),
+    captureBody: true,
+    expectedStatus: 201,
+    validateBody: body => {
+      const result = safeJson(body);
+      return result?.status === 'ok' && Number.isSafeInteger(result.defect?.id)
+        && result.defect.id > 0 && result.defect.replayed === false;
+    },
+  });
+  const defect = safeJson(created.body)?.defect;
+  if (created.status !== 201 || !Number.isSafeInteger(defect?.id) || defect.id < 1
+      || defect.replayed !== false) return;
+
+  await measuredRequest(vu, op, 'POST', '/api/defects/' + defect.id + '/close', {
+    headers: jsonHeaders(vu),
+    body: JSON.stringify({
+      version: 1,
+      completed_work: marker,
+      completed_by_name: 'Нагрузочное испытание',
+      closed_at: new Date().toISOString(),
+      command_id: randomUUID(),
+    }),
+    captureBody: true,
+    expectedStatus: 200,
+    validateBody: body => {
+      const result = safeJson(body);
+      return result?.status === 'ok' && result.defect?.id === defect.id
+        && result.defect.version === 2 && result.defect.replayed === false;
+    },
+  });
+}
+
+async function sendSavedMessage(vu, op) {
+  if (!vu.savedDialogUid) {
+    const result = await messengerAction(vu, { name: 'messenger_saved_dialog', kind: 'read' }, 'ForwardSocket:saved', {},
+      events => events.some(event => event?.action === 'saved_dialog' && typeof event.dialog?.uid === 'string' && event.dialog.uid.length > 0));
+    const response = safeJson(result.body);
+    const events = response?.events;
+    vu.savedDialogUid = result.status === 200 && response?.status === 'ok' && Array.isArray(events)
+      ? events.find(event => event?.action === 'saved_dialog')?.dialog?.uid
+      : null;
+    if (typeof vu.savedDialogUid !== 'string' || !vu.savedDialogUid) return;
+  }
+
+  await messengerAction(vu, op, 'MessangerSocket:message_send', {
+    dialog_uid: vu.savedDialogUid,
+    message: 'perf-message-' + vu.id + '-' + (++globalSequence),
+  }, events => events.some(event =>
+    event?.action === 'send_message' && event.dialog_uid === vu.savedDialogUid
+      && typeof event.message?.uid === 'string' && event.message.uid.length > 0));
+}
+
+function messengerAction(vu, op, action, data, hasAcknowledgement) {
+  return measuredRequest(vu, op, 'POST', '/messenger/realtime/action', {
+    headers: { ...jsonHeaders(vu), 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ action, data: JSON.stringify(data) }).toString(),
+    captureBody: true,
+    validateBody: body => {
+      const response = safeJson(body);
+      return response?.status === 'ok' && Array.isArray(response.events) && hasAcknowledgement(response.events);
+    },
+  });
 }
 
 async function taskStatusChange(vu, op) {
@@ -233,7 +346,7 @@ async function taskStatusChange(vu, op) {
   const nextStatus = task.status === 'in_progress' ? 'review' : 'in_progress';
   const body = new URLSearchParams({
     expected_version: String(task.version),
-    command_id: 'perf-task-' + vu.id + '-' + (++globalSequence),
+    command_id: 'perf-task-' + randomUUID(),
     status: nextStatus,
     csrf_token: vu.csrfToken,
   }).toString();
@@ -306,6 +419,7 @@ async function filesFolderCycle(vu, op) {
     throw new Error('Не удалена синтетическая папка: ' + id);
   }
   if (renameError) throw renameError;
+  metrics.coveredOperations.add(op.name);
   return deleted;
 }
 
@@ -376,6 +490,7 @@ async function filesTransferCycle(vu, op) {
       throw new Error('Синтетический загруженный файл не удалён: ' + id);
     }
   }
+  metrics.coveredOperations.add(op.name);
   return upload;
 }
 
@@ -409,10 +524,17 @@ async function calendarUpdate(vu, op) {
 async function calendarDelete(vu, op) {
   if (!vu.csrfToken || vu.calendarUids.length === 0) return calendarReadFallback(vu, op);
   const index = randomInt(0, vu.calendarUids.length - 1);
-  const [uid] = vu.calendarUids.splice(index, 1);
-  return measuredRequest(vu, op, 'DELETE', `/api/calendar/events/${encodeURIComponent(uid)}`, {
-    headers: jsonHeaders(vu),
+  const uid = vu.calendarUids[index];
+  const response = await measuredRequest(vu, op, 'DELETE', `/api/calendar/events/${encodeURIComponent(uid)}`, {
+    headers: { Accept: 'application/json', 'X-CSRF-Token': vu.csrfToken },
+    captureBody: true,
+    expectedStatus: 200,
+    validateBody: body => safeJson(body)?.status === 'ok',
   });
+  if (response.status === 200 && safeJson(response.body)?.status === 'ok') {
+    vu.calendarUids.splice(index, 1);
+  }
+  return response;
 }
 
 async function calendarReadFallback(vu, op) {
@@ -452,11 +574,13 @@ function jsonHeaders(vu) {
 async function measuredRequest(vu, op, method, requestPath, options = {}) {
   const started = performance.now();
   try {
-    const response = await request(vu, method, requestPath, options);
+    const response = await request(vu, method, requestPath, { ...options, sqlOperation: op.name });
     const duration = performance.now() - started;
     const validBody = (!options.requireJsonSuccess || safeJson(response.body)?.success === true)
-      && (options.expectedBody === undefined || response.body === options.expectedBody);
+      && (options.expectedBody === undefined || response.body === options.expectedBody)
+      && (!options.validateBody || options.validateBody(response.body));
     const ok = response.status >= 200 && response.status < 400
+      && (options.expectedStatus === undefined || response.status === options.expectedStatus)
       && !response.url.pathname.includes('/auth/login') && validBody;
     metrics.record(op.name, op.kind, currentPhase, duration, response.status, ok);
     return response;
@@ -468,7 +592,7 @@ async function measuredRequest(vu, op, method, requestPath, options = {}) {
 }
 
 async function request(vu, method, requestPath, options = {}) {
-  let url = new URL(requestPath, target);
+  let url = new URL(requestPath.replace(/^\/+/, ''), target);
   let currentMethod = method;
   let body = options.body ?? null;
   const headers = { ...(options.headers || {}) };
@@ -476,7 +600,10 @@ async function request(vu, method, requestPath, options = {}) {
   const maxRedirects = 5;
 
   for (let redirect = 0; redirect <= maxRedirects; redirect += 1) {
-    const response = await requestOnce(vu, url, currentMethod, headers, body, options.captureBody === true);
+    const send = () => requestOnce(vu, url, currentMethod, headers, body, options.captureBody === true);
+    const response = sqlRouteOutput
+      ? await profileHttpRequest(send, options.sqlOperation || 'login', currentMethod, url)
+      : await send();
     const location = response.headers.location;
     if (!follow || !location || ![301, 302, 303, 307, 308].includes(response.status)) return response;
     if (redirect === maxRedirects) throw new Error('Превышен предел HTTP-переходов.');
@@ -493,6 +620,58 @@ async function request(vu, method, requestPath, options = {}) {
     }
   }
   throw new Error('Не удалось завершить HTTP-запрос.');
+}
+
+// Идентификатор маршрута не содержит URL-параметров, UID и иных значений.
+// Для неизвестного сегмента оставляем только признак параметра.
+const publicRouteSegments = new Set([
+  'auth','login','notes','tasks','boards','api','v1','update','calendar','events',
+  'files','spaces','global','create-folder','rename','delete','upload','get',
+  'messenger','realtime','action','poll','notifications','unread-count','defects','report','close',
+]);
+
+function routeLabel(url) {
+  const relative = url.pathname.startsWith(target.pathname)
+    ? url.pathname.slice(target.pathname.length) : '';
+  return '/' + relative.split('/').filter(Boolean)
+    .map(segment => publicRouteSegments.has(segment) ? segment : ':parameter').join('/');
+}
+
+function sqlCommand(options, input) {
+  const result = spawnSync('php', [path.join(here, 'sample-metrics.php'), ...options,
+    ...(sqlSlowLog ? ['--sql-slow-log'] : [])], {
+    input, encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.status !== 0 || result.error) throw new Error('Сбор SQL-профиля не завершился успешно.');
+  return JSON.parse(result.stdout);
+}
+
+async function profileHttpRequest(send, operation, method, url) {
+  let before;
+  const entry = { operation, method, route: routeLabel(url) };
+  try {
+    before = sqlCommand(['--sql-snapshot', '--sql-quiescent']);
+  } catch {
+    sqlRouteErrors += 1;
+    entry.error = 'Не получен исходный изолированный снимок';
+  }
+  try {
+    const response = await send();
+    entry.status = response.status;
+    return response;
+  } finally {
+    if (before) {
+      try {
+        const after = sqlCommand(['--sql-snapshot', '--sql-quiescent']);
+        entry.sql = sqlCommand(['--sql-delta'], JSON.stringify({ before, after }));
+      } catch {
+        sqlRouteErrors += 1;
+        entry.error = 'Не получена достоверная дельта SQL';
+      }
+    }
+    // Не препятствуем штатной очистке синтетических объектов при сбое измерения.
+    sqlRoutes.push(entry);
+  }
 }
 
 function requestOnce(vu, url, method, headers, body, captureBody) {
@@ -633,6 +812,7 @@ class Metrics {
     this.loginFailures = 0;
     this.byKind = new Map();
     this.byOperation = new Map();
+    this.coveredOperations = new Set();
     this.byPhase = new Map();
     this.transportFailures = 0;
   }
@@ -678,6 +858,7 @@ class Metrics {
     this.statuses[String(status)] = (this.statuses[String(status)] || 0) + 1;
     this.bucket(this.byKind, kind).record(duration, ok, status);
     this.bucket(this.byOperation, name).record(duration, ok, status);
+    if (ok) this.coveredOperations.add(name);
     this.bucket(this.byPhase, phase).record(duration, ok, status);
   }
 
@@ -698,7 +879,7 @@ class Metrics {
     const overall = mergeBuckets([...this.byKind.values()]).histogram.summary();
     const activity = Object.fromEntries(this.phaseActivity);
     const missingOperations = profile.operations
-      .map(op => op.name).filter(name => (this.byOperation.get(name)?.total || 0) === 0);
+      .map(op => op.name).filter(name => !this.coveredOperations.has(name));
     const requiredSeconds = this.runSettings.rampSeconds + this.runSettings.steadySeconds
       + this.runSettings.soakSeconds + this.runSettings.peakSeconds
       + this.runSettings.recoverySeconds;
@@ -855,8 +1036,8 @@ function chooseOperation(operations) {
 }
 
 function resolveSettings(source, selectedMode, cli) {
-  if (!['full', 'smoke'].includes(selectedMode)) fail('PERF_MODE должен быть full или smoke.');
-  if (selectedMode === 'smoke') {
+  if (!['full', 'smoke', 'baseline'].includes(selectedMode)) fail('PERF_MODE должен быть full, baseline или smoke.');
+  if (selectedMode !== 'full') {
     const users = positiveInt(cli.users || process.env.PERF_USERS || 20, 'users');
     return {
       nominalUsers: users,
@@ -867,8 +1048,8 @@ function resolveSettings(source, selectedMode, cli) {
       soakSeconds: 0,
       peakSeconds: 0,
       recoverySeconds: 0,
-      thinkMinMs: 100,
-      thinkMaxMs: 500,
+      thinkMinMs: selectedMode === 'baseline' ? source.think_time_ms.min : 100,
+      thinkMaxMs: selectedMode === 'baseline' ? source.think_time_ms.max : 500,
       requestTimeoutMs: source.request_timeout_ms,
     };
   }
@@ -912,11 +1093,17 @@ function validateProfile(source) {
 
 function loadCredentials(file) {
   const rows = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+  const usernames = new Set();
   return rows.map((row, index) => {
     const value = safeJson(row);
     if (!value || typeof value.username !== 'string' || typeof value.password !== 'string') {
       fail(`Некорректная строка учётных данных ${index + 1}.`);
     }
+    const username = value.username.trim().toLowerCase();
+    if (!username || usernames.has(username)) {
+      fail(`Строка ${index + 1}: для независимых сессий нужны уникальные непустые логины.`);
+    }
+    usernames.add(username);
     return value;
   });
 }
@@ -1013,9 +1200,13 @@ try {
   currentPhase = 'ramp';
   metrics.sampleActive(currentPhase);
   await rampUsers(settings.nominalUsers, settings.rampSeconds);
-  await waitForSessions(settings.nominalUsers, 60);
+  if (sqlRouteOutput) {
+    await Promise.allSettled(virtualUsers.map(vu => vu.promise));
+  } else {
+    await waitForSessions(settings.nominalUsers, 60);
+  }
 
-  if (!stopping) {
+  if (!stopping && !sqlRouteOutput) {
     currentPhase = 'steady';
     metrics.sampleActive(currentPhase);
     await sleepSeconds(settings.steadySeconds);
@@ -1056,7 +1247,21 @@ try {
   fs.writeFileSync(outputPath, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
   printSummary(report, outputPath);
 
-  if (!report.acceptance.passed) {
+  if (sqlRouteOutput) {
+    const missing = report.acceptance.requirements.all_operations_exercised.missing;
+    const valid = sqlRouteErrors === 0 && report.sessions.ready === 1
+      && report.requests.errors === 0 && report.requests.transport_failures === 0
+      && missing.length === 0 && sqlRoutes.length > 0
+      && sqlRoutes.some(entry => entry.sql?.executions > 0);
+    fs.mkdirSync(path.dirname(sqlRouteOutput), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(sqlRouteOutput, JSON.stringify({
+      schema: 1, valid, commit_sha: process.env.PERF_COMMIT_SHA || 'unknown',
+      coverage: 'Последовательные HTTP-интервалы на выделенном стенде; не причинная трассировка параллельной нагрузки',
+      slow_log_diagnostic: sqlSlowLog,
+      errors: sqlRouteErrors, missing_operations: missing, routes: sqlRoutes,
+    }, null, 2) + '\n', { mode: 0o600 });
+    if (!valid) process.exitCode = 2;
+  } else if (!report.acceptance.passed) {
     process.exitCode = 2;
   }
 }

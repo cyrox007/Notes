@@ -64,6 +64,7 @@ try {
             'version' => $mysqlVersion,
             'variables' => $mysqlVariables,
             'database_size_bytes' => $databaseSize,
+            'prefix_enabled' => (string) getenv('DBPREFIX') !== '',
         ],
         'storage' => [
             'path_kind' => $storagePath === $root ? 'application_root' : 'private_storage',
@@ -157,6 +158,7 @@ function mysqlVariables(DatabaseManager $db): array
         'transaction_isolation',
         'slow_query_log',
         'long_query_time',
+        'performance_schema', 'performance_schema_digests_size', 'performance_schema_max_digest_length',
         'max_allowed_packet',
         'tmp_table_size',
         'max_heap_table_size',

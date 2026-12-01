@@ -28,9 +28,18 @@ $memberIds = [];
 foreach ($memberRows as $member) {
     if (is_array($member)) $memberIds[(int) ($member['id'] ?? 0)] = (string) ($member['board_role'] ?? 'member');
 }
-$boardHref = static function (string $uid) use ($view): string {
+$page = max(1, (int) ($boardsPage ?? 1));
+$hasNextPage = !empty($boardsHasNextPage);
+$boardHref = static function (string $uid, int $page = 1) use ($view): string {
+    $query = [];
+    if ($uid !== '') {
+        $query['board'] = $uid;
+    }
+    if ($page > 1) {
+        $query['page'] = $page;
+    }
     $url = $view->route('task_boards');
-    return $uid === '' ? $url : $url . '?board=' . rawurlencode($uid);
+    return $query === [] ? $url : $url . '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
 };
 ob_start();
 ?>
@@ -53,14 +62,24 @@ ob_start();
             <div class="task-board-list">
                 <?php foreach ($boardRows as $board): ?>
                     <?php if (!is_array($board)) { continue; } $uid = (string) ($board['uid'] ?? ''); ?>
-                    <a class="task-board-tab<?= $selectedUid !== '' && $selectedUid === $uid ? ' task-board-tab--active' : '' ?>" href="<?= $view->e($boardHref($uid)) ?>">
+                    <a class="task-board-tab<?= $selectedUid !== '' && $selectedUid === $uid ? ' task-board-tab--active' : '' ?>" href="<?= $view->e($boardHref($uid, $page)) ?>">
                         <strong><?= $view->e($board['name'] ?? '') ?></strong>
                         <small><?= ($board['audience'] ?? '') === 'all_active' ? 'Все пользователи' : ((int) ($board['member_count'] ?? 0) . ' участн.') ?> · <?= (int) ($board['task_count'] ?? 0) ?> задач</small>
                     </a>
                 <?php endforeach; ?>
             </div>
         <?php else: ?>
-            <div class="task-board-empty">Общих досок пока нет.</div>
+            <div class="task-board-empty"><?= $page > 1 ? 'На этой странице досок нет.' : 'Общих досок пока нет.' ?></div>
+        <?php endif; ?>
+        <?php if ($page > 1 || $hasNextPage): ?>
+            <nav class="task-board-actions-row" aria-label="Страницы досок">
+                <?php if ($page > 1): ?>
+                    <a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page - 1)) ?>">Назад</a>
+                <?php endif; ?>
+                <?php if ($hasNextPage): ?>
+                    <a class="task-board-button" href="<?= $view->e($boardHref($selectedUid, $page + 1)) ?>">Далее</a>
+                <?php endif; ?>
+            </nav>
         <?php endif; ?>
     </section>
 
