@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from selenium import webdriver
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -29,8 +30,30 @@ def make_driver(browser):
     return webdriver.Firefox(options=options)
 
 
+def interactable(wait, locator):
+    # Нативный WebDriver должен попадать в реально видимую часть элемента.
+    # После AJAX элемент может быть заменён, а высокий редактор — вне viewport.
+    def locate(driver):
+        element = EC.element_to_be_clickable(locator)(driver)
+        if not element:
+            return False
+        return element if driver.execute_script("""
+            const el = arguments[0];
+            el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+            const rect = el.getBoundingClientRect();
+            const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+            const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+            if (right <= left || bottom <= top) return false;
+            const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+            return hit === el || el.contains(hit);
+        """, element) else False
+
+    return wait.until(locate)
+
+
 def check_workspace(driver, base):
-    wait = WebDriverWait(driver, 20)
+    # Повторяется только поиск DOM во время перерисовки, не команда записи.
+    wait = WebDriverWait(driver, 20, ignored_exceptions=(StaleElementReferenceException,))
     driver.set_window_size(1366, 768)
     driver.get(base + "/auth/login/")
     wait.until(EC.visibility_of_element_located((By.ID, "login"))).send_keys(os.environ["E2E_USER"])
@@ -59,20 +82,26 @@ def check_workspace(driver, base):
     marker = str(time.time_ns())
     driver.execute_script("window.__notesWebDriverMarker = arguments[0]", marker)
     driver.find_element(By.CSS_SELECTOR, "#create-task-modal button[type='submit']").click()
-    wait.until(lambda d: any(title in el.text for el in d.find_elements(By.CSS_SELECTOR, ".task-item")))
+    wait.until(lambda d: d.execute_script(
+        "return [...document.querySelectorAll('.task-item')].some(el => el.textContent.includes(arguments[0]))", title
+    ))
     require(driver.execute_script("return window.__notesWebDriverMarker") == marker, "AJAX перезагрузил документ")
     # Используем те же реальные формы и селекторы, что и в AJAX-испытании.
     driver.get(base + "/notes/")
     note_name = "WebDriver note " + str(time.time_ns())
     wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".notes__create input[name='notename']"))).send_keys(note_name)
     driver.find_element(By.CSS_SELECTOR, ".notes__create button[type='submit']").click()
-    editor = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "form.note__edit textarea[name='content']")))
+    wait.until(lambda d: d.execute_script(
+        "return document.querySelector('form.note__edit input[name=notename]')?.value === arguments[0]", note_name
+    ))
+    editor = interactable(wait, (By.CSS_SELECTOR, "form.note__edit textarea[name='content']"))
+    editor.click()
     editor.send_keys("Закрытый тестовый текст " + note_name)
     wait.until(lambda d: "только в открытом редакторе" in d.find_element(By.CSS_SELECTOR, ".note-draft-status").text)
     require(driver.execute_script(
         "return !Object.keys(localStorage).some(k => k.startsWith('workspace.note.draft:'))"
     ), "Приватный черновик попал в localStorage")
-    driver.find_element(By.XPATH, "//form[contains(@class,'note__edit')]//button[normalize-space()='Сохранить текст']").click()
+    interactable(wait, (By.XPATH, "//form[contains(@class,'note__edit')]//button[normalize-space()='Сохранить текст']")).click()
     wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".note-draft-status").text == "Все изменения сохранены на сервере")
 
     driver.get(base + "/files/")

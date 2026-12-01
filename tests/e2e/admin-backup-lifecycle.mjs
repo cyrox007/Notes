@@ -38,8 +38,20 @@ async function submit(page, form, message, type) {
     const response = page.waitForResponse(r => r.url() === action && r.request().method() === 'POST', { timeout: 90000 });
     await form.locator('button[type="submit"]').click();
     assert.ok((await response).status() < 400, 'Ошибка отправки формы резервирования');
-    await page.locator('.admin-page__flash--' + type).filter({ hasText: message })
-        .waitFor({ state: 'visible', timeout: 90000 });
+    try {
+        await page.locator('.admin-page__flash--' + type).filter({ hasText: message })
+            .waitFor({ state: 'visible', timeout: 90000 });
+    } catch (error) {
+        // Только фиксированные сообщения интерфейса, без HTML, токенов,
+        // содержимого резервной копии или произвольного текста исключения PHP.
+        const flags = await page.locator('.admin-page__flash--error').evaluateAll(elements => ({
+            creationFailed: elements.some(el => el.textContent.includes('Создание резервной копии не завершено')),
+            reauthenticationFailed: elements.some(el => el.textContent.includes('Неверный текущий пароль')),
+            verificationFailed: elements.some(el => el.textContent.includes('Резервная копия повреждена')),
+        }));
+        console.error('Диагностика формы резервирования:', JSON.stringify(flags));
+        throw error;
+    }
 }
 
 try {
