@@ -115,17 +115,22 @@ final class SqlProfile
         }
         $writes = [];
         $writeRows = $this->pdo->query(
-            "SELECT DISTINCT THREAD_ID, NESTING_EVENT_ID
+            "SELECT DISTINCT THREAD_ID, NESTING_EVENT_ID, EVENT_NAME
              FROM performance_schema.events_statements_history_long
              WHERE NESTING_EVENT_TYPE='TRANSACTION' AND ROWS_AFFECTED>0
                AND COALESCE(MYSQL_ERRNO,0)=0
                AND EVENT_NAME IN ('statement/sql/insert','statement/sql/insert_select',
                                   'statement/sql/update','statement/sql/update_multi',
                                   'statement/sql/delete','statement/sql/delete_multi',
-                                  'statement/sql/replace','statement/sql/replace_select')"
+                                  'statement/sql/replace','statement/sql/replace_select','statement/com/Execute')"
         );
         while ($row = $writeRows->fetch()) {
-            $writes[$row['THREAD_ID'] . ':' . $row['NESTING_EVENT_ID']] = true;
+            $key = $row['THREAD_ID'] . ':' . $row['NESTING_EVENT_ID'];
+            if ($row['EVENT_NAME'] === 'statement/com/Execute') {
+                $writes[$key] ??= 'observed_native_rows_affected';
+            } else {
+                $writes[$key] = 'observed_dml';
+            }
         }
         $writeRows->closeCursor();
         $stmt = $this->pdo->query(
@@ -151,8 +156,7 @@ final class SqlProfile
             $state = $row['STATE'] === 'COMMITTED' ? 'committed' : 'rolled_back';
             $milliseconds = (float) $row['TIMER_WAIT'] / 1e9;
             $groups[$mode][$access][$state][] = $milliseconds;
-            $evidence = isset($writes[$row['THREAD_ID'] . ':' . $row['EVENT_ID']])
-                ? 'observed_dml' : 'unknown';
+            $evidence = $writes[$row['THREAD_ID'] . ':' . $row['EVENT_ID']] ?? 'unknown';
             $writeGroups[$mode][$evidence][$state][] = $milliseconds;
         }
         $result = [];
