@@ -7,7 +7,7 @@ namespace App\Controllers;
 use App\Helpers\CryptMethods;
 use App\Models\UserModel;
 use App\Services\ListQuery;
-use Core\Config;
+use App\Services\PermissionService;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
@@ -50,7 +50,10 @@ final class NoteController extends Controller
             $personalParams
         );
 
-        $isAdmin = Config::isAdminRole((int) $user->role);
+        // Административный список содержит чужие метаданные: числовая роль
+        // из исторической схемы не может вернуть отозванные полномочия.
+        $roles = (new PermissionService($db))->roleCodesForUser((int) $user->id);
+        $isAdmin = in_array('admin', $roles, true) || in_array('superadmin', $roles, true);
         $allNotes = [];
         $allTotal = 0;
         if ($isAdmin) {

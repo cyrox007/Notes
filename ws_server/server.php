@@ -553,7 +553,17 @@ if ($command === 'check') {
 // should never get a silent exit just because display_errors is disabled.
 try {
     // Load the complete application stack including persisted module lifecycle state.
-    require_once SITEPATH . '/core.php';
+    require_once SITEPATH . '/core/Environment.php';
+    require_once SITEPATH . '/app/services/MaintenanceModeService.php';
+    require_once SITEPATH . '/core/OperatorRequestBarrier.php';
+    \Core\Environment::load(SITEPATH . '/.env');
+    $startupLease = \Core\OperatorRequestBarrier::sharedOperation(new \App\Services\MaintenanceModeService());
+    if ($startupLease === false) throw new RuntimeException('Запуск WebSocket отложен: выполняется обслуживание');
+    try {
+        require_once SITEPATH . '/core.php';
+    } finally {
+        \Core\OperatorRequestBarrier::finishOperation($startupLease);
+    }
     workspaceWsStartupLine(
         'OK',
         'Инициализация приложения',

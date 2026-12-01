@@ -26,7 +26,7 @@ $maxBoardMembers = max(0, (int) ($policies['max_board_members'] ?? 0));
 $statusLabels = ['pending' => 'Запланировано', 'studying' => 'Изучение', 'in_progress' => 'В работе', 'review' => 'Проверка', 'completed' => 'Завершено'];
 $memberIds = [];
 foreach ($memberRows as $member) {
-    if (is_array($member)) $memberIds[(int) ($member['id'] ?? 0)] = true;
+    if (is_array($member)) $memberIds[(int) ($member['id'] ?? 0)] = (string) ($member['board_role'] ?? 'member');
 }
 $boardHref = static function (string $uid) use ($view): string {
     $url = $view->route('task_boards');
@@ -149,13 +149,15 @@ ob_start();
 
         <?php if ($canManage && ($selected['audience'] ?? '') === 'members'): ?>
             <section class="task-board-panel">
-                <div class="task-board-section-title"><div><h2>Участники доски</h2><div class="task-board-hint">Владелец остаётся участником всегда. Остальные пользователи получают роль участника доски.</div></div></div>
+                <div class="task-board-section-title"><div><h2>Участники доски</h2><div class="task-board-hint">Владелец остаётся участником всегда. Существующие роли сохраняются; новые пользователи получают роль участника. Руководителей может исключить только владелец.</div></div></div>
                 <form action="<?= $view->e($view->route('task_board_members', ['uid' => $selectedUid])) ?>" method="post">
                     <?= $view->csrfInput() ?>
                     <div class="task-board-users">
                         <?php foreach ($activeUserRows as $candidate): ?>
                             <?php $candidateId = is_array($candidate) ? (int) ($candidate['id'] ?? 0) : 0; if (!is_array($candidate) || $candidateId === (int) ($selected['owner_user_id'] ?? 0)) { continue; } ?>
-                            <label class="task-board-user"><input type="checkbox" name="member_ids[]" value="<?= $view->e($candidateId) ?>" <?= isset($memberIds[$candidateId]) ? 'checked' : '' ?>><span><strong><?= $view->e($candidate['firstname'] ?? '') ?> <?= $view->e($candidate['lastname'] ?? '') ?></strong><small>@<?= $view->e($candidate['username'] ?? '') ?></small></span></label>
+                            <?php $memberRole = $memberIds[$candidateId] ?? null;
+                            $protectedManager = $memberRole === 'manager' && ($selected['access_role'] ?? '') !== 'owner'; ?>
+                            <label class="task-board-user"><input type="checkbox" name="member_ids[]" value="<?= $view->e($candidateId) ?>" <?= $memberRole !== null ? 'checked' : '' ?> <?= $protectedManager ? 'disabled' : '' ?>><span><strong><?= $view->e($candidate['firstname'] ?? '') ?> <?= $view->e($candidate['lastname'] ?? '') ?></strong><small>@<?= $view->e($candidate['username'] ?? '') ?><?= $memberRole !== null ? ' · ' . $view->e(['manager' => 'Руководитель', 'viewer' => 'Наблюдатель', 'member' => 'Участник'][$memberRole] ?? 'Участник') : '' ?></small></span></label>
                         <?php endforeach; ?>
                     </div>
                     <div class="task-board-actions-row task-board-actions-row--spaced"><button class="task-board-button task-board-button--primary" type="submit">Сохранить состав</button></div>

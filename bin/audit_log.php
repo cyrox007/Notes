@@ -27,6 +27,7 @@ $confirmed = isset($options['yes']);
 $json = isset($options['json']);
 
 try {
+    CliRuntime::admitBackground($root, $json, false);
     if ($apply && !$confirmed) {
         throw new RuntimeException('Для очистки журнала аудита требуется явное подтверждение --yes');
     }

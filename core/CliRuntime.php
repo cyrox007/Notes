@@ -83,6 +83,32 @@ final class CliRuntime
         return $root;
     }
 
+    /**
+     * Одноразовая команда удерживает блокировку до завершения процесса.
+     * Планировщик пропускает проход; ручная команда получает ненулевой код.
+     */
+    public static function admitBackground(string $root, bool $json, bool $scheduled = true): void
+    {
+        require_once $root . '/app/services/MaintenanceModeService.php';
+        require_once $root . '/core/OperatorRequestBarrier.php';
+        static $leases = [];
+        try {
+            $lease = OperatorRequestBarrier::sharedOperation(new \App\Services\MaintenanceModeService(null, $root));
+            if ($lease !== false) {
+                if (is_resource($lease)) $leases[] = $lease;
+                return;
+            }
+            if ($json) {
+                self::writeJson(['status' => 'skipped', 'reason' => 'maintenance_mode']);
+            } else {
+                echo "Проход пропущен: выполняется техническое обслуживание.\n";
+            }
+            exit($scheduled ? 0 : 3);
+        } catch (Throwable $error) {
+            self::fail($error, $json, 'maintenance_barrier_failed');
+        }
+    }
+
     public static function registerAutoloader(?string $root = null): string
     {
         $root ??= self::projectRoot();

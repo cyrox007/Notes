@@ -52,8 +52,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install --no-save playwright@1.55.0
-          npx playwright install --with-deps chromium
+          # Инструменты браузера не являются частью рабочей установки.
+          # npm создаёт символические ссылки в node_modules/.bin.
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          mkdir -p "$TOOLS"
+          npm install --prefix "$TOOLS" --no-save playwright@1.55.0
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
+          printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
 
       - name: Syntax and isolated ownership contracts
         shell: bash
@@ -245,7 +250,9 @@ jobs:
         env:
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
-        run: node tests/e2e/workspace-ajax-lifecycle.mjs
+        run: |
+          node tests/e2e/workspace-ajax-lifecycle.mjs
+          node tests/e2e/admin-backup-lifecycle.mjs
 
       - name: Logs on failure
         if: failure()

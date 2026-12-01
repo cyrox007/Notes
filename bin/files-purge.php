@@ -35,6 +35,7 @@ $required = static function (string $name): string {
 };
 
 try {
+    CliRuntime::admitBackground($root, false, false);
     $dbName = $required('DBNAME');
     $dbUser = $required('DBUSER');
     $host = (string) (getenv('DBHOST') ?: '127.0.0.1');

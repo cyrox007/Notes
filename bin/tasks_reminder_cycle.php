@@ -34,6 +34,7 @@ if (isset($options['help'])) {
 
 $json = isset($options['json']);
 try {
+    CliRuntime::admitBackground($root, $json, true);
     $db = DatabaseManager::getInstance();
     $cycle = new TaskReminderCycle($db);
     if (isset($options['diagnose'])) {

@@ -141,7 +141,7 @@ final class FileShareService
         $row = $this->db()->fetchOne(
             'SELECT fs.id AS share_id,fs.share_token,fs.expires_at,fs.created_at,'
             . 'uf.id,uf.uid,uf.user_id,uf.parent_id,uf.name,uf.extension,uf.type,uf.mime_type,uf.size,uf.path '
-            . 'FROM file_shares fs INNER JOIN user_files uf ON uf.id = fs.file_id '
+            . 'FROM file_shares fs INNER JOIN user_files uf ON uf.id = fs.file_id AND uf.user_id = fs.owner_user_id '
             . 'WHERE fs.share_token = :token AND fs.is_active = 1 '
             . 'AND (fs.expires_at IS NULL OR fs.expires_at >= :now) AND uf.is_deleted = 0 LIMIT 1',
             [':token' => $token, ':now' => date('Y-m-d H:i:s')]
@@ -149,6 +149,12 @@ final class FileShareService
         if (!$row) {
             throw new DomainException('Ссылка недействительна или истекла', 404);
         }
+        // Публичная ссылка не должна обходить блокировку владельца
+        // или отзыв права использования модуля. Причина отказа не раскрывается.
+        if (!(new PermissionService($this->db()))->hasPermission((int) $row['user_id'], 'files.use')) {
+            throw new DomainException('Ссылка недействительна или истекла', 404);
+        }
+        $this->assertActiveAncestors($row);
         if ((string) $row['type'] !== 'folder') {
             $path = $this->resolveStoredPath((string) ($row['path'] ?? ''));
             if ($path === null || !is_file($path) || !is_readable($path)) {
@@ -250,6 +256,26 @@ final class FileShareService
         return $row;
     }
 
+    /** Проверяет цепочку от объекта до корня личного хранилища. */
+    private function assertActiveAncestors(array $item): void
+    {
+        $parentId = (int) ($item['parent_id'] ?? 0);
+        $seen = [(int) $item['id'] => true];
+        $depth = 0;
+        while ($parentId > 0) {
+            if (++$depth > 100 || isset($seen[$parentId])) {
+                throw new DomainException('Объект недоступен', 404);
+            }
+            $seen[$parentId] = true;
+            $parent = $this->db()->fetchOne(
+                "SELECT parent_id FROM user_files WHERE id=:id AND user_id=:owner AND type='folder' AND is_deleted=0 LIMIT 1",
+                [':id' => $parentId, ':owner' => (int) $item['user_id']]
+            );
+            if (!$parent) throw new DomainException('Объект недоступен', 404);
+            $parentId = (int) ($parent['parent_id'] ?? 0);
+        }
+    }
+
     /** @param array<string,mixed> $item */
     private function isDescendant(int $rootId, array $item): bool
     {
@@ -267,7 +293,7 @@ final class FileShareService
             }
             $visited[$parentId] = true;
             $row = $this->db()->fetchOne(
-                'SELECT id,parent_id FROM user_files WHERE id = :id AND user_id = :user_id AND is_deleted = 0 LIMIT 1',
+                'SELECT id,parent_id FROM user_files WHERE id = :id AND user_id = :user_id AND type = \'folder\' AND is_deleted = 0 LIMIT 1',
                 [':id' => $parentId, ':user_id' => (int) $item['user_id']]
             );
             if (!$row) {

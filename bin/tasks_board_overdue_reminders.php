@@ -22,6 +22,7 @@ if (isset($options['help'])) {
 }
 $json = isset($options['json']);
 try {
+    CliRuntime::admitBackground($root, $json, true);
     $result = (new TaskBoardOverdueReminderPublisher(
         DatabaseManager::getInstance(), new NotificationService()
     ))->run(null, isset($options['page-size']) ? (int) $options['page-size'] : 100);

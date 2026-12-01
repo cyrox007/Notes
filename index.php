@@ -250,6 +250,12 @@ try {
     require_once SITEPATH . '/core/UpdateBootRecoveryGate.php';
     \Core\UpdateBootRecoveryGate::enforce(SITEPATH);
 
+    // Берём разделяемую блокировку до запуска приложения и повторно читаем
+    // маркер: оператор мог включить обслуживание одновременно с запросом.
+    require_once SITEPATH . '/core/OperatorRequestBarrier.php';
+    if (!\Core\OperatorRequestBarrier::admit($maintenance)) {
+        handleMaintenanceMode($maintenance->state());
+    }
     $maintenanceState = $maintenance->state();
     if ($maintenanceState['active']) {
         handleMaintenanceMode($maintenanceState);

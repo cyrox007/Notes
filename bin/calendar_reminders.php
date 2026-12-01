@@ -35,6 +35,7 @@ if (!is_int($catchUp) || $catchUp < 60 || $catchUp > 2592000) {
 }
 
 try {
+    CliRuntime::admitBackground($root, $json, true);
     $provider = require $root . '/modules/calendar/runtime.php';
     $capabilities = $provider->capabilities();
     $calendar = $capabilities['workspace.calendar'] ?? null;

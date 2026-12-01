@@ -9,6 +9,7 @@ use App\Models\UserModel;
 use App\Services\FileUploadLimitService;
 use App\Services\Files\FileUploadTypes;
 use App\Services\RolePolicyService;
+use App\Services\PermissionService;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
@@ -355,9 +356,10 @@ class FileController extends Controller
         }
         $file = FileModel::select()->where('uid', '=', $uid)
             ->where('is_profile_public', '=', 1)->where('is_deleted', '=', 0)->first();
-        $owner = $file ? UserModel::select()->where('id', '=', $file->user_id)
-            ->where('is_active', '=', 1)->first() : null;
-        $this->serveFile($owner ? $file : null);
+        // Публикация не сохраняет доступ после блокировки владельца
+        // или отзыва права использования файлового модуля.
+        $allowed = $file && (new PermissionService())->hasPermission((int) $file->user_id, 'files.use');
+        $this->serveFile($allowed ? $file : null);
     }
 
     private function serveFile(?object $file): void

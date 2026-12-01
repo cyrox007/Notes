@@ -110,6 +110,32 @@ filespaceCheck(!$access->decision($member, 'global', null, 'view')['allowed'],
 filespaceCheck($access->decision($admin, 'global', null, 'manage_acl')['allowed'],
     'администратор сохраняет восстановительный доступ');
 
+// Старое числовое значение не является назначенной ролью. Проверяем
+// тот же экземпляр сервиса до выдачи, после выдачи и после отзыва прав.
+$pdo->beginTransaction();
+try {
+    $pdo->prepare('UPDATE users SET role=111 WHERE id=:id')->execute([':id' => $reader]);
+    filespaceCheck(!$access->actor($reader)['is_admin']
+        && !$access->decision($reader, 'global', null, 'manage_acl')['allowed'],
+        'историческая роль 111 без назначения не даёт управление общими файлами');
+    $adminRole = (int) $pdo->query("SELECT id FROM roles WHERE code='admin'")->fetchColumn();
+    filespaceCheck($adminRole > 0, 'найдена системная роль администратора');
+    $pdo->prepare('INSERT INTO user_roles (user_id,role_id) VALUES (:id,:role)')
+        ->execute([':id' => $reader, ':role' => $adminRole]);
+    filespaceCheck($access->actor($reader)['is_admin']
+        && $access->decision($reader, 'global', null, 'manage_acl')['allowed'],
+        'действующее назначение роли даёт восстановительный доступ');
+    $pdo->prepare('DELETE FROM user_roles WHERE user_id=:id AND role_id=:role')
+        ->execute([':id' => $reader, ':role' => $adminRole]);
+    filespaceCheck(!$access->actor($reader)['is_admin']
+        && !$access->decision($reader, 'global', null, 'manage_acl')['allowed']
+        && (int) $pdo->query('SELECT role FROM users WHERE id=' . $reader)->fetchColumn() === 111,
+        'отзыв роли действует немедленно, несмотря на старое числовое поле');
+} finally {
+    $pdo->rollBack();
+}
+
+
 $grant = static function (?int $folderId, string $subject, int $subjectId,
     string $permission, string $effect, int $version, string $commandId,
     ?bool $inherit = null) use ($folders, $admin): array {
@@ -193,6 +219,47 @@ $unchanged = $pdo->query('SELECT COUNT(*) FROM user_files')->fetchColumn();
 filespaceCheck((int) $unchanged === 0, 'личные файлы не должны создаваться миграцией Filespaces');
 $events = (int) $pdo->query('SELECT COUNT(*) FROM file_space_events')->fetchColumn();
 filespaceCheck($events >= 7, 'значимые операции записаны в журнал');
+
+// Существующий контракт использует одноразовую БД. Проверяем публичную
+// ссылку на вложенную папку без записи файлов и без сохранения фикстур.
+require_once $root . '/app/services/PermissionService.php';
+require_once $root . '/modules/files/services/FileShareService.php';
+$pdo->beginTransaction();
+try {
+    $insert = $pdo->prepare("INSERT INTO user_files (uid,user_id,parent_id,name,type,is_deleted) VALUES (?,?,?,?,'folder',0)");
+    $insert->execute(['share-parent-fixture',$reader,null,'Родитель']);
+    $parent = (int) $pdo->lastInsertId();
+    $insert->execute(['share-child-fixture',$reader,$parent,'Вложенная папка']);
+    $child = (int) $pdo->lastInsertId();
+    $token = str_repeat('a',64);
+    $pdo->prepare('INSERT INTO file_shares (file_id,owner_user_id,share_token,is_active) VALUES (?,?,?,1)')
+        ->execute([$child,$reader,$token]);
+    $shares = new \App\Services\FileShareService($db);
+    $deniedShare = static function () use ($shares,$token): bool {
+        try {
+            $shares->resolveRoot($token);
+        } catch (\DomainException $error) {
+            return $error->getCode() === 404;
+        }
+        return false;
+    };
+    filespaceCheck((int) $shares->resolveRoot($token)['id'] === $child, 'действующая ссылка открывается');
+    $pdo->prepare("UPDATE users SET account_status='blocked' WHERE id=?")->execute([$reader]);
+    filespaceCheck($deniedShare(), 'блокировка владельца закрывает ранее выданную ссылку');
+    $pdo->prepare("UPDATE users SET account_status='active' WHERE id=?")->execute([$reader]);
+    $pdo->prepare('DELETE FROM user_roles WHERE user_id=?')->execute([$reader]);
+    filespaceCheck($deniedShare(), 'отзыв права модуля закрывает ранее выданную ссылку');
+    $pdo->prepare('INSERT INTO user_roles (user_id,role_id) VALUES (?,?)')->execute([$reader,$regularRole]);
+    $pdo->prepare('UPDATE user_files SET is_deleted=1 WHERE id=?')->execute([$parent]);
+    filespaceCheck($deniedShare(), 'удалённый предок закрывает прямую ссылку');
+    $pdo->prepare('UPDATE user_files SET is_deleted=0 WHERE id=?')->execute([$parent]);
+    $pdo->prepare('UPDATE file_shares SET owner_user_id=? WHERE share_token=?')->execute([$member,$token]);
+    filespaceCheck($deniedShare(), 'несовпадение владельца ссылки и объекта запрещено');
+    $pdo->prepare('UPDATE file_shares SET owner_user_id=?,is_active=0 WHERE share_token=?')->execute([$reader,$token]);
+    filespaceCheck($deniedShare(), 'отозванная ссылка недоступна');
+} finally {
+    $pdo->rollBack();
+}
 
 require __DIR__ . '/filespaces_transfers_12_scenarios.php';
 require __DIR__ . '/filespaces_operations_12_scenarios.php';

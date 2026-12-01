@@ -230,36 +230,63 @@ final class TaskBoardService
 
     public function replaceMembers(int $userId, string $boardUid, array $memberIds): void
     {
-        $board = $this->boardForUser($userId, $boardUid);
-        if (!(bool) $board['can_manage']) {
-            throw new DomainException('Недостаточно прав для управления участниками', 403);
-        }
-        if ((string) $board['audience'] !== 'members') {
-            throw new InvalidArgumentException('Для доски «Все пользователи» состав определяется автоматически');
-        }
-
-        $members = $this->normalizeMemberIds($memberIds, (int) $board['owner_user_id']);
-        $maxMembers = (int) $this->policies->effectiveValue($userId, 'tasks', 'max_board_members');
-        if ($maxMembers > 0 && count($members) + 1 > $maxMembers) {
-            throw new DomainException('Количество участников превышает лимит роли', 403);
-        }
-
         $this->db->beginTransaction();
         try {
-            $this->db->execute(
-                'DELETE FROM task_board_members WHERE board_id = :board_id AND user_id <> :owner_id',
-                [':board_id' => (int) $board['id'], ':owner_id' => (int) $board['owner_user_id']]
+            // Тот же порядок блокировок, что у версионного управления участниками.
+            $lock = $this->db->prepare(
+                'SELECT id FROM task_boards WHERE uid=:uid AND is_archived=0 FOR UPDATE'
             );
-            foreach ($members as $memberId) {
+            $lock->execute([':uid' => trim($boardUid)]);
+            if (!$lock->fetchColumn()) {
+                throw new DomainException('Доска не найдена или недоступна', 404);
+            }
+            $board = $this->boardForUser($userId, $boardUid);
+            if (!(bool) $board['can_manage']) {
+                throw new DomainException('Недостаточно прав для управления участниками', 403);
+            }
+            if ((string) $board['audience'] !== 'members') {
+                throw new InvalidArgumentException('Для доски «Все пользователи» состав определяется автоматически');
+            }
+
+            $boardId = (int) $board['id'];
+            $ownerId = (int) $board['owner_user_id'];
+            $members = $this->normalizeMemberIds($memberIds, $ownerId);
+            $desired = array_fill_keys($members, true);
+            $existing = [];
+            $rows = $this->db->fetchAll(
+                'SELECT user_id,role FROM task_board_members WHERE board_id=:board_id FOR UPDATE',
+                [':board_id' => $boardId]
+            );
+            foreach ($rows as $row) {
+                $id = (int) $row['user_id'];
+                if ($id === $ownerId) continue;
+                $existing[$id] = (string) $row['role'];
+                // Руководитель не может исключить другого руководителя или себя.
+                if ($board['access_role'] !== 'owner' && $row['role'] === 'manager') {
+                    $desired[$id] = true;
+                }
+            }
+
+            $maxMembers = (int) $this->policies->effectiveValue($userId, 'tasks', 'max_board_members');
+            if ($maxMembers > 0 && count($desired) + 1 > $maxMembers) {
+                throw new DomainException('Количество участников превышает лимит роли', 403);
+            }
+            foreach (array_diff_key($existing, $desired) as $id => $role) {
+                $this->db->execute(
+                    'DELETE FROM task_board_members WHERE board_id=:board_id AND user_id=:user_id',
+                    [':board_id' => $boardId, ':user_id' => $id]
+                );
+            }
+            foreach (array_diff_key($desired, $existing) as $id => $unused) {
                 $this->db->execute(
                     'INSERT INTO task_board_members (board_id,user_id,role,joined_at)
-                     VALUES (:board_id,:user_id,"member",:joined_at)',
-                    [
-                        ':board_id' => (int) $board['id'],
-                        ':user_id' => $memberId,
-                        ':joined_at' => date('Y-m-d H:i:s'),
-                    ]
+                     VALUES (:board_id,:user_id,:role,:joined_at)',
+                    [':board_id' => $boardId, ':user_id' => $id,
+                     ':role' => 'member', ':joined_at' => date('Y-m-d H:i:s')]
                 );
+            }
+            if (array_diff_key($existing, $desired) || array_diff_key($desired, $existing)) {
+                $this->touchBoard($boardId);
             }
             $this->db->endTransaction(true);
         } catch (Throwable $e) {

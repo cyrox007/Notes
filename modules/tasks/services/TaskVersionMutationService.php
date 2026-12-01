@@ -91,16 +91,19 @@ final class TaskVersionMutationService
                 $requestHash
             );
 
+            // Квитанция повтора не является разрешением на чтение чужой задачи.
+            $task = $this->lockTask($userId, $taskUid);
+            if ($task === null) {
+                throw new RuntimeException('Задача не найдена или недоступна');
+            }
             if (!$receipt['owner']) {
                 $response = $this->commands->storedResponse($receipt['record']);
                 $this->db->endTransaction();
                 return $response;
             }
 
-            $task = $this->lockTask($userId, $taskUid);
-            if ($task === null
-                || ($action === 'task.api.update'
-                    && ((int) ($task['is_deleted'] ?? 0) !== 0 || $task['archived_at'] !== null))) {
+            if ($action === 'task.api.update'
+                && ((int) ($task['is_deleted'] ?? 0) !== 0 || $task['archived_at'] !== null)) {
                 throw new RuntimeException('Задача не найдена или недоступна');
             }
 
