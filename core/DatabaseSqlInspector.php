@@ -24,47 +24,25 @@ final class DatabaseSqlInspector
         return strtoupper($matches[1]);
     }
 
+    /** Только известный тип операции; неизвестный первый токен не является метаданными. */
+    public static function diagnosticType(string $query): string
+    {
+        $type = self::queryType($query);
+        return in_array($type, [
+            'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'WITH', 'SHOW',
+            'DESCRIBE', 'EXPLAIN', 'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'SET',
+            'BEGIN', 'COMMIT', 'ROLLBACK', 'START', 'SAVEPOINT', 'RELEASE', 'PRAGMA',
+        ], true) ? $type : 'UNKNOWN';
+    }
+
     /**
-     * Render a bounded diagnostic query string.
-     *
-     * This is intentionally not SQL interpolation and must never be executed.
-     * Longer placeholder names are replaced first so :id cannot corrupt :id2.
-     *
+     * В журнале только класс SQL-операции и количество переданных параметров.
+     * Ни текст SQL (включая литералы/комментарии), ни значения не выводятся.
      * @param array<int|string,mixed> $params
      */
-    public static function diagnosticQuery(string $query, array $params): string
+    public static function diagnosticQuery(#[\SensitiveParameter] string $query, #[\SensitiveParameter] array $params): string
     {
-        $masked = $query;
-        $renderedParams = [];
-
-        foreach ($params as $key => $value) {
-            if (is_array($value) || is_object($value)) {
-                $rendered = '[complex]';
-            } elseif ($value === null) {
-                $rendered = 'NULL';
-            } elseif (is_bool($value)) {
-                $rendered = $value ? '1' : '0';
-            } else {
-                $rendered = (string) $value;
-                if (strlen($rendered) > 20) {
-                    $rendered = substr($rendered, 0, 20) . '...';
-                }
-            }
-
-            $placeholder = is_int($key) ? '?' : (string) $key;
-            $renderedParams[] = [$placeholder, $rendered];
-        }
-
-        usort(
-            $renderedParams,
-            static fn (array $a, array $b): int => strlen($b[0]) <=> strlen($a[0])
-        );
-
-        foreach ($renderedParams as [$placeholder, $rendered]) {
-            $masked = str_replace($placeholder, $rendered, $masked);
-        }
-
-        return $masked;
+        return self::diagnosticType($query) . ' (параметров: ' . count($params) . ')';
     }
 
     public static function assertIdentifier(string $identifier): void

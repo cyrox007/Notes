@@ -13,7 +13,6 @@ final class UserActionLog
 {
     private const TRANSPORTS = ['http', 'websocket', 'system', 'cli'];
     private const OUTCOMES = ['success', 'failure'];
-    private const SENSITIVE_KEY = '/(?:^|_)(password|passphrase|secret|token|authorization|cookie|csrf|session)(?:$|_)/i';
 
     public function __construct(private ?DatabaseManager $db = null)
     {
@@ -49,7 +48,7 @@ final class UserActionLog
                     'error_type' => get_debug_type($e),
                 ]
             );
-            error_log('User action audit write failed: ' . $e->getMessage());
+            error_log('Не удалось записать действие пользователя: ' . $e::class);
             return false;
         }
     }
@@ -235,7 +234,7 @@ final class UserActionLog
             } elseif (is_array($item['details'] ?? null)) {
                 $decoded = $item['details'];
             }
-            $item['details'] = is_array($decoded) ? $decoded : [];
+            $item['details'] = is_array($decoded) ? $this->sanitizeDetails($decoded) : [];
         }
         unset($item);
 
@@ -291,7 +290,7 @@ final class UserActionLog
             if ($name === '') {
                 continue;
             }
-            if (preg_match(self::SENSITIVE_KEY, $name) === 1) {
+            if (ServiceLog::isSensitiveContextKey((string) $key)) {
                 $safe[$name] = '[redacted]';
                 continue;
             }
@@ -306,7 +305,7 @@ final class UserActionLog
             return $value;
         }
         if (is_string($value)) {
-            return mb_substr($value, 0, 512);
+            return mb_substr(ServiceLog::sanitizeDiagnosticText($value), 0, 512);
         }
         if (is_array($value) && $depth < 2) {
             $safe = [];
@@ -316,7 +315,7 @@ final class UserActionLog
                     break;
                 }
                 $name = mb_substr((string) $key, 0, 64);
-                if (preg_match(self::SENSITIVE_KEY, $name) === 1) {
+                if (ServiceLog::isSensitiveContextKey((string) $key)) {
                     $safe[$name] = '[redacted]';
                     continue;
                 }

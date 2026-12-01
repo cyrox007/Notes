@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Core;
 
 require_once __DIR__ . '/Environment.php';
+require_once __DIR__ . '/ServiceLog.php';
 
 use RuntimeException;
 use Throwable;
@@ -47,7 +48,7 @@ final class SecurityEventLog
             (new self())->record($event, $severity, $source, $actorType, $actorId, $context);
             return true;
         } catch (Throwable $e) {
-            error_log('Security event log unavailable: ' . $e->getMessage());
+            error_log('Журнал событий безопасности недоступен: ' . $e::class);
             return false;
         }
     }
@@ -304,7 +305,7 @@ final class SecurityEventLog
             if ($name === '') {
                 continue;
             }
-            if (preg_match('/(?:^|_)(password|passphrase|secret|token|authorization|cookie|csrf|session)(?:$|_)/i', $name) === 1) {
+            if (ServiceLog::isSensitiveContextKey((string) $key)) {
                 $out[$name] = '[redacted]';
                 continue;
             }
@@ -319,7 +320,7 @@ final class SecurityEventLog
             return $value;
         }
         if (is_string($value)) {
-            return mb_substr($value, 0, 512);
+            return mb_substr(ServiceLog::sanitizeDiagnosticText($value), 0, 512);
         }
         if (is_array($value) && $depth < 2) {
             $out = [];
@@ -329,7 +330,7 @@ final class SecurityEventLog
                     break;
                 }
                 $name = substr((string) $key, 0, 64);
-                if (preg_match('/(?:^|_)(password|passphrase|secret|token|authorization|cookie|csrf|session)(?:$|_)/i', $name) === 1) {
+                if (ServiceLog::isSensitiveContextKey((string) $key)) {
                     $out[$name] = '[redacted]';
                     continue;
                 }

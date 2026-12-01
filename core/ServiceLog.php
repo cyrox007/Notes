@@ -22,7 +22,7 @@ final class ServiceLog
     private const MAX_FILE_BYTES = 5242880;
     private const MAX_CONTEXT_ITEMS = 40;
     private const LEVELS = ['info', 'warning', 'error', 'critical'];
-    private const SENSITIVE_KEY = '/(?:^|_)(password|passphrase|secret|token|authorization|cookie|csrf|session|license)(?:$|_)/i';
+    private const SENSITIVE_KEY = '/(?:^|_)(password|passphrase|secret|token|authorization|cookie|csrf|session|license|credential|credentials|ticket|private_key|api_key|message|content|body|payload|sql|query|params|parameters|exception|trace|request_path)(?:$|_)/i';
 
     private string $path;
     private string $appRoot;
@@ -70,21 +70,36 @@ final class ServiceLog
                 'runtime',
                 [
                     'php_error_type' => $type,
-                    'message' => (string) ($error['message'] ?? ''),
                     'file' => (string) ($error['file'] ?? ''),
                     'line' => (int) ($error['line'] ?? 0),
                     'request_method' => (string) ($_SERVER['REQUEST_METHOD'] ?? ''),
-                    'request_path' => self::safeRequestPath(),
                 ]
             );
         });
     }
 
-    private static function safeRequestPath(): string
+    /** Единое правило для ключей контекста всех прикладных журналов. */
+    public static function isSensitiveContextKey(string $key): bool
     {
-        $uri = (string) ($_SERVER['REQUEST_URI'] ?? '');
-        $path = parse_url($uri, PHP_URL_PATH);
-        return is_string($path) ? mb_substr($path, 0, 512) : '';
+        // Проверяем исходное имя до обрезки; учитываем camelCase и разделители.
+        $key = preg_replace('/([a-z0-9])([A-Z])/', '$1_$2', $key) ?? $key;
+        $key = strtolower(preg_replace('/[^a-zA-Z0-9]+/', '_', $key) ?? $key);
+        return preg_match(self::SENSITIVE_KEY, $key) === 1;
+    }
+
+    /** Не принимать произвольную строку с распознаваемыми учётными данными. */
+    public static function sanitizeDiagnosticText(string $value): string
+    {
+        if (preg_match('/(?:\\bBearer\\s+|\\bBasic\\s+|(?:[?&]|\\b)(?:password|passphrase|token|secret|key|authorization|session|csrf|ticket|cookie|api[_-]?key)\\s*[:=])/i', $value) === 1) {
+            return '[redacted]';
+        }
+        foreach (['DBPASS', 'UNIQUE_KEY', 'MSG_SECRET_KEY', 'WS_TICKET_SECRET', 'LICENSE_TOKEN', 'WORKSPACE_LICENSE_TOKEN'] as $name) {
+            $secret = Environment::get($name);
+            if (is_string($secret) && $secret !== '' && str_contains($value, $secret)) {
+                return '[redacted]';
+            }
+        }
+        return $value;
     }
 
     /** @param array<string,mixed> $context */
@@ -98,7 +113,7 @@ final class ServiceLog
             (new self())->record($event, $level, $component, $context);
             return true;
         } catch (Throwable $e) {
-            error_log('Сервисный журнал недоступен: ' . $e->getMessage());
+            error_log('Сервисный журнал недоступен: ' . $e::class);
             return false;
         }
     }
@@ -191,6 +206,7 @@ final class ServiceLog
                     if (!is_array($payload) || (int) ($payload['schema'] ?? 0) !== self::SCHEMA) {
                         continue;
                     }
+                    $payload['context'] = $this->sanitizeContext(is_array($payload['context'] ?? null) ? $payload['context'] : []);
                     $events[] = $payload;
                     if (count($events) > $limit) {
                         array_shift($events);
@@ -291,7 +307,7 @@ final class ServiceLog
             if ($name === '') {
                 continue;
             }
-            if (preg_match(self::SENSITIVE_KEY, $name) === 1) {
+            if (self::isSensitiveContextKey((string) $key)) {
                 $safe[$name] = '[redacted]';
                 continue;
             }
@@ -330,7 +346,7 @@ final class ServiceLog
                 $value
             ) ?? $value;
 
-            return mb_substr($value, 0, 768);
+            return mb_substr(self::sanitizeDiagnosticText($value), 0, 768);
         }
 
         if (is_array($value) && $depth < 3) {
@@ -341,7 +357,7 @@ final class ServiceLog
                     break;
                 }
                 $name = mb_substr((string) $key, 0, 64);
-                if (preg_match(self::SENSITIVE_KEY, $name) === 1) {
+                if (self::isSensitiveContextKey((string) $key)) {
                     $safe[$name] = '[redacted]';
                     continue;
                 }
