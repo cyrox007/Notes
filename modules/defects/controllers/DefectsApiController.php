@@ -19,6 +19,7 @@ use Modules\Defects\Services\DefectReferenceImportService;
 use Modules\Defects\Services\DefectHistoryService;
 use Modules\Defects\Services\DefectHeavyRequestLimit;
 use Modules\Defects\Services\DefectReportService;
+use Modules\Defects\Services\DefectReportJobQueue;
 use Modules\Defects\Services\DefectRegistrationService;
 use Modules\Defects\Services\DefectRegistryService;
 use Modules\Defects\Services\DefectAdministrationService;
@@ -63,6 +64,31 @@ final class DefectsApiController extends Controller
                 $this->integer($request->get('area_limit', 50), 'area_limit')
             )];
         }, heavy: true);
+    }
+
+    public function enqueueReport(Request $request): void
+    {
+        $this->handle($request, 'defects.use', function (int $actor) use ($request): array {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+            return ['job_id' => DefectReportJobQueue::forInstallation()->enqueue(
+                $actor,
+                $this->reportFilters($request),
+                $this->integer($request->get('after_area_id', 0), 'after_area_id'),
+                $this->integer($request->get('area_limit', 50), 'area_limit')
+            )];
+        }, 202);
+    }
+
+    public function reportJob(Request $request, string $id): void
+    {
+        $this->handle($request, 'defects.use', static function (int $actor) use ($id): array {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+            return DefectReportJobQueue::forInstallation()->status($actor, $id);
+        });
     }
 
     /** @return array<string,mixed> */

@@ -15,6 +15,7 @@ foreach ([
     'services/DefectServiceAssignmentService.php',
     'services/DefectAdministrationService.php',
     'services/DefectReportService.php',
+    'services/DefectReportJobQueue.php',
     'controllers/DefectsPageController.php',
     'controllers/DefectsApiController.php',
     'DefectsCapability.php',

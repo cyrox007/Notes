@@ -1,0 +1,185 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Modules\Defects\Services;
+
+use Core\Environment;
+use Core\PrivateStorageResolver;
+use DomainException;
+use RuntimeException;
+use Throwable;
+
+/** Bounded, installation-local queue for read-only reports. */
+final class DefectReportJobQueue
+{
+    private const LIMIT = 64;
+    private const LIFETIME = 900;
+
+    public function __construct(private readonly string $directory)
+    {
+        if (is_link($directory) || (!is_dir($directory) && !@mkdir($directory, 0700) && !is_dir($directory))) {
+            throw new RuntimeException('Каталог фоновых отчётов недоступен');
+        }
+    }
+
+    public static function forInstallation(): self
+    {
+        $resolver = new PrivateStorageResolver();
+        $configured = trim((string) Environment::get('PRIVATE_STORAGE_PATH'));
+        $root = $configured !== '' ? $configured : $resolver->candidate();
+        return new self($resolver->explicitCandidate(rtrim($root, '/\\') . '/defect-report-jobs'));
+    }
+
+    public function enqueue(int $actor, array $filters, int $after, int $limit): string
+    {
+        if ($actor < 1 || $after < 0 || $limit < 1 || $limit > 100) {
+            throw new \InvalidArgumentException('Некорректные параметры фонового отчёта');
+        }
+        foreach ($filters as $value) {
+            if (!is_scalar($value) || strlen((string) $value) > 100) {
+                throw new \InvalidArgumentException('Некорректный фильтр фонового отчёта');
+            }
+        }
+        $lock = $this->lock('queue');
+        if ($lock === null) {
+            throw new DomainException('Очередь отчётов занята', 429);
+        }
+        try {
+            $paths = $this->paths();
+            $active = 0;
+            foreach ($paths as $path) {
+                $job = $this->read($path);
+                if ($job['expires'] <= time()) {
+                    unlink($path);
+                    continue;
+                }
+                ++$active;
+                if ($job['actor'] === $actor && $job['state'] === 'queued') {
+                    if ($job['filters'] === $filters && $job['after'] === $after && $job['limit'] === $limit) {
+                        return $job['id'];
+                    }
+                    throw new DomainException('Для пользователя уже поставлен отчёт', 429);
+                }
+            }
+            if ($active >= self::LIMIT) {
+                throw new DomainException('Очередь отчётов заполнена', 429);
+            }
+            $id = bin2hex(random_bytes(16));
+            $this->write($this->path($id), [
+                'id' => $id, 'actor' => $actor, 'state' => 'queued', 'expires' => time() + self::LIFETIME,
+                'filters' => $filters, 'after' => $after, 'limit' => $limit,
+            ]);
+            return $id;
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    public function status(int $actor, string $id): array
+    {
+        $path = $this->path($id);
+        $job = is_file($path) ? $this->read($path) : null;
+        if ($job === null || $job['actor'] !== $actor || $job['expires'] <= time()) {
+            throw new DomainException('Отчёт не найден', 404);
+        }
+        return ['state' => $job['state'], 'report' => $job['report'] ?? null];
+    }
+
+    /** @param callable(int,array,int,int):array $report */
+    public function runOne(callable $report): bool
+    {
+        $lock = $this->lock('worker');
+        if ($lock === null) {
+            return false;
+        }
+        try {
+            $paths = $this->paths();
+            usort($paths, static fn (string $a, string $b): int => (filemtime($a) ?: 0) <=> (filemtime($b) ?: 0));
+            foreach ($paths as $path) {
+                if (!is_file($path)) {
+                    continue;
+                }
+                $job = $this->read($path);
+                if ($job['state'] !== 'queued' || $job['expires'] <= time()) {
+                    continue;
+                }
+                try {
+                    $job['report'] = $report($job['actor'], $job['filters'], $job['after'], $job['limit']);
+                    $job['state'] = 'ready';
+                } catch (Throwable $error) {
+                    $job['state'] = 'failed';
+                    error_log('Defect report job failed: ' . $error::class);
+                }
+                $job['expires'] = time() + self::LIFETIME;
+                $this->write($path, $job);
+                return true;
+            }
+            return false;
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    private function path(string $id): string
+    {
+        if (preg_match('/^[a-f0-9]{32}$/D', $id) !== 1) {
+            throw new DomainException('Отчёт не найден', 404);
+        }
+        return $this->directory . '/' . $id . '.json';
+    }
+
+    private function paths(): array
+    {
+        return glob($this->directory . '/' . str_repeat('[a-f0-9]', 32) . '.json') ?: [];
+    }
+
+    /** @return resource|null */
+    private function lock(string $name)
+    {
+        $handle = fopen($this->directory . '/' . $name . '.lock', 'c');
+        if ($handle === false) {
+            throw new RuntimeException('Блокировка очереди недоступна');
+        }
+        if (!flock($handle, LOCK_EX | LOCK_NB)) {
+            fclose($handle);
+            return null;
+        }
+        return $handle;
+    }
+
+    private function read(string $path): array
+    {
+        if (is_link($path)) {
+            throw new RuntimeException('Недопустимый файл отчёта');
+        }
+        $data = file_get_contents($path, false, null, 0, 1048577);
+        if (!is_string($data) || strlen($data) > 1048576) {
+            throw new RuntimeException('Не удалось прочитать отчёт');
+        }
+        return json_decode($data, true, 32, JSON_THROW_ON_ERROR);
+    }
+
+    private function write(string $path, array $job): void
+    {
+        $bytes = json_encode($job, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
+        if (strlen($bytes) > 1048576) {
+            unset($job['report']);
+            $job['state'] = 'failed';
+            $bytes = json_encode($job, JSON_THROW_ON_ERROR);
+        }
+        $temp = tempnam($this->directory, '.report-');
+        if ($temp === false) {
+            throw new RuntimeException('Не удалось создать файл отчёта');
+        }
+        try {
+            if (file_put_contents($temp, $bytes) !== strlen($bytes) || !rename($temp, $path)) {
+                throw new RuntimeException('Не удалось сохранить отчёт');
+            }
+        } finally {
+            if (is_file($temp)) {
+                unlink($temp);
+            }
+        }
+    }
+}
