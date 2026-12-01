@@ -245,7 +245,9 @@ jobs:
         env:
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
-        run: node tests/e2e/workspace-ajax-lifecycle.mjs
+        run: |
+          node tests/e2e/workspace-ajax-lifecycle.mjs
+          node tests/e2e/admin-backup-lifecycle.mjs
 
       - name: Logs on failure
         if: failure()
