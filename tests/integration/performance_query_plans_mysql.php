@@ -409,6 +409,39 @@ function checkPagedRegistries(string $root, \Core\DatabaseManager $db, int $owne
     } while ($offset !== null);
     checkPlans($trashIds === $expectedTrash, 'Потеря, дубли или утечка ACL корзины');
     echo 'Корзина: ' . count($trashIds) . " доступных объектов без дублей.\n";
+    require_once $root . '/modules/messenger/services/MessengerService.php';
+    $ownerUid = (string) $db->fetchValue('SELECT uid FROM users WHERE id=?', [$owner]);
+    $outsiderUid = (string) $db->fetchValue('SELECT uid FROM users WHERE id=?', [$outsider]);
+    for ($i = 0; $i < 110; $i++) {
+        $uid = \Core\Uuid::v4();
+        $db->execute("INSERT INTO dialogs(uid,type,name,created_by) VALUES (?,'group',?,?)", [$uid, 'Пагинация диалогов ' . $i, $owner]);
+        $dialog = (int) $db->fetchValue('SELECT id FROM dialogs WHERE uid=?', [$uid]);
+        $db->execute("INSERT INTO user_to_dialogs(dialog_id,user_id,role,archived_at) VALUES (?,?,'owner',?)",
+            [$dialog,$owner,$i < 55 ? '2026-10-30 12:00:00' : null]);
+    }
+    $messenger = new \App\Services\MessengerService($db);
+    $reference = $messenger->listDialogs($ownerUid);
+    foreach (['active','archive'] as $folder) {
+        $expected = array_values(array_filter($reference, static fn(array $row): bool => ($row['archived_at'] !== null) === ($folder === 'archive')));
+        $actual = [];
+        $offset = 0;
+        do {
+            $page = $messenger->dialogPage($ownerUid,$offset,$folder);
+            checkPlans(count($page['items']) <= 50, 'Переполнение страницы диалогов');
+            array_push($actual,...array_column($page['items'],'uid'));
+            $next = $page['next_offset'];
+            checkPlans($next === null || $next > $offset,'Цикл страниц диалогов');
+            $offset = $next;
+        } while ($offset !== null);
+        checkPlans($actual === array_column($expected,'uid') && count($actual) > 50,'Потеря, дубли или порядок диалогов');
+        checkPlans($messenger->listDialogs($outsiderUid,0,1,'all',$actual[0]) === [],'Чужой диалог раскрыт по UID');
+    }
+    $match = $messenger->dialogPage($ownerUid,0,'archive','Пагинация диалогов 54');
+    checkPlans(count($match['items']) === 1,'Поиск вне первой страницы диалогов');
+    $unread = $messenger->listDialogs($ownerUid,null,51,'all',null,true);
+    checkPlans(array_column($unread,'uid') === array_column(array_values(array_filter($reference,static fn(array $d): bool => $d['unread_count'] > 0)),'uid'),
+        'Непрочитанные зависят от страницы');
+    echo "Диалоги: активные, архив, поиск, ACL и полный список непрочитанных подтверждены.\n";
     $first = $boards->listBoards($owner, 1);
     $second = $boards->listBoards($owner, 2);
     checkPlans(count($first) === 51 && count($second) >= 10, 'Нет второй страницы досок');

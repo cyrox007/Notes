@@ -183,6 +183,19 @@ final class TaskBoardController extends Controller
             $members = $request->post('member_ids', []);
             $visible = $request->post('visible_member_ids', null);
             if ($request->post('paged_members', '') === '1') {
+                if ($request->post('paged_members_complete', '') !== '1') {
+                    throw new InvalidArgumentException('Получен неполный состав участников. Изменения не сохранены.');
+                }
+                $packed = $request->rawPost('member_selection', null);
+                if ($packed !== null) {
+                    $selection = is_string($packed) && strlen($packed) <= 1048576 ? json_decode($packed, true) : null;
+                    if (!is_array($selection) || !is_array($selection['members'] ?? null) || !is_array($selection['visible'] ?? null)
+                        || !array_is_list($selection['members']) || !array_is_list($selection['visible'])) {
+                        throw new InvalidArgumentException('Некорректный состав участников');
+                    }
+                    $members = $selection['members'];
+                    $visible = $selection['visible'];
+                }
                 $visible = is_array($visible) ? $visible : [];
             } else {
                 $visible = null;

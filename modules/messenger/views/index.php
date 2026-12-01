@@ -78,6 +78,10 @@ ob_start();
             <span class="messenger-dialog-skeleton"></span>
         </div>
         <div class="messenger-dialogs" id="dialog-list" aria-live="polite" hidden></div>
+        <nav id="dialog-pagination" aria-label="Страницы диалогов" hidden>
+            <button type="button" class="messenger-secondary-button" id="dialog-previous">Назад</button>
+            <button type="button" class="messenger-secondary-button" id="dialog-next">Далее</button>
+        </nav>
         <div class="messenger-list__empty" id="dialog-list-empty" hidden>
             <i class="fa fa-comments-o" aria-hidden="true"></i>
             <strong id="dialog-list-empty-title">Диалогов пока нет</strong>

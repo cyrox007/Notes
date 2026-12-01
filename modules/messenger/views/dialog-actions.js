@@ -68,10 +68,17 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
         const updateFolderCounters = (dialogs = app.dialogs) => {
             let active = 0;
             let archived = 0;
-            dialogs.forEach((dialog) => {
-                if (stateFor(dialog.uid).archived) archived += 1;
-                else active += 1;
-            });
+            if (app.dialogPageMode && states.size) {
+                states.forEach(state => {
+                    if (state.archived) archived += 1;
+                    else active += 1;
+                });
+            } else {
+                dialogs.forEach(dialog => {
+                    if (stateFor(dialog.uid).archived) archived += 1;
+                    else active += 1;
+                });
+            }
             if (activeCount) activeCount.textContent = String(active);
             if (archiveCount) archiveCount.textContent = String(archived);
         };
@@ -90,8 +97,8 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
 
         const decorateDialogs = (visibleDialogs) => {
             const nodes = Array.from(app.el.dialogList.querySelectorAll('.messenger-dialog-item'));
-            visibleDialogs.forEach((dialog, index) => {
-                const node = nodes[index];
+            visibleDialogs.forEach(dialog => {
+                const node = nodes.find(item => item.dataset.dialogUid === dialog.uid);
                 if (!node) return;
                 node.dataset.dialogUid = dialog.uid;
 
@@ -125,6 +132,13 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
         const originalRenderDialogs = app.renderDialogs.bind(app);
         app.renderDialogs = () => {
             const allDialogs = app.dialogs;
+            if (app.dialogPageMode) {
+                originalRenderDialogs();
+                decorateDialogs(allDialogs);
+                updateFolderCounters(allDialogs);
+                updateFolderUi();
+                return;
+            }
             const visibleDialogs = allDialogs
                 .filter((dialog) => stateFor(dialog.uid).archived === (folder === 'archive'))
                 .sort((left, right) => {
@@ -157,11 +171,13 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
 
         activeTab.addEventListener('click', () => {
             folder = 'active';
+            app.setDialogFolder(folder);
             app.renderDialogs();
         });
 
         archiveTab.addEventListener('click', () => {
             folder = 'archive';
+            app.setDialogFolder(folder);
             app.renderDialogs();
         });
 
@@ -208,6 +224,7 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
 
             if (data?.action === 'dialog_state' && data.dialog_uid) {
                 mergeState(data);
+                if (app.dialogPageMode) app.refreshDialogPage();
                 app.renderDialogs();
                 updateHeaderActions();
 

@@ -48,11 +48,34 @@ final class MessangerSocket
         string $userUid,
         array $payload = []
     ): void {
-        $this->guard($connection, function () use ($connections, $connection, $userUid): void {
+        $this->guard($connection, function () use ($connections, $connection, $userUid, $payload): void {
             $this->activities->touchPresence($userUid);
             $online = array_fill_keys($this->activities->onlineUids($userUid), true);
             $lastSeen = $this->activities->lastSeenByUid($userUid);
-            $dialogs = $this->messenger->listDialogs($userUid);
+            $scope = (string) ($payload['scope'] ?? 'all');
+            $page = null;
+            $notifications = null;
+            $offset = 0;
+            $folder = 'all';
+            $search = '';
+            if ($scope === 'page' || $scope === 'forward') {
+                $offset = filter_var($payload['offset'] ?? 0, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => PHP_INT_MAX - 300]]);
+                if ($offset === false) throw new InvalidArgumentException('Некорректная позиция списка диалогов');
+                $folder = $scope === 'forward' ? 'all' : (string) ($payload['folder'] ?? 'active');
+                $search = (string) ($payload['search'] ?? '');
+                $page = $this->messenger->dialogPage($userUid, $offset, $folder, $search);
+                $dialogs = $page['items'];
+                if ($scope === 'page') {
+                    // Счётчик и уведомления не должны зависеть от видимой страницы.
+                    $notifications = $this->messenger->listDialogs($userUid, null, 51, 'all', null, true);
+                }
+            } elseif ($scope === 'open') {
+                $dialogs = $this->messenger->listDialogs($userUid, 0, 1, 'all', $this->requiredString($payload, 'dialog_uid'));
+            } elseif ($scope === 'all') {
+                $dialogs = $this->messenger->listDialogs($userUid);
+            } else {
+                throw new InvalidArgumentException('Неизвестный режим списка диалогов');
+            }
 
             foreach ($dialogs as &$dialog) {
                 $onlineCount = 0;
@@ -73,6 +96,13 @@ final class MessangerSocket
             $this->send($connection, [
                 'action' => 'get_dialogs',
                 'dialogs' => $dialogs,
+                'scope' => $scope,
+                'offset' => $offset,
+                'folder' => $folder,
+                'search' => $search,
+                'next_offset' => $page['next_offset'] ?? null,
+                'request_id' => (int) ($payload['request_id'] ?? 0),
+                'notification_dialogs' => $notifications,
             ]);
         });
     }

@@ -195,8 +195,20 @@ final class MessengerRealtimeController extends Controller
         }
 
         [$server, $connection, $connections] = $this->transport($user);
+        // Старые клиенты сохраняют полный снимок; интерфейс реестра
+        // передаёт ту же страницу, которую запросил через WebSocket.
+        $dialogPayload = [];
+        if ($request->get('dialog_scope', '') === 'page') {
+            $dialogPayload = [
+                'scope' => 'page',
+                'folder' => (string) $request->get('dialog_folder', 'active'),
+                'search' => htmlspecialchars_decode((string) $request->get('dialog_search', ''), ENT_QUOTES),
+                'offset' => $request->get('dialog_offset', 0),
+                'request_id' => (int) $request->get('dialog_request_id', 0),
+            ];
+        }
         $actions = [
-            ['MessangerSocket:get_dialogs', []],
+            $dialogPayload === [] ? ['MessangerSocket:get_dialogs', []] : ['MessangerSocket:get_dialogs', $dialogPayload],
             ['DialogStateSocket:list', []],
         ];
         if ($dialogUid !== '') {

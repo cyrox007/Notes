@@ -42,6 +42,14 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
             this.dialogs = [];
             this.dialogMap = new Map();
+            this.dialogFolder = 'active';
+            this.dialogOffset = 0;
+            this.dialogSearch = '';
+            this.dialogHistory = [];
+            this.dialogRequestId = 0;
+            this.dialogPageMode = false;
+            this.dialogNextOffset = null;
+            this.dialogOpenRequest = 0;
             this.dialogSnapshotState = 'loading';
             this.dialogSnapshotTimer = null;
             this.dialogCacheKey = `wspace:messenger-dialogs:v1:${this.userUid || 'anonymous'}`;
@@ -58,6 +66,9 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 connectionText: document.getElementById('messenger-connection-text'),
                 dialogSearch: document.getElementById('dialog-search'),
                 dialogList: document.getElementById('dialog-list'),
+                dialogPagination: document.getElementById('dialog-pagination'),
+                dialogPrevious: document.getElementById('dialog-previous'),
+                dialogNext: document.getElementById('dialog-next'),
                 dialogLoading: document.getElementById('dialog-list-loading'),
                 dialogEmpty: document.getElementById('dialog-list-empty'),
                 dialogEmptyTitle: document.getElementById('dialog-list-empty-title'),
@@ -146,7 +157,25 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 pageScope.listen(document, 'click', event => {if (!tools.contains(event.target)) close();});
                 pageScope.observer(MutationObserver, () => {for (const child of Array.from(tools.childNodes)) if (child !== toggle && child !== panel) panel.append(child);}).observe(tools, {childList:true});
             }, 0);
-            this.el.dialogSearch?.addEventListener('input', () => this.renderDialogs());
+            let searchTimer;
+            this.el.dialogSearch?.addEventListener('input', () => {
+                clearTimeout(searchTimer);
+                searchTimer = setTimeout(() => {
+                    this.dialogSearch = this.el.dialogSearch.value.trim().slice(0,160);
+                    this.resetDialogPage();
+                }, 250);
+            });
+            this.el.dialogPrevious?.addEventListener('click', () => {
+                if (!this.dialogHistory.length) return;
+                this.dialogOffset = this.dialogHistory.pop();
+                this.refreshDialogPage();
+            });
+            this.el.dialogNext?.addEventListener('click', () => {
+                if (this.dialogNextOffset === null) return;
+                this.dialogHistory.push(this.dialogOffset);
+                this.dialogOffset = this.dialogNextOffset;
+                this.refreshDialogPage();
+            });
             this.el.newChatButton?.addEventListener('click', () => this.openNewChatDialog());
             this.el.dialogRetry?.addEventListener('click', () => void this.loadInitialDialogs());
             this.el.contactSearch?.addEventListener('input', () => this.filterContacts());
@@ -303,7 +332,9 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                     this.sendEvent('MessangerSocket:get_dialogs', {});
                     break;
                 case 'get_dialogs':
-                    this.applyDialogs(Array.isArray(data.dialogs) ? data.dialogs : []);
+                    if (data.scope === 'open' || data.scope === 'forward') break;
+                    if (data.scope === 'page' && (data.request_id !== this.dialogRequestId || data.folder !== this.dialogFolder || data.offset !== this.dialogOffset || data.search !== this.dialogSearch)) break;
+                    this.applyDialogs(Array.isArray(data.dialogs) ? data.dialogs : [], data);
                     break;
                 case 'get_messages':
                     this.applyMessages(data);
@@ -354,7 +385,32 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             }
         }
 
+        dialogPageRequest() {
+            return {scope:'page', folder:this.dialogFolder, offset:this.dialogOffset, search:this.dialogSearch, request_id:this.dialogRequestId};
+        }
+
+        resetDialogPage() {
+            this.dialogOffset = 0;
+            this.dialogHistory = [];
+            this.refreshDialogPage();
+        }
+
+        setDialogFolder(folder) {
+            if (this.dialogFolder === folder) return;
+            this.dialogFolder = folder;
+            this.resetDialogPage();
+        }
+
+        refreshDialogPage() {
+            this.dialogRequestId++;
+            this.dialogNextOffset = null;
+            if (this.el.dialogPrevious) this.el.dialogPrevious.disabled = true;
+            if (this.el.dialogNext) this.el.dialogNext.disabled = true;
+            this.sendEvent('MessangerSocket:get_dialogs', {});
+        }
+
         sendEvent(action, data = {}) {
+            if (action === 'MessangerSocket:get_dialogs' && !data.scope) data = {...this.dialogPageRequest(), ...data};
             if (this.socket && this.socket.readyState === WebSocket.OPEN && this.socketAuthorized) {
                 this.socket.send(JSON.stringify({ action, data }));
                 return true;
@@ -427,6 +483,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
         }
 
         async performHttpEvent(action, data = {}) {
+            if (action === 'MessangerSocket:get_dialogs' && !data.scope) data = {...this.dialogPageRequest(), ...data};
             const body = new URLSearchParams();
             body.set('action', String(action || ''));
             body.set('data', JSON.stringify(data || {}));
@@ -578,6 +635,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                     query.set('activity_cursor', this.longPollActivityCursor);
                 }
                 if (this.currentDialog?.uid) query.set('dialog_uid', this.currentDialog.uid);
+                const page = this.dialogPageRequest();
+                for (const [key,value] of Object.entries(page)) query.set('dialog_' + key, String(value));
 
                 const path = `/messenger/realtime/poll?${query.toString()}`;
                 const endpoint = typeof window.wspace?.path === 'function'
@@ -687,7 +746,12 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             if (this.el.send) this.el.send.disabled = state !== 'online' && state !== 'fallback';
         }
 
-        applyDialogs(dialogs) {
+        applyDialogs(dialogs, snapshot = {}) {
+            this.dialogPageMode = snapshot.scope === 'page';
+            this.dialogNextOffset = this.dialogPageMode && Number.isInteger(snapshot.next_offset) ? snapshot.next_offset : null;
+            if (this.el.dialogPagination) this.el.dialogPagination.hidden = !this.dialogPageMode || (!this.dialogHistory.length && this.dialogNextOffset === null);
+            if (this.el.dialogPrevious) this.el.dialogPrevious.disabled = !this.dialogHistory.length;
+            if (this.el.dialogNext) this.el.dialogNext.disabled = this.dialogNextOffset === null;
             this.dialogSnapshotState = 'loaded';
             if (this.dialogSnapshotTimer !== null) {
                 window.clearTimeout(this.dialogSnapshotTimer);
@@ -699,7 +763,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.renderDialogSnapshotState();
             this.renderDialogs();
             document.dispatchEvent(new CustomEvent('wspace:messenger-dialogs', {
-                detail: { dialogs: this.dialogs }
+                detail: { dialogs: this.dialogPageMode ? (snapshot.notification_dialogs || []) : this.dialogs }
             }));
 
             if (this.currentDialog && this.dialogMap.has(this.currentDialog.uid)) {
@@ -707,7 +771,12 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 this.renderChatHeader();
             }
 
-            if (this.pendingOpenUid && !this.requestedDialogUid && !this.dialogMap.has(this.pendingOpenUid)) {
+            if (this.dialogPageMode && this.pendingOpenUid && !this.dialogMap.has(this.pendingOpenUid)) {
+                const uid = this.pendingOpenUid;
+                this.pendingOpenUid = null;
+                this.openDialog(uid);
+            }
+            if (!this.dialogPageMode && this.pendingOpenUid && !this.requestedDialogUid && !this.dialogMap.has(this.pendingOpenUid)) {
                 this.pendingOpenUid = null;
                 this.restoredDialogState = null;
                 try { sessionStorage.removeItem(this.activeDialogStateKey); } catch (_) {}
@@ -836,7 +905,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             const query = (this.el.dialogSearch?.value || '').trim().toLocaleLowerCase('ru');
             const dialogs = this.dialogs.filter((dialog) => {
                 const haystack = `${dialog.title || ''} ${dialog.last_message_preview || ''}`.toLocaleLowerCase('ru');
-                return !query || haystack.includes(query);
+                return this.dialogPageMode || !query || haystack.includes(query);
             });
 
             this.el.dialogList.replaceChildren();
@@ -857,6 +926,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'messenger-dialog-item';
+                button.dataset.dialogUid = dialog.uid;
                 if (this.currentDialog?.uid === dialog.uid) {
                     button.classList.add('messenger-dialog-item--active');
                 }
@@ -913,7 +983,21 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         openDialog(uid) {
             const dialog = this.dialogMap.get(uid);
-            if (!dialog) return;
+            const openRequest = ++this.dialogOpenRequest;
+            if (!dialog) {
+                void this.performHttpEvent('MessangerSocket:get_dialogs', {scope:'open',dialog_uid:uid})
+                    .then(payload => {
+                        if (this.dialogOpenRequest !== openRequest) return;
+                        const item = payload?.events?.find(e => e.action === 'get_dialogs' && e.scope === 'open')?.dialogs?.[0];
+                        if (!item || item.uid !== uid) {
+                            this.showToast('Диалог больше недоступен');
+                            return;
+                        }
+                        this.dialogMap.set(uid,item);
+                        this.openDialog(uid);
+                    }).catch(() => this.showToast('Не удалось открыть диалог'));
+                return;
+            }
 
             this.storeActiveDialogState();
             this.currentDialog = dialog;

@@ -20,6 +20,18 @@ window.wspace.page.register('modules/tasks/assets/task-boards.js', (pageScope) =
         audience?.addEventListener('change', syncAudience);
         syncAudience();
 
+        // Один JSON-параметр защищает большие формы от max_input_vars PHP.
+        const editForm = root.querySelector('[data-board-picker="members"]')?.closest('form');
+        editForm?.addEventListener('formdata', event => {
+            const data = event.formData;
+            data.set('member_selection', JSON.stringify({
+                members: data.getAll('member_ids[]'),
+                visible: data.getAll('visible_member_ids[]')
+            }));
+            data.delete('member_ids[]');
+            data.delete('visible_member_ids[]');
+        });
+
         // Дозагрузка не заменяет DOM: отмеченные значения остаются в форме.
         root.querySelectorAll('[data-picker-next]').forEach(button => {
             button.addEventListener('click', async () => {

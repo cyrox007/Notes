@@ -191,6 +191,7 @@ ob_start();
                         <?php endforeach; ?>
                     </div>
                     <?php if (!empty($pickerMore['members'])): ?><button type="button" class="task-board-button" data-picker-next="2" data-picker-url="<?= $view->e($pickerUrl('members')) ?>" data-picker-kind="members">Ещё пользователи</button><?php endif; ?>
+                    <input type="hidden" name="paged_members_complete" value="1">
                     <div class="task-board-actions-row task-board-actions-row--spaced"><button class="task-board-button task-board-button--primary" type="submit">Сохранить состав</button></div>
                 </form>
             </section>

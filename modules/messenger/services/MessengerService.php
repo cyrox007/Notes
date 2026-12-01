@@ -42,10 +42,34 @@ final class MessengerService
     }
 
     /** @return list<array<string, mixed>> */
-    public function listDialogs(string $userUid): array
+    public function listDialogs(string $userUid, ?int $offset = null, int $limit = 51, string $folder = 'all', ?string $dialogUid = null, bool $unreadOnly = false): array
     {
         $user = $this->getUserByUid($userUid);
         $userId = (int) $user['id'];
+        $where = match ($folder) {
+            'active' => ' AND utd.archived_at IS NULL',
+            'archive' => ' AND utd.archived_at IS NOT NULL',
+            'all' => '',
+            default => throw new InvalidArgumentException('Некорректная папка диалогов'),
+        };
+        $params = [
+            ':unread_user_id' => $userId,
+            ':unread_hidden_user_id' => $userId,
+            ':last_hidden_user_id' => $userId,
+            ':member_user_id' => $userId,
+        ];
+        if ($dialogUid !== null) {
+            $where .= ' AND d.uid = :dialog_uid';
+            $params[':dialog_uid'] = $dialogUid;
+        }
+        $having = $unreadOnly ? ' HAVING unread_count > 0' : '';
+        $pageSql = '';
+        if ($offset !== null) {
+            if ($offset < 0 || $offset > PHP_INT_MAX - 300) {
+                throw new InvalidArgumentException('Некорректная позиция списка диалогов');
+            }
+            $pageSql = ' LIMIT ' . max(1, min(300, $limit)) . ' OFFSET ' . $offset;
+        }
 
         $rows = $this->db->fetchAll(
             'SELECT
@@ -56,6 +80,9 @@ final class MessengerService
                 d.avatar,
                 d.updated_at,
                 utd.role,
+                utd.pinned_at,
+                utd.archived_at,
+                utd.muted_until,
                 utd.last_read_message_id,
                 (
                     SELECT COUNT(*)
@@ -95,15 +122,10 @@ final class MessengerService
              )
              LEFT JOIN users lu ON lu.id = lm.from_user_id
              WHERE utd.user_id = :member_user_id
-               AND utd.is_deleted = 0
+               AND utd.is_deleted = 0' . $where . $having . '
              ORDER BY COALESCE(utd.pinned_at, "1000-01-01 00:00:00") DESC,
-                      COALESCE(lm.created_at, d.updated_at) DESC',
-            [
-                ':unread_user_id' => $userId,
-                ':unread_hidden_user_id' => $userId,
-                ':last_hidden_user_id' => $userId,
-                ':member_user_id' => $userId,
-            ]
+                      COALESCE(lm.created_at, d.updated_at) DESC,d.id DESC' . $pageSql,
+            $params
         );
 
         if ($rows === []) {
@@ -157,6 +179,30 @@ final class MessengerService
         unset($row);
 
         return $rows;
+    }
+
+    /** @return array{items:list<array<string,mixed>>,next_offset:?int} */
+    public function dialogPage(string $userUid, int $offset, string $folder, string $search = ''): array
+    {
+        $search = trim($search);
+        if (mb_strlen($search) > 160) {
+            throw new InvalidArgumentException('Поисковый запрос слишком длинный');
+        }
+        // Текст предпросмотра хранится зашифрованным. Проверяем его после
+        // расшифровки, но не загружаем весь реестр для поиска.
+        $limit = $search === '' ? 51 : 300;
+        $rows = $this->listDialogs($userUid, $offset, $limit, $folder);
+        $items = [];
+        foreach ($rows as $index => $row) {
+            if ($search !== '' && mb_stripos(($row['title'] ?? '') . ' ' . ($row['last_message_preview'] ?? ''), $search) === false) {
+                continue;
+            }
+            if (count($items) === 50) {
+                return ['items' => $items, 'next_offset' => $offset + $index];
+            }
+            $items[] = $row;
+        }
+        return ['items' => $items, 'next_offset' => count($rows) === $limit ? $offset + count($rows) : null];
     }
 
     /** @return array<string, mixed> */
