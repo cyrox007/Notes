@@ -40,6 +40,9 @@ final class NotesCapability implements ProfileContentProvider, WorkspaceNoteCrea
     /** @return list<array<string,mixed>> */
     public function publicProfileItems(int $userId, int $limit): array
     {
+        if (!(new PermissionService($this->db()))->hasPermission($userId, 'notes.use')) {
+            return [];
+        }
         $limit = max(1, min(50, $limit));
         return $this->db()->fetchAll(
             'SELECT uid, notename AS title, updated_note AS updated_at
@@ -58,6 +61,11 @@ final class NotesCapability implements ProfileContentProvider, WorkspaceNoteCrea
             throw new InvalidArgumentException('Некорректный объект публикации');
         }
 
+        // Отмена публикации остаётся возможной даже после отзыва notes.use.
+        if ($isPublic && !(new PermissionService($this->db()))->hasPermission($userId, 'notes.use')) {
+            throw new InvalidArgumentException('Публикация заметок недоступна');
+        }
+
         $id = $this->db()->fetchValue(
             'SELECT id FROM notes WHERE uid = :uid AND user_id = :user_id AND is_deleted = 0 LIMIT 1',
             [':uid' => $uid, ':user_id' => $userId]
@@ -70,6 +78,47 @@ final class NotesCapability implements ProfileContentProvider, WorkspaceNoteCrea
             'UPDATE notes SET is_profile_public = :is_public WHERE id = :id AND user_id = :user_id AND is_deleted = 0',
             [':is_public' => $isPublic ? 1 : 0, ':id' => (int) $id, ':user_id' => $userId]
         );
+    }
+
+    /**
+     * Общая точка чтения публикации для текста и вложений.
+     * Для скачивания не выбираем зашифрованный текст заметки.
+     * @return array<string,mixed>|null
+     */
+    public function resolvePublishedNote(int $viewerId, string $uid, bool $includeContent = false): ?array
+    {
+        $db = $this->db();
+        $permissions = new PermissionService($db);
+        if (!$permissions->hasPermission($viewerId, 'notes.use')) {
+            return null;
+        }
+        $columns = $includeContent ? ',n.notename,n.content,n.is_encrypted,u.username AS owner' : '';
+        $note = $db->fetchOne(
+            'SELECT n.id,n.uid,n.user_id' . $columns
+            . ' FROM notes n INNER JOIN users u ON u.id=n.user_id'
+            . ' WHERE n.uid=:uid AND n.is_deleted=0 AND n.is_profile_public=1 LIMIT 1',
+            [':uid' => $uid]
+        );
+        return $note && $permissions->hasPermission((int) $note['user_id'], 'notes.use') ? $note : null;
+    }
+
+    /** @return array<string,mixed>|null */
+    public function resolveSharedNote(string $token, bool $includeContent = false): ?array
+    {
+        $db = $this->db();
+        $columns = $includeContent
+            ? ',n.notename,n.content,n.content_type,n.is_encrypted,n.created_note,n.updated_note,u.username AS owner_username'
+            : '';
+        $note = $db->fetchOne(
+            'SELECT n.id,n.uid,n.user_id' . $columns
+            . ' FROM shared_notes s'
+            . ' INNER JOIN notes n ON n.id=s.note_id AND n.user_id=s.owner_id AND n.is_deleted=0'
+            . ' INNER JOIN users u ON u.id=n.user_id'
+            . ' WHERE s.share_token=:token AND s.shared_with_user_id IS NULL'
+            . " AND s.access_type='view' AND s.is_active=1 AND (s.expires_at IS NULL OR s.expires_at>=:now) LIMIT 1",
+            [':token' => $token, ':now' => date('Y-m-d H:i:s')]
+        );
+        return $note && (new PermissionService($db))->hasPermission((int) $note['user_id'], 'notes.use') ? $note : null;
     }
 
     /** @return array<string,mixed> */

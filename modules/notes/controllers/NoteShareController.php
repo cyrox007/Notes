@@ -10,6 +10,7 @@ use Core\DatabaseManager;
 use Core\Request;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Notes\NotesCapability;
 
 final class NoteShareController extends Controller
 {
@@ -18,13 +19,7 @@ final class NoteShareController extends Controller
         header('Content-Type: application/json; charset=utf-8');
         header('Cache-Control: private, no-store, max-age=0');
         $db = DatabaseManager::getInstance();
-        $note = $db->fetchOne(
-            'SELECT n.id,n.uid,n.notename,n.content,n.is_encrypted,u.username AS owner
-             FROM notes n INNER JOIN users u ON u.id=n.user_id AND u.is_active=1
-             INNER JOIN users viewer ON viewer.id=:viewer AND viewer.is_active=1
-             WHERE n.uid=:uid AND n.is_deleted=0 AND n.is_profile_public=1 LIMIT 1',
-            [':viewer'=>(int)$request->session('user_id',0), ':uid'=>$uid]
-        );
+        $note = (new NotesCapability())->resolvePublishedNote((int) $request->session('user_id', 0), $uid, true);
         if (!$note) { http_response_code(404); echo json_encode(['error'=>'Заметка больше не опубликована или недоступна']); return; }
         try {
             $content=(string)($note['content']??'');
@@ -156,21 +151,7 @@ final class NoteShareController extends Controller
         header('X-Content-Type-Options: nosniff');
 
         $db = DatabaseManager::getInstance();
-        $share = $db->fetchOne(
-            'SELECT
-                s.note_id,s.access_type,s.expires_at,
-                n.uid,n.notename,n.content,n.content_type,n.is_encrypted,n.created_note,n.updated_note,
-                u.username AS owner_username
-             FROM shared_notes s
-             INNER JOIN notes n ON n.id = s.note_id AND n.is_deleted = 0
-             INNER JOIN users u ON u.id = n.user_id AND u.is_active = 1
-             WHERE s.share_token = :token
-               AND s.shared_with_user_id IS NULL
-               AND s.is_active = 1
-               AND (s.expires_at IS NULL OR s.expires_at >= :now)
-             LIMIT 1',
-            [':token' => $token, ':now' => date('Y-m-d H:i:s')]
-        );
+        $share = (new NotesCapability())->resolveSharedNote($token, true);
 
         if (!$share) {
             http_response_code(404);
@@ -195,7 +176,7 @@ final class NoteShareController extends Controller
              FROM note_attachments
              WHERE note_id = :note_id AND is_deleted = 0
              ORDER BY id ASC',
-            [':note_id' => (int) $share['note_id']]
+            [':note_id' => (int) $share['id']]
         );
         foreach ($attachments as &$attachment) {
             $attachment['formatted_size'] = $this->formatBytes((int) ($attachment['file_size'] ?? 0));

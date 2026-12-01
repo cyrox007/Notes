@@ -12,6 +12,7 @@ use Core\Request;
 use Core\ServiceLog;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Notes\NotesCapability;
 use RuntimeException;
 
 final class NoteAttachmentController extends Controller
@@ -210,14 +211,8 @@ final class NoteAttachmentController extends Controller
 
     public function publishedDownload(Request $request, string $uid, string $fileUid): void
     {
-        $row = DatabaseManager::getInstance()->fetchOne(
-            'SELECT a.* FROM note_attachments a
-             INNER JOIN notes n ON n.id=a.note_id AND n.is_deleted=0 AND n.is_profile_public=1
-             INNER JOIN users owner ON owner.id=n.user_id AND owner.is_active=1
-             INNER JOIN users viewer ON viewer.id=:viewer AND viewer.is_active=1
-             WHERE n.uid=:uid AND a.file_uid=:file_uid AND a.is_deleted=0 LIMIT 1',
-            [':viewer' => (int) $request->session('user_id', 0), ':uid' => $uid, ':file_uid' => $fileUid]
-        );
+        $note = (new NotesCapability())->resolvePublishedNote((int) $request->session('user_id', 0), $uid);
+        $row = $note ? $this->publicAttachment((int) $note['id'], $fileUid) : null;
         if (!$row) {
             $this->notFound();
             return;
@@ -227,22 +222,23 @@ final class NoteAttachmentController extends Controller
 
     public function sharedDownload(Request $request, string $token, string $fileUid): void
     {
-        $row = DatabaseManager::getInstance()->fetchOne(
-            'SELECT a.* FROM shared_notes s
-             INNER JOIN notes n ON n.id = s.note_id AND n.is_deleted = 0
-             INNER JOIN note_attachments a ON a.note_id = n.id AND a.is_deleted = 0
-             WHERE s.share_token = :token
-               AND s.shared_with_user_id IS NULL
-               AND s.is_active = 1
-               AND (s.expires_at IS NULL OR s.expires_at >= :now)
-               AND a.file_uid = :file_uid LIMIT 1',
-            [':token' => $token, ':file_uid' => $fileUid, ':now' => date('Y-m-d H:i:s')]
-        );
+        header('Referrer-Policy: no-referrer');
+        $note = (new NotesCapability())->resolveSharedNote($token);
+        $row = $note ? $this->publicAttachment((int) $note['id'], $fileUid) : null;
         if (!$row) {
             $this->notFound();
             return;
         }
         $this->stream($row);
+    }
+
+    /** @return array<string,mixed>|null */
+    private function publicAttachment(int $noteId, string $fileUid): ?array
+    {
+        return DatabaseManager::getInstance()->fetchOne(
+            'SELECT * FROM note_attachments WHERE note_id=:note_id AND file_uid=:file_uid AND is_deleted=0 LIMIT 1',
+            [':note_id' => $noteId, ':file_uid' => $fileUid]
+        );
     }
 
     /** @param array<string,mixed> $file */
@@ -442,6 +438,7 @@ final class NoteAttachmentController extends Controller
     private function notFound(): void
     {
         http_response_code(404);
-        echo 'File not found';
+        header('Cache-Control: no-store, max-age=0');
+        echo 'Вложение не найдено или недоступно';
     }
 }

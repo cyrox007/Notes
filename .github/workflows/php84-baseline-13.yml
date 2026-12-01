@@ -71,6 +71,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tests = @(
             'profile_avatar_image_processor_contract.php',
+            'profile_published_content_runtime.php',
             'notification_web_push_crypto_12.php',
             'notification_http_response_limit_12.php',
             'router_session_security_contract.php'

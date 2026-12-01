@@ -214,6 +214,10 @@ try {
   if (!revokedResponse || revokedResponse.status() !== 404) {
     throw new Error(`Revoked share must return 404, got ${revokedResponse?.status()}`);
   }
+  const revokedAttachment = await publicContext.request.get(origin + publicAttachmentHref);
+  if (revokedAttachment.status() !== 404) {
+    throw new Error('Вложение осталось доступным после отзыва публичной ссылки');
+  }
   await publicPage.getByText('Заметка не найдена, ссылка отключена или срок её действия истёк', { exact: true })
     .waitFor({ state: 'visible', timeout: 10000 });
 
