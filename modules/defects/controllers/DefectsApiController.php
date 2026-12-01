@@ -17,6 +17,7 @@ use Modules\Defects\Services\DefectReferenceService;
 use Modules\Defects\Services\DefectReferenceLifecycleService;
 use Modules\Defects\Services\DefectReferenceImportService;
 use Modules\Defects\Services\DefectHistoryService;
+use Modules\Defects\Services\DefectHeavyRequestLimit;
 use Modules\Defects\Services\DefectReportService;
 use Modules\Defects\Services\DefectRegistrationService;
 use Modules\Defects\Services\DefectRegistryService;
@@ -61,7 +62,7 @@ final class DefectsApiController extends Controller
                 $this->integer($request->get('after_area_id', 0), 'after_area_id'),
                 $this->integer($request->get('area_limit', 50), 'area_limit')
             )];
-        });
+        }, heavy: true);
     }
 
     /** @return array<string,mixed> */
@@ -218,7 +219,7 @@ final class DefectsApiController extends Controller
                 session_write_close();
             }
             return ['preview' => $this->importService()->preview($this->uploadedText($request))];
-        });
+        }, heavy: true);
     }
 
     public function applyImport(Request $request): void
@@ -237,7 +238,7 @@ final class DefectsApiController extends Controller
                 $this->audit($userId, 'defects.references.imported', $result);
             }
             return ['import' => $result];
-        });
+        }, heavy: true);
     }
 
     private function uploadedText(Request $request): string
@@ -405,7 +406,7 @@ final class DefectsApiController extends Controller
     }
 
     /** @param callable(int):array<string,mixed> $action */
-    private function handle(Request $request, string $permission, callable $action, int $successStatus = 200): void
+    private function handle(Request $request, string $permission, callable $action, int $successStatus = 200, bool $heavy = false): void
     {
         try {
             $userId = (int) $request->session('user_id', 0);
@@ -415,8 +416,16 @@ final class DefectsApiController extends Controller
             if ($permission !== 'defects.use') {
                 $permissions->requirePermission($userId, $permission);
             }
-            $this->respond(['status' => 'ok'] + $action($userId), $successStatus);
+            $result = $heavy
+                ? (new DefectHeavyRequestLimit(DatabaseManager::getInstance()))->run($userId, fn (): array => $action($userId))
+                : $action($userId);
+            $this->respond(['status' => 'ok'] + $result, $successStatus);
         } catch (DomainException $error) {
+            if ($error->getCode() === 429) {
+                header('Retry-After: 2');
+                $this->respond(['status' => 'error', 'code' => 'defect_request_busy', 'message' => $error->getMessage()], 429);
+                return;
+            }
             $status = in_array($error->getCode(), [401, 403, 404, 409], true) ? $error->getCode() : 409;
             $this->respond(['status' => 'error', 'code' => 'defect_conflict', 'message' => $error->getMessage()], $status);
         } catch (InvalidArgumentException $error) {
