@@ -13,7 +13,8 @@ if (!str_contains(strtolower($name), 'test')) {
     throw new RuntimeException('Проверка доставки разрешена только на тестовой базе');
 }
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
-$mysql = new mysqli($host, $user, $pass, $name, $port);
+require_once $root . '/core/PrefixMysqli.php';
+$mysql = new \Core\PrefixMysqli($host, $user, $pass, $name, $port);
 $mysql->set_charset('utf8mb4');
 
 function deliveryActionAssert(bool $valid, string $message): void
@@ -23,7 +24,7 @@ function deliveryActionAssert(bool $valid, string $message): void
     }
 }
 
-function deliveryActionSchema(mysqli $mysql, string $file): void
+function deliveryActionSchema(\Core\PrefixMysqli $mysql, string $file): void
 {
     $source = file_get_contents($file);
     if (!is_string($source)) {
@@ -32,13 +33,14 @@ function deliveryActionSchema(mysqli $mysql, string $file): void
     $source = preg_replace('/^[ \t]*--[^\r\n]*(?:\r?\n|$)/m', '', $source) ?? '';
     foreach (explode(';', $source) as $sql) {
         if (trim($sql) !== '') {
-            $mysql->query($sql);
+            $mysql->schemaQuery($sql);
         }
     }
 }
 
 deliveryActionSchema($mysql, $root . '/database/core_identity_schema.sql');
 deliveryActionSchema($mysql, $root . '/database/notifications_schema.sql');
+deliveryActionSchema($mysql, $root . '/database/tasks_schema.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261020_notifications_max_channel.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261021_notification_action_tokens.sql');
 
@@ -109,6 +111,11 @@ final class DeliveryActionCaptureChannel implements NotificationDeliveryChannel
 $db = \Core\DatabaseManager::getInstance();
 $eventId = null;
 try {
+    $taskUid = bin2hex(random_bytes(16));
+    $db->execute(
+        'INSERT INTO tasks (uid, user_id, title, version) VALUES (:uid, :user, :title, 7)',
+        [':uid' => $taskUid, ':user' => $userId, ':title' => 'Версионная задача']
+    );
     foreach (['telegram', 'max'] as $channel) {
         $db->execute(
             'INSERT INTO notification_channel_configs
@@ -139,7 +146,7 @@ try {
         title: 'Заголовок закрыт',
         body: 'Текст закрыт',
         recipientUserIds: [$userId],
-        payload: ['task_uid' => str_repeat('a', 32)],
+        payload: ['task_uid' => $taskUid],
         targetPath: '/tasks'
     ));
     $eventId = (int) $result['event_id'];
@@ -196,17 +203,43 @@ try {
             $url, 'https://notes.example.test/tasks/notification/' . $expectedNotice . '/preview#token='
         ), 'адаптер не получил рабочую ссылку');
         $secret = substr($url, strrpos($url, '=') + 1);
-        deliveryActionAssert($tokens->inspect($userId, $secret, 'complete_task') === $expectedNotice,
+        deliveryActionAssert($tokens->inspect($userId, $secret, 'complete_task', 7) === $expectedNotice,
             'выданная ссылка не открывается для получателя');
         $urls[] = $secret;
     }
     deliveryActionAssert(count(array_unique($urls)) === 3, 'повтор и два канала должны иметь независимые ссылки');
-    deliveryActionAssert($tokens->inspect($userId + 1, $urls[0], 'complete_task') === null,
+    deliveryActionAssert($tokens->inspect($userId + 1, $urls[0], 'complete_task', 7) === null,
         'ссылка недоступна другому пользователю');
-    deliveryActionAssert($tokens->consume($userId, $expectedNotice, $urls[0], 'complete_task'),
+    deliveryActionAssert($tokens->consume($userId, $expectedNotice, $urls[0], 'complete_task', 7),
         'разрешение не удалось погасить');
-    deliveryActionAssert(!$tokens->consume($userId, $expectedNotice, $urls[0], 'complete_task'),
+    deliveryActionAssert(!$tokens->consume($userId, $expectedNotice, $urls[0], 'complete_task', 7),
         'разрешение допускает повторное погашение');
+
+    deliveryActionAssert($tokens->inspect($userId, $urls[1], 'complete_task') === null,
+        'внешний токен нельзя проверить без версии задачи');
+    $legacy = $tokens->issue($userId, $expectedNotice, 'complete_task');
+    deliveryActionAssert($tokens->inspect($userId, $legacy, 'complete_task', 7) === null,
+        'старый токен без версии не должен проходить внешнюю проверку');
+    $db->execute(
+        'UPDATE tasks SET version = version + 1 WHERE uid = :uid AND user_id = :user',
+        [':uid' => $taskUid, ':user' => $userId]
+    );
+    deliveryActionAssert($tokens->inspect($userId, $urls[1], 'complete_task', 8) === null
+        && !$tokens->consume($userId, $expectedNotice, $urls[1], 'complete_task', 8)
+        && !$tokens->consume($userId, $expectedNotice, $urls[2], 'complete_task', 8),
+        'ссылки двух каналов должны устареть после изменения задачи');
+    $fresh = $tokens->issueForTask($userId, $expectedNotice, $taskUid);
+    deliveryActionAssert(is_string($fresh) && $tokens->inspect($userId, $fresh, 'complete_task', 8) === $expectedNotice
+        && $tokens->consume($userId, $expectedNotice, $fresh, 'complete_task', 8)
+        && !$tokens->consume($userId, $expectedNotice, $fresh, 'complete_task', 8),
+        'новая ссылка работает только для актуальной версии и погашается один раз');
+    $db->execute(
+        "UPDATE tasks SET status = 'completed', version = version + 1 WHERE uid = :uid AND user_id = :user",
+        [':uid' => $taskUid, ':user' => $userId]
+    );
+    deliveryActionAssert($tokens->issueForTask($userId, $expectedNotice, $taskUid) === null
+        && $tokens->issueForTask($userId, $expectedNotice, str_repeat('f', 32)) === null,
+        'для завершённой или отсутствующей задачи новая ссылка не выдаётся');
 
     $attempts = $db->fetchAll(
         'SELECT a.result_code, a.error_summary

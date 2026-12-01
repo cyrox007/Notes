@@ -21,7 +21,39 @@ final class TaskNotificationActionService
     }
 
     /** @return array<string,mixed> */
-    public function complete(int $userId, int $notificationId): array
+    public function complete(int $userId, int $notificationId, ?int $expectedVersion = null): array
+    {
+        $task = $this->loadTask($userId, $notificationId);
+        $uid = (string) $task['uid'];
+        $version = (int) $task['version'];
+        if ($expectedVersion !== null && $version !== $expectedVersion) {
+            throw new DomainException('Задача изменилась. Откройте актуальное уведомление', 409);
+        }
+        if ($task['status'] === 'completed') {
+            return ['success' => true, 'already_completed' => true, 'task_uid' => $uid];
+        }
+
+        $commandId = 'notification-task-complete-' . $notificationId;
+        if ($expectedVersion !== null) {
+            $commandId .= '-v' . $expectedVersion;
+        }
+        return (new TaskVersionMutationService($this->db))->mutateOwned(
+            $userId,
+            $uid,
+            $expectedVersion ?? $version,
+            $commandId,
+            'task.status',
+            ['status' => 'completed', 'completed_at' => date('Y-m-d H:i:s')]
+        );
+    }
+
+    public function currentVersion(int $userId, int $notificationId): int
+    {
+        return (int) $this->loadTask($userId, $notificationId)['version'];
+    }
+
+    /** @return array<string,mixed> */
+    private function loadTask(int $userId, int $notificationId): array
     {
         if ($userId < 1 || $notificationId < 1) {
             throw new InvalidArgumentException('Недопустимый пользователь или уведомление');
@@ -59,20 +91,7 @@ final class TaskNotificationActionService
         if ($task['archived_at'] !== null) {
             throw new DomainException('Архивную задачу нельзя завершить из уведомления', 409);
         }
-        if ($task['status'] === 'completed') {
-            return ['success' => true, 'already_completed' => true, 'task_uid' => $uid];
-        }
-
-        $version = (int) $task['version'];
-        $commandId = 'notification-task-complete-' . $notificationId;
-        return (new TaskVersionMutationService($this->db))->mutateOwned(
-            $userId,
-            $uid,
-            $version,
-            $commandId,
-            'task.status',
-            ['status' => 'completed', 'completed_at' => date('Y-m-d H:i:s')]
-        );
+        return $task;
     }
 
     /** @param array<string,mixed> $event */

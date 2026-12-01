@@ -21,7 +21,7 @@ final class NotificationActionTokenStore
         $this->db ??= DatabaseManager::getInstance();
     }
 
-    public function issue(int $userId, int $notificationId, string $action): string
+    public function issue(int $userId, int $notificationId, string $action, ?int $expectedVersion = null): string
     {
         self::validateIdentity($userId, $notificationId, $action);
         $exists = $this->db->fetchValue(
@@ -37,7 +37,7 @@ final class NotificationActionTokenStore
              (token_hash, user_id, notification_id, action_name, expires_at, created_at)
              VALUES (:hash, :user, :notification, :action, :expires, UTC_TIMESTAMP())',
             [
-                ':hash' => hash('sha256', $token),
+                ':hash' => self::tokenHash($token, $expectedVersion),
                 ':user' => $userId,
                 ':notification' => $notificationId,
                 ':action' => $action,
@@ -47,7 +47,22 @@ final class NotificationActionTokenStore
         return $token;
     }
 
-    public function inspect(int $userId, string $token, string $action): ?int
+    /** Выдача внешней ссылки только для актуальной личной задачи. */
+    public function issueForTask(int $userId, int $notificationId, string $uid): ?string
+    {
+        $version = $this->db->fetchValue(
+            "SELECT version FROM tasks
+             WHERE uid = :uid AND user_id = :user AND is_deleted = 0
+               AND archived_at IS NULL AND status <> 'completed' LIMIT 1",
+            [':uid' => $uid, ':user' => $userId]
+        );
+        if ($version === null || (int) $version < 1) {
+            return null;
+        }
+        return $this->issue($userId, $notificationId, 'complete_task', (int) $version);
+    }
+
+    public function inspect(int $userId, string $token, string $action, ?int $expectedVersion = null): ?int
     {
         self::validateToken($userId, $token, $action);
         $row = $this->db->fetchOne(
@@ -55,12 +70,12 @@ final class NotificationActionTokenStore
              WHERE token_hash = :hash AND user_id = :user AND action_name = :action
                AND consumed_at IS NULL AND expires_at > UTC_TIMESTAMP()
              LIMIT 1',
-            [':hash' => hash('sha256', $token), ':user' => $userId, ':action' => $action]
+            [':hash' => self::tokenHash($token, $expectedVersion), ':user' => $userId, ':action' => $action]
         );
         return $row === null ? null : (int) $row['notification_id'];
     }
 
-    public function consume(int $userId, int $notificationId, string $token, string $action): bool
+    public function consume(int $userId, int $notificationId, string $token, string $action, ?int $expectedVersion = null): bool
     {
         self::validateIdentity($userId, $notificationId, $action);
         self::validateToken($userId, $token, $action);
@@ -73,7 +88,7 @@ final class NotificationActionTokenStore
                AND notification_id = :notification AND action_name = :action
                AND consumed_at IS NULL AND expires_at > UTC_TIMESTAMP()',
             [
-                ':hash' => hash('sha256', $token),
+                ':hash' => self::tokenHash($token, $expectedVersion),
                 ':user' => $userId,
                 ':notification' => $notificationId,
                 ':action' => $action,
@@ -98,6 +113,18 @@ final class NotificationActionTokenStore
              WHERE expires_at <= UTC_TIMESTAMP()
              LIMIT ' . $limit
         );
+    }
+
+    /** Версия входит в хеш; старый токен без версии не подходит внешнему маршруту. */
+    private static function tokenHash(string $token, ?int $expectedVersion): string
+    {
+        if ($expectedVersion === null) {
+            return hash('sha256', $token);
+        }
+        if ($expectedVersion < 1) {
+            throw new InvalidArgumentException('Недопустимая версия задачи');
+        }
+        return hash('sha256', 'task-version:' . $expectedVersion . ':' . $token);
     }
 
     private static function validateIdentity(int $userId, int $notificationId, string $action): void

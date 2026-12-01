@@ -6,8 +6,6 @@ namespace App\Services\Notifications;
 
 require_once __DIR__ . '/NotificationActionTokenStore.php';
 
-use Core\DatabaseManager;
-
 /**
  * Выдаёт ссылку только персональному получателю при фактической отправке.
  * Ни URL, ни токен не записываются в очередь, журнал и коды результатов.
@@ -42,7 +40,10 @@ final class NotificationDeliveryActionLinks
             return $job;
         }
 
-        $token = $this->tokens->issue($userId, $notificationId, 'complete_task');
+        $token = $this->tokens->issueForTask($userId, $notificationId, $uid);
+        if ($token === null) {
+            return $job;
+        }
         $job['action_url'] = $base . '/tasks/notification/' . $notificationId
             . '/preview#token=' . $token;
         return $job;

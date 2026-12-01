@@ -132,13 +132,18 @@ final class TaskMutationController extends Controller
             if (!is_string($token)) {
                 throw new InvalidArgumentException('Недействительное подтверждение');
             }
-            $match = (new NotificationActionTokenStore(DatabaseManager::getInstance()))
-                ->inspect($userId, $token, 'complete_task');
+            $db = DatabaseManager::getInstance();
+            $version = (new TaskNotificationActionService($db))->currentVersion($userId, $notificationId);
+            $match = (new NotificationActionTokenStore($db))
+                ->inspect($userId, $token, 'complete_task', $version);
             if ($match !== $notificationId) {
-                $this->json(['success' => false, 'message' => 'Ссылка истекла или недоступна'], 409);
+                $this->json(['success' => false, 'message' => 'Ссылка истекла или задача изменилась'], 409);
                 return;
             }
             $this->json(['success' => true, 'action' => 'complete_task']);
+        } catch (DomainException $error) {
+            $status = in_array($error->getCode(), [404, 409, 422], true) ? $error->getCode() : 422;
+            $this->json(['success' => false, 'message' => $error->getMessage()], $status);
         } catch (InvalidArgumentException $error) {
             $this->json(['success' => false, 'message' => 'Недействительная ссылка'], 422);
         }
@@ -153,13 +158,15 @@ final class TaskMutationController extends Controller
                 throw new InvalidArgumentException('Отсутствует токен подтверждения');
             }
 
-            $store = new NotificationActionTokenStore(DatabaseManager::getInstance());
-            if (!$store->consume($userId, $notificationId, $token, 'complete_task')) {
-                throw new DomainException('Подтверждение истекло или уже использовано', 409);
+            $db = DatabaseManager::getInstance();
+            $actions = new TaskNotificationActionService($db);
+            $version = $actions->currentVersion($userId, $notificationId);
+            $store = new NotificationActionTokenStore($db);
+            if (!$store->consume($userId, $notificationId, $token, 'complete_task', $version)) {
+                throw new DomainException('Подтверждение истекло или уже использовано, либо задача изменилась', 409);
             }
 
-            $result = (new TaskNotificationActionService(DatabaseManager::getInstance()))
-                ->complete($userId, $notificationId);
+            $result = $actions->complete($userId, $notificationId, $version);
             $this->json($result, ($result['success'] ?? false) === true ? 200 : 409);
         } catch (DomainException $error) {
             $status = in_array($error->getCode(), [404, 409, 422], true)

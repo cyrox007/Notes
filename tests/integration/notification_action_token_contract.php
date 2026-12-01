@@ -45,4 +45,13 @@ tokenContract(str_contains($controller, '->consume(')
     && str_contains($controller, "'action_token'")
     && str_contains($controller, 'Подтверждение истекло или уже использовано'),
     'Токен гасится до изменения задачи');
-echo "Одноразовый токен: срок, погашение и защита маршрута проверены\n";
+$taskActions = (string) file_get_contents($root . '/modules/tasks/services/TaskNotificationActionService.php');
+tokenContract(str_contains($service, "hash('sha256', 'task-version:'")
+    && str_contains($controller, '->currentVersion($userId, $notificationId)')
+    && str_contains($controller, "->inspect(\$userId, \$token, 'complete_task', \$version)")
+    && str_contains($controller, "->consume(\$userId, \$notificationId, \$token, 'complete_task', \$version)")
+    && str_contains($controller, '->complete($userId, $notificationId, $version)')
+    && str_contains($taskActions, '$version !== $expectedVersion')
+    && str_contains($taskActions, '$expectedVersion ?? $version'),
+    'Внешняя ссылка должна связывать выдачу, проверку и версионную команду');
+echo "Одноразовый токен: срок, погашение, версия задачи и защита маршрута проверены\n";
