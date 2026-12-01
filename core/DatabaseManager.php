@@ -491,6 +491,34 @@ class DatabaseManager
         return $this->pdo->lastInsertId();
     }
 
+    /**
+     * Повтор только явно идемпотентной команды, выполняющей исключительно SQL.
+     * Команда сама открывает и завершает транзакцию; файловые и сетевые
+     * операции, а также неизвестный результат COMMIT повторять нельзя.
+     */
+    public function retryRolledBackWrite(callable $operation): mixed
+    {
+        if ($this->inTransaction || $this->inTransaction() || $this->transactionQueue !== []) {
+            throw new \LogicException('Повтор требует самостоятельной транзакции без очереди');
+        }
+
+        for ($attempt = 1; ; ++$attempt) {
+            try {
+                return $operation();
+            } catch (PDOException $error) {
+                // 1205 откатывает только оператор, 1213 — всю транзакцию.
+                // Повтор возможен только после завершения полного отката.
+                $code = (int) ($error->errorInfo[1] ?? 0);
+                if ($attempt >= 2 || !in_array($code, [1205, 1213], true)
+                    || $this->inTransaction || $this->inTransaction()
+                    || $this->transactionQueue !== []) {
+                    throw $error;
+                }
+                usleep(random_int(20_000, 50_000));
+            }
+        }
+    }
+
     /** Не начинать повторную транзакцию внутри изменяющей команды. */
     public function inTransaction(): bool
     {

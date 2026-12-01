@@ -214,6 +214,15 @@ $renameName = (string) $pdo->query(
 filespaceCheck(str_starts_with($renameName, 'Параллельный-'),
     'конкурентное переименование оставило одно согласованное имя');
 
+// Одновременно: загрузка в папку и переименование её файла.
+// Все команды используют одну исходную версию каталога.
+$mixed = $runRace([
+    'mode' => 'mixed_upload_rename', 'actor' => $admin, 'folder_id' => $sourceFolder,
+    'node_id' => $winnerId, 'version' => $nodeVersion($winnerId),
+    'parent_version' => $folderVersion($sourceFolder),
+]);
+$assertRace($mixed, 1, 7);
+
 $move = $runRace([
     'mode' => 'move', 'actor' => $admin, 'node_id' => $winnerId,
     'version' => $nodeVersion($winnerId),
@@ -264,7 +273,7 @@ filespaceCheck(
 
 $phases = [
     'загрузка' => $uploadResults, 'повторы' => $allReplays, 'переименование' => $rename,
-    'перемещение' => $move, 'правила' => $acl, 'удаление' => $deleted,
+    'смешанные операции' => $mixed, 'перемещение' => $move, 'правила' => $acl, 'удаление' => $deleted,
     'восстановление' => $restored,
 ];
 foreach ($phases as $label => $reports) {

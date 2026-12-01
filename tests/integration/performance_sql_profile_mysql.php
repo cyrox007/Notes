@@ -29,7 +29,19 @@ $settings = $admin->query(
 )->fetchAll(PDO::FETCH_KEY_PAIR);
 $settings = array_change_key_case($settings, CASE_LOWER);
 checkSqlProfile($settings['slow_query_log'] === 'OFF' && $settings['general_log'] === 'OFF', 'Ожидался чистый одноразовый стенд');
+$transactionConsumers = $admin->query(
+    "SELECT NAME, ENABLED FROM performance_schema.setup_consumers
+     WHERE NAME IN ('events_transactions_current','events_transactions_history_long',
+                    'events_statements_current','events_statements_history_long')"
+)->fetchAll(PDO::FETCH_KEY_PAIR);
+$transactionInstrument = $admin->query(
+    "SELECT ENABLED,TIMED FROM performance_schema.setup_instruments WHERE NAME='transaction'"
+)->fetch(PDO::FETCH_ASSOC);
 try {
+    $admin->exec("UPDATE performance_schema.setup_instruments SET ENABLED='YES',TIMED='YES' WHERE NAME='transaction'");
+    $admin->exec("UPDATE performance_schema.setup_consumers SET ENABLED='YES'
+        WHERE NAME IN ('events_transactions_current','events_transactions_history_long',
+                       'events_statements_current','events_statements_history_long')");
     $admin->exec("SET GLOBAL log_output='TABLE'");
     $admin->exec('SET GLOBAL long_query_time=0');
     $admin->exec('SET GLOBAL min_examined_row_limit=0');
@@ -97,6 +109,69 @@ try {
         $bad = $after;
         $bad['overflow'] = (string) ((int) $after['overflow'] + 1);
         checkSqlProfile(!SqlProfile::delta($before, $bad)['valid'], 'Переполнение скрыто');
+        // Два независимых подключения: первый удерживает строку, второй
+        // получает реальный lock timeout после собственной частичной записи.
+        $locker = new \Core\PrefixPDO($dsn, $config['username'], $config['password'], [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        ]);
+        $db = \Core\DatabaseManager::forConnection($pdo);
+        $pdo->exec('SET SESSION innodb_lock_wait_timeout=1');
+        $locker->beginTransaction();
+        $locker->exec("UPDATE notes SET content='locked' WHERE id=1");
+        $attempts = 0;
+        try {
+            $db->retryRolledBackWrite(function () use ($db, $locker, &$attempts): void {
+                ++$attempts;
+                $db->beginTransaction();
+                try {
+                    $db->execute("INSERT INTO notes VALUES (2,'one write')");
+                    $db->execute("UPDATE notes SET content='retried' WHERE id=1");
+                    $db->endTransaction();
+                } catch (Throwable $error) {
+                    $db->endTransaction(false);
+                    if ($locker->inTransaction()) {
+                        $locker->rollBack();
+                    }
+                    throw $error;
+                }
+            });
+            checkSqlProfile($attempts === 2, 'Ожидался один повтор после реальной блокировки');
+            checkSqlProfile((int) $db->fetchValue('SELECT COUNT(*) FROM notes WHERE id=2') === 1,
+                'Частичная запись не откатилась или была продублирована');
+            $attempts = 0;
+            try {
+                $db->retryRolledBackWrite(function () use ($db, &$attempts): void {
+                    ++$attempts;
+                    $db->beginTransaction();
+                    try {
+                        $db->execute("INSERT INTO notes VALUES (2,'duplicate')");
+                        $db->endTransaction();
+                    } catch (Throwable $error) {
+                        $db->endTransaction(false);
+                        throw $error;
+                    }
+                });
+                throw new LogicException('Нарушение уникальности не передано вызывающему коду');
+            } catch (PDOException $error) {
+                checkSqlProfile($attempts === 1 && (int) ($error->errorInfo[1] ?? 0) === 1062,
+                    'Неповторяемая ошибка была повторена');
+            }
+        } finally {
+            if ($locker->inTransaction()) {
+                $locker->rollBack();
+            }
+            $locker = null;
+            $db = null;
+        }
+        $pdo->exec("UPDATE notes SET content='autocommit' WHERE id=1");
+        $history = $profile->transactionHistory();
+        checkSqlProfile(($history['groups']['explicit']['read_write']['committed']['count'] ?? 0) > 0
+            && ($history['groups']['explicit']['read_write']['rolled_back']['count'] ?? 0) > 0
+            && ($history['groups']['autocommit']['read_write']['committed']['count'] ?? 0) > 0
+            && $history['complete_interval'] === false,
+            'Не разделены явные транзакции, откат и автокоммит');
+        checkSqlProfile(($history['write_evidence_groups']['explicit']['observed_dml']['committed']['count'] ?? 0) > 0,
+            'Не найдена явная завершённая транзакция с фактическим DML');
         $statement = null;
         $mysqli->close();
         $pdo->exec('DROP TABLE notes');
@@ -104,6 +179,12 @@ try {
         $profile->waitForQuiet();
     }
 } finally {
+    foreach ($transactionConsumers as $name => $enabled) {
+        $admin->exec('UPDATE performance_schema.setup_consumers SET ENABLED=' . $admin->quote($enabled)
+            . ' WHERE NAME=' . $admin->quote($name));
+    }
+    $admin->exec('UPDATE performance_schema.setup_instruments SET ENABLED=' . $admin->quote($transactionInstrument['ENABLED'])
+        . ',TIMED=' . $admin->quote($transactionInstrument['TIMED']) . " WHERE NAME='transaction'");
     $admin->exec('SET GLOBAL general_log=OFF');
     $admin->exec('SET GLOBAL slow_query_log=OFF');
     $admin->exec('SET GLOBAL log_output=' . $admin->quote($settings['log_output']));
