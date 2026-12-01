@@ -146,6 +146,9 @@ final class FileSpaceAdminController extends Controller
                 }
                 $permissions[] = $permission;
             }
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
             $result = $folders->setRulesBulk(
                 $actor,
                 $this->optionalId($request->post('folder_id', '')),

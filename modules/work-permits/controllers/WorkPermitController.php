@@ -116,6 +116,9 @@ final class WorkPermitController extends Controller
             return;
         }
         try {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
             $renderer = new WorkPermitPdfRenderer();
             // Не подменяем существующую учётную копию неподтверждённым бланком.
             $output = $layout === 'form'
