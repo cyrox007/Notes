@@ -222,9 +222,13 @@ require_once $root . '/core/UpdateMigrationPreflight.php';
 require_once $root . '/core/UpdateMigrationPostcheck.php';
 $targetManifest = new MigrationManifest($root);
 $targetOwnership = DatabaseOwnership::fromPackageRoot($root);
-$newMigration = '20261201_file_shares_owner_created_index.sql';
-checkUpgrade([...$names, $newMigration] === $targetManifest->names(), 'Неизвестные новые SQL-миграции');
-checkUpgrade([...$sourceSelected, $newMigration] === $targetOwnership->migrationNamesInCanonicalOrder($targetManifest->names()), 'Изменился состав миграций модулей');
+$newMigrations = [
+    '20261201_file_shares_owner_created_index.sql',
+    '20261201_users_active_directory_index.sql',
+    '20261201_file_space_nodes_trash_index.sql',
+];
+checkUpgrade([...$names, ...$newMigrations] === $targetManifest->names(), 'Неизвестные новые SQL-миграции');
+checkUpgrade([...$sourceSelected, ...$newMigrations] === $targetOwnership->migrationNamesInCanonicalOrder($targetManifest->names()), 'Изменился состав миграций модулей');
 checkUpgrade($sourceOwnership->tables() === $targetOwnership->tables(), 'Изменился состав таблиц');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
@@ -236,6 +240,14 @@ foreach ($sourceOwnership->schemaFiles() as $file) {
     if ($file === 'database/file_manager_module_schema.sql') {
         $targetSchema = preg_replace('/^ *KEY `idx_file_shares_owner_created` \(`owner_user_id`, `created_at`, `id`\),\R/m', '', $targetSchema, 1, $changes);
         checkUpgrade($changes === 1, 'Новый индекс отсутствует в канонической схеме');
+    }
+    if ($file === 'database/core_identity_schema.sql') {
+        $targetSchema = str_replace("    KEY `idx_users_active_directory` (`is_active`, `account_status`, `firstname`, `lastname`, `username`, `id`),\n", '', $targetSchema, $changes);
+        checkUpgrade($changes === 1, 'Новый индекс справочника отсутствует в канонической схеме');
+    }
+    if ($file === 'database/file_spaces_schema.sql') {
+        $targetSchema = str_replace("    KEY idx_file_space_nodes_trash (space_id,is_deleted,deleted_at,id),\n", '', $targetSchema, $changes);
+        checkUpgrade($changes === 1, 'Новый индекс корзины отсутствует в канонической схеме');
     }
     checkUpgrade($sourceSchema === $targetSchema, 'Изменена исходная схема: ' . $file);
 }
@@ -351,26 +363,33 @@ unset($withoutLedger[$ledger]);
 checkUpgrade($initial === $withoutLedger, 'Подготовка журнала изменила данные');
 
 $checked = $preflight->check($db, 12000);
-checkUpgrade($checked['ledger_present'] && array_column($checked['pending_migrations'], 'name') === [$newMigration],
-    'Предварительная проверка не выделила единственную новую миграцию');
+checkUpgrade($checked['ledger_present'] && array_column($checked['pending_migrations'], 'name') === $newMigrations,
+    'Предварительная проверка не выделила точный состав новых миграций');
 if ($phase === 'verify-source') {
     checkUpgrade(snapshotDatabase($raw) === $tracked, 'Проверка миграции изменила исходную БД');
     echo 'Исходный журнал готов, миграция индекса ожидает обновления.', PHP_EOL;
     exit(0);
 }
 $applied = $runner->run(false, 12000);
-checkUpgrade($applied['applied'] === 1 && $applied['pending'] === 0, 'Не применена миграция индекса');
-$fileShares = $db->namespace->name('file_shares');
-$index = $raw->query("SELECT COLUMN_NAME FROM information_schema.statistics
-    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$fileShares}'
-      AND INDEX_NAME='idx_file_shares_owner_created' ORDER BY SEQ_IN_INDEX")->fetch_all(MYSQLI_NUM);
-checkUpgrade(array_column($index, 0) === ['owner_user_id', 'created_at', 'id'], 'Неверный индекс публичных ссылок');
+checkUpgrade($applied['applied'] === count($newMigrations) && $applied['pending'] === 0, 'Не применены миграции индексов');
+$indexes = [
+    ['file_shares','idx_file_shares_owner_created',['owner_user_id','created_at','id']],
+    ['users','idx_users_active_directory',['is_active','account_status','firstname','lastname','username','id']],
+    ['file_space_nodes','idx_file_space_nodes_trash',['space_id','is_deleted','deleted_at','id']],
+];
 $afterIndex = snapshotDatabase($raw);
-checkUpgrade($afterIndex[$fileShares]['rows'] === $tracked[$fileShares]['rows'], 'Индекс изменил данные публичных ссылок');
 $withoutIndexChanges = $afterIndex;
-$withoutIndexChanges[$fileShares] = $tracked[$fileShares];
+foreach ($indexes as [$logical,$indexName,$columns]) {
+    $physical = $db->namespace->name($logical);
+    $index = $raw->query("SELECT COLUMN_NAME FROM information_schema.statistics
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$physical}'
+          AND INDEX_NAME='{$indexName}' ORDER BY SEQ_IN_INDEX")->fetch_all(MYSQLI_NUM);
+    checkUpgrade(array_column($index, 0) === $columns, 'Неверный индекс: ' . $indexName);
+    checkUpgrade($afterIndex[$physical]['rows'] === $tracked[$physical]['rows'], 'Индекс изменил данные: ' . $logical);
+    $withoutIndexChanges[$physical] = $tracked[$physical];
+}
 $withoutIndexChanges[$ledger] = $tracked[$ledger];
-checkUpgrade($withoutIndexChanges === $tracked, 'Миграция изменила посторонние таблицы');
+checkUpgrade($withoutIndexChanges === $tracked, 'Миграции изменили посторонние таблицы');
 for ($i = 0; $i < 2; $i++) {
     $repeated = $runner->run(false, 12000);
     checkUpgrade($repeated['applied'] === 0 && $repeated['pending'] === 0, 'Повторное применение изменило журнал');

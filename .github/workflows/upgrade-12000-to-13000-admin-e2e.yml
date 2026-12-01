@@ -190,6 +190,7 @@ jobs:
           php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" --composition="$UPGRADE_COMPOSITION" \
             --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"
           cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-repeat/DatabaseIdentifiers.php"
+          cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$DRILL/runtime-repeat/DatabaseOwnership.php"
           if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" --composition="$UPGRADE_COMPOSITION" \
             --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"; then
             echo 'Повторная команда перезаписала файл результата' >&2
@@ -262,6 +263,10 @@ jobs:
           # остановки приложения, проверенной внешней копии и отсутствия активных обновлений.
           install -m 644 "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
           cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
+          php -l "$DRILL/runtime-preparation/DatabaseOwnership.php"
+          cmp "$SOURCE/core/DatabaseOwnership.php" "$LIVE/core/DatabaseOwnership.php"
+          install -m 644 "$DRILL/runtime-preparation/DatabaseOwnership.php" "$LIVE/core/DatabaseOwnership.php"
+          cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$LIVE/core/DatabaseOwnership.php"
           sha256sum -c "$DRILL/published-identifiers.sha256"
 
       - name: Подготовить подписанный кандидат 1.3.0-alpha.1 (только стенд)
@@ -314,6 +319,7 @@ jobs:
               --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
             # Старый исполнитель резервирует только исходный состав.
             cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$DRILL/runtime-for-candidate/DatabaseOwnership.php"
             for name in UpdateMigrationPreflight.php PrefixMysqli.php; do
               php -l "$DRILL/runtime-for-candidate/$name"
               cmp "$UPGRADE_SOURCE_ROOT/core/$name" "$LIVE/core/$name"
@@ -326,6 +332,7 @@ jobs:
               --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" \
               --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
             cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
+            cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$DRILL/runtime-for-candidate/DatabaseOwnership.php"
           fi
 
           cd "$DRILL"
@@ -350,7 +357,7 @@ jobs:
             if (($manifest["min_source_version_code"]??0)!==12000) exit(1);
           ' "$DRILL/release-13000.json"
 
-          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/core/UpdateMigrationPreflight.php" "$LIVE/core/PrefixMysqli.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
+          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseOwnership.php" "$LIVE/core/UpdateMigrationPreflight.php" "$LIVE/core/PrefixMysqli.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
           sha256sum "$LIVE/.env" > "$DRILL/environment.sha256"
           rm -f "$PRIVATE_KEY"
           test ! -e "$PRIVATE_KEY"

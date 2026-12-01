@@ -286,7 +286,7 @@ function checkTrashGrowth(string $root, \Core\DatabaseManager $db, int $owner, i
 }
 
 /** Сравнение на одной и той же синтетической БД, без FORCE INDEX. */
-function indexExperiment(string $root, \Core\DatabaseManager $db, PDO $admin, \Core\DatabasePrefix $namespace, array $command, string $fixture, string $credentials): void
+function checkIndexPlans(string $root, \Core\DatabaseManager $db, PDO $admin, \Core\DatabasePrefix $namespace, array $command, string $fixture, string $credentials): void
 {
     runPlanCommand($root, ['tools/performance/prepare-users.php', '--count=1200', '--prefix=' . $fixture, '--output=' . $credentials]);
     runPlanCommand($root, ['tools/performance/prepare-dataset.php', '--max-users=60', '--prefix=' . $fixture, '--large-registries=stand']);
@@ -303,38 +303,77 @@ function indexExperiment(string $root, \Core\DatabaseManager $db, PDO $admin, \C
     // У первых трёх владельцев сохраняем действующие учётные записи.
     $db->execute("UPDATE users SET is_active=1,account_status='active' WHERE LEFT(username,11)=? AND username IN (?,?,?)",
         [$fixture,$fixture.'0001',$fixture.'0002',$fixture.'0003']);
-    $tables = ['notes','users','defects','file_space_nodes'];
-    foreach ($tables as $table) {
-        $admin->query('ANALYZE TABLE ' . $namespace->name($table))->fetchAll();
-    }
-    $baseline = json_decode(runPlanCommand($root, $command), true, 64, JSON_THROW_ON_ERROR);
-    checkPlans($baseline['valid'], 'Не получены исходные планы');
-    echo 'INDEX_BASELINE ' . json_encode(['table_rows'=>$baseline['table_rows'],'fixture_rows'=>$baseline['fixture_rows'],
-        'cases'=>array_map(static fn(array $case):array=>['estimated'=>$case['estimated'],'actual'=>$case['actual']], $baseline['cases'])],
-        JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
-    $candidates = [
-        ['notes','idx_notes_active_created','is_deleted,created_note,id',['notes.admin.list','notes.personal.first']],
-        ['users','idx_users_active_directory','is_active,account_status,firstname,lastname,username,id',['profile.directory','profile.search','tasks.board.people']],
-        ['defects','idx_defects_object_archive_status','object_id,is_archived,status,id',['defects.object','defects.registry','defects.search']],
-        ['file_space_nodes','idx_file_space_nodes_trash','space_id,is_deleted,deleted_at,id',['files.global.trash','files.global.root']],
+    $indexes = [
+        ['users','idx_users_active_directory',['is_active','account_status','firstname','lastname','username','id'],
+            '20261201_users_active_directory_index.sql'],
+        ['file_space_nodes','idx_file_space_nodes_trash',['space_id','is_deleted','deleted_at','id'],
+            '20261201_file_space_nodes_trash_index.sql'],
     ];
-    foreach ($candidates as [$table,$index,$columns,$cases]) {
+    $assertIndex = static function (string $physical, string $index, array $columns) use ($admin): void {
+        $statement = $admin->prepare(
+            'SELECT COLUMN_NAME FROM information_schema.statistics
+             WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=? ORDER BY SEQ_IN_INDEX'
+        );
+        $statement->execute([$physical,$index]);
+        checkPlans($statement->fetchAll(PDO::FETCH_COLUMN) === $columns, 'Неверный состав индекса: ' . $index);
+    };
+    $snapshot = static function (string $physical) use ($admin): string {
+        $rows = $admin->query('SELECT * FROM ' . $physical . ' ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+        return hash('sha256', serialize($rows));
+    };
+    $snapshots = [];
+    $migrations = [];
+    foreach ($indexes as [$table,$index,$columns,$migration]) {
         $physical = $namespace->name($table);
-        $admin->exec("ALTER TABLE {$physical} ADD INDEX {$index} ({$columns})");
-        try {
-            $admin->query("ANALYZE TABLE {$physical}")->fetchAll();
-            foreach ($cases as $case) {
-                $after = json_decode(runPlanCommand($root, [...$command, '--case=' . $case]), true, 64, JSON_THROW_ON_ERROR);
-                checkPlans($after['valid'], 'Не получен план кандидата ' . $index);
-                echo 'INDEX_CANDIDATE ' . json_encode(['index'=>$index,'case'=>$case,
-                    'before'=>$baseline['cases'][$case], 'after'=>$after['cases'][$case]],
-                    JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
-            }
-        } finally {
-            $admin->exec("ALTER TABLE {$physical} DROP INDEX {$index}");
+        // Каноническая чистая установка уже обязана содержать индекс.
+        $assertIndex($physical,$index,$columns);
+        $snapshots[$physical] = $snapshot($physical);
+        // Только в одноразовой CI-БД воспроизводим схему перед обновлением.
+        $admin->exec("ALTER TABLE {$physical} DROP INDEX {$index}");
+        $admin->query("ANALYZE TABLE {$physical}")->fetchAll();
+        $migrations[] = $root . '/database/migrations/' . $migration;
+    }
+    $before = json_decode(runPlanCommand($root, $command), true, 64, JSON_THROW_ON_ERROR);
+    checkPlans($before['valid'], 'Не получены исходные планы');
+    $config = \Core\Config::$db_connection;
+    $installer = new \Core\InstallerDatabaseService();
+    for ($i = 0; $i < 2; ++$i) {
+        $installer->importSchemas($config['hostname'], (int) $config['port'], $config['database'],
+            $config['username'], $config['password'], $migrations);
+        foreach ($indexes as [$table,$index,$columns]) {
+            $physical = $namespace->name($table);
+            $assertIndex($physical,$index,$columns);
+            checkPlans($snapshot($physical) === $snapshots[$physical], 'Миграция изменила данные: ' . $table);
             $admin->query("ANALYZE TABLE {$physical}")->fetchAll();
         }
     }
+    $after = json_decode(runPlanCommand($root, $command), true, 64, JSON_THROW_ON_ERROR);
+    checkPlans($after['valid'] && $before['table_rows'] === $after['table_rows']
+        && $before['fixture_rows'] === $after['fixture_rows'], 'Планы не сопоставимы по набору данных');
+    $expect = [
+        'profile.directory' => ['idx_users_active_directory',40],
+        'profile.search' => ['idx_users_active_directory',40],
+        'tasks.board.people' => ['idx_users_active_directory',null],
+        'files.global.trash' => ['idx_file_space_nodes_trash',300],
+        'files.global.root' => ['idx_file_space_nodes_parent',80],
+    ];
+    foreach ($expect as $id => [$index,$limit]) {
+        $previous = $before['cases'][$id]['actual'];
+        $current = $after['cases'][$id]['actual'];
+        $matched = array_values(array_filter($current, static fn (array $node): bool =>
+            $node['executed'] && str_contains($node['operator'], 'using ' . $index)));
+        checkPlans($matched !== [], 'Оптимизатор не выбрал ожидаемый индекс: ' . $id);
+        checkPlans(!array_filter($current, static fn (array $node): bool => str_starts_with($node['operator'],'Sort')),
+            'Лишняя сортировка: ' . $id);
+        if ($limit !== null) {
+            checkPlans($matched[0]['rows'] <= $limit && $matched[0]['loops'] === 1,
+                'Просмотрено больше ожидаемого числа строк: ' . $id);
+        }
+        checkPlans($previous[0]['rows'] === $current[0]['rows'], 'Изменилось число результатов: ' . $id);
+        echo 'INDEX_REGRESSION ' . json_encode(['case'=>$id,'before'=>$previous,'after'=>$current],
+            JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
+    }
+    echo 'Индексы: чистая схема, две попытки миграции, сохранность данных и планы без FORCE INDEX подтверждены.' . PHP_EOL;
 }
 
 if (getenv('CI') !== 'true' || getenv('DBHOST') !== '127.0.0.1'
@@ -425,7 +464,7 @@ try {
         checkCalendarLinkGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         checkCrewRevisionGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
         checkTrashGrowth($root, $db, (int) $owners[0]['id'], (int) $owners[2]['id']);
-        indexExperiment($root, $db, $admin, $pdo->namespace, $command, $fixture, $credentials);
+        checkIndexPlans($root, $db, $admin, $pdo->namespace, $command, $fixture, $credentials);
         echo 'DBPREFIX=' . $prefix . ': ' . count($first['cases'])
             . " планов, распределения, границы объектов и повторное наполнение подтверждены.\n";
     }
