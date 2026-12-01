@@ -52,12 +52,18 @@
             return Array.isArray(result.actions) ? result.actions : ['complete_task'];
         };
 
+        const selectedAction = () => allowedActions.includes('accept_board_task')
+            ? 'accept_board_task'
+            : (allowedActions.includes('postpone_task') && actionSelect.value === 'postpone_task'
+                ? 'postpone_task' : 'complete_task');
         const updateChoice = () => {
-            const postpone = allowedActions.includes('postpone_task') && actionSelect.value === 'postpone_task';
+            const action = selectedAction();
+            const postpone = action === 'postpone_task';
             dateGroup.hidden = !postpone;
             dueDate.disabled = !postpone || submitted;
             dueDate.required = postpone;
-            button.textContent = postpone ? 'Подтвердить перенос' : 'Подтвердить выполнение';
+            button.textContent = action === 'accept_board_task' ? 'Взять задачу в работу'
+                : (postpone ? 'Подтвердить перенос' : 'Подтвердить выполнение');
         };
         actionSelect.addEventListener('change', updateChoice);
 
@@ -67,9 +73,10 @@
             choice.hidden = !canPostpone;
             actionSelect.disabled = !canPostpone;
             updateChoice();
-            feedback.textContent = canPostpone
-                ? 'Ссылка действительна. Выберите и подтвердите действие.'
-                : 'Ссылка действительна. Подтвердите выполнение задачи.';
+            feedback.textContent = allowedActions.includes('accept_board_task')
+                ? 'Ссылка действительна. Подтвердите принятие назначенной задачи.'
+                : (canPostpone ? 'Ссылка действительна. Выберите и подтвердите действие.'
+                    : 'Ссылка действительна. Подтвердите выполнение задачи.');
             button.disabled = false;
         }).catch((error) => {
             feedback.textContent = error instanceof Error ? error.message : 'Ссылка недоступна.';
@@ -77,8 +84,7 @@
 
         button.addEventListener('click', async () => {
             if (submitted || button.disabled) return;
-            const action = allowedActions.includes('postpone_task') && actionSelect.value === 'postpone_task'
-                ? 'postpone_task' : 'complete_task';
+            const action = selectedAction();
             if (action === 'postpone_task' && !dueDate.reportValidity()) return;
             const body = new URLSearchParams({ action_token: token, csrf_token: csrf, action });
             if (action === 'postpone_task') body.set('due_date', dueDate.value);
@@ -104,9 +110,10 @@
                 if (!response.ok || result.success !== true) {
                     throw new Error(result.message || 'Подтверждение не удалось.');
                 }
-                feedback.textContent = action === 'postpone_task'
-                    ? 'Срок задачи перенесён. Ссылка больше не действует.'
-                    : 'Задача отмечена выполненной. Ссылка больше не действует.';
+                feedback.textContent = action === 'accept_board_task'
+                    ? 'Задача принята в работу. Ссылка больше не действует.'
+                    : (action === 'postpone_task' ? 'Срок задачи перенесён. Ссылка больше не действует.'
+                        : 'Задача отмечена выполненной. Ссылка больше не действует.');
             } catch (error) {
                 feedback.textContent = error instanceof Error
                     ? error.message : 'Не удалось подтвердить действие.';

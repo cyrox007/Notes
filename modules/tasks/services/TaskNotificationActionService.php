@@ -9,9 +9,10 @@ use Core\DatabaseManager;
 use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Tasks\TaskBoardAcceptanceService;
 
 /**
- * Команда из центра уведомлений: только личная задача, только своё уведомление.
+ * Действия по собственным уведомлениям; личные и командные задачи разделены.
  * Повторы безопасно обрабатываются штатным хранилищем изменяющих команд Tasks.
  */
 final class TaskNotificationActionService
@@ -88,8 +89,37 @@ final class TaskNotificationActionService
         return (int) $this->loadTask($userId, $notificationId)['version'];
     }
 
+    public const BOARD_EVENT = 'tasks.board_overdue_repeat';
+
+    public function boardVersion(int $userId, int $notificationId): ?int
+    {
+        $notice = $this->loadNotice($userId, $notificationId);
+        if (($notice['source_name'] ?? null) !== 'tasks' || ($notice['event_name'] ?? null) !== self::BOARD_EVENT) {
+            return null;
+        }
+        $uid = self::taskUidFromEvent($notice);
+        if ($uid === null) {
+            throw new DomainException('Для этого уведомления нет действия по задаче', 422);
+        }
+        return (new TaskBoardAcceptanceService($this->db))->availableVersion($userId, $uid);
+    }
+
     /** @return array<string,mixed> */
-    private function loadTask(int $userId, int $notificationId): array
+    public function acceptBoardTask(int $userId, int $notificationId, int $expectedVersion): array
+    {
+        $notice = $this->loadNotice($userId, $notificationId);
+        $uid = self::taskUidFromEvent($notice);
+        if (($notice['event_name'] ?? null) !== self::BOARD_EVENT || $uid === null) {
+            throw new DomainException('Для этого уведомления нет командного действия', 422);
+        }
+        return (new TaskBoardAcceptanceService($this->db))->accept(
+            $userId, $uid, $expectedVersion,
+            'notification-board-accept-' . $notificationId . '-v' . $expectedVersion
+        );
+    }
+
+    /** @return array<string,mixed> */
+    private function loadNotice(int $userId, int $notificationId): array
     {
         if ($userId < 1 || $notificationId < 1) {
             throw new InvalidArgumentException('Недопустимый пользователь или уведомление');
@@ -109,9 +139,16 @@ final class TaskNotificationActionService
             throw new DomainException('Уведомление недоступно', 404);
         }
 
+        return $notice;
+    }
+
+    /** @return array<string,mixed> */
+    private function loadTask(int $userId, int $notificationId): array
+    {
+        $notice = $this->loadNotice($userId, $notificationId);
         $uid = self::taskUidFromEvent($notice);
-        if ($uid === null) {
-            throw new DomainException('Для этого уведомления нет действия по задаче', 422);
+        if ($uid === null || ($notice['event_name'] ?? null) === self::BOARD_EVENT) {
+            throw new DomainException('Для этого уведомления нет действия по личной задаче', 422);
         }
 
         $task = $this->db->fetchOne(

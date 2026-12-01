@@ -46,4 +46,9 @@ previewContract(str_contains($view, 'data-notification-action-select')
     && str_contains($javascript, 'dueDate.reportValidity()')
     && str_contains($javascript, 'if (submitted || button.disabled) return'),
     'Перенос требует явного выбора срока, повторная отправка запрещена');
+previewContract(str_contains($javascript, "allowedActions.includes('accept_board_task')")
+    && str_contains($javascript, 'Взять задачу в работу')
+    && str_contains($javascript, 'Задача принята в работу')
+    && str_contains($javascript, 'const action = selectedAction()'),
+    'Командный токен показывает только принятие без переноса или завершения');
 echo "Безопасный предпросмотр внешнего подтверждения проверен\n";

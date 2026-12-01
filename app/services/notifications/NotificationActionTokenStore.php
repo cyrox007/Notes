@@ -16,6 +16,7 @@ final class NotificationActionTokenStore
 {
     public const TTL_SECONDS = 900;
     public const TASK_ACTIONS = 'task_actions';
+    public const BOARD_ACCEPT = 'accept_board_task';
 
     public function __construct(private ?DatabaseManager $db = null)
     {
@@ -25,7 +26,7 @@ final class NotificationActionTokenStore
     public function issue(int $userId, int $notificationId, string $action, ?int $expectedVersion = null): string
     {
         self::validateIdentity($userId, $notificationId, $action);
-        if ($action === self::TASK_ACTIONS && $expectedVersion === null) {
+        if (in_array($action, [self::TASK_ACTIONS, self::BOARD_ACCEPT], true) && $expectedVersion === null) {
             throw new InvalidArgumentException('Для внешних действий требуется версия задачи');
         }
         $exists = $this->db->fetchValue(
@@ -64,6 +65,23 @@ final class NotificationActionTokenStore
             return null;
         }
         return $this->issue($userId, $notificationId, self::TASK_ACTIONS, (int) $version);
+    }
+
+    /** Командная область выдаётся только после проверки штатным сервисом Tasks. */
+    public function issueForBoardTask(int $userId, int $notificationId): ?string
+    {
+        $root = dirname(__DIR__, 3);
+        require_once $root . '/core/MutationCommandStore.php';
+        require_once $root . '/app/services/PermissionService.php';
+        require_once $root . '/modules/tasks/services/TaskBoardAcceptanceService.php';
+        require_once $root . '/modules/tasks/services/TaskNotificationActionService.php';
+        try {
+            $version = (new \App\Services\Tasks\TaskNotificationActionService($this->db))
+                ->boardVersion($userId, $notificationId);
+        } catch (DomainException) {
+            return null;
+        }
+        return $version === null ? null : $this->issue($userId, $notificationId, self::BOARD_ACCEPT, $version);
     }
 
     public function inspect(int $userId, string $token, string $action, ?int $expectedVersion = null): ?int
@@ -133,14 +151,14 @@ final class NotificationActionTokenStore
 
     private static function validateIdentity(int $userId, int $notificationId, string $action): void
     {
-        if ($userId < 1 || $notificationId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS], true)) {
+        if ($userId < 1 || $notificationId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS, self::BOARD_ACCEPT], true)) {
             throw new InvalidArgumentException('Недопустимое действие уведомления');
         }
     }
 
     private static function validateToken(int $userId, string $token, string $action): void
     {
-        if ($userId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS], true)
+        if ($userId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS, self::BOARD_ACCEPT], true)
             || preg_match('/^[a-f0-9]{64}$/D', $token) !== 1) {
             throw new InvalidArgumentException('Недействительный формат подтверждения');
         }

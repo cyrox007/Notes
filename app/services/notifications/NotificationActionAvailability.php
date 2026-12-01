@@ -57,7 +57,7 @@ final class NotificationActionAvailability
         $actions = [];
         foreach ($rows as $row) {
             $eventName = (string) ($row['event_name'] ?? '');
-            if (!str_starts_with($eventName, 'tasks.')) {
+            if (!str_starts_with($eventName, 'tasks.') || $eventName === 'tasks.board_overdue_repeat') {
                 continue;
             }
             $payload = json_decode((string) ($row['payload_json'] ?? ''), true);

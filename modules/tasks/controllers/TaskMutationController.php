@@ -133,8 +133,18 @@ final class TaskMutationController extends Controller
                 throw new InvalidArgumentException('Недействительное подтверждение');
             }
             $db = DatabaseManager::getInstance();
-            $version = (new TaskNotificationActionService($db))->currentVersion($userId, $notificationId);
+            $actions = new TaskNotificationActionService($db);
             $store = new NotificationActionTokenStore($db);
+            $boardVersion = $actions->boardVersion($userId, $notificationId);
+            if ($boardVersion !== null) {
+                $match = $store->inspect($userId, $token, NotificationActionTokenStore::BOARD_ACCEPT, $boardVersion);
+                if ($match !== $notificationId) {
+                    throw new DomainException('Ссылка истекла или задача изменилась', 409);
+                }
+                $this->json(['success' => true, 'action' => 'accept_board_task', 'actions' => ['accept_board_task']]);
+                return;
+            }
+            $version = $actions->currentVersion($userId, $notificationId);
             $match = $store->inspect($userId, $token, NotificationActionTokenStore::TASK_ACTIONS, $version);
             $availableActions = ['complete_task', 'postpone_task'];
             if ($match !== $notificationId) {
@@ -148,7 +158,7 @@ final class TaskMutationController extends Controller
             }
             $this->json(['success' => true, 'action' => 'complete_task', 'actions' => $availableActions]);
         } catch (DomainException $error) {
-            $status = in_array($error->getCode(), [404, 409, 422], true) ? $error->getCode() : 422;
+            $status = in_array($error->getCode(), [403, 404, 409, 422], true) ? $error->getCode() : 422;
             $this->json(['success' => false, 'message' => $error->getMessage()], $status);
         } catch (InvalidArgumentException $error) {
             $this->json(['success' => false, 'message' => 'Недействительная ссылка'], 422);
@@ -165,7 +175,7 @@ final class TaskMutationController extends Controller
             }
 
             $action = $request->rawPost('action', 'complete_task');
-            if (!in_array($action, ['complete_task', 'postpone_task'], true)) {
+            if (!in_array($action, ['complete_task', 'postpone_task', 'accept_board_task'], true)) {
                 throw new InvalidArgumentException('Недопустимое действие уведомления');
             }
             $dueDate = null;
@@ -180,8 +190,17 @@ final class TaskMutationController extends Controller
 
             $db = DatabaseManager::getInstance();
             $actions = new TaskNotificationActionService($db);
-            $version = $actions->currentVersion($userId, $notificationId);
             $store = new NotificationActionTokenStore($db);
+            if ($action === 'accept_board_task') {
+                $version = $actions->boardVersion($userId, $notificationId);
+                if ($version === null || !$store->consume($userId, $notificationId, $token, NotificationActionTokenStore::BOARD_ACCEPT, $version)) {
+                    throw new DomainException('Подтверждение истекло или уже использовано, либо задача изменилась', 409);
+                }
+                $result = $actions->acceptBoardTask($userId, $notificationId, $version);
+                $this->json($result, ($result['success'] ?? false) === true ? 200 : 409);
+                return;
+            }
+            $version = $actions->currentVersion($userId, $notificationId);
             $consumed = $store->consume($userId, $notificationId, $token, NotificationActionTokenStore::TASK_ACTIONS, $version);
             if (!$consumed && $action === 'complete_task') {
                 $consumed = $store->consume($userId, $notificationId, $token, 'complete_task', $version);
@@ -195,7 +214,7 @@ final class TaskMutationController extends Controller
                 : $actions->complete($userId, $notificationId, $version);
             $this->json($result, ($result['success'] ?? false) === true ? 200 : 409);
         } catch (DomainException $error) {
-            $status = in_array($error->getCode(), [404, 409, 422], true)
+            $status = in_array($error->getCode(), [403, 404, 409, 422], true)
                 ? $error->getCode() : 422;
             $this->json([
                 'success' => false,

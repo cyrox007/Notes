@@ -61,4 +61,11 @@ tokenContract(str_contains($service, "public const TASK_ACTIONS = 'task_actions'
     && str_contains($controller, '->postpone($userId, $notificationId, $version, $dueDate)')
     && str_contains($taskActions, "['due_date' => \$dueDate]"),
     'Новый токен разрешает один выбор, старый токен не разрешает перенос');
+tokenContract(str_contains($service, "public const BOARD_ACCEPT = 'accept_board_task'")
+    && str_contains($controller, 'NotificationActionTokenStore::BOARD_ACCEPT, $boardVersion')
+    && str_contains($controller, 'NotificationActionTokenStore::BOARD_ACCEPT, $version')
+    && str_contains($controller, '->acceptBoardTask($userId, $notificationId, $version)')
+    && str_contains($taskActions, 'TaskBoardAcceptanceService($this->db)')
+    && str_contains($taskActions, "=== self::BOARD_EVENT"),
+    'Командное принятие имеет отдельную область, версию и штатную команду');
 echo "Одноразовый токен: срок, погашение, версия задачи и защита маршрута проверены\n";

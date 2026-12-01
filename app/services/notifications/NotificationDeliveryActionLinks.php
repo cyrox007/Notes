@@ -40,7 +40,9 @@ final class NotificationDeliveryActionLinks
             return $job;
         }
 
-        $token = $this->tokens->issueForTask($userId, $notificationId, $uid);
+        $token = ($job['event_name'] ?? '') === 'tasks.board_overdue_repeat'
+            ? $this->tokens->issueForBoardTask($userId, $notificationId)
+            : $this->tokens->issueForTask($userId, $notificationId, $uid);
         if ($token === null) {
             return $job;
         }

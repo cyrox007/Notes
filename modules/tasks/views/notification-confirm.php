@@ -17,7 +17,7 @@ ob_start();
          data-inspect-url="<?= $view->e($view->route('task_notification_inspect', ['notificationId' => $notificationId])) ?>">
     <div class="tasks__controls" style="max-width:600px">
         <h2>Действие с задачей</h2>
-        <p>Действие применяется только к вашей задаче. После подтверждения вернуть одноразовую ссылку в рабочее состояние нельзя.</p>
+        <p>Действие применяется только к вашей личной или назначенной командной задаче. После подтверждения вернуть одноразовую ссылку в рабочее состояние нельзя.</p>
         <p data-notification-action-feedback role="status" aria-live="polite">Проверяем ссылку…</p>
         <div data-notification-action-choice hidden>
             <label>
@@ -35,7 +35,7 @@ ob_start();
                 <p>Укажите срок позже текущего. Часовой пояс установки: <?= $view->e(date_default_timezone_get()) ?>.</p>
             </div>
         </div>
-        <button class="filter-btn" type="button" data-notification-action-confirm disabled>Подтвердить выполнение</button>
+        <button class="filter-btn" type="button" data-notification-action-confirm disabled>Подтвердить действие</button>
         <a class="filter-btn" href="<?= $view->e($view->route('tasks')) ?>">Вернуться к задачам</a>
     </div>
 </section>

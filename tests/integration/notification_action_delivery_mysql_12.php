@@ -117,6 +117,8 @@ final class DeliveryActionCaptureChannel implements NotificationDeliveryChannel
 \Core\DatabaseManager::resetInstance();
 $db = \Core\DatabaseManager::getInstance();
 $eventId = null;
+$boardEventId = null;
+$ownerId = null;
 try {
     $db->execute(
         "INSERT IGNORE INTO user_roles (user_id, role_id)
@@ -309,10 +311,112 @@ try {
             deliveryActionAssert(!str_contains($logged, $secret), 'секрет попал в журнал доставки');
         }
     }
-    echo "Сквозная MySQL-проверка: очередь, повтор, два канала, ссылка и токен успешно\n";
+    // Командное уведомление с тем же UID, что и у личной задачи:
+    // область действия должна определяться событием, а не наличием UID в таблице tasks.
+    $db->execute(
+        "INSERT INTO users(uid,username,email,password_hash,firstname,lastname,role,is_active,account_status)
+         VALUES (:uid,:username,:email,'test','Владелец','Доски',888,1,'active')",
+        [':uid' => sprintf('eeeeeeee-eeee-4eee-8eee-%012d', random_int(1, 999999999999)),
+         ':username' => 'board-owner-' . $suffix, ':email' => 'board-owner-' . $suffix . '@example.test']
+    );
+    $ownerId = (int) $db->fetchValue('SELECT id FROM users WHERE username=:name', [':name' => 'board-owner-' . $suffix]);
+    $db->execute("INSERT IGNORE INTO user_roles (user_id,role_id) SELECT :user,id FROM roles WHERE code='user'",
+        [':user' => $userId]);
+    $db->execute("UPDATE tasks SET status='pending',version=version+1 WHERE uid=:uid", [':uid' => $taskUid]);
+    $boardUid = bin2hex(random_bytes(16));
+    $db->execute('INSERT INTO task_boards (uid,owner_user_id,name) VALUES (:uid,:owner,:name)',
+        [':uid' => $boardUid, ':owner' => $ownerId, ':name' => 'Командная доска']);
+    $boardId = (int) $db->fetchValue('SELECT id FROM task_boards WHERE uid=:uid', [':uid' => $boardUid]);
+    $db->execute("INSERT INTO task_board_members (board_id,user_id,role) VALUES (:board,:user,'member')",
+        [':board' => $boardId, ':user' => $userId]);
+    $db->execute('INSERT INTO task_board_items (uid,board_id,creator_user_id,title,version) VALUES (:uid,:board,:owner,:title,7)',
+        [':uid' => $taskUid, ':board' => $boardId, ':owner' => $ownerId, ':title' => 'Назначенная задача']);
+    $itemId = (int) $db->fetchValue('SELECT id FROM task_board_items WHERE uid=:uid', [':uid' => $taskUid]);
+    $db->execute('INSERT INTO task_board_assignees (task_id,user_id) VALUES (:item,:user)',
+        [':item' => $itemId, ':user' => $userId]);
+    $boardEvent = $publisher->publish(new NotificationEvent(
+        name: 'tasks.board_overdue_repeat', version: 1, idempotencyKey: 'board-accept:' . $suffix,
+        source: 'tasks', category: 'tasks.action_smoke', importance: 'normal',
+        title: 'Командная задача', body: 'Назначена задача', recipientUserIds: [$userId],
+        payload: ['task_uid' => $taskUid], targetPath: '/tasks/boards'
+    ));
+    $boardEventId = (int) $boardEvent['event_id'];
+    $boardJob = $db->fetchOne(
+        "SELECT j.id,j.notification_id FROM notification_delivery_jobs j
+         JOIN notifications n ON n.id=j.notification_id WHERE n.event_id=:event AND j.channel='telegram'",
+        [':event' => $boardEventId]
+    );
+    deliveryActionAssert($boardJob !== null, 'командное событие должно попасть в очередь');
+    $boardNotice = (int) $boardJob['notification_id'];
+    $sentBoard = $worker->runJob('board-accept', (int) $boardJob['id']);
+    $outbound = end($telegram->received);
+    $link = (string) ($outbound['action_url'] ?? '');
+    $boardToken = substr($link, strrpos($link, '=') + 1);
+    $scope = NotificationActionTokenStore::BOARD_ACCEPT;
+    deliveryActionAssert($sentBoard['sent'] === 1 && strlen($boardToken) === 64
+        && $actions->boardVersion($userId, $boardNotice) === 7
+        && $tokens->inspect($userId, $boardToken, $scope, 7) === $boardNotice,
+        'очередь выдаёт версионную командную ссылку назначенному исполнителю');
+    deliveryActionAssert($tokens->inspect($ownerId, $boardToken, $scope, 7) === null
+        && !$tokens->consume($userId, $expectedNotice, $boardToken, $scope, 7)
+        && !$tokens->consume($userId, $boardNotice, $boardToken, NotificationActionTokenStore::TASK_ACTIONS, 7)
+        && !$tokens->consume($userId, $boardNotice, $boardToken, 'complete_task', 7),
+        'чужой пользователь, уведомление и личные области не допускаются');
+    $deniedPersonal = false;
+    try { $actions->currentVersion($userId, $boardNotice); }
+    catch (DomainException $error) { $deniedPersonal = $error->getCode() === 422; }
+    deliveryActionAssert($deniedPersonal && $actions->boardVersion($userId, $expectedNotice) === null,
+        'совпадение UID не смешивает личные и командные задачи');
+
+    $membership = [':board' => $boardId, ':user' => $userId];
+    $db->execute("UPDATE task_board_members SET role='viewer' WHERE board_id=:board AND user_id=:user", $membership);
+    deliveryActionAssert($tokens->issueForBoardTask($userId, $boardNotice) === null,
+        'наблюдателю не выдаётся ссылка принятия');
+    $db->execute('DELETE FROM task_board_members WHERE board_id=:board AND user_id=:user', $membership);
+    deliveryActionAssert($tokens->issueForBoardTask($userId, $boardNotice) === null,
+        'отозванное членство запрещает выдачу ссылки');
+    $db->execute("INSERT INTO task_board_members (board_id,user_id,role) VALUES (:board,:user,'member')", $membership);
+    $assignment = [':item' => $itemId, ':user' => $userId];
+    $db->execute('DELETE FROM task_board_assignees WHERE task_id=:item AND user_id=:user', $assignment);
+    $deniedAssigned = false;
+    try { $actions->boardVersion($userId, $boardNotice); }
+    catch (DomainException $error) { $deniedAssigned = $error->getCode() === 403; }
+    deliveryActionAssert($deniedAssigned && $tokens->issueForBoardTask($userId, $boardNotice) === null,
+        'отзыв назначения блокирует предпросмотр и выдачу');
+    $db->execute('INSERT INTO task_board_assignees (task_id,user_id) VALUES (:item,:user)', $assignment);
+    $db->execute('UPDATE task_board_items SET version=8 WHERE id=:id', [':id' => $itemId]);
+    deliveryActionAssert(!$tokens->consume($userId, $boardNotice, $boardToken, $scope, 8),
+        'ссылка предыдущей версии отклоняется');
+    $racingToken = $tokens->issueForBoardTask($userId, $boardNotice);
+    deliveryActionAssert(is_string($racingToken) && $tokens->consume($userId, $boardNotice, $racingToken, $scope, 8),
+        'актуальный токен погашается');
+    $db->execute('UPDATE task_board_items SET version=9 WHERE id=:id', [':id' => $itemId]);
+    $conflict = $actions->acceptBoardTask($userId, $boardNotice, 8);
+    deliveryActionAssert(($conflict['error'] ?? '') === 'version_conflict',
+        'гонка после погашения токена не изменяет задачу');
+    $acceptToken = $tokens->issueForBoardTask($userId, $boardNotice);
+    deliveryActionAssert(is_string($acceptToken) && $tokens->consume($userId, $boardNotice, $acceptToken, $scope, 9),
+        'новое разрешение связано с версией 9');
+    $accepted = $actions->acceptBoardTask($userId, $boardNotice, 9);
+    $boardTask = $db->fetchOne('SELECT status,version,accepted_by_user_id,accepted_at FROM task_board_items WHERE id=:id',
+        [':id' => $itemId]);
+    deliveryActionAssert(($accepted['success'] ?? false) === true && $boardTask['status'] === 'in_progress'
+        && (int) $boardTask['version'] === 10 && (int) $boardTask['accepted_by_user_id'] === $userId
+        && $boardTask['accepted_at'] !== null && $tokens->issueForBoardTask($userId, $boardNotice) === null
+        && !$tokens->consume($userId, $boardNotice, $acceptToken, $scope, 9),
+        'штатная команда приняла задачу один раз; повтор и новые ссылки запрещены');
+    deliveryActionAssert($db->fetchValue('SELECT status FROM tasks WHERE uid=:uid', [':uid' => $taskUid]) === 'pending',
+        'командное принятие не изменило личную задачу');
+    echo "Сквозная MySQL-проверка: очередь, версия, перенос и принятие командной задачи успешно\n";
 } finally {
     if ($eventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $eventId]);
+    }
+    if ($boardEventId !== null) {
+        $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $boardEventId]);
+    }
+    if ($ownerId !== null && $ownerId > 0) {
+        $db->execute('DELETE FROM users WHERE id = :id', [':id' => $ownerId]);
     }
     $db->execute('DELETE FROM mutation_commands WHERE actor_key = :actor', [':actor' => 'user:' . $userId]);
     $db->execute('DELETE FROM users WHERE id = :id', [':id' => $userId]);
