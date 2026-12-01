@@ -31,7 +31,8 @@ $settings = array_change_key_case($settings, CASE_LOWER);
 checkSqlProfile($settings['slow_query_log'] === 'OFF' && $settings['general_log'] === 'OFF', 'Ожидался чистый одноразовый стенд');
 $transactionConsumers = $admin->query(
     "SELECT NAME, ENABLED FROM performance_schema.setup_consumers
-     WHERE NAME IN ('events_transactions_current','events_transactions_history_long')"
+     WHERE NAME IN ('events_transactions_current','events_transactions_history_long',
+                    'events_statements_current','events_statements_history_long')"
 )->fetchAll(PDO::FETCH_KEY_PAIR);
 $transactionInstrument = $admin->query(
     "SELECT ENABLED,TIMED FROM performance_schema.setup_instruments WHERE NAME='transaction'"
@@ -39,7 +40,8 @@ $transactionInstrument = $admin->query(
 try {
     $admin->exec("UPDATE performance_schema.setup_instruments SET ENABLED='YES',TIMED='YES' WHERE NAME='transaction'");
     $admin->exec("UPDATE performance_schema.setup_consumers SET ENABLED='YES'
-        WHERE NAME IN ('events_transactions_current','events_transactions_history_long')");
+        WHERE NAME IN ('events_transactions_current','events_transactions_history_long',
+                       'events_statements_current','events_statements_history_long')");
     $admin->exec("SET GLOBAL log_output='TABLE'");
     $admin->exec('SET GLOBAL long_query_time=0');
     $admin->exec('SET GLOBAL min_examined_row_limit=0');
@@ -168,6 +170,8 @@ try {
             && ($history['groups']['autocommit']['read_write']['committed']['count'] ?? 0) > 0
             && $history['complete_interval'] === false,
             'Не разделены явные транзакции, откат и автокоммит');
+        checkSqlProfile(($history['write_evidence_groups']['explicit']['observed_dml']['committed']['count'] ?? 0) > 0,
+            'Не найдена явная завершённая транзакция с фактическим DML');
         $statement = null;
         $mysqli->close();
         $pdo->exec('DROP TABLE notes');

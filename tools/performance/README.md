@@ -270,8 +270,9 @@ timeout 300s php tools/performance/sample-metrics.php --explain-cases --fixture-
 ### Длительность транзакций (диагностическая проба)
 
 На отдельном синтетическом MySQL 8.4 оператор включает инструмент `transaction`
-(ENABLED/TIMED) и consumers `events_transactions_current` и
-`events_transactions_history_long` (включая global/thread instrumentation).
+(ENABLED/TIMED), инструменты DML и consumers `events_transactions_current`,
+`events_transactions_history_long`, `events_statements_current` и
+`events_statements_history_long` (включая global/thread instrumentation).
 Сборщик ничего не включает и не сбрасывает. Используйте существующие
 `PERF_FIXTURE_CONFIRM=WORKSPACE_PERFORMANCE_ONLY`, `PERF_ISOLATED_STAND=1`,
 DBNAME и при необходимости учётную запись наблюдателя:
@@ -282,8 +283,11 @@ php tools/performance/sample-metrics.php --sql-transactions > transactions-sampl
 
 Возвращаются количество, суммарная длительность и p50/p95/p99/max отдельно
 для autocommit и явных транзакций, READ ONLY / READ WRITE, commit / rollback.
-READ WRITE — режим доступа, не обязательно изменённая строка. Отчёт не
-содержит SQL или идентификаторов сессий. Это выборка последней истории **всего
+READ WRITE — режим доступа, не обязательно изменённая строка. Дополнительный
+`write_evidence_groups` отделяет транзакции, где в истории найден успешный DML
+с ROWS_AFFECTED > 0, от неизвестных: отсутствие совпадения не доказывает
+отсутствие записи, а оператор внутри откатившейся транзакции не означает
+сохранённое изменение. Отчёт не содержит SQL или идентификаторов сессий. Это выборка последней истории **всего
 выделенного сервера**, не точный интервал нагрузки: кольцевой буфер может
 перезаписываться, а повторные снимки пересекаться. Не складывайте их и не
 выдавайте за полный прогон; `complete_interval=false` всегда. Для сравнения

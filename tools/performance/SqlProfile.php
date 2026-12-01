@@ -86,10 +86,12 @@ final class SqlProfile
         $consumers = $this->pdo->query(
             "SELECT NAME, ENABLED FROM performance_schema.setup_consumers
              WHERE NAME IN ('global_instrumentation','thread_instrumentation',
-                            'events_transactions_current','events_transactions_history_long')"
+                            'events_transactions_current','events_transactions_history_long',
+                            'events_statements_current','events_statements_history_long')"
         )->fetchAll(PDO::FETCH_KEY_PAIR);
         foreach (['global_instrumentation', 'thread_instrumentation',
-                  'events_transactions_current', 'events_transactions_history_long'] as $name) {
+                  'events_transactions_current', 'events_transactions_history_long',
+                  'events_statements_current', 'events_statements_history_long'] as $name) {
             if (($consumers[$name] ?? null) !== 'YES') {
                 throw new RuntimeException('Отключён источник статистики транзакций: ' . $name);
             }
@@ -101,12 +103,38 @@ final class SqlProfile
         if ((int) $instrument !== 1 || $capacity < 1 || $capacity > 100000) {
             throw new RuntimeException('Требуется инструмент transaction с таймером и буфер 1..100000');
         }
+        // Признак фактической изменяющей команды: успешный DML с
+        // ROWS_AFFECTED > 0, вложенный в наблюдаемую транзакцию.
+        // Отсутствие такой строки не доказывает отсутствие записей:
+        // история statements может быть вытеснена или инструмент отключён.
+        $statementCapacity = (int) $this->pdo->query(
+            'SELECT @@global.performance_schema_events_statements_history_long_size'
+        )->fetchColumn();
+        if ($statementCapacity < 1 || $statementCapacity > 100000) {
+            throw new RuntimeException('Требуется буфер истории операторов 1..100000');
+        }
+        $writes = [];
+        $writeRows = $this->pdo->query(
+            "SELECT DISTINCT THREAD_ID, NESTING_EVENT_ID
+             FROM performance_schema.events_statements_history_long
+             WHERE NESTING_EVENT_TYPE='TRANSACTION' AND ROWS_AFFECTED>0
+               AND COALESCE(MYSQL_ERRNO,0)=0
+               AND EVENT_NAME IN ('statement/sql/insert','statement/sql/insert_select',
+                                  'statement/sql/update','statement/sql/update_multi',
+                                  'statement/sql/delete','statement/sql/delete_multi',
+                                  'statement/sql/replace','statement/sql/replace_select')"
+        );
+        while ($row = $writeRows->fetch()) {
+            $writes[$row['THREAD_ID'] . ':' . $row['NESTING_EVENT_ID']] = true;
+        }
+        $writeRows->closeCursor();
         $stmt = $this->pdo->query(
-            'SELECT AUTOCOMMIT, ACCESS_MODE, STATE, TIMER_WAIT,
+            'SELECT THREAD_ID, EVENT_ID, AUTOCOMMIT, ACCESS_MODE, STATE, TIMER_WAIT,
                     THREAD_ID = PS_CURRENT_THREAD_ID() AS observer
              FROM performance_schema.events_transactions_history_long'
         );
         $groups = [];
+        $writeGroups = [];
         $seen = 0;
         $untimed = 0;
         while ($row = $stmt->fetch()) {
@@ -121,20 +149,25 @@ final class SqlProfile
             $mode = $row['AUTOCOMMIT'] === 'YES' ? 'autocommit' : 'explicit';
             $access = $row['ACCESS_MODE'] === 'READ ONLY' ? 'read_only' : 'read_write';
             $state = $row['STATE'] === 'COMMITTED' ? 'committed' : 'rolled_back';
-            $groups[$mode][$access][$state][] = (float) $row['TIMER_WAIT'] / 1e9;
+            $milliseconds = (float) $row['TIMER_WAIT'] / 1e9;
+            $groups[$mode][$access][$state][] = $milliseconds;
+            $evidence = isset($writes[$row['THREAD_ID'] . ':' . $row['EVENT_ID']])
+                ? 'observed_dml' : 'unknown';
+            $writeGroups[$mode][$evidence][$state][] = $milliseconds;
         }
         $result = [];
         foreach ($groups as $mode => $accesses) {
             foreach ($accesses as $access => $states) {
                 foreach ($states as $state => $times) {
-                    sort($times, SORT_NUMERIC);
-                    $count = count($times);
-                    $percentile = static fn (float $p): float => round($times[(int) ceil($count * $p) - 1], 6);
-                    $result[$mode][$access][$state] = [
-                        'count' => $count, 'sum_ms' => round(array_sum($times), 6),
-                        'p50_ms' => $percentile(0.50), 'p95_ms' => $percentile(0.95),
-                        'p99_ms' => $percentile(0.99), 'max_ms' => round($times[$count - 1], 6),
-                    ];
+                    $result[$mode][$access][$state] = self::durationSummary($times);
+                }
+            }
+        }
+        $writeResult = [];
+        foreach ($writeGroups as $mode => $evidences) {
+            foreach ($evidences as $evidence => $states) {
+                foreach ($states as $state => $times) {
+                    $writeResult[$mode][$evidence][$state] = self::durationSummary($times);
                 }
             }
         }
@@ -143,6 +176,19 @@ final class SqlProfile
             'scope' => 'isolated_server', 'captured_at' => gmdate(DATE_ATOM),
             'capacity' => $capacity, 'buffer_rows' => $seen, 'buffer_full' => $seen >= $capacity,
             'untimed_rows' => $untimed, 'complete_interval' => false, 'groups' => $result,
+            'statement_capacity' => $statementCapacity, 'write_evidence_groups' => $writeResult,
+        ];
+    }
+
+    private static function durationSummary(array $times): array
+    {
+        sort($times, SORT_NUMERIC);
+        $count = count($times);
+        $percentile = static fn (float $p): float => round($times[(int) ceil($count * $p) - 1], 6);
+        return [
+            'count' => $count, 'sum_ms' => round(array_sum($times), 6),
+            'p50_ms' => $percentile(0.50), 'p95_ms' => $percentile(0.95),
+            'p99_ms' => $percentile(0.99), 'max_ms' => round($times[$count - 1], 6),
         ];
     }
 
