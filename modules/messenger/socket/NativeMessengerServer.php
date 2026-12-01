@@ -850,8 +850,28 @@ final class NativeMessengerServer
 
     private function flushClient(NativeSocketConnection $client): void
     {
-        if ($this->admitRecipient($client)) {
+        if (!$client->authenticated) {
             $client->flush();
+            return;
+        }
+        // Проверка прав читает БД: используем существующий короткий барьер
+        // обслуживания, чтобы не читать восстанавливаемые данные.
+        try {
+            $lease = OperatorRequestBarrier::sharedOperation(new MaintenanceModeService());
+        } catch (Throwable $error) {
+            error_log('Не удалось проверить барьер отправки WebSocket: ' . $error::class);
+            $lease = false;
+        }
+        if ($lease === false) {
+            $this->dropClient($client);
+            return;
+        }
+        try {
+            if ($this->admitRecipient($client)) {
+                $client->flush();
+            }
+        } finally {
+            OperatorRequestBarrier::finishOperation($lease);
         }
     }
 

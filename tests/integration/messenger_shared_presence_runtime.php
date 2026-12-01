@@ -5,8 +5,8 @@ require_once dirname(__DIR__,2).'/modules/messenger/services/MessengerActivitySe
 final class PresenceDatabase extends \Core\DatabaseManager {
     public PDO $pdo;
     public function __construct() {
-        $this->pdo=new PDO('sqlite::memory:');
-        $this->pdo->sqliteCreateFunction('UNIX_TIMESTAMP',static fn($v)=>strtotime((string)$v.' UTC'));
+        $this->pdo=PDO::connect('sqlite::memory:');
+        $this->pdo->createFunction('UNIX_TIMESTAMP',static fn($v)=>strtotime((string)$v.' UTC'));
         $this->pdo->setAttribute(PDO::ATTR_ERRMODE,PDO::ERRMODE_EXCEPTION);
         $this->pdo->exec("CREATE TABLE users(id INTEGER,uid TEXT,is_active INTEGER);
         CREATE TABLE dialogs(id INTEGER,uid TEXT);
