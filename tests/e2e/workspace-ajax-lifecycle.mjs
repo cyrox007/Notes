@@ -2,7 +2,10 @@ import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const base = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18093') + (process.env.E2E_BASE_PATH || '/workspace');
-const browser = await chromium.launch({ headless: true, ...(process.env.E2E_CHROMIUM_PATH ? { executablePath: process.env.E2E_CHROMIUM_PATH } : {}) });
+const channel = process.env.E2E_BROWSER_CHANNEL;
+const executablePath = process.env.E2E_CHROMIUM_PATH;
+if (channel && executablePath) throw new Error('Укажите либо канал, либо исполняемый файл браузера');
+const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
 const stamp = Date.now();
 try {
     const page = await browser.newPage();
@@ -72,9 +75,10 @@ try {
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
     await visit('profile');
     await page.locator('.profile__edit_user-info').click();
-    await page.locator('#user-name').fill('AjaxUpdated');
+    const profileName = 'AjaxUpdated' + stamp;
+    await page.locator('#user-name').fill(profileName);
     await action(() => page.locator('form[name="changeProfile"] button[type="submit"]').click());
-    await page.getByText('AjaxUpdated', { exact: false }).first().waitFor();
+    await page.getByText(profileName, { exact: false }).first().waitFor();
     await visit('admin');
     await action(() => page.locator('.sidebar__utility[href*="/admin/settings"]').click());
     await page.locator('#max_upload_mb').fill('12');
@@ -85,7 +89,7 @@ try {
         key.startsWith('wspace:messenger-dialogs:v1:') || key.startsWith('wspace:messenger-active:v1:'))), false,
         'Приватный кэш Messenger сохранён повторно');
     assert.deepEqual(errors, []);
-    console.log('Real application AJAX lifecycle: every module, task/note/event/folder/profile/settings mutations and repeated messenger transitions passed');
+    console.log('AJAX lifecycle OK: ' + (channel || executablePath || 'chromium') + ' ' + browser.version() + '; ' + process.platform);
 } finally {
     await browser.close();
 }
