@@ -181,8 +181,9 @@ function collectSample(DatabaseManager $db, ?float $cpuPercent): array
     ];
 
     try {
-        $sample['mysql'] = mysqlStatus($db);
-        $sample['application'] = applicationQueues($db);
+        $metadata = mysqlMetadata($db);
+        $sample['mysql'] = mysqlStatus($db, $metadata);
+        $sample['application'] = applicationQueues($db, $metadata['tables']);
     } catch (Throwable $e) {
         $sample['mysql'] = ['sample_error' => $e::class];
         $sample['application'] = ['sample_error' => $e::class];
@@ -323,7 +324,7 @@ function readNetworkCounters(): array
 }
 
 /** @return array<string,int|float|string> */
-function mysqlStatus(DatabaseManager $db): array
+function mysqlStatus(DatabaseManager $db, array $metadata): array
 {
     $wanted = [
         'Threads_connected', 'Threads_running', 'Max_used_connections', 'Connections', 'Aborted_connects',
@@ -339,27 +340,26 @@ function mysqlStatus(DatabaseManager $db): array
         $value = (string) $row['Value'];
         $result[(string) $row['Variable_name']] = is_numeric($value) ? (int) $value : $value;
     }
-    $result['database_size_bytes'] = (int) $db->fetchValue(
-        'SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.tables WHERE table_schema = DATABASE()'
-    );
+    $result['database_size_bytes'] = $metadata['size_bytes'];
+    $result['metadata_age_seconds'] = round((hrtime(true) - $metadata['at']) / 1e9, 3);
     return $result;
 }
 
 /** @return array<string,int> */
-function applicationQueues(DatabaseManager $db): array
+function applicationQueues(DatabaseManager $db, array $tables): array
 {
     $result = [];
-    if (tableExists($db, 'notification_delivery_jobs')) {
+    if (isset($tables['notification_delivery_jobs'])) {
         $result['notification_jobs_ready'] = (int) $db->fetchValue(
             "SELECT COUNT(*) FROM notification_delivery_jobs WHERE state IN ('pending','retry','processing')"
         );
     }
-    if (tableExists($db, 'calendar_reminders')) {
+    if (isset($tables['calendar_reminders'])) {
         $result['calendar_reminders_pending'] = (int) $db->fetchValue(
             "SELECT COUNT(*) FROM calendar_reminders WHERE state = 'pending'"
         );
     }
-    if (tableExists($db, 'messenger_activity')) {
+    if (isset($tables['messenger_activity'])) {
         $result['messenger_activity_active'] = (int) $db->fetchValue(
             'SELECT COUNT(*) FROM messenger_activity WHERE expires_at > NOW(3)'
         );
@@ -367,12 +367,31 @@ function applicationQueues(DatabaseManager $db): array
     return $result;
 }
 
-function tableExists(DatabaseManager $db, string $table): bool
+/**
+ * Метаданные медленно меняются на изолированном стенде. Одно чтение вместо
+ * четырёх на каждом интервале; имена приводит штатный DatabasePrefix.
+ *
+ * @return array{size_bytes:int,tables:array<string,true>,at:int}
+ */
+function mysqlMetadata(DatabaseManager $db): array
 {
-    return (int) $db->fetchValue(
-        'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = :table',
-        [':table' => $table]
-    ) === 1;
+    static $metadata = null;
+    $now = hrtime(true);
+    if ($metadata !== null && $now - $metadata['at'] < 60_000_000_000) {
+        return $metadata;
+    }
+    $namespace = new \Core\DatabasePrefix();
+    $rows = $db->fetchAll(
+        'SELECT table_name AS table_name, COALESCE(data_length,0)+COALESCE(index_length,0) AS size_bytes'
+        . ' FROM information_schema.tables WHERE table_schema = DATABASE()'
+    );
+    $tables = [];
+    $size = 0;
+    foreach ($rows as $row) {
+        $tables[$namespace->logical((string) $row['table_name'])] = true;
+        $size += (int) $row['size_bytes'];
+    }
+    return $metadata = ['size_bytes' => $size, 'tables' => $tables, 'at' => $now];
 }
 
 function safeDiskTotal(string $path): int

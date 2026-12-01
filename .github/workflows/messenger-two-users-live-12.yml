@@ -330,7 +330,7 @@ jobs:
         run: |
           set -euo pipefail
           DRILL="$(mktemp -d)"
-          trap 'rm -f "$DRILL"/{profile.json,defects-profile.json,defects-fixture.json,credentials.ndjson,report.json,defects-report.json}; rmdir "$DRILL"' EXIT
+          trap 'rm -f "$DRILL"/{profile.json,defects-profile.json,defects-fixture.json,credentials.ndjson,report.json,defects-report.json,route-http.json,sql-routes.json}; rmdir "$DRILL"' EXIT
           node --input-type=module - "$DRILL" <<'JS'
           import fs from 'node:fs';
           const dir = process.argv[2];
@@ -419,6 +419,32 @@ jobs:
               throw new RuntimeException('Ожидались закрытые дефекты трёх независимых пользователей');
           }
           PHP
+
+          # Отдельная последовательная SQL-проба после всех конкурентных
+          # испытаний. WS-процесс не должен загрязнять интервалы маршрутов.
+          if [[ -f /tmp/workspace-ajax-browser-ws.pid ]]; then
+            kill "$(cat /tmp/workspace-ajax-browser-ws.pid)" >/dev/null 2>&1 || true
+            rm -f /tmp/workspace-ajax-browser-ws.pid
+          fi
+          PERF_FIXTURE_CONFIRM=WORKSPACE_PERFORMANCE_ONLY PERF_ISOLATED_STAND=1 \
+            PERF_COMMIT_SHA="$(git rev-parse HEAD)" \
+            node tools/performance/load-runner.mjs --mode=smoke --users=1 --ramp=1 \
+              --base-url=http://127.0.0.1:18093/workspace --profile="$DRILL/defects-profile.json" \
+              --defects-fixture="$DRILL/defects-fixture.json" --credentials="$DRILL/credentials.ndjson" \
+              --output="$DRILL/route-http.json" --sql-route-output="$DRILL/sql-routes.json"
+          node --input-type=module - "$DRILL/sql-routes.json" <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          assert.equal(report.valid, true);
+          assert.equal(report.errors, 0);
+          const operations = report.routes.filter(row => row.operation === 'defects_create_close');
+          assert.equal(operations.length, 2);
+          assert.deepEqual(operations.map(row => row.route), ['/api/defects', '/api/defects/:parameter/close']);
+          assert.ok(operations.every(row => row.method === 'POST' && row.sql.valid && row.sql.executions > 0));
+          assert.ok(!JSON.stringify(report).includes(process.env.E2E_PASSWORD));
+          console.log('Изолированные SQL-интервалы регистрации и закрытия дефекта подтверждены.');
+          JS
 
       - name: Logs on failure
         if: failure()

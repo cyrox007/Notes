@@ -273,7 +273,15 @@ final class SqlProfile
         // SQL-парсер MySQL. Отдельно учитываем служебные записи протокола.
         $where = ' WHERE db = ? AND start_time >= ? AND start_time < ?';
         $params = [$this->schema, $before['mysql_time'], $after['mysql_time']];
-        $admin = "CONVERT(sql_text USING utf8mb4) LIKE 'administrator command:%'";
+        $text = 'TRIM(CONVERT(sql_text USING utf8mb4))';
+        // В TABLE (в отличие от FILE) имя команды протокола может
+        // находиться в sql_text без префикса "administrator command:".
+        $admin = '(' . $text . " LIKE 'administrator command:%' OR " . $text
+            . " LIKE '# administrator command:%' OR " . $text
+            . " IN ('Sleep','Quit','Init DB','Query','Field List','Create DB','Drop DB','Refresh',"
+            . "'Shutdown','Statistics','Processlist','Connect','Kill','Debug','Ping','Time',"
+            . "'Delayed insert','Change user','Binlog Dump','Table Dump','Connect Out','Register Slave',"
+            . "'Prepare','Execute','Long Data','Close stmt','Reset stmt','Set option','Fetch','Daemon','Error','Reset Connection'))";
         $count = $this->pdo->prepare(
             'SELECT COUNT(*) AS all_rows, COALESCE(SUM(' . $admin . '),0) AS protocol_rows'
             . ' FROM mysql.slow_log' . $where
