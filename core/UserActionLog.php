@@ -228,6 +228,8 @@ final class UserActionLog
         );
 
         foreach ($items as &$item) {
+            // PDO::FETCH_BOTH дублирует поля числовыми ключами, включая исходный details.
+            $item = array_filter($item, 'is_string', ARRAY_FILTER_USE_KEY);
             $decoded = null;
             if (is_string($item['details'] ?? null) && $item['details'] !== '') {
                 $decoded = json_decode((string) $item['details'], true);

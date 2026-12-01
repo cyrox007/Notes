@@ -101,11 +101,16 @@ try {
         'старое событие раскрыто при экспорте');
 
     // Реальные SQLite-операции через DatabaseManager и UserActionLog, без внешнего сервера.
-    $pdo = PDO::connect('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
+    $pdo = PDO::connect('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_BOTH]);
     $pdo->createFunction('NOW', static fn (int $precision): string => '2026-12-01 00:00:00', 1);
     $previousErrorLog = ini_get('error_log');
     ini_set('error_log', $temp . '/database-runtime.log');
+    // SQL-диагностика после #601 включается только на уровне DEBUG.
+    $previousLogLevel = getenv('LOG_LEVEL');
+    putenv('LOG_LEVEL=DEBUG');
     $db = \Core\DatabaseManager::forConnection($pdo, true);
+    putenv($previousLogLevel === false ? 'LOG_LEVEL' : 'LOG_LEVEL=' . $previousLogLevel);
     $db->execute('CREATE TABLE users(id INTEGER,uid TEXT,username TEXT)');
     $db->execute("INSERT INTO users VALUES(7,'fixture-user','fixture')");
     $db->execute('CREATE TABLE user_action_log(id INTEGER PRIMARY KEY, actor_id INTEGER,actor_uid TEXT,actor_username TEXT,
@@ -124,8 +129,17 @@ try {
     observabilityAssert(!str_contains($stored,'MUST-NOT-LEAK') && str_contains($stored,'visible'),
         'небезопасный контекст попал в журнал действий');
     $db->execute('UPDATE user_action_log SET details=:details', [':details'=>json_encode(['content'=>'OLD-AUDIT-MUST-NOT-LEAK','method'=>'POST'])]);
-    observabilityAssert(!str_contains(json_encode($audit->search([],10,0)),'OLD-AUDIT-MUST-NOT-LEAK'),
-        'старый контекст раскрыт при чтении журнала');
+    foreach ([PDO::FETCH_BOTH, PDO::FETCH_ASSOC] as $fetchMode) {
+        $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, $fetchMode);
+        $history = $audit->search([],10,0);
+        $item = $history['items'][0] ?? [];
+        observabilityAssert($history['total'] === 1 && count($history['items']) === 1
+            && !str_contains(json_encode($history, JSON_THROW_ON_ERROR),'OLD-AUDIT-MUST-NOT-LEAK')
+            && ($item['details']['content'] ?? null) === '[redacted]'
+            && ($item['details']['method'] ?? null) === 'POST'
+            && array_filter(array_keys($item), 'is_int') === [],
+            'старый контекст раскрыт при чтении журнала или потеряны метаданные');
+    }
     $queries = json_encode($db->getQueryLog(), JSON_THROW_ON_ERROR);
     observabilityAssert(!str_contains($queries, 'MUST-NOT-LEAK') && str_contains($queries,'SELECT'),
         'диагностика БД раскрыла значения или потеряла тип операции');
