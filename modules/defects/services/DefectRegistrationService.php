@@ -198,7 +198,7 @@ final class DefectRegistrationService
     private function existingCommand(string $commandId, string $fingerprint): ?array
     {
         $record = $this->database->fetchOne(
-            'SELECT id, due_at, creation_request_hash FROM defects
+            'SELECT id, due_at, creation_request_hash, is_archived FROM defects
              WHERE creation_command_id = :command_id',
             ['command_id' => $commandId]
         );
@@ -207,6 +207,11 @@ final class DefectRegistrationService
         }
         if (!hash_equals((string) $record['creation_request_hash'], $fingerprint)) {
             throw new DomainException('Идентификатор команды уже использован для других данных');
+        }
+
+        // Старый ответ не должен раскрывать текущие сведения архивной карточки.
+        if ((int) $record['is_archived'] === 1) {
+            throw new DomainException('Дефект не найден или недоступен', 404);
         }
 
         return [

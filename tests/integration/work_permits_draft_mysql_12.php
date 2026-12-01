@@ -67,6 +67,7 @@ require_once $root . '/modules/work-permits/services/WorkPermitChangeService.php
 require_once $root . '/modules/work-permits/services/WorkPermitDailyService.php';
 require_once $root . '/modules/work-permits/services/WorkPermitIssuanceService.php';
 require_once $root . '/modules/work-permits/services/WorkPermitDraftService.php';
+require_once $root . '/modules/work-permits/WorkPermitsCapability.php';
 
 \Core\DatabaseManager::resetInstance();
 $db = \Core\DatabaseManager::getInstance();
@@ -105,6 +106,34 @@ try {
 wpAssert($service->detail($created['id'], $userA) !== null, 'Автор видит свою запись');
 wpAssert($service->detail($created['id'], $userB) === null, 'Чужая карточка недоступна');
 wpAssert($service->listMine($userB)['items'] === [], 'Чужой журнал нельзя прочитать');
+
+// Проверяем именно экспортируемую границу, а не доверенный SQL-сервис.
+$capability = new \Modules\WorkPermits\WorkPermitsCapability($db);
+wpAssert($capability->draft($created['id'], $userA) !== null, 'Владелец с правом видит документ');
+wpAssert($capability->draft($created['id'], $userB) === null, 'Чужой документ через возможность модуля недоступен');
+$roleId = (int) $db->fetchValue("SELECT id FROM roles WHERE code='user'");
+$adminRole = (int) $db->fetchValue("SELECT id FROM roles WHERE code='admin'");
+$db->execute('INSERT INTO user_roles (user_id,role_id) VALUES (:user,:role)', [':user'=>$userB, ':role'=>$adminRole]);
+wpAssert($capability->draft($created['id'], $userB) !== null, 'Управляющий видит разрешённую карточку');
+$db->execute('DELETE FROM user_roles WHERE user_id=:user AND role_id=:role', [':user'=>$userB, ':role'=>$adminRole]);
+wpAssert($capability->draft($created['id'], $userB) === null, 'Отзыв управления действует без повторного входа');
+$db->execute('DELETE FROM user_roles WHERE user_id=:user AND role_id=:role', [':user'=>$userA, ':role'=>$roleId]);
+try {
+    $capability->draft($created['id'], $userA);
+    throw new RuntimeException('Отзыв права владельца не учтён');
+} catch (DomainException $error) {
+    wpAssert($error->getCode() === 403, 'После отзыва должен быть отказ 403');
+}
+$db->execute('INSERT INTO user_roles (user_id,role_id) VALUES (:user,:role)', [':user'=>$userA, ':role'=>$roleId]);
+wpAssert($capability->draft($created['id'], $userA) !== null, 'Восстановление права без нового объекта');
+$db->execute("UPDATE users SET is_active=0,account_status='blocked' WHERE id=:user", [':user'=>$userA]);
+try {
+    $capability->draft($created['id'], $userA);
+    throw new RuntimeException('Заблокированный владелец видит документ');
+} catch (DomainException $error) {
+    wpAssert($error->getCode() === 403, 'Заблокированному владельцу отказано');
+}
+$db->execute("UPDATE users SET is_active=1,account_status='active' WHERE id=:user", [':user'=>$userA]);
 
 $order = $service->create($userB, [
     ...$input, 'kind' => 'order', 'command_id' => str_repeat('b', 32),

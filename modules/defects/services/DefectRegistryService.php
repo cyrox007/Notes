@@ -139,10 +139,13 @@ final class DefectRegistryService
             );
             if ($affected !== 1) {
                 $current = $this->database->fetchOne(
-                    'SELECT status,due_at FROM defects WHERE id=:id',
+                    'SELECT status,due_at,is_archived FROM defects WHERE id=:id',
                     ['id' => $id]
                 );
-                if ($current !== null && $current['status'] === 'open'
+                if ($current === null || (int) $current['is_archived'] === 1) {
+                    throw new DomainException('Дефект не найден или недоступен', 404);
+                }
+                if ($current['status'] === 'open'
                     && (string) $current['due_at'] <= gmdate('Y-m-d H:i:s')) {
                     throw new DomainException(
                         'Плановый срок истёк. Закрытие требует отдельного решения ответственного лица', 409
@@ -175,7 +178,7 @@ final class DefectRegistryService
     private function closedCommand(string $commandId, string $hash): ?array
     {
         $row = $this->database->fetchOne(
-            'SELECT id,version,close_request_hash FROM defects WHERE close_command_id=:command_id',
+            'SELECT id,version,close_request_hash,is_archived FROM defects WHERE close_command_id=:command_id',
             ['command_id' => $commandId]
         );
         if ($row === null) {
@@ -183,6 +186,9 @@ final class DefectRegistryService
         }
         if (!hash_equals((string) $row['close_request_hash'], $hash)) {
             throw new DomainException('Идентификатор команды уже использован для других данных', 409);
+        }
+        if ((int) $row['is_archived'] === 1) {
+            throw new DomainException('Дефект не найден или недоступен', 404);
         }
         return ['id' => (int) $row['id'], 'version' => (int) $row['version'], 'replayed' => true];
     }
