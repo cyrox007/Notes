@@ -130,6 +130,21 @@ final class NotificationDeliveryWorker
                 continue;
             }
 
+            if ($channelName === 'sms' && $this->queue instanceof DatabaseNotificationDeliveryQueue) {
+                try {
+                    $reserved = $this->queue->reserveSmsAttempt($jobId, $workerId);
+                } catch (Throwable) {
+                    // При недоступной квоте нельзя обращаться к платному шлюзу.
+                    $this->completeFailure($job, $workerId, 'sms_quota_unavailable',
+                        'Не удалось проверить суточную квоту SMS', true, $stats);
+                    continue;
+                }
+                if (!$reserved) {
+                    ++$stats['retry'];
+                    continue;
+                }
+            }
+
             $result = $this->deliverSafely($channel, $job);
             if ($result->success) {
                 $this->queue->markSent($jobId, $workerId, $result->code);

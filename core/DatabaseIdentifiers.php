@@ -42,6 +42,7 @@ return array (
     'notification_delivery_jobs' => true,
     'notification_delivery_attempts' => true,
     'notification_runtime_state' => true,
+    'notification_sms_quota' => true,
     'task_boards' => true,
     'task_board_members' => true,
     'task_board_items' => true,

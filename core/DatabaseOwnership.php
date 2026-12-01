@@ -76,6 +76,7 @@ final class DatabaseOwnership
         '20261020_notifications_push_subscriptions.sql',
         '20261021_notification_action_tokens.sql',
         '20261023_notification_receipt_attestations.sql',
+        '20261201_notification_sms_quota.sql',
         '20261017_mutation_commands.sql',
     ];
 
@@ -164,6 +165,8 @@ final class DatabaseOwnership
                 'notification_delivery_jobs',
                 'notification_delivery_attempts',
                 'notification_runtime_state',
+                ... (in_array('database/migrations/20261201_notification_sms_quota.sql', $this->packageCoreMigrations, true)
+                    ? ['notification_sms_quota'] : []),
                 ... (in_array(
                     'database/migrations/20261020_notifications_push_subscriptions.sql',
                     $this->packageCoreMigrations,

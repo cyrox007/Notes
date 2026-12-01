@@ -53,6 +53,9 @@ ownershipAssert(is_array($canonical['migrations'] ?? null), 'canonical migration
 $full = DatabaseOwnership::fromPackageRoot($root);
 ownershipAssert(in_array('users', $full->tables(), true), 'core owns users');
 ownershipAssert(in_array('notification_runtime_state', $full->tables(), true), '1.1 owns notification runtime state');
+ownershipAssert(in_array('notification_sms_quota', $full->tables(), true)
+    && in_array('database/migrations/20261201_notification_sms_quota.sql', $full->migrationFiles(), true),
+    '1.3 owns SMS quota and its migration');
 ownershipAssert(in_array('mutation_commands', $full->tables(), true), '1.2 owns mutation_commands');
 ownershipAssert(in_array('database/notifications_schema.sql', $full->schemaFiles(), true), '1.1 fresh install includes notifications');
 ownershipAssert(in_array('database/migrations/20261017_mutation_commands.sql', $full->migrationFiles(), true), '1.2 includes mutation command migration');

@@ -4,8 +4,40 @@ declare(strict_types=1);
 
 use App\Services\Notifications\NotificationDeliveryRuntime;
 use Core\DatabaseManager;
+use Core\PrefixMysqli;
+use App\Services\Notifications\DatabaseNotificationDeliveryQueue;
+use App\Services\Notifications\NotificationDeliveryWorker;
+use App\Services\Notifications\NotificationDeliveryChannel;
+use App\Services\Notifications\NotificationDeliveryResult;
 
 $root = dirname(__DIR__, 2);
+
+function smsQuotaTestWorker(DatabaseManager $db): NotificationDeliveryWorker
+{
+    return new NotificationDeliveryWorker(new DatabaseNotificationDeliveryQueue($db), [
+        new class implements NotificationDeliveryChannel {
+            public function name(): string { return 'sms'; }
+            public function deliver(array $job): NotificationDeliveryResult
+            {
+                usleep(150000);
+                return NotificationDeliveryResult::sent('sms_test_accepted');
+            }
+        },
+    ]);
+}
+
+if (($argv[1] ?? '') === 'sms-quota-worker') {
+    $childDatabase = (string) getenv('DBNAME');
+    if (!str_contains(strtolower($childDatabase), 'test') || $childDatabase !== getenv('TEST_DB_NAME')) {
+        throw new RuntimeException('Дочерний worker разрешён только в указанной тестовой БД');
+    }
+    require_once $root . '/core/Config.php';
+    require_once $root . '/app/services/notifications/NotificationDeliveryRuntime.php';
+    echo json_encode(smsQuotaTestWorker(DatabaseManager::getInstance())->runJob(
+        'sms-quota-' . getmypid(), (int) $argv[2]
+    ), JSON_THROW_ON_ERROR);
+    exit(0);
+}
 $dbHost = getenv('TEST_DB_HOST') ?: '127.0.0.1';
 $dbPort = (int) (getenv('TEST_DB_PORT') ?: 3306);
 $dbName = getenv('TEST_DB_NAME') ?: 'workspace_test';
@@ -13,7 +45,11 @@ $dbUser = getenv('TEST_DB_USER') ?: 'workspace';
 $dbPass = getenv('TEST_DB_PASS') ?: 'workspace';
 
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
-$mysqli = new mysqli($dbHost, $dbUser, $dbPass, $dbName, $dbPort);
+if (!str_contains(strtolower($dbName), 'test')) {
+    throw new RuntimeException('Испытание разрешено только в тестовой БД');
+}
+require_once $root . '/core/PrefixMysqli.php';
+$mysqli = new PrefixMysqli($dbHost, $dbUser, $dbPass, $dbName, $dbPort);
 $mysqli->set_charset('utf8mb4');
 
 function notificationHttpMysqlAssert(bool $condition, string $message): void
@@ -23,7 +59,7 @@ function notificationHttpMysqlAssert(bool $condition, string $message): void
     }
 }
 
-function notificationHttpMysqlApplySql(mysqli $db, string $path): void
+function notificationHttpMysqlApplySql(PrefixMysqli $db, string $path): void
 {
     $sql = file_get_contents($path);
     if (!is_string($sql)) {
@@ -37,7 +73,7 @@ function notificationHttpMysqlApplySql(mysqli $db, string $path): void
             continue;
         }
         try {
-            $db->query($statement);
+            $db->schemaQuery($statement);
         } catch (mysqli_sql_exception $e) {
             throw new RuntimeException(
                 'Ошибка SQL #' . ($index + 1) . ' в ' . basename($path) . ': ' . $e->getMessage(),
@@ -51,6 +87,8 @@ function notificationHttpMysqlApplySql(mysqli $db, string $path): void
 notificationHttpMysqlApplySql($mysqli, $root . '/database/core_identity_schema.sql');
 notificationHttpMysqlApplySql($mysqli, $root . '/database/migrations/20261010_notifications_foundation.sql');
 notificationHttpMysqlApplySql($mysqli, $root . '/database/migrations/20261012_notifications_http_fallback.sql');
+notificationHttpMysqlApplySql($mysqli, $root . '/database/migrations/20261201_notification_sms_quota.sql');
+notificationHttpMysqlApplySql($mysqli, $root . '/database/migrations/20261201_notification_sms_quota.sql');
 
 $mysqli->query('SET FOREIGN_KEY_CHECKS=0');
 foreach ([
@@ -60,6 +98,7 @@ foreach ([
     'notification_events',
     'notification_channel_configs',
     'notification_runtime_state',
+    'notification_sms_quota',
 ] as $table) {
     $mysqli->query('TRUNCATE TABLE `' . $table . '`');
 }
@@ -126,6 +165,7 @@ putenv('DBDRIVER=mysql');
 putenv('DBHOST=' . $dbHost);
 putenv('DBPORT=' . $dbPort);
 putenv('DBNAME=' . $dbName);
+putenv('TEST_DB_NAME=' . $dbName);
 putenv('DBUSER=' . $dbUser);
 putenv('DBPASS=' . $dbPass);
 putenv('SITEURL=https://workspace.example.test');
@@ -177,6 +217,93 @@ notificationHttpMysqlAssert(
     'Runtime должен сохранять время последнего разрешённого HTTP-прохода'
 );
 
+// Квота проверяется на двух независимых PHP-процессах, без сетевых/COM-отправок.
+$db = DatabaseManager::getInstance();
+$db->execute("INSERT INTO notification_channel_configs
+    (channel,owner_user_id,owner_scope,label,enabled,config_json)
+    VALUES ('sms',:user,:scope,'SMS quota test',1,JSON_OBJECT())",
+    [':user' => $userId, ':scope' => $userId]);
+$smsConfig = (int) $db->lastInsertId();
+$smsIds = [];
+foreach ($db->fetchAll('SELECT id FROM notifications ORDER BY id') as $notice) {
+    $db->execute("INSERT INTO notification_delivery_jobs
+        (notification_id,channel_config_id,channel,recipient_ref,state,attempts,max_attempts,next_attempt_at,created_at,updated_at)
+        VALUES (:notice,:config,'sms',:recipient,'pending',0,1,'2000-01-01 00:00:00',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+        [':notice' => (int) $notice['id'], ':config' => $smsConfig, ':recipient' => 'user:' . $userId]);
+    $smsIds[] = (int) $db->lastInsertId();
+}
+putenv('NOTIFICATION_SMS_DAILY_LIMIT=1');
+$children = [];
+foreach (array_slice($smsIds, 0, 2) as $smsId) {
+    $process = proc_open([PHP_BINARY, __FILE__, 'sms-quota-worker', (string) $smsId],
+        [0 => ['pipe','r'], 1 => ['pipe','w'], 2 => ['pipe','w']], $pipes);
+    if (!is_resource($process)) {
+        throw new RuntimeException('Не удалось запустить независимый worker');
+    }
+    fclose($pipes[0]);
+    $children[] = [$process, $pipes[1], $pipes[2]];
+}
+$sent = 0;
+$deferred = 0;
+foreach ($children as [$process, $stdout, $stderr]) {
+    $result = stream_get_contents($stdout);
+    $error = stream_get_contents($stderr);
+    fclose($stdout);
+    fclose($stderr);
+    notificationHttpMysqlAssert(proc_close($process) === 0, 'Ошибка дочернего worker: ' . $error);
+    $stats = json_decode($result, true, 16, JSON_THROW_ON_ERROR);
+    $sent += $stats['sent'];
+    $deferred += $stats['retry'];
+}
+notificationHttpMysqlAssert($sent === 1 && $deferred === 1,
+    'Два независимых worker не должны превысить квоту 1');
+notificationHttpMysqlAssert((int) $db->fetchValue('SELECT attempts FROM notification_sms_quota WHERE id=1') === 1,
+    'В общей квоте должна быть ровно одна зарезервированная попытка');
+$waiting = $db->fetchOne("SELECT id,attempts,next_attempt_at,last_result_code
+    FROM notification_delivery_jobs WHERE channel='sms' AND state='retry'");
+notificationHttpMysqlAssert($waiting !== null && (int) $waiting['attempts'] === 0
+    && $waiting['last_result_code'] === 'sms_quota_exhausted'
+    && $waiting['next_attempt_at'] === $db->fetchValue("SELECT CONCAT(DATE_ADD(UTC_DATE(),INTERVAL 1 DAY),' 00:00:00')"),
+    'Отложенная SMS ждёт следующие сутки и не расходует даже единственную попытку');
+$waitingId = (int) $waiting['id'];
+$worker = smsQuotaTestWorker($db);
+notificationHttpMysqlAssert($worker->runJob('quota-too-early', $waitingId)['claimed'] === 0,
+    'Повтор до восстановления квоты не допускается');
+$db->execute('UPDATE notification_sms_quota SET quota_day=DATE_SUB(UTC_DATE(), INTERVAL 1 DAY) WHERE id=1');
+$db->execute("UPDATE notification_delivery_jobs SET next_attempt_at='2000-01-01 00:00:00' WHERE id=:id",
+    [':id' => $waitingId]);
+notificationHttpMysqlAssert($worker->runJob('quota-next-day', $waitingId)['sent'] === 1
+    && (int) $db->fetchValue('SELECT attempts FROM notification_sms_quota WHERE id=1') === 1,
+    'Новые сутки восстанавливают квоту, отложенная SMS отправляется');
+notificationHttpMysqlAssert((int) $db->fetchValue("SELECT COUNT(*) FROM notification_delivery_attempts a
+    JOIN notification_delivery_jobs j ON j.id=a.job_id WHERE j.channel='sms'") === 2,
+    'Отсрочка квоты не создаёт фиктивную попытку доставки');
+
+putenv('NOTIFICATION_SMS_DAILY_LIMIT=0');
+notificationHttpMysqlAssert($worker->runJob('quota-paused', $smsIds[2])['retry'] === 1
+    && (int) $db->fetchValue('SELECT attempts FROM notification_delivery_jobs WHERE id=:id', [':id' => $smsIds[2]]) === 0,
+    'Нулевая квота приостанавливает доставку без расходования попыток');
+putenv('NOTIFICATION_SMS_DAILY_LIMIT=invalid');
+notificationHttpMysqlAssert($worker->runJob('quota-invalid', $smsIds[3])['failed'] === 1
+    && $db->fetchValue('SELECT last_result_code FROM notification_delivery_jobs WHERE id=:id', [':id' => $smsIds[3]]) === 'sms_quota_unavailable',
+    'Ошибочная конфигурация закрывает доступ к шлюзу');
+putenv('NOTIFICATION_SMS_DAILY_LIMIT=2');
+$failureWorker = new NotificationDeliveryWorker(new DatabaseNotificationDeliveryQueue($db), [
+    new class implements NotificationDeliveryChannel {
+        public function name(): string { return 'sms'; }
+        public function deliver(array $job): NotificationDeliveryResult
+        {
+            return NotificationDeliveryResult::failed('sms_test_uncertain', 'Имитированный неопределённый итог', false);
+        }
+    },
+]);
+notificationHttpMysqlAssert($failureWorker->runJob('quota-uncertain', $smsIds[4])['failed'] === 1
+    && (int) $db->fetchValue('SELECT attempts FROM notification_sms_quota WHERE id=1') === 2,
+    'Неопределённый результат не возвращает резерв квоты');
+putenv('NOTIFICATION_SMS_DAILY_LIMIT');
+notificationHttpMysqlAssert(DatabaseNotificationDeliveryQueue::smsDailyLimit() === 100,
+    'Старые установки получают безопасный конечный лимит по умолчанию');
+
 DatabaseManager::resetInstance();
 $mysqli->close();
-fwrite(STDOUT, "[OK] MySQL HTTP fallback внешних уведомлений 1.1.0\n");
+fwrite(STDOUT, "[OK] MySQL HTTP fallback и общая квота SMS (два процесса)\n");
