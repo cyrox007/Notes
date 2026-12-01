@@ -43,6 +43,19 @@ if ($basePath !== '' && ($path === $basePath || str_starts_with($path, $basePath
 // never pass merely because the PHP development server exposes repository files
 // that Apache/Nginx production is expected to keep private.
 $trimmedPublicPath = ltrim($publicPath, '/');
+// Только одноразовый стенд: различаем потерю multipart-части и ошибку PHP.
+// Не журналируем имя, путь, содержимое файла, заголовки целиком или параметры.
+if (getenv('CI') === 'true'
+    && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+    && rtrim($trimmedPublicPath, '/') === 'files/upload') {
+    $part = $_FILES['file'] ?? null;
+    error_log('[E2E upload] ' . json_encode([
+        'multipart' => str_starts_with(strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? '')), 'multipart/form-data'),
+        'has_file_part' => is_array($part),
+        'upload_error' => is_array($part) ? (int) ($part['error'] ?? UPLOAD_ERR_NO_FILE) : null,
+        'has_file_bytes' => is_array($part) && (int) ($part['size'] ?? 0) > 0,
+    ], JSON_THROW_ON_ERROR));
+}
 $firstSegment = explode('/', $trimmedPublicPath, 2)[0] ?? '';
 $privateSegments = [
     'app', 'bin', 'core', 'database', 'development', 'docs', 'modules', 'vendor', 'ws_server',

@@ -455,6 +455,13 @@ jobs:
           fi
           tail -n 100 "$DRILL/app-http.log" 2>/dev/null || true
           tail -n 20 /tmp/workspace-organizer-startup.log 2>/dev/null || true
+          # Сервисный журнал уже фиксирует источник сбоя запуска. Публикуем
+          # только ограниченный набор технических полей, не весь контекст.
+          for log in "$DRILL/private/logs/service-events.jsonl.1" "$DRILL/private/logs/service-events.jsonl"; do
+            if [[ -f "$log" ]]; then
+              jq -Rc 'fromjson? | select(.event == "bootstrap.failed" or .event == "runtime.fatal") | {event, ts, file: ((.context.file // "") | tostring | split("/") | last | if test("^[A-Za-z0-9_.-]+[.]php$") then . else null end), line: (.context.line | tonumber? // null)}' "$log" | tail -n 40 || true
+            fi
+          done
           if [[ -f "$E2E_APP_ROOT/core/SchemaReadiness.php" ]]; then
             (cd "$E2E_APP_ROOT" && php -r 'require "core/ApplicationEntryPoint.php"; echo json_encode(Core\SchemaReadiness::inspect(getcwd()), JSON_THROW_ON_ERROR), PHP_EOL;') || true
           fi

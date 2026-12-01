@@ -448,6 +448,11 @@ jobs:
           path: ${{ runner.temp }}/safari-evidence.json
           if-no-files-found: error
           retention-days: 14
+      - name: Диагностика Safari при отказе
+        if: failure()
+        shell: bash
+        run: |
+          grep -F '[E2E upload]' /tmp/workspace-ajax-browser-http.log || true
       - *stop_server
       - name: Остановить тестовую БД
         if: always()

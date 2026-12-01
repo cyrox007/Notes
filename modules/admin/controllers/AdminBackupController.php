@@ -64,7 +64,10 @@ final class AdminBackupController extends Controller
             $this->audit($actor, 'backup.created', 'info', $created['id']);
             $this->flash($request, true, 'Резервная копия создана и проверена: ' . $created['id']);
         } catch (Throwable $error) {
-            error_log('Не удалось создать операторскую копию: ' . get_debug_type($error));
+            // Источник исключения позволяет различить барьер, БД и файловый снимок
+            // без публикации текста ошибки, путей хранилища и параметров запроса.
+            error_log('Не удалось создать операторскую копию: ' . get_debug_type($error)
+                . ' [' . basename($error->getFile()) . ':' . $error->getLine() . ']');
             $this->audit($actor, 'backup.creation_failed', 'warning');
             $this->flash($request, false, 'Создание резервной копии не завершено. Проверьте место на диске и журнал сервера.');
         }

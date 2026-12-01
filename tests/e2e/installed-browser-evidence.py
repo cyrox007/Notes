@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from selenium import webdriver
-from selenium.common.exceptions import StaleElementReferenceException
+from selenium.common.exceptions import StaleElementReferenceException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -116,12 +116,36 @@ def check_workspace(driver, base):
     with TemporaryDirectory() as temp_dir:
         file_path = Path(temp_dir) / file_name
         file_path.write_text(file_content, encoding="utf-8")
-        driver.find_element(By.ID, "file-input").send_keys(str(file_path))
-        file_item = wait.until(lambda d: next(
-            (el for el in d.find_elements(By.CSS_SELECTOR, ".file-manager__item")
-             if file_name in el.text), False
-        ))
-        file_id = file_item.get_attribute("data-id")
+        # На macOS временный каталог может быть доступен через символическую
+        # ссылку. Передаём SafariDriver канонический путь существующего файла.
+        file_path = file_path.resolve(strict=True)
+        driver.execute_script("""
+            window.__notesFileProbe = {changeSeen: false};
+            document.addEventListener('change', event => {
+                if (event.target.id !== 'file-input') return;
+                const file = event.target.files?.[0];
+                window.__notesFileProbe = {
+                    changeSeen: true, count: event.target.files?.length ?? 0,
+                    expectedName: file?.name === arguments[0],
+                    expectedSize: file?.size === arguments[1],
+                };
+            }, {capture: true});
+        """, file_name, file_path.stat().st_size)
+        try:
+            driver.find_element(By.ID, "file-input").send_keys(str(file_path))
+            file_id = wait.until(lambda d: d.execute_script("""
+                return [...document.querySelectorAll('.file-manager__item')]
+                    .find(el => el.querySelector('.file-manager__item-name')?.textContent.trim() === arguments[0])
+                    ?.getAttribute('data-id') || false;
+            """, file_name))
+        except WebDriverException:
+            # Диагностика выбора файла без содержимого, имени и локального пути.
+            try:
+                probe = driver.execute_script("return window.__notesFileProbe || null")
+                print("Диагностика выбора файла:", json.dumps(probe), flush=True)
+            except WebDriverException:
+                print("Диагностика выбора файла недоступна", flush=True)
+            raise
         require(bool(file_id), "У загруженного файла отсутствует идентификатор")
         downloaded = driver.execute_async_script("""
             const done = arguments[arguments.length - 1];
