@@ -73,6 +73,79 @@ final class SqlProfile
         throw new RuntimeException('Маршрут не изолирован: остались подключения приложения');
     }
 
+    /**
+     * Диагностическая выборка завершённых транзакций из кольцевого буфера MySQL.
+     * Серверная область (не одна схема), только выделенный синтетический стенд.
+     * READ WRITE — режим доступа, а не доказательство фактической записи.
+     */
+    public function transactionHistory(): array
+    {
+        $capacity = (int) $this->pdo->query(
+            'SELECT @@global.performance_schema_events_transactions_history_long_size'
+        )->fetchColumn();
+        $consumers = $this->pdo->query(
+            "SELECT NAME, ENABLED FROM performance_schema.setup_consumers
+             WHERE NAME IN ('global_instrumentation','thread_instrumentation',
+                            'events_transactions_current','events_transactions_history_long')"
+        )->fetchAll(PDO::FETCH_KEY_PAIR);
+        foreach (['global_instrumentation', 'thread_instrumentation',
+                  'events_transactions_current', 'events_transactions_history_long'] as $name) {
+            if (($consumers[$name] ?? null) !== 'YES') {
+                throw new RuntimeException('Отключён источник статистики транзакций: ' . $name);
+            }
+        }
+        $instrument = $this->pdo->query(
+            "SELECT COUNT(*) FROM performance_schema.setup_instruments
+             WHERE NAME='transaction' AND ENABLED='YES' AND TIMED='YES'"
+        )->fetchColumn();
+        if ((int) $instrument !== 1 || $capacity < 1 || $capacity > 100000) {
+            throw new RuntimeException('Требуется инструмент transaction с таймером и буфер 1..100000');
+        }
+        $stmt = $this->pdo->query(
+            'SELECT AUTOCOMMIT, ACCESS_MODE, STATE, TIMER_WAIT,
+                    THREAD_ID = PS_CURRENT_THREAD_ID() AS observer
+             FROM performance_schema.events_transactions_history_long'
+        );
+        $groups = [];
+        $seen = 0;
+        $untimed = 0;
+        while ($row = $stmt->fetch()) {
+            ++$seen;
+            if ((int) $row['observer'] === 1) {
+                continue;
+            }
+            if ($row['TIMER_WAIT'] === null) {
+                ++$untimed;
+                continue;
+            }
+            $mode = $row['AUTOCOMMIT'] === 'YES' ? 'autocommit' : 'explicit';
+            $access = $row['ACCESS_MODE'] === 'READ ONLY' ? 'read_only' : 'read_write';
+            $state = $row['STATE'] === 'COMMITTED' ? 'committed' : 'rolled_back';
+            $groups[$mode][$access][$state][] = (float) $row['TIMER_WAIT'] / 1e9;
+        }
+        $result = [];
+        foreach ($groups as $mode => $accesses) {
+            foreach ($accesses as $access => $states) {
+                foreach ($states as $state => $times) {
+                    sort($times, SORT_NUMERIC);
+                    $count = count($times);
+                    $percentile = static fn (float $p): float => round($times[(int) ceil($count * $p) - 1], 6);
+                    $result[$mode][$access][$state] = [
+                        'count' => $count, 'sum_ms' => round(array_sum($times), 6),
+                        'p50_ms' => $percentile(0.50), 'p95_ms' => $percentile(0.95),
+                        'p99_ms' => $percentile(0.99), 'max_ms' => round($times[$count - 1], 6),
+                    ];
+                }
+            }
+        }
+        return [
+            'schema' => 1, 'source' => 'performance_schema.events_transactions_history_long',
+            'scope' => 'isolated_server', 'captured_at' => gmdate(DATE_ATOM),
+            'capacity' => $capacity, 'buffer_rows' => $seen, 'buffer_full' => $seen >= $capacity,
+            'untimed_rows' => $untimed, 'complete_interval' => false, 'groups' => $result,
+        ];
+    }
+
     public function snapshot(bool $slowLog = false): array
     {
         $server = $this->pdo->query(

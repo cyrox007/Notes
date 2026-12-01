@@ -29,7 +29,17 @@ $settings = $admin->query(
 )->fetchAll(PDO::FETCH_KEY_PAIR);
 $settings = array_change_key_case($settings, CASE_LOWER);
 checkSqlProfile($settings['slow_query_log'] === 'OFF' && $settings['general_log'] === 'OFF', 'Ожидался чистый одноразовый стенд');
+$transactionConsumers = $admin->query(
+    "SELECT NAME, ENABLED FROM performance_schema.setup_consumers
+     WHERE NAME IN ('events_transactions_current','events_transactions_history_long')"
+)->fetchAll(PDO::FETCH_KEY_PAIR);
+$transactionInstrument = $admin->query(
+    "SELECT ENABLED,TIMED FROM performance_schema.setup_instruments WHERE NAME='transaction'"
+)->fetch(PDO::FETCH_ASSOC);
 try {
+    $admin->exec("UPDATE performance_schema.setup_instruments SET ENABLED='YES',TIMED='YES' WHERE NAME='transaction'");
+    $admin->exec("UPDATE performance_schema.setup_consumers SET ENABLED='YES'
+        WHERE NAME IN ('events_transactions_current','events_transactions_history_long')");
     $admin->exec("SET GLOBAL log_output='TABLE'");
     $admin->exec('SET GLOBAL long_query_time=0');
     $admin->exec('SET GLOBAL min_examined_row_limit=0');
@@ -151,6 +161,13 @@ try {
             $locker = null;
             $db = null;
         }
+        $pdo->exec("UPDATE notes SET content='autocommit' WHERE id=1");
+        $history = $profile->transactionHistory();
+        checkSqlProfile(($history['groups']['explicit']['read_write']['committed']['count'] ?? 0) > 0
+            && ($history['groups']['explicit']['read_write']['rolled_back']['count'] ?? 0) > 0
+            && ($history['groups']['autocommit']['read_write']['committed']['count'] ?? 0) > 0
+            && $history['complete_interval'] === false,
+            'Не разделены явные транзакции, откат и автокоммит');
         $statement = null;
         $mysqli->close();
         $pdo->exec('DROP TABLE notes');
@@ -158,6 +175,12 @@ try {
         $profile->waitForQuiet();
     }
 } finally {
+    foreach ($transactionConsumers as $name => $enabled) {
+        $admin->exec('UPDATE performance_schema.setup_consumers SET ENABLED=' . $admin->quote($enabled)
+            . ' WHERE NAME=' . $admin->quote($name));
+    }
+    $admin->exec('UPDATE performance_schema.setup_instruments SET ENABLED=' . $admin->quote($transactionInstrument['ENABLED'])
+        . ',TIMED=' . $admin->quote($transactionInstrument['TIMED']) . " WHERE NAME='transaction'");
     $admin->exec('SET GLOBAL general_log=OFF');
     $admin->exec('SET GLOBAL slow_query_log=OFF');
     $admin->exec('SET GLOBAL log_output=' . $admin->quote($settings['log_output']));
