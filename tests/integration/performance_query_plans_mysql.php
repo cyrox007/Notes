@@ -586,6 +586,13 @@ try {
             PDO::ATTR_EMULATE_PREPARES => false,
         ]);
         $db = \Core\DatabaseManager::forConnection($pdo);
+        // Проверяем фактическую схему на том же PDO и отсутствие замены соединения.
+        $connectionId = (int) $db->fetchValue('SELECT CONNECTION_ID()');
+        $legacy = \Core\SchemaReadiness::inspect($root);
+        $shared = \Core\SchemaReadiness::inspect($root, $db);
+        checkPlans($legacy === $shared && $shared['ready'], 'Результат проверки схемы изменился');
+        checkPlans((int) $db->fetchValue('SELECT CONNECTION_ID()') === $connectionId, 'Проверка заменила рабочее PDO');
+        echo "Готовность схемы: прежний и общий PDO-контракты совпали; соединение сохранено.\n";
         $owners = $db->fetchAll('SELECT id FROM users WHERE LEFT(username,11)=:prefix ORDER BY id', ['prefix' => $fixture]);
         checkPlans(count($owners) === 3, 'Не созданы три независимых владельца');
         $counts = [];

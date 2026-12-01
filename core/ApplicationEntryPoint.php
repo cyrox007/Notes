@@ -23,7 +23,11 @@ final class ApplicationEntryPoint
     {
         CrawlerDefense::handleEarlyRequest();
 
-        $schemaState = SchemaReadiness::inspect($root);
+        // Ранняя проверка использует то же непостоянное PDO, что и ядро.
+        // До проверки не запускаем сессии, lifecycle и провайдеры модулей.
+        require_once $root . '/core/RuntimeAutoloader.php';
+        RuntimeAutoloader::register($root);
+        $schemaState = SchemaReadiness::inspect($root, DatabaseManager::getInstance());
         if (!$schemaState['ready']) {
             self::respondSchemaUpgradeRequired($schemaState);
         }

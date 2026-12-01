@@ -30,20 +30,19 @@ final class MessengerSearchService
         $limit = max(1, min(50, $limit));
         $results = [];
 
-        foreach ($this->messenger->listDialogs($userUid) as $dialog) {
-            $haystack = trim(
-                (string) ($dialog['title'] ?? '') . ' ' .
-                (string) ($dialog['last_message_preview'] ?? '')
-            );
-            if (mb_stripos($haystack, $needle, 0, 'UTF-8') === false) {
-                continue;
+        // Тот же поиск по расшифрованному предпросмотру, что и в списке
+        // диалогов. Не материализуем весь список и останавливаемся при лимите.
+        $offset = 0;
+        do {
+            $page = $this->messenger->dialogPage($userUid, $offset, 'all', $needle);
+            foreach ($page['items'] as $dialog) {
+                $results[] = $dialog;
+                if (count($results) >= $limit) {
+                    return $results;
+                }
             }
-
-            $results[] = $dialog;
-            if (count($results) >= $limit) {
-                break;
-            }
-        }
+            $offset = $page['next_offset'];
+        } while ($offset !== null);
 
         return $results;
     }

@@ -50,8 +50,6 @@ final class MessangerSocket
     ): void {
         $this->guard($connection, function () use ($connections, $connection, $userUid, $payload): void {
             $this->activities->touchPresence($userUid);
-            $online = array_fill_keys($this->activities->onlineUids($userUid), true);
-            $lastSeen = $this->activities->lastSeenByUid($userUid);
             $scope = (string) ($payload['scope'] ?? 'all');
             $page = null;
             $notifications = null;
@@ -77,6 +75,9 @@ final class MessangerSocket
                 throw new InvalidArgumentException('Неизвестный режим списка диалогов');
             }
 
+            $dialogIds = $scope === 'all' ? null : array_column($dialogs, 'dialog_id');
+            $online = array_fill_keys($this->activities->onlineUids($userUid, $dialogIds), true);
+            $lastSeen = $this->activities->lastSeenByUid($userUid, $dialogIds);
             foreach ($dialogs as &$dialog) {
                 $onlineCount = 0;
                 foreach ($dialog['participants'] ?? [] as $participant) {
