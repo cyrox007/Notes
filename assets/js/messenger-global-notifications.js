@@ -54,7 +54,8 @@
         }
 
         function showDialogUpdate(dialog) {
-            if (!dialog?.uid || isMuted(dialog.uid)) return;
+            if (!dialog?.uid || isMuted(dialog.uid) ||
+                (dialog.muted_until && Date.parse(String(dialog.muted_until).replace(' ', 'T')) > Date.now())) return;
 
             const title = String(dialog.title || 'Мессенджер').trim() || 'Мессенджер';
             const text = String(dialog.last_message_preview || '').replace(/\s+/g, ' ').trim();
@@ -175,8 +176,8 @@
         }
 
         function requestState() {
-            send('MessangerSocket:get_dialogs', {});
-            send('DialogStateSocket:list', {});
+            send('DialogStateSocket:list', {scope:'muted'});
+            send('MessangerSocket:get_dialogs', {scope:'notifications'});
         }
 
         function displayUser(user) {
@@ -376,6 +377,7 @@
                 // серверная аренда не даёт старым страницам после навигации
                 // надолго занимать процессы PHP на обычном виртуальном хостинге.
                 query.set('wait_seconds', '5');
+                query.set('dialog_scope', 'notifications');
                 const path = '/messenger/realtime/poll?' + query.toString();
                 const endpoint = typeof wspace.path === 'function' ? wspace.path(path) : path;
 

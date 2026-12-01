@@ -40,6 +40,9 @@ final class QueryPlans
             $sql = '';
             $substitutions = $case['substitutions'];
             if ($id === 'core.schema' && ($substitutions['$names'] ?? '') === '__owned_schema_names__') {
+                require_once $root . '/core/DatabasePrefix.php';
+                require_once $root . '/core/ModuleManifest.php';
+                require_once $root . '/core/DatabaseOwnership.php';
                 $namespace = new \Core\DatabasePrefix();
                 $tables = \Core\DatabaseOwnership::fromPackageRoot($root)->tables();
                 $substitutions['$names'] = implode(',', array_map(static fn(string $name): string => "'" . $namespace->name($name) . "'", $tables));

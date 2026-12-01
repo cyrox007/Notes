@@ -42,6 +42,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.dialogRequestId = 0;
             this.dialogPageMode = false;
             this.dialogNextOffset = null;
+            this.dialogFolderCounts = null;
             this.dialogOpenRequest = 0;
             this.dialogSnapshotState = 'loading';
             this.dialogSnapshotTimer = null;
@@ -320,7 +321,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                     this.sendEvent('MessangerSocket:get_dialogs', {});
                     break;
                 case 'get_dialogs':
-                    if (data.scope === 'open' || data.scope === 'forward') break;
+                    if (data.scope === 'open' || data.scope === 'forward' || data.scope === 'notifications') break;
                     if (data.scope === 'page' && (data.request_id !== this.dialogRequestId || data.folder !== this.dialogFolder || data.offset !== this.dialogOffset || data.search !== this.dialogSearch)) break;
                     this.applyDialogs(Array.isArray(data.dialogs) ? data.dialogs : [], data);
                     break;
@@ -366,7 +367,6 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         syncDurableState() {
             this.sendEvent('MessangerSocket:get_dialogs', {});
-            this.sendEvent('DialogStateSocket:list', {});
             if (this.currentDialog?.uid) {
                 this.sendEvent('MessangerSocket:load', { dialog_uid: this.currentDialog.uid });
                 this.sendEvent('ReceiptSocket:list', { dialog_uid: this.currentDialog.uid });
@@ -740,6 +740,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         applyDialogs(dialogs, snapshot = {}) {
             this.dialogPageMode = snapshot.scope === 'page';
+            this.dialogFolderCounts = this.dialogPageMode ? snapshot.folder_counts : null;
             this.dialogNextOffset = this.dialogPageMode && Number.isInteger(snapshot.next_offset) ? snapshot.next_offset : null;
             if (this.el.dialogPagination) this.el.dialogPagination.hidden = !this.dialogPageMode || (!this.dialogHistory.length && this.dialogNextOffset === null);
             if (this.el.dialogPrevious) this.el.dialogPrevious.disabled = !this.dialogHistory.length;
@@ -764,6 +765,9 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 (snapshot.current_dialog_uid === this.currentDialog.uid && snapshot.current_dialog_available !== true))) {
                 // Отсутствие на странице не равно отзыву доступа; проверяем отдельное подтверждение.
                 this.closeCurrentDialog();
+            } else if (this.currentDialog && snapshot.current_dialog_uid === this.currentDialog.uid && snapshot.current_dialog_state) {
+                this.currentDialog = {...this.currentDialog, ...snapshot.current_dialog_state};
+                this.renderChatHeader();
             }
 
             if (this.dialogPageMode && this.pendingOpenUid && !this.dialogMap.has(this.pendingOpenUid)) {

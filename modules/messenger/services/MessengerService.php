@@ -65,7 +65,7 @@ final class MessengerService
     }
 
     /** @return list<array<string, mixed>> */
-    public function listDialogs(string $userUid, ?int $offset = null, int $limit = 51, string $folder = 'all', ?string $dialogUid = null, bool $unreadOnly = false): array
+    public function listDialogs(string $userUid, ?int $offset = null, int $limit = 51, string $folder = 'all', ?string $dialogUid = null, bool $unreadOnly = false, bool $summaryOnly = false): array
     {
         $user = $this->getUserByUid($userUid);
         $userId = (int) $user['id'];
@@ -155,7 +155,10 @@ final class MessengerService
             return [];
         }
 
-        $dialogIds = array_map(static fn (array $row): int => (int) $row['dialog_id'], $rows);
+        // Для уведомлений имена участников групп не нужны; частный чат
+        // сохраняет прежний способ определения имени собеседника.
+        $participantRows = $summaryOnly ? array_filter($rows, static fn(array $row): bool => $row['type'] === 'private') : $rows;
+        $dialogIds = array_map(static fn (array $row): int => (int) $row['dialog_id'], $participantRows);
         $participants = $this->participantsForDialogIds($dialogIds);
 
         foreach ($rows as &$row) {
@@ -198,10 +201,26 @@ final class MessengerService
             }
 
             unset($row['last_message']);
+            if ($summaryOnly) {
+                $row = array_intersect_key($row, array_flip(['uid','title','unread_count','last_message_preview','muted_until']));
+            }
         }
         unset($row);
 
         return $rows;
+    }
+
+    /** Только данные, необходимые счётчику и уведомлениям; все непрочитанные без обрезания. */
+    public function notificationDialogs(string $userUid): array
+    {
+        $items = [];
+        $offset = 0;
+        do {
+            $part = $this->listDialogs($userUid, $offset, 100, 'all', null, true, true);
+            array_push($items, ...$part);
+            $offset += count($part);
+        } while (count($part) === 100);
+        return $items;
     }
 
     /** @return array{items:list<array<string,mixed>>,next_offset:?int} */

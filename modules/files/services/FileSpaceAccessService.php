@@ -143,7 +143,7 @@ final class FileSpaceAccessService
         // не должны становиться доступными через прямой маршрут.
         $chain = $this->chain((int) $space['id'], $nodeId, $includeDeletedTarget);
         $rules = $actor['is_admin'] ? [] : $this->loadRules(
-            (int) $space['id'], array_values(array_unique(array_column($chain, 'key'))), $permissions
+            (int) $space['id'], array_values(array_unique(array_column($chain, 'key'))), $permissions, $actor
         );
         return $this->resolveChainPermissions($actor, $chain, $permissions, $rules);
     }
@@ -192,7 +192,7 @@ final class FileSpaceAccessService
             return (int) $space['owner_user_id'] === $userId ? $versions : [];
         }
         $permissions = ['view', 'restore'];
-        $rules = $actor['is_admin'] ? [] : $this->loadRules($spaceId, array_keys($scopes), $permissions);
+        $rules = $actor['is_admin'] ? [] : $this->loadRules($spaceId, array_keys($scopes), $permissions, $actor);
         $allowed = [];
         foreach ($chains as $key => $chain) {
             $rights = $this->resolveChainPermissions($actor, $chain, $permissions, $rules);
@@ -232,17 +232,29 @@ final class FileSpaceAccessService
         return $nodes;
     }
 
-    private function loadRules(int $spaceId, array $scopes, array $permissions): array
+    private function loadRules(int $spaceId, array $scopes, array $permissions, array $actor): array
     {
         $rights = array_values(array_unique([...$permissions, 'view']));
         $scopeMarks = implode(',', array_fill(0, count($scopes), '?'));
         $rightMarks = implode(',', array_fill(0, count($rights), '?'));
+        // Неприменимые к текущему субъекту правила не передаются в PHP.
+        // Автор проверяется по конкретному узлу; сохраняем allow/deny и наследование.
+        $params = [$spaceId, ...$scopes, ...$rights, $actor['id']];
+        $subjects = ["subject_type IN ('everyone','author')", "(subject_type='user' AND subject_id=?)"];
+        foreach (['role'=>'roles', 'group'=>'groups'] as $type => $key) {
+            if ($actor[$key] !== []) {
+                $subjects[] = "(subject_type='" . $type . "' AND subject_id IN ("
+                    . implode(',', array_fill(0, count($actor[$key]), '?')) . '))';
+                array_push($params, ...$actor[$key]);
+            }
+        }
         $rows = $this->db->fetchAll(
             'SELECT scope_key,permission_key,subject_type,subject_id,effect
              FROM file_space_acl WHERE space_id=?
                AND scope_key IN (' . $scopeMarks . ')
-               AND permission_key IN (' . $rightMarks . ')',
-            [$spaceId, ...$scopes, ...$rights]
+               AND permission_key IN (' . $rightMarks . ')
+               AND (' . implode(' OR ', $subjects) . ')',
+            $params
         );
         $rules = [];
         foreach ($rows as $rule) {
@@ -331,17 +343,7 @@ final class FileSpaceAccessService
             $scopes[] = 'node:' . (int) $item['id'];
         }
         $scopes = array_values(array_unique($scopes));
-        $marks = implode(',', array_fill(0, count($scopes), '?'));
-        $rows = $this->db->fetchAll(
-            'SELECT scope_key,permission_key,subject_type,subject_id,effect
-             FROM file_space_acl WHERE space_id=?
-               AND scope_key IN (' . $marks . ')',
-            [(int) $space['id'], ...$scopes]
-        );
-        $rules = [];
-        foreach ($rows as $rule) {
-            $rules[$rule['scope_key']][$rule['permission_key']][] = $rule;
-        }
+        $rules = $this->loadRules((int) $space['id'], $scopes, $permissions, $actor);
 
         foreach ($items as $item) {
             $id = (int) $item['id'];

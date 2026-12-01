@@ -17,10 +17,10 @@ final class DialogStateSocket
 
     public function list(array $connections, SocketConnection $connection, string $userUid, array $payload = []): void
     {
-        $this->guard($connection, function () use ($connection, $userUid): void {
+        $this->guard($connection, function () use ($connection, $userUid, $payload): void {
             $this->send($connection, [
                 'action' => 'dialog_states',
-                'states' => $this->states->listStates($userUid),
+                'states' => $this->states->listStates($userUid, ($payload['scope'] ?? '') === 'muted'),
             ]);
         });
     }

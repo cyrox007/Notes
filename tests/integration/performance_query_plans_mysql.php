@@ -227,6 +227,16 @@ function checkTrashGrowth(string $root, \Core\DatabaseManager $db, int $owner, i
     };
     $rule('space', 'view', 'allow');
     $rule('space', 'restore', 'allow');
+    // Чужие правила на той же области и ненужные разрешения не должны
+    // попасть в пакет или изменить результат проверки.
+    $db->execute("INSERT INTO file_space_acl(space_id,scope_key,subject_type,subject_id,permission_key,effect)
+        VALUES (?,'space','user',?,'restore','deny'),(?,'space','user',?,'upload','allow')",
+        [$spaceId,$outsider,$spaceId,$owner]);
+    $method = new ReflectionMethod($access, 'loadRules');
+    $filtered = $method->invoke($access, $spaceId, ['space'], ['restore'], $access->actor($owner));
+    checkPlans(count($filtered['space']['restore'] ?? []) === 1 && !isset($filtered['space']['upload']),
+        'В пакет ACL попали чужие или ненужные правила');
+    $db->execute("DELETE FROM file_space_acl WHERE space_id=? AND scope_key='space' AND subject_type='user' AND subject_id=? AND permission_key='restore'",[$spaceId,$outsider]);
     $add = function (?int $parent, string $name, int $version, bool $deleted = false) use ($db, $spaceId, $owner): int {
         $db->execute(
             "INSERT INTO file_space_nodes(uid,space_id,parent_id,node_type,name,created_by,version,is_deleted,deleted_at)
@@ -432,6 +442,20 @@ function checkPagedRegistries(string $root, \Core\DatabaseManager $db, int $owne
     checkPlans(in_array($outsiderUid,array_column($found['items'],'uid'),true),'Контакт вне первой страницы не найден');
     echo "Контакты Messenger: серверный поиск, две страницы, исключение себя подтверждены.\n";
     $reference = $messenger->listDialogs($ownerUid);
+    require_once $root . '/modules/messenger/services/MessengerDialogStateService.php';
+    $stateService = new \App\Services\MessengerDialogStateService($db);
+    $counts = $stateService->folderCounts($ownerUid);
+    checkPlans($counts['active'] + $counts['archive'] === count($reference)
+        && $counts['archive'] === count(array_filter($reference,static fn(array $d): bool => $d['archived_at'] !== null)),
+        'SQL-счётчики папок отличаются от полной выдачи');
+    $unreadFull = $messenger->listDialogs($ownerUid,null,51,'all',null,true);
+    $compact = $messenger->notificationDialogs($ownerUid);
+    $expectedCompact = array_map(static fn(array $row): array => array_intersect_key($row,
+        array_flip(['uid','title','unread_count','last_message_preview','muted_until'])), $unreadFull);
+    checkPlans($compact === $expectedCompact,'Сводка уведомлений отличается от полной выдачи');
+    checkPlans(array_sum(array_column($compact,'unread_count')) === array_sum(array_column($reference,'unread_count')),
+        'Глобальный счётчик зависит от страницы');
+    echo 'Сводка Messenger: ' . count($reference) . ' диалогов, ' . count($compact) . " непрочитанных, без состава групп.\n";
     foreach (['active','archive'] as $folder) {
         $expected = array_values(array_filter($reference, static fn(array $row): bool => ($row['archived_at'] !== null) === ($folder === 'archive')));
         $actual = [];

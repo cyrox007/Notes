@@ -6,6 +6,7 @@ namespace App\Sockets;
 
 use App\Models\DialogModel;
 use App\Services\MessengerActivityService;
+use App\Services\MessengerDialogStateService;
 use App\Services\MessengerService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
@@ -55,6 +56,8 @@ final class MessangerSocket
             $notifications = null;
             $currentUid = '';
             $currentAvailable = null;
+            $currentState = null;
+            $folderCounts = null;
             $offset = 0;
             $folder = 'all';
             $search = '';
@@ -67,13 +70,20 @@ final class MessangerSocket
                 $dialogs = $page['items'];
                 if ($scope === 'page') {
                     // Счётчик и уведомления не должны зависеть от видимой страницы.
-                    $notifications = $this->messenger->listDialogs($userUid, null, 51, 'all', null, true);
+                    $notifications = $this->messenger->notificationDialogs($userUid);
+                    $folderCounts = (new MessengerDialogStateService($this->db))->folderCounts($userUid);
                     $currentUid = trim((string) ($payload['current_dialog_uid'] ?? ''));
                     if ($currentUid !== '' && strlen($currentUid) <= 128) {
-                        $currentAvailable = in_array($currentUid, array_column($dialogs, 'uid'), true)
-                            || $this->messenger->listDialogs($userUid, 0, 1, 'all', $currentUid) !== [];
+                        $current = array_column($dialogs, null, 'uid')[$currentUid] ?? null;
+                        $current ??= $this->messenger->listDialogs($userUid, 0, 1, 'all', $currentUid)[0] ?? null;
+                        $currentAvailable = $current !== null;
+                        if ($currentAvailable) {
+                            $currentState = array_intersect_key($current, array_flip(['pinned_at','archived_at','muted_until']));
+                        }
                     }
                 }
+            } elseif ($scope === 'notifications') {
+                $dialogs = $this->messenger->notificationDialogs($userUid);
             } elseif ($scope === 'open') {
                 $dialogs = $this->messenger->listDialogs($userUid, 0, 1, 'all', $this->requiredString($payload, 'dialog_uid'));
             } elseif ($scope === 'all') {
@@ -86,6 +96,7 @@ final class MessangerSocket
             $online = array_fill_keys($this->activities->onlineUids($userUid, $memberUids), true);
             $lastSeen = $this->activities->lastSeenByUid($userUid, $memberUids);
             foreach ($dialogs as &$dialog) {
+                if ($scope === 'notifications') continue;
                 $onlineCount = 0;
                 foreach ($dialog['participants'] ?? [] as $participant) {
                     $participantUid = (string) ($participant['uid'] ?? '');
@@ -113,6 +124,8 @@ final class MessangerSocket
                 'notification_dialogs' => $notifications,
                 'current_dialog_uid' => $currentUid,
                 'current_dialog_available' => $currentAvailable,
+                'current_dialog_state' => $currentState,
+                'folder_counts' => $folderCounts,
             ]);
         });
     }
