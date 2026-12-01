@@ -66,7 +66,7 @@ try {
         }
         assert.ok(browser.version(), 'Версия штатного браузера отсутствует');
         const sessions = await Promise.all(contexts.map(async context =>
-            (await context.cookies(base)).find(cookie => cookie.name === 'PHPSESSID')?.value));
+            (await context.cookies(base + '/')).find(cookie => cookie.name === 'PHPSESSID')?.value));
         assert.ok(sessions.every(Boolean) && sessions[0] !== sessions[1], 'Нет двух независимых сессий');
     }
     await alice.locator('#new-chat-button').click();
