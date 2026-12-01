@@ -212,7 +212,7 @@ $cases = QueryPlans::catalog($root);
 if (count($cases) < 20) {
     throw new RuntimeException('Недостаточное покрытие реестра критических выборок');
 }
-foreach (['UPDATE users SET is_active=0', 'SELECT 1; DELETE FROM users', 'SELECT id FROM users FOR UPDATE',
+foreach (['UPDATE users SET is_active=0', 'SELECT 1; DELETE FROM users', 'SELECT id FROM users FOR UPDATE', 'SELECT id FROM users FOR SHARE',
     'SELECT SLEEP(1)', 'SELECT GET_LOCK(\'x\',1)', 'SELECT 1 INTO OUTFILE \'/tmp/file\'', 'SELECT /*+ SET_VAR(x=1) */ 1'] as $unsafe) {
     try {
         QueryPlans::assertSelect($unsafe);

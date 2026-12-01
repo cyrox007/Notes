@@ -94,6 +94,11 @@ try {
             $counts[] = (int) $db->fetchValue('SELECT COUNT(*) FROM notes WHERE user_id=:id', ['id' => (int) $row['id']]);
         }
         checkPlans($counts === [80,40,12], 'Не сохранено неравномерное распределение заметок: ' . json_encode($counts));
+        checkPlans(array_column($first['fixture_rows']['personal'], 'notes') === $counts,
+            'Распределение владельцев отсутствует в отчёте или неверно');
+        foreach (['owner_shares','folder_children','board_items','group_messages','global_nodes','owner_defects','owner_permits'] as $key) {
+            checkPlans(($first['fixture_rows']['registries'][$key] ?? 0) >= 80, 'Не зафиксирован объём ' . $key);
+        }
         checkPlans($first['table_rows']['file_shares'] === 80 && $first['table_rows']['defects'] === 80
             && $first['table_rows']['work_permit_documents'] === 80, 'Не наполнены крупные реестры');
         checkPlans((int) $db->fetchValue('SELECT COUNT(*) FROM task_board_members WHERE user_id=:id', ['id' => $owners[2]['id']]) === 0,
@@ -103,7 +108,8 @@ try {
 
         runPlanCommand($root, $dataset);
         $second = json_decode(runPlanCommand($root, $command), true, 64, JSON_THROW_ON_ERROR);
-        checkPlans($first['table_rows'] === $second['table_rows'], 'Повторное наполнение изменило число строк');
+        checkPlans($first['table_rows'] === $second['table_rows'] && $first['fixture_rows'] === $second['fixture_rows'],
+            'Повторное наполнение изменило число строк или распределение');
         $only = json_decode(runPlanCommand($root, [...$command, '--case=notes.personal.first']), true, 64, JSON_THROW_ON_ERROR);
         checkPlans(array_keys($only['cases']) === ['notes.personal.first'], 'Не работает выбор одной пробы');
         runPlanCommand($root, [...$command, '--case=SELECT 1'], 1);

@@ -104,6 +104,7 @@ final class QueryPlans
         }
         $grammar = preg_replace("~'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"~", "''", $sql);
         if (!preg_match('/^\s*SELECT\b/i', $grammar)
+            || preg_match('/\bFOR\s+SHARE\b/i', $grammar)
             || preg_match('/\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|CREATE|TRUNCATE|CALL|DO|SET|INTO|OUTFILE|DUMPFILE|LOCK|UNLOCK|GRANT|REVOKE|LOAD|HANDLER|EXECUTE|PREPARE|PROCEDURE)\b/i', $grammar)) {
             throw new RuntimeException('Разрешены только безопасные SELECT');
         }
@@ -201,7 +202,8 @@ final class QueryPlans
             }
         }
         return [
-            'owner' => $owner, 'board' => (int) $board, 'folder' => (int) $folder,
+            'owner' => $owner, 'secondary' => (int) $users[1]['id'], 'outsider' => (int) $users[2]['id'],
+            'board' => (int) $board, 'folder' => (int) $folder,
             'dialog' => (int) $dialog, 'space' => (int) $space, 'object' => (int) $object,
             'service' => (int) $service, 'task_id' => (int) $task['id'], 'task_created' => $task['created_at'],
             'message_id' => (int) $message, 'search' => '%Performance%', 'user_search' => '%' . $prefix . '%',
@@ -211,6 +213,34 @@ final class QueryPlans
             'year_start' => gmdate('Y-m-d H:i:s', time() - 86400 * 180),
             'year_end' => gmdate('Y-m-d H:i:s', time() + 86400 * 180),
         ];
+    }
+
+    /** Фактическое распределение; идентификаторы владельцев в отчёт не попадают. */
+    private static function fixtureRows(DatabaseManager $db, array $context): array
+    {
+        $personal = [];
+        foreach (['owner', 'secondary', 'outsider'] as $role) {
+            $id = $context[$role];
+            foreach (['notes' => 'user_id', 'tasks' => 'user_id', 'user_files' => 'user_id',
+                'calendar_events' => 'owner_user_id', 'notifications' => 'recipient_user_id'] as $table => $column) {
+                $personal[$role][$table] = (int) $db->fetchValue(
+                    'SELECT COUNT(*) FROM ' . $table . ' WHERE ' . $column . '=?', [$id]);
+            }
+        }
+        $registries = [];
+        foreach ([
+            'owner_shares' => ['file_shares','owner_user_id','owner'],
+            'folder_children' => ['user_files','parent_id','folder'],
+            'board_items' => ['task_board_items','board_id','board'],
+            'group_messages' => ['messages','dialog_id','dialog'],
+            'global_nodes' => ['file_space_nodes','space_id','space'],
+            'owner_defects' => ['defects','registered_by_user_id','owner'],
+            'owner_permits' => ['work_permit_documents','created_by_user_id','owner'],
+        ] as $key => [$table, $column, $scope]) {
+            $registries[$key] = (int) $db->fetchValue(
+                'SELECT COUNT(*) FROM ' . $table . ' WHERE ' . $column . '=?', [$context[$scope]]);
+        }
+        return ['personal' => $personal, 'registries' => $registries];
     }
 
     /** Повторяемые именованные параметры преобразуются в позиционные с типами. */
@@ -332,6 +362,7 @@ final class QueryPlans
             }
             $result = ['schema' => 1, 'valid' => true, 'commit_sha' => $sha, 'mysql' => $version,
                 'dbprefix_enabled' => $pdo->namespace->prefix !== '', 'table_rows' => $tables,
+                'fixture_rows' => self::fixtureRows($db, $context),
                 'max_execution_time_ms' => 3000, 'cases' => []];
             foreach ($cases as $id => $case) {
                 try {
