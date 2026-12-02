@@ -252,6 +252,32 @@ try {
     $version = $applier->readLiveVersion();
     liveApplyAssert($version['version'] === $oldVersion && $version['version_code'] === $oldCode, 'rollback version verification failed');
 
+    // Патч не меняет номер версии, но обязан изменить проверенные файлы.
+    $patchDir = $temp . '/same-version-candidate';
+    $patchFiles = $oldFiles;
+    $patchFiles['index.php'] = "<?php echo 'patched';\n";
+    liveApplyCandidate($patchDir, $oldVersion, $oldCode, $patchFiles);
+    $baseIdentity = UpdateLiveApplier::releaseIdentity($live);
+    $wrongBaseRejected = false;
+    try {
+        $applier->prepareCodeSwitch('live-contract-001', $patchDir, $backupDir, str_repeat('f', 64));
+    } catch (RuntimeException $error) {
+        $wrongBaseRejected = str_contains($error->getMessage(), 'подписанному патчу');
+    }
+    liveApplyAssert($wrongBaseRejected, 'план переключения принял чужой исходный хеш');
+    $patchPlan = $applier->prepareCodeSwitch('live-contract-001', $patchDir, $backupDir, $baseIdentity['code_sha256']);
+    $applier->switchPrepared($patchPlan);
+    liveApplyAssert($applier->readLiveVersion() === ['version'=>$oldVersion,'version_code'=>$oldCode]
+        && file_get_contents($live . '/index.php') === $patchFiles['index.php']
+        && UpdateLiveApplier::releaseIdentity($live)['code_sha256'] !== $baseIdentity['code_sha256'],
+        'патч не изменил код либо изменил номер версии');
+    liveApplyAssert(file_get_contents($live . '/.env') === "SECRET=must-survive\n"
+        && file_get_contents($live . '/uploads/customer.bin') === "user-data-survives\n",
+        'патч изменил пользовательские данные');
+    $applier->restoreCode('live-contract-001', $backupDir, $patchDir);
+    liveApplyAssert(UpdateLiveApplier::releaseIdentity($live) === $baseIdentity,
+        'откат патча той же версии не восстановил исходный хеш кода');
+
     // State graph: same external journal remains the source of truth.
     $journal = new UpdateTransactionJournal($stateRoot, $live);
     $packageSha = str_repeat('a', 64);

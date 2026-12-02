@@ -67,6 +67,18 @@ final class UpdateLiveApplier
         $this->databaseRestorer = new UpdateDatabaseRestorer();
     }
 
+    /** @return array{version:string,version_code:int,code_sha256:string} */
+    public static function releaseIdentity(string $root): array
+    {
+        $resolved = realpath($root);
+        if (!is_string($resolved) || !is_dir($resolved) || is_link($root)) {
+            throw new RuntimeException('Не удалось определить исходный корень патча');
+        }
+        $version = (new UpdateCandidateVerifier($resolved, self::PRESERVED_ROOTS))->readLiveVersion();
+        $files = (new UpdateFileMutator($resolved, self::PRESERVED_ROOTS))->releaseFiles();
+        return $version + ['code_sha256' => UpdateFileMutator::mapSha256($files)];
+    }
+
     /**
      * Запрещает mutable-путь внутри release-owned корня, пока он не описан
      * отдельным правилом исключения пофайлового updater.
@@ -113,9 +125,10 @@ final class UpdateLiveApplier
     /**
      * @return array{scratch_dir:string,plan_path:string,plan_sha256:string,transaction_id:string,entries:list<string>}
      */
-    public function prepareCodeSwitch(string $transactionId, string $candidateDir, string $backupDir): array
-    {
-        return $this->codeSwitcher->prepare($transactionId, $candidateDir, $backupDir);
+    public function prepareCodeSwitch(
+        string $transactionId, string $candidateDir, string $backupDir, ?string $baseCodeSha256 = null
+    ): array {
+        return $this->codeSwitcher->prepare($transactionId, $candidateDir, $backupDir, $baseCodeSha256);
     }
 
     /**

@@ -198,7 +198,7 @@ final class AdminUpdateService
 
         $targetVersionCode = (int) ($check['target_version_code'] ?? 0);
         $packageSha256 = strtolower(trim((string) ($check['package_sha256'] ?? '')));
-        if ($targetVersionCode <= Version::VERSION_CODE
+        if ($targetVersionCode < Version::VERSION_CODE
             || preg_match('/^[0-9a-f]{64}$/', $packageSha256) !== 1) {
             throw new RuntimeException('Сервер обновлений вернул некорректную привязку релиза');
         }
@@ -228,7 +228,7 @@ final class AdminUpdateService
 
         $targetVersionCode = (int) ($check['target_version_code'] ?? 0);
         $packageSha256 = strtolower(trim((string) ($check['package_sha256'] ?? '')));
-        if ($targetVersionCode <= Version::VERSION_CODE
+        if ($targetVersionCode < Version::VERSION_CODE
             || preg_match('/^[0-9a-f]{64}$/', $packageSha256) !== 1) {
             throw new RuntimeException('Сервер обновлений вернул некорректную привязку релиза');
         }

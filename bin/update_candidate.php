@@ -143,7 +143,8 @@ try {
     (new UpdateArchiveInspector())->inspect($packagePath);
 
     if (
-        !hash_equals((string) ($journalState['package_sha256'] ?? ''), $package['sha256'])
+        ($journalState['base_code_sha256'] ?? null) !== ($manifest['base_code_sha256'] ?? null)
+        || !hash_equals((string) ($journalState['package_sha256'] ?? ''), $package['sha256'])
         || (int) ($journalState['target_version_code'] ?? -1) !== (int) $manifest['version_code']
         || (string) ($journalState['target_version'] ?? '') !== (string) $manifest['version']
         || !hash_equals((string) ($stageMetadata['package_sha256'] ?? ''), $package['sha256'])

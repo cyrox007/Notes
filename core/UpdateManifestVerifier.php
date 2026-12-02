@@ -164,6 +164,14 @@ final class UpdateManifestVerifier
             return 'requires_php is invalid';
         }
 
+        // Патч этой же версии подписывает точную исходную карту файлов.
+        if (array_key_exists('base_code_sha256', $manifest)
+            && (!is_string($manifest['base_code_sha256'])
+                || preg_match('/^[0-9a-f]{64}$/D', $manifest['base_code_sha256']) !== 1
+                || $manifest['min_source_version_code'] !== $manifest['version_code'])) {
+            return 'base_code_sha256 requires a valid SHA-256 and exact source version_code';
+        }
+
         $package = $manifest['package'];
         if (!is_array($package) || array_is_list($package)) {
             return 'package must be an object';

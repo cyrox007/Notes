@@ -186,6 +186,105 @@ try {
     }
     updateAssert($downgradeRejected, 'same-version/downgrade update was not rejected');
 
+    // Подписанный патч привязан к точной установленной сборке.
+    require_once $root . '/core/UpdateLiveApplier.php';
+    require_once $root . '/core/UpdateVerifiedStage.php';
+    require_once $root . '/core/UpdateTransactionJournal.php';
+    $live = $temp . '/patch-base';
+    updateAssert(mkdir($live . '/core', 0700, true), 'Не создана исходная сборка патча');
+    $versionSource = "<?php\nnamespace Core;\nclass Version { public const VERSION = '"
+        . Version::VERSION . "'; public const VERSION_CODE = " . Version::VERSION_CODE . "; }\n";
+    file_put_contents($live . '/core/Version.php', $versionSource);
+    file_put_contents($live . '/index.php', "<?php echo 'old';\n");
+    file_put_contents($live . '/.env', "PRIVATE=original\n");
+    $base = \Core\UpdateLiveApplier::releaseIdentity($live);
+    file_put_contents($live . '/.env', "PRIVATE=changed\n");
+    updateAssert(\Core\UpdateLiveApplier::releaseIdentity($live) === $base, 'Патч учитывает пользовательское окружение');
+
+    $patchPath = $temp . '/workspace-organizer-patch.zip';
+    $zip = new ZipArchive();
+    updateAssert($zip->open($patchPath, ZipArchive::CREATE | ZipArchive::EXCL) === true, 'Не создан ZIP патча');
+    $zip->addFromString('workspace-organizer-patch/core/Version.php', $versionSource);
+    $zip->addFromString('workspace-organizer-patch/index.php', "<?php echo 'patched';\n");
+    updateAssert($zip->close(), 'Не записан ZIP патча');
+    $patch = $manifest;
+    $patch['version'] = Version::VERSION;
+    $patch['version_code'] = Version::VERSION_CODE;
+    $patch['min_source_version_code'] = Version::VERSION_CODE;
+    $patch['requires_php'] = '8.4.0';
+    $patch['base_code_sha256'] = $base['code_sha256'];
+    $patch['package'] = [
+        'filename' => basename($patchPath), 'sha256' => hash_file('sha256', $patchPath),
+        'size' => filesize($patchPath), 'format' => 'zip',
+    ];
+    $signPatch = static function (array $value) use ($keyId, $secretKey): array {
+        $bytes = json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        return [$bytes, UpdateManifestVerifier::SIGNATURE_PREFIX . '.' . $keyId . '.'
+            . UpdateManifestVerifier::base64UrlEncode(sodium_crypto_sign_detached(
+                UpdateManifestVerifier::DOMAIN . $bytes, $secretKey
+            ))];
+    };
+    [$patchBytes, $patchToken] = $signPatch($patch);
+    $signedPatch = $verifier->verify($patchBytes, $patchToken);
+    updateAssert($signedPatch['valid'], 'Подписанный патч той же версии отклонён');
+    $patchStager = new UpdatePackageStager($live);
+    $patchStager->assertCompatibility($signedPatch['manifest'], Version::VERSION_CODE, PHP_VERSION);
+    $patchStage = $patchStager->stage($signedPatch['manifest'], $patchBytes, $patchToken,
+        $patchPath, $stageRoot, Version::VERSION_CODE, PHP_VERSION);
+    $stageVerifier = new \Core\UpdateVerifiedStage($live, $verifier);
+    $verifiedPatch = $stageVerifier->inspect($patchStage['stage_dir'], Version::VERSION_CODE, $patch['package']['sha256']);
+    updateAssert($verifiedPatch['manifest']['base_code_sha256'] === $base['code_sha256'], 'Исходная сборка потеряна при повторной проверке stage');
+
+    $journal = new \Core\UpdateTransactionJournal($temp . '/patch-state', $live);
+    $identity = [
+        'transaction_id' => 'same-version-patch-001',
+        'installed_version' => Version::VERSION, 'installed_version_code' => Version::VERSION_CODE,
+        'target_version' => Version::VERSION, 'target_version_code' => Version::VERSION_CODE,
+        'package_sha256' => $patch['package']['sha256'], 'stage_dir' => $patchStage['stage_dir'],
+        'base_code_sha256' => $base['code_sha256'],
+    ];
+    $record = $journal->initialize($identity);
+    updateAssert($record['base_code_sha256'] === $base['code_sha256']
+        && $journal->initialize($identity)['created_at'] === $record['created_at'], 'Журнал не сохраняет идентичность патча');
+    $reject = static function (callable $call, string $reason): void {
+        try {
+            $call();
+        } catch (RuntimeException) {
+            return;
+        }
+        throw new RuntimeException($reason);
+    };
+    $reject(static fn () => $journal->initialize(array_replace($identity, ['base_code_sha256' => str_repeat('b', 64)])),
+        'Транзакция приняла другую исходную сборку');
+    $withoutBase = $identity;
+    unset($withoutBase['base_code_sha256']);
+    $reject(static fn () => $journal->initialize($withoutBase), 'Журнал принял равную версию без привязки');
+    $reject(static fn () => $patchStager->assertCompatibility($patch, Version::VERSION_CODE - 1, PHP_VERSION),
+        'Патч ошибочно разрешён для другой версии');
+    $reject(static fn () => $patchStager->assertCompatibility($patch, Version::VERSION_CODE, '8.3.99'),
+        'Патч проигнорировал требуемую версию PHP');
+    $wrongVersion = array_replace($patch, ['version' => 'other-version']);
+    $reject(static fn () => $patchStager->assertCompatibility($wrongVersion, Version::VERSION_CODE, PHP_VERSION),
+        'Патч ошибочно разрешён для другого имени версии');
+    $wrongBase = array_replace($patch, ['base_code_sha256' => str_repeat('b', 64)]);
+    [$wrongBytes, $wrongToken] = $signPatch($wrongBase);
+    updateAssert($verifier->verify($wrongBytes, $patchToken)['code'] === 'invalid_signature', 'Подмена хеша базы не нарушила подпись');
+    updateAssert($verifier->verify($wrongBytes, $wrongToken)['valid'], 'Корректно подписанный тест несовместимости недействителен');
+    $reject(static fn () => $patchStager->assertCompatibility($wrongBase, Version::VERSION_CODE, PHP_VERSION),
+        'Подписанная, но чужая база принята');
+    foreach (['bad', null] as $invalidBase) {
+        [$badBytes, $badToken] = $signPatch(array_replace($patch, ['base_code_sha256' => $invalidBase]));
+        updateAssert($verifier->verify($badBytes, $badToken)['code'] === 'invalid_manifest', 'Некорректная база патча принята');
+    }
+    [$badBytes, $badToken] = $signPatch(array_replace($patch, ['min_source_version_code' => Version::VERSION_CODE - 1]));
+    updateAssert($verifier->verify($badBytes, $badToken)['code'] === 'invalid_manifest', 'Патч допускает диапазон исходных версий');
+
+    file_put_contents($live . '/index.php', "<?php echo 'patched';\n");
+    clearstatcache();
+    $reject(static fn () => $stageVerifier->inspect($patchStage['stage_dir'], Version::VERSION_CODE, $patch['package']['sha256']),
+        'Повторное применение к изменённому коду не было отклонено');
+    updateAssert(file_get_contents($live . '/.env') === "PRIVATE=changed\n", 'Изменено пользовательское окружение');
+
     $registry = require $root . '/config/update_trusted_keys.php';
     updateAssert(is_array($registry), 'update trusted-key registry must return an array');
     $defaultVerifier = new UpdateManifestVerifier();

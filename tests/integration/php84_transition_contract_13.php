@@ -46,6 +46,37 @@ foreach (['index.php', 'install.php', 'ws_server/server.php', 'core.php'] as $pa
 echo 'Идентичность 1.3, барьер публикации и совместимость пакета подтверждены.' . PHP_EOL;
 
 
+// Проверяем русские сообщения и UTF-8 JSON, в Windows — из двух кодовых страниц.
+$cliProbe = <<<'PHP'
+require $argv[1] . '/core/CliRuntime.php';
+require $argv[1] . '/core/UpdateExternalCliSupport.php';
+if (PHP_OS_FAMILY === 'Windows' && !sapi_windows_cp_set((int) $argv[2])) exit(6);
+if ($argv[3] === 'external') { \Core\UpdateExternalCliSupport::assertCli(); }
+elseif ($argv[3] === 'hidden') { \Core\CliRuntime::assertCliHidden(); }
+else { \Core\CliRuntime::assertCli(); }
+if (PHP_OS_FAMILY === 'Windows' && sapi_windows_cp_get() !== 65001) exit(7);
+\Core\CliRuntime::writeJson(['message'=>'Проверка обновления'], true);
+fwrite(STDERR, 'Русская диагностика' . PHP_EOL);
+PHP;
+foreach ([866, 1251] as $page) {
+    foreach (['normal','hidden','external'] as $mode) {
+        $process = proc_open([PHP_BINARY, '-r', $cliProbe, $root, (string) $page, $mode],
+            [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']], $pipes, $root, null, ['bypass_shell'=>true]);
+        transitionAssert(is_resource($process), 'Не удалось запустить проверку кодировки CLI');
+        fclose($pipes[0]);
+        $stdout = stream_get_contents($pipes[1]);
+        $stderr = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $status = proc_close($process);
+        transitionAssert($status === 0 && is_string($stdout)
+            && json_decode($stdout, true, 16, JSON_THROW_ON_ERROR) === ['message'=>'Проверка обновления']
+            && trim((string) $stderr) === 'Русская диагностика',
+            'Нарушена кодировка CLI или машинного вывода: ' . $mode . '/' . $page);
+    }
+}
+echo 'Русский CLI и JSON: проверены три входа.' . PHP_EOL;
+
 // Проверяем состав замороженного исполнителя в отдельном процессе,
 // без случайной загрузки описаний БД из полного исходного дерева.
 require_once $root . '/core/UpdateExternalRuntime.php';

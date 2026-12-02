@@ -102,6 +102,8 @@ jobs:
         run: |
           # Проверяем новый минимум и сохранённые платформенные контракты.
           $tests = @(
+            'signed_update_foundation_contract.php',
+            'updater_live_apply_contract.php',
             'php84_transition_contract_13.php',
             'php83_foundation_contract.php',
             'php83_runtime_contract.php',

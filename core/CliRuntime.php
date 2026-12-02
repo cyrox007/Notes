@@ -29,6 +29,12 @@ final class CliRuntime
             exit($exitCode);
         }
 
+        // PHP использует UTF-8 для исходников и машинного JSON. Не меняем
+        // кодировку перенаправленных потоков и не запускаем shell.
+        if (PHP_OS_FAMILY === 'Windows' && function_exists('sapi_windows_cp_set')) {
+            @sapi_windows_cp_set(65001);
+        }
+
         if (version_compare(PHP_VERSION, self::MINIMUM_PHP_VERSION, '>=')) {
             return;
         }
@@ -52,6 +58,12 @@ final class CliRuntime
         if (PHP_SAPI !== 'cli') {
             http_response_code(404);
             exit;
+        }
+
+        // PHP использует UTF-8 для исходников и машинного JSON. Не меняем
+        // кодировку перенаправленных потоков и не запускаем shell.
+        if (PHP_OS_FAMILY === 'Windows' && function_exists('sapi_windows_cp_set')) {
+            @sapi_windows_cp_set(65001);
         }
 
         if (version_compare(PHP_VERSION, self::MINIMUM_PHP_VERSION, '>=')) {

@@ -194,6 +194,9 @@ try {
         );
     }
     $manifest = $verification['manifest'];
+    if (array_key_exists('base_code_sha256', $manifest)) {
+        throw new RuntimeException('Патч той же версии применяется штатным обновлятором, не bootstrap старых установок');
+    }
 
     $stager = new UpdatePackageStager($appRoot);
     $stager->assertCompatibility($manifest, $sourceVersionCode, PHP_VERSION);

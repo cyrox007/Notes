@@ -511,9 +511,25 @@ final class UpdateApplyCommand
                 $liveVersion = $applier->readLiveVersion();
                 $this->assertVersion($journalState, $liveVersion, false,
                     'Рабочая версия изменилась после предварительной проверки');
+                // Патч той же версии повторно проверяется старым доверенным
+                // runtime непосредственно до destructive boundary.
+                $baseCodeSha256 = null;
+                if ((int) $journalState['target_version_code'] === (int) $journalState['installed_version_code']) {
+                    require_once __DIR__ . '/UpdateVerifiedStage.php';
+                    $signed = (new UpdateVerifiedStage($this->appRoot))->inspect(
+                        (string) $journalState['stage_dir'],
+                        (int) $journalState['target_version_code'],
+                        (string) $journalState['package_sha256']
+                    );
+                    $baseCodeSha256 = $signed['manifest']['base_code_sha256'] ?? null;
+                    if (!is_string($baseCodeSha256)
+                        || !hash_equals($baseCodeSha256, (string) ($journalState['base_code_sha256'] ?? ''))) {
+                        throw new RuntimeException('Транзакция не соответствует подписанной исходной сборке патча');
+                    }
+                }
                 // План фиксируется до изменения первого рабочего файла.
                 $plan = $applier->prepareCodeSwitch($transactionId,
-                    $candidate['candidate_dir'], $verifiedBackup['backup_dir']);
+                    $candidate['candidate_dir'], $verifiedBackup['backup_dir'], $baseCodeSha256);
                 $journalState = $stateMachine->markLiveMutationStarted($transactionId, [
                     'started_at' => time(), 'target_version' => $candidate['target_version'],
                     'target_version_code' => $candidate['target_version_code'], 'plan' => $plan,

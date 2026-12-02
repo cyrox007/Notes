@@ -50,7 +50,7 @@ final class UpdateTransactionJournal
     }
 
     /**
-     * @param array{transaction_id:string,installed_version:string,installed_version_code:int,target_version:string,target_version_code:int,package_sha256:string,stage_dir:string} $identity
+     * @param array{transaction_id:string,installed_version:string,installed_version_code:int,target_version:string,target_version_code:int,package_sha256:string,stage_dir:string,base_code_sha256?:?string} $identity
      * @return array<string,mixed>
      */
     public function initialize(array $identity): array
@@ -75,6 +75,7 @@ final class UpdateTransactionJournal
                 'installed_version_code' => $identity['installed_version_code'],
                 'target_version' => $identity['target_version'],
                 'target_version_code' => $identity['target_version_code'],
+                'base_code_sha256' => $identity['base_code_sha256'],
                 'package_sha256' => $identity['package_sha256'],
                 'stage_dir' => $identity['stage_dir'],
                 'live_mutation_started' => false,
@@ -162,7 +163,7 @@ final class UpdateTransactionJournal
 
     /**
      * @param array<string,mixed> $identity
-     * @return array{transaction_id:string,installed_version:string,installed_version_code:int,target_version:string,target_version_code:int,package_sha256:string,stage_dir:string}
+     * @return array{transaction_id:string,installed_version:string,installed_version_code:int,target_version:string,target_version_code:int,package_sha256:string,stage_dir:string,base_code_sha256?:?string}
      */
     private function normalizeIdentity(array $identity): array
     {
@@ -179,8 +180,13 @@ final class UpdateTransactionJournal
 
         $transactionId = trim($identity['transaction_id']);
         $this->validateTransactionId($transactionId);
-        if ($identity['target_version_code'] <= $identity['installed_version_code']) {
-            throw new RuntimeException('Updater transaction target must be newer than installed version');
+        $base = $identity['base_code_sha256'] ?? null;
+        $sameVersion = $identity['target_version_code'] === $identity['installed_version_code'];
+        if ($identity['target_version_code'] < $identity['installed_version_code']
+            || ($sameVersion && (!is_string($base) || preg_match('/^[0-9a-f]{64}$/D', $base) !== 1
+                || $identity['installed_version'] !== $identity['target_version']))
+            || (!$sameVersion && $base !== null)) {
+            throw new RuntimeException('Updater transaction target must be newer or an exact signed same-version patch');
         }
 
         $packageSha = strtolower(trim($identity['package_sha256']));
@@ -203,6 +209,7 @@ final class UpdateTransactionJournal
             'installed_version_code' => $identity['installed_version_code'],
             'target_version' => trim($identity['target_version']),
             'target_version_code' => $identity['target_version_code'],
+            'base_code_sha256' => $base,
             'package_sha256' => $packageSha,
             'stage_dir' => $stage,
         ];
@@ -219,8 +226,9 @@ final class UpdateTransactionJournal
             'target_version_code',
             'package_sha256',
             'stage_dir',
+            'base_code_sha256',
         ] as $key) {
-            if (($journal[$key] ?? null) !== $identity[$key]) {
+            if (($journal[$key] ?? null) !== ($identity[$key] ?? null)) {
                 throw new RuntimeException("Updater transaction id is already bound to different {$key}");
             }
         }

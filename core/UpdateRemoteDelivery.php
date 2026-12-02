@@ -75,7 +75,7 @@ final class UpdateRemoteDelivery
         $status = 'update_available';
         $available = true;
         $compatibilityMessage = null;
-        if ($targetVersionCode === $currentVersionCode) {
+        if ($targetVersionCode === $currentVersionCode && !array_key_exists('base_code_sha256', $manifest)) {
             $status = 'up_to_date';
             $available = false;
         } elseif ($targetVersionCode < $currentVersionCode) {
@@ -157,9 +157,7 @@ final class UpdateRemoteDelivery
             $expectedPackageSha256
         );
 
-        // Unlike check(), staging is an action. It must fail closed for
-        // same-version, downgrade, source-floor and PHP incompatibility before
-        // a stage directory or package download is created.
+        // До загрузки проверяем версию, точную исходную сборку патча и PHP.
         $this->stager->assertCompatibility($manifest, $currentVersionCode, $currentPhpVersion);
 
         $expectedBytes = (int) ($package['size'] ?? 0);
@@ -229,6 +227,7 @@ final class UpdateRemoteDelivery
                 'channel' => $channel,
                 'target_version' => (string) $manifest['version'],
                 'target_version_code' => (int) $manifest['version_code'],
+                'base_code_sha256' => $manifest['base_code_sha256'] ?? null,
                 'source_commit' => (string) $manifest['source_commit'],
                 'key_id' => $resolved['key_id'],
                 'package_url' => $packageUrl,

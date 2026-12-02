@@ -193,6 +193,7 @@ try {
         'target_version' => (string) $manifest['version'],
         'target_version_code' => (int) $manifest['version_code'],
         'package_sha256' => $package['sha256'],
+        'base_code_sha256' => $manifest['base_code_sha256'] ?? null,
         'stage_dir' => $stageDir,
     ]);
     if (($journalState['live_mutation_started'] ?? true) !== false) {
