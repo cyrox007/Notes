@@ -292,7 +292,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         scheduleReconnect() {
             if (this.sessionUnavailable || this.transportSuspended || this.reconnectTimer) return;
-            const delay = Math.min(10000, 1000 * (2 ** Math.min(this.reconnectAttempt, 3)));
+            const base = 1000 * (2 ** Math.min(this.reconnectAttempt, 3));
+            const delay = base + Math.floor(Math.random() * (Math.min(10000, base * 2) - base));
             this.reconnectAttempt += 1;
             this.reconnectTimer = pageScope.setTimeout(() => {
                 this.reconnectTimer = null;
