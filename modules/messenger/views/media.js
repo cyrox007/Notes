@@ -212,6 +212,10 @@ const setActivity = (activity, active, dialogUid) => {
         pasteRemove.addEventListener('click', clearPastePreview);
 
         const uploadBinary = (file) => new Promise((resolve, reject) => {
+            if (app.currentDialog?.encryption_mode !== 'server_encrypted') {
+                reject(new Error('Обычная загрузка в защищённый диалог запрещена'));
+                return;
+            }
             if (!app.currentDialog?.uid) {
                 reject(new Error('Сначала выберите диалог'));
                 return;
@@ -243,7 +247,7 @@ const setActivity = (activity, active, dialogUid) => {
         });
 
         const sendFiles = async (files) => {
-            if (uploading) return false;
+            if (uploading || app.currentDialog?.encryption_mode !== 'server_encrypted') return false;
             const list = Array.from(files || []).filter((file) => file instanceof File);
             if (list.length === 0) return false;
             if (!app.currentDialog?.uid) {
@@ -306,6 +310,7 @@ const setActivity = (activity, active, dialogUid) => {
 
         const originalSubmitComposer = app.submitComposer.bind(app);
         app.submitComposer = () => {
+            if (app.currentDialog?.encryption_mode !== 'server_encrypted') return;
             if (pendingPasteFiles.length > 0 && !app.editing) {
                 const files = [...pendingPasteFiles];
                 sendFiles(files).then((sent) => {
