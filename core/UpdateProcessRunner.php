@@ -18,8 +18,8 @@ final class UpdateProcessRunner implements UpdateCommandRunner
 {
     private const int MAX_CAPTURE_BYTES = 1048576;
     private const int READ_CHUNK_BYTES = 65536;
-    // Технический предел-флаг: при его пересечении немедленно прерываем
-    // дочернюю команду, не дожидаясь общего тайм-аута.
+    // Бюджет произведённого вывода Windows. Сам приёмник физически
+    // сохраняет не более MAX_CAPTURE_BYTES на канал.
     private const int TEMP_OUTPUT_LIMIT_BYTES = 8388608;
     private const int TEMP_TOTAL_LIMIT_BYTES = 16777216;
     private const int TEMP_DISK_RESERVE_BYTES = 134217728;
@@ -132,107 +132,326 @@ final class UpdateProcessRunner implements UpdateCommandRunner
     }
 
     /**
-     * Windows: вывод дочерней команды направляется в защищённые временные
-     * файлы, поскольку неблокирующий ввод-вывод из proc_open там ненадёжен.
-     * Файлы удаляются при любом штатном исходе. При превышении бюджета
-     * дочерняя команда завершается с кодом 125. Случайный неконтролируемый
-     * всплеск между проверками может ненадолго превысить установленную границу;
-     * механизм не является файловой квотой ОС.
+     * Windows: PowerShell/.NET читает оба канала параллельно, а файлы
+     * принадлежат только ограниченному приёмнику, не дочерней команде.
+     * Максимум записываемых данных — 1 МиБ на поток и 64 байта статуса.
+     * Отсутствие безопасного приёмника не разрешает старую прямую запись.
      *
      * @param list<string> $command
      * @return array{code:int,stdout:string,stderr:string}
      */
-    private function runWithTemporaryFiles(array $command, string $cwd, int $timeoutSeconds): array
-    {
+    private function runWithTemporaryFiles(
+        array $command,
+        string $cwd,
+        int $timeoutSeconds,
+        ?string $bridgeExecutable = null
+    ): array {
         $temporaryDirectory = self::temporaryOutputDirectory();
-        self::removeStaleTemporaryOutput($temporaryDirectory);
-        self::assertTemporaryDiskReserve($temporaryDirectory);
-        $stdoutPath = self::createTemporaryOutputFile($temporaryDirectory, 'notes-up-out-');
-        if (!is_string($stdoutPath)) {
-            throw new RuntimeException('Не удалось создать временный файл stdout обновлятора');
+        $bridgeExecutable ??= self::windowsBridgeExecutable();
+        $lockPath = $temporaryDirectory . DIRECTORY_SEPARATOR . 'notes-up-bounded.lock';
+        if (is_link($lockPath) || (file_exists($lockPath) && !is_file($lockPath))) {
+            throw new RuntimeException('Небезопасный файл блокировки вывода обновлятора');
         }
-
-        $stderrPath = self::createTemporaryOutputFile($temporaryDirectory, 'notes-up-err-');
-        if (!is_string($stderrPath)) {
-            @unlink($stdoutPath);
-            throw new RuntimeException('Не удалось создать временный файл stderr обновлятора');
+        $lock = @fopen($lockPath, 'c+b');
+        if (!is_resource($lock)) {
+            throw new RuntimeException('Не удалось открыть блокировку вывода обновлятора');
         }
-
+        $paths = [];
         $process = null;
+        $control = null;
         try {
-            $descriptors = [
+            if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                throw new RuntimeException('Другой процесс уже собирает вывод обновлятора');
+            }
+            // После аварии удаляем только свои новые файлы под блокировкой.
+            // Если осиротевший приёмник ещё держит файл на Windows, отказываем.
+            self::removeBoundedTemporaryOutput($temporaryDirectory);
+            self::removeStaleTemporaryOutput($temporaryDirectory);
+            self::assertTemporaryDiskReserve($temporaryDirectory);
+            foreach (['out', 'err', 'status'] as $kind) {
+                $paths[$kind] = self::createTemporaryOutputFile(
+                    $temporaryDirectory, 'notes-up-bounded-' . $kind . '-'
+                );
+            }
+            $bridge = self::windowsBridgeCommand($bridgeExecutable, $command, $cwd, $timeoutSeconds, $paths);
+            $nullDevice = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+            $process = @proc_open($bridge, [
                 0 => ['pipe', 'r'],
-                1 => ['file', $stdoutPath, 'w'],
-                2 => ['file', $stderrPath, 'w'],
-            ];
-            $process = @proc_open($command, $descriptors, $pipes, $cwd, null, ['bypass_shell' => true]);
+                1 => ['file', $nullDevice, 'w'],
+                2 => ['file', $nullDevice, 'w'],
+            ], $pipes, $cwd, null, ['bypass_shell' => true]);
             if (!is_resource($process)) {
-                throw new RuntimeException('Не удалось запустить внутреннюю команду обновлятора');
+                throw new RuntimeException('Не удалось запустить ограниченный приёмник вывода обновлятора');
+            }
+            $control = $pipes[0] ?? null;
+            if (!is_resource($control)) {
+                throw new RuntimeException('Не удалось открыть управляющий канал приёмника вывода');
             }
 
-            fclose($pipes[0]);
-
-            $deadline = microtime(true) + $timeoutSeconds;
-            $exit = -1;
-            $timedOut = false;
+            // Тайм-аут самой команды контролирует приёмник. Родитель также
+            // ограничивает время запуска и завершения приёмника.
+            $deadline = microtime(true) + $timeoutSeconds + 10;
             $limitReason = null;
+            $timedOut = false;
             while (true) {
-                $limitReason = self::temporaryOutputLimitReason(
-                    $stdoutPath,
-                    $stderrPath,
-                    $temporaryDirectory
-                );
+                $limitReason = self::temporaryOutputLimitReason($paths['out'], $paths['err'], $temporaryDirectory);
                 $status = proc_get_status($process);
-                if ($limitReason !== null) {
+                if ($limitReason !== null || microtime(true) >= $deadline) {
+                    $timedOut = $limitReason === null;
                     if ($status['running'] ?? false) {
-                        self::terminateProcess($process, true);
+                        self::stopBridge($process, $control);
                     }
-                    $exit = self::TEMP_LIMIT_EXIT_CODE;
                     break;
                 }
                 if (!($status['running'] ?? false)) {
-                    $exit = (int) ($status['exitcode'] ?? -1);
                     break;
                 }
-
-                if (microtime(true) >= $deadline) {
-                    $timedOut = true;
-                    self::terminateProcess($process);
-                    $exit = 124;
-                    break;
-                }
-
                 usleep(self::TEMP_SAMPLE_INTERVAL_MICROSECONDS);
             }
 
+            $exit = (int) ($status['exitcode'] ?? -1);
+            if (is_resource($control)) {
+                fclose($control);
+                $control = null;
+            }
             $closeCode = proc_close($process);
             $process = null;
-            if (!$timedOut && $limitReason === null && $exit < 0 && is_int($closeCode)) {
-                $exit = $closeCode;
-            }
-
-            // Проверяем размер и после завершения: очень быстрый ребёнок
-            // может успеть превысить бюджет между двумя опросами состояния.
-            $limitReason ??= self::temporaryOutputLimitReason(
-                $stdoutPath,
-                $stderrPath,
-                $temporaryDirectory
-            );
-            $stdout = self::readTemporaryOutput($stdoutPath);
-            $stderr = self::readTemporaryOutput($stderrPath);
+            $limitReason ??= self::temporaryOutputLimitReason($paths['out'], $paths['err'], $temporaryDirectory);
             if ($limitReason !== null) {
-                $exit = self::TEMP_LIMIT_EXIT_CODE;
-                $stderr = substr($limitReason . "\n" . $stderr, 0, self::MAX_CAPTURE_BYTES);
+                return ['code' => self::TEMP_LIMIT_EXIT_CODE, 'stdout' => '', 'stderr' => $limitReason];
+            }
+            if ($timedOut) {
+                return ['code' => 124, 'stdout' => '', 'stderr' => 'Истёк тайм-аут приёмника вывода обновлятора'];
+            }
+            $marker = @file_get_contents($paths['status'], false, null, 0, 65);
+            if (($exit < 0 ? $closeCode : $exit) !== 0 || !is_string($marker)) {
+                throw new RuntimeException('Ограниченный приёмник вывода обновлятора завершился ошибкой');
+            }
+            if ($marker === 'limit') {
+                return ['code' => self::TEMP_LIMIT_EXIT_CODE, 'stdout' => '',
+                    'stderr' => 'Превышен безопасный бюджет временного вывода обновлятора'];
+            }
+            if ($marker === 'timeout') {
+                return ['code' => 124, 'stdout' => '', 'stderr' => 'Истёк тайм-аут команды обновлятора'];
+            }
+            if (preg_match('/^exit:(-?[0-9]{1,10})$/D', $marker, $match) !== 1) {
+                throw new RuntimeException('Ограниченный приёмник вывода обновлятора не подтвердил завершение');
             }
 
-            return ['code' => $exit, 'stdout' => $stdout, 'stderr' => $stderr];
+            return [
+                'code' => (int) $match[1],
+                'stdout' => self::readTemporaryOutput($paths['out']),
+                'stderr' => self::readTemporaryOutput($paths['err']),
+            ];
         } finally {
             if (is_resource($process)) {
-                proc_terminate($process);
+                self::stopBridge($process, $control);
                 proc_close($process);
             }
-            @unlink($stdoutPath);
-            @unlink($stderrPath);
+            if (is_resource($control)) {
+                fclose($control);
+            }
+            foreach ($paths as $path) {
+                @unlink($path);
+            }
+            fclose($lock);
+        }
+    }
+
+    /** Закрытие управляющего pipe отменяет команду и при падении PHP-родителя. */
+    private static function stopBridge($process, &$control): void
+    {
+        if (is_resource($control)) {
+            fclose($control);
+            $control = null;
+        }
+        $deadline = microtime(true) + 2;
+        do {
+            if (!(proc_get_status($process)['running'] ?? false)) {
+                return;
+            }
+            usleep(self::TEMP_SAMPLE_INTERVAL_MICROSECONDS);
+        } while (microtime(true) < $deadline);
+
+        self::terminateProcess($process, true);
+    }
+
+    private static function windowsBridgeExecutable(): string
+    {
+        $systemRoot = getenv('SystemRoot') ?: getenv('WINDIR');
+        $path = is_string($systemRoot) && $systemRoot !== ''
+            ? rtrim($systemRoot, '/\\') . '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' : '';
+        if ($path === '' || !is_file($path)) {
+            throw new RuntimeException('Для безопасного вывода обновлятора требуется Windows PowerShell 5.1');
+        }
+        return $path;
+    }
+
+    /** Экранирование аргументов Windows CRT без командной оболочки. */
+    private static function quoteWindowsArgument(string $argument): string
+    {
+        if (str_contains($argument, "\0")) {
+            throw new RuntimeException('Недопустимый аргумент команды обновлятора');
+        }
+        $quoted = '"';
+        $slashes = 0;
+        for ($i = 0, $length = strlen($argument); $i < $length; ++$i) {
+            $char = $argument[$i];
+            if ($char === '\\') {
+                ++$slashes;
+                continue;
+            }
+            $quoted .= str_repeat('\\', $char === '"' ? 2 * $slashes + 1 : $slashes) . $char;
+            $slashes = 0;
+        }
+        return $quoted . str_repeat('\\', 2 * $slashes) . '"';
+    }
+
+    /** @param list<string> $command @param array<string,string> $paths @return list<string> */
+    private static function windowsBridgeCommand(
+        string $executable, array $command, string $cwd, int $timeoutSeconds, array $paths
+    ): array {
+        $payload = base64_encode(json_encode([
+            'program' => $command[0],
+            'arguments' => implode(' ', array_map(self::quoteWindowsArgument(...), array_slice($command, 1))),
+            'cwd' => $cwd,
+            'timeout' => $timeoutSeconds,
+            'capture' => self::MAX_CAPTURE_BYTES,
+            'limit' => self::TEMP_OUTPUT_LIMIT_BYTES,
+            'total' => self::TEMP_TOTAL_LIMIT_BYTES,
+            'chunk' => self::READ_CHUNK_BYTES,
+            'paths' => $paths,
+        ], JSON_THROW_ON_ERROR));
+
+        // Скрипт встроен в подписываемый PHP-файл: без компилятора,
+        // внешних библиотек, временного скрипта и интерполяции аргументов.
+        $script = str_replace('__PAYLOAD__', $payload, <<<'POWERSHELL'
+$ErrorActionPreference = 'Stop'
+$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PAYLOAD__')) | ConvertFrom-Json
+$files = @($null,$null,$null)
+$child = $null
+$started = $false
+$marker = 'bridge_error'
+try {
+    $paths = @($p.paths.out,$p.paths.err,$p.paths.status)
+    for ($i = 0; $i -lt 3; $i++) {
+        $files[$i] = [IO.File]::Open($paths[$i],[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+        $files[$i].SetLength(0)
+    }
+    $control = [Console]::OpenStandardInput()
+    $controlBuffer = [byte[]]::new(1)
+    $cancel = $control.ReadAsync($controlBuffer,0,1)
+    if ($cancel.IsCompleted) { throw 'cancelled' }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $p.program
+    $start.Arguments = $p.arguments
+    $start.WorkingDirectory = $p.cwd
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $child = [Diagnostics.Process]::new()
+    $child.StartInfo = $start
+    $started = $child.Start()
+    if (!$started) { throw 'start' }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $child.StandardInput.Close()
+    $streams = @($child.StandardOutput.BaseStream,$child.StandardError.BaseStream)
+    $buffers = @($null,$null)
+    $reads = @($null,$null)
+    $done = @($false,$false)
+    $counts = @(0L,0L)
+    $captured = @(0L,0L)
+    for ($i = 0; $i -lt 2; $i++) {
+        $buffers[$i] = [byte[]]::new([int]$p.chunk)
+        $reads[$i] = $streams[$i].ReadAsync($buffers[$i],0,$buffers[$i].Length)
+    }
+    $quietSince = $null
+    :capture while ($true) {
+        if ($cancel.IsCompleted) { $marker = 'cancelled'; break }
+        $progress = $false
+        for ($i = 0; $i -lt 2; $i++) {
+            if ($done[$i] -or !$reads[$i].IsCompleted) { continue }
+            $n = $reads[$i].GetAwaiter().GetResult()
+            if ($n -eq 0) { $done[$i] = $true; continue }
+            $progress = $true
+            $counts[$i] += $n
+            if ($counts[$i] -gt $p.limit -or ($counts[0]+$counts[1]) -gt $p.total) {
+                $marker = 'limit'
+                break capture
+            }
+            $remaining = [long]$p.capture - $captured[$i]
+            if ($remaining -gt 0) {
+                $keep = [int][Math]::Min([long]$n,$remaining)
+                $files[$i].Write($buffers[$i],0,$keep)
+                $captured[$i] += $keep
+            }
+            $reads[$i] = $streams[$i].ReadAsync($buffers[$i],0,$buffers[$i].Length)
+        }
+        if ($child.HasExited) {
+            if ($done[0] -and $done[1]) { $marker = 'exit:' + $child.ExitCode; break }
+            if ($progress -or $null -eq $quietSince) { $quietSince = $clock.ElapsedMilliseconds }
+            if (($clock.ElapsedMilliseconds - $quietSince) -ge 500) {
+                $marker = 'exit:' + $child.ExitCode
+                break
+            }
+        }
+        if ($clock.ElapsedMilliseconds -ge ([long]$p.timeout * 1000)) {
+            $marker = 'timeout'
+            break
+        }
+        if (!$progress) { Start-Sleep -Milliseconds 5 }
+    }
+} catch {
+    $marker = 'bridge_error'
+} finally {
+    if ($started) {
+        try {
+            if (!$child.HasExited) {
+                $child.Kill()
+                if (!$child.WaitForExit(1000)) { $marker = 'bridge_error' }
+            }
+        } catch { $marker = 'bridge_error' }
+    }
+    for ($i = 0; $i -lt 2; $i++) {
+        if ($null -ne $files[$i]) {
+            try { $files[$i].Dispose() } catch { $marker = 'bridge_error' }
+        }
+    }
+    if ($null -eq $files[2]) { exit 1 }
+    try {
+        $bytes = [Text.Encoding]::ASCII.GetBytes($marker)
+        $files[2].Write($bytes,0,$bytes.Length)
+        $files[2].Dispose()
+    } catch { exit 1 }
+}
+exit 0
+POWERSHELL);
+        // EncodedCommand требует UTF-16LE. Скрипт и payload — только ASCII.
+        if (preg_match('/[^\x00-\x7F]/', $script) === 1) {
+            throw new RuntimeException('Некорректная кодировка приёмника вывода обновлятора');
+        }
+        $encoded = base64_encode(implode("\0", str_split($script)) . "\0");
+        if (strlen($encoded) > 28000) {
+            throw new RuntimeException('Команда обновлятора превышает безопасную длину Windows');
+        }
+        return [$executable, '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded];
+    }
+
+    private static function removeBoundedTemporaryOutput(string $directory): void
+    {
+        $files = glob($directory . DIRECTORY_SEPARATOR . 'notes-up-bounded-*');
+        if ($files === false) {
+            throw new RuntimeException('Не удалось проверить оставшийся вывод обновлятора');
+        }
+        foreach ($files as $path) {
+            if (preg_match('/^notes-up-bounded-(?:out|err|status)-[a-f0-9]{20}$/D', basename($path)) !== 1) {
+                continue;
+            }
+            if (!is_file($path) || is_link($path) || !@unlink($path)) {
+                throw new RuntimeException('Не удалось безопасно очистить предыдущий вывод обновлятора');
+            }
         }
     }
 
@@ -327,9 +546,8 @@ final class UpdateProcessRunner implements UpdateCommandRunner
         }
 
         if (
-            $stdoutSize > self::TEMP_OUTPUT_LIMIT_BYTES
-            || $stderrSize > self::TEMP_OUTPUT_LIMIT_BYTES
-            || $stdoutSize + $stderrSize > self::TEMP_TOTAL_LIMIT_BYTES
+            $stdoutSize > self::MAX_CAPTURE_BYTES
+            || $stderrSize > self::MAX_CAPTURE_BYTES
         ) {
             return 'Превышен безопасный бюджет временного вывода обновлятора';
         }
