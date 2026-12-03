@@ -26,6 +26,7 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
             ->add('POST', '/', [WorkspaceApiController::class, 'create'], $mutation, 'workspace_create')
             ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'show'], $session, 'workspace_show')
             ->add('PATCH', '/{str:uid}/members/{str:userId}', [WorkspaceApiController::class, 'changeMember'], $mutation, 'workspace_member_change')
+            ->add('POST', '/{str:uid}/ownership', [WorkspaceApiController::class, 'transferOwnership'], $mutation, 'workspace_ownership_transfer')
             ->add('POST', '/{str:uid}/invitations', [WorkspaceApiController::class, 'createInvitation'], $mutation, 'workspace_invitation_create')
             ->add('GET', '/{str:uid}/invitations/{str:invite}', [WorkspaceApiController::class, 'showInvitation'], $session, 'workspace_invitation_show')
             ->add('POST', '/{str:uid}/invitations/{str:invite}/accept', [WorkspaceApiController::class, 'acceptInvitation'], $mutation, 'workspace_invitation_accept')

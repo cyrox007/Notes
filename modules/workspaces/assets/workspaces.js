@@ -6,6 +6,7 @@
     const create = root.querySelector('[data-workspace-create]');
     const open = root.querySelector('[data-workspace-open]');
     const member = root.querySelector('[data-workspace-member]');
+    const ownership = root.querySelector('[data-workspace-ownership]');
     const detail = root.querySelector('[data-workspace-detail]');
     const inviteCreate = root.querySelector('[data-invitation-create]');
     const inviteOpen = root.querySelector('[data-invitation-open]');
@@ -59,13 +60,17 @@
         current = null;
         detail.hidden = true;
         const result = await request(root.dataset.showUrl.replace('WORKSPACE_UID', uid));
-        if (previousUid !== result.uid) inviteCreate.reset();
+        if (previousUid !== result.uid) {
+            inviteCreate.reset();
+            ownership.reset();
+        }
         current = result;
         root.querySelector('[data-workspace-name]').textContent = current.name;
         root.querySelector('[data-workspace-uid]').textContent = current.uid;
         root.querySelector('[data-workspace-version]').textContent = current.version;
         root.querySelector('[data-workspace-role]').textContent = roles[current.role] || 'Нет данных';
         open.elements.uid.value = current.uid;
+        ownership.hidden = current.role !== 'owner';
         member.hidden = !['owner', 'manager'].includes(current.role);
         member.elements.role.options.namedItem('workspaceManager').disabled = current.role !== 'owner';
         inviteCreate.hidden = member.hidden;
@@ -154,6 +159,40 @@
             pending = null;
             member.reset();
             return 'Состав изменён.';
+        });
+    });
+
+    ownership.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (current?.role !== 'owner' || !ownership.elements.confirmed.checked) return;
+        const {uid, version: expectedVersion} = current;
+        const recipientId = Number(ownership.elements.recipient_id.value);
+        if (!Number.isSafeInteger(recipientId) || recipientId < 1) return;
+        run(async () => {
+            const payload = command(JSON.stringify(['ownership', uid, recipientId, expectedVersion]),
+                () => ({recipient_id: recipientId, expected_version: expectedVersion}));
+            try {
+                await request(root.dataset.ownershipUrl.replace('WORKSPACE_UID', uid), 'POST', payload);
+            } catch (error) {
+                if (![403, 404, 409].includes(error.status)) throw error;
+                pending = null;
+                ownership.elements.confirmed.checked = false;
+                await show(uid);
+                if (error.status !== 409) throw error;
+                return 'Состав изменился. Проверьте нового владельца и подтвердите действие снова.';
+            }
+
+            // Не оставляем права владельца или прежний статус приглашения после ответа сервера.
+            ownership.reset();
+            inviteDetail.hidden = true;
+            openedInvite = null;
+            pending = null;
+            try {
+                await show(uid);
+            } catch {
+                return 'Владение передано. Не удалось обновить сведения пространства.';
+            }
+            return 'Владение передано.';
         });
     });
 

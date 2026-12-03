@@ -131,6 +131,8 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         wsAssert($call(200, 'GET', $path, 1)['version'] === 4, 'Отказы и повторы не меняют версию');
         echo '[OK] 28 HTTP-запросов: сессия, CSRF, состав, повторы, права и версия; DBPREFIX=' . $prefix . PHP_EOL;
         wsInvitations($call, $pdo);
+        wsOwnership($call, $pdo);
+        echo '[OK] HTTP: атомарная передача владения и отзыв приглашений; DBPREFIX=' . $prefix . PHP_EOL;
         echo '[OK] HTTP: дополнительно приглашения и неизменность ACL; DBPREFIX=' . $prefix . PHP_EOL;
     } catch (Throwable $e) {
         if (is_file($dir . '/server.log')) fwrite(STDERR, (string) file_get_contents($dir . '/server.log'));
@@ -143,6 +145,52 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
         rmdir($dir);
     }
+}
+
+function wsOwnership(callable $call, PrefixPDO $pdo): void
+{
+    $uid = str_repeat('9', 32);
+    $invite = str_repeat('8', 32);
+    $path = '/' . $uid;
+    $transfer = $path . '/ownership';
+    $call(201, 'POST', '/', 1, ['uid' => $uid, 'name' => 'Передача владения', 'command_id' => 'transfer-space']);
+    $call(200, 'PATCH', $path . '/members/2', 1,
+        ['role' => 'viewer', 'expected_version' => 1, 'command_id' => 'transfer-member']);
+    $call(201, 'POST', $path . '/invitations', 1, ['uid' => $invite, 'recipient_id' => 4,
+        'role' => 'member', 'expires_in_seconds' => 3600, 'expected_version' => 2, 'command_id' => 'transfer-offer']);
+    $command = ['recipient_id' => 2, 'expected_version' => 3, 'command_id' => 'transfer-command'];
+    $call(401, 'POST', $transfer, null, $command);
+    $call(403, 'POST', $transfer, 1, $command, false);
+    $call(403, 'POST', $transfer, 2, array_replace($command, ['recipient_id' => 1]));
+    $call(422, 'POST', $transfer, 1, array_replace($command, ['recipient_id' => 1]));
+    $call(403, 'POST', $transfer, 1, array_replace($command, ['recipient_id' => 4]));
+    $call(409, 'POST', $transfer, 1, array_replace($command,
+        ['expected_version' => 2, 'command_id' => 'transfer-stale']));
+    $pdo->exec('UPDATE users SET is_active=0 WHERE id=2');
+    $call(403, 'POST', $transfer, 1, $command);
+    $pdo->exec('UPDATE users SET is_active=1 WHERE id=2');
+    $pdo->exec('DELETE FROM user_roles WHERE user_id=2');
+    $call(403, 'POST', $transfer, 1, $command);
+    $pdo->exec('INSERT INTO user_roles VALUES(2,1)');
+
+    wsAssert($call(200, 'GET', $path, 1)['version'] === 3, 'Ошибки не меняют версию или владельца');
+    wsAssert($call(200, 'POST', $transfer, 1, $command)['version'] === 4, 'Передача через HTTP');
+    wsAssert($call(200, 'GET', $path, 1)['role'] === 'manager', 'Прежний владелец стал руководителем');
+    wsAssert($call(200, 'GET', $path, 2)['role'] === 'owner', 'Получатель стал владельцем');
+    $call(403, 'POST', $transfer, 1, $command);
+    $call(403, 'POST', $transfer, 1, array_replace($command,
+        ['recipient_id' => 4, 'command_id' => 'transfer-competing']));
+    wsAssert($call(200, 'GET', $path . '/invitations/' . $invite, 4)['state'] === 'revoked',
+        'Действующее приглашение отзывается при смене владельца');
+    $members = $pdo->prepare('SELECT user_id,role FROM project_workspace_members WHERE workspace_uid=?');
+    $members->execute([$uid]);
+    $rows = $members->fetchAll();
+    wsAssert(count($rows) === 1 && (int) $rows[0]['user_id'] === 1 && $rows[0]['role'] === 'manager',
+        'Владелец не дублируется в членстве');
+    $guard = (static function ($database) {
+        return require dirname(__DIR__, 2) . '/modules/workspaces/background/account-purge.php';
+    })(DatabaseManager::forConnection($pdo));
+    wsAssert($guard->blockingReason(2) === 'owned_project_workspace', 'Фоновая очистка защищает нового владельца');
 }
 
 function wsInvitations(callable $call, PrefixPDO $pdo): void

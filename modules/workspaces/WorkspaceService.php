@@ -118,6 +118,64 @@ final class WorkspaceService implements WorkspaceAccessProvider
         } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
     }
 
+    public function transferOwnership(int $actorId, string $uid, int $targetId, int $expectedVersion, string $commandId): array
+    {
+        $this->validateUid($uid);
+        if ($targetId < 1 || $targetId === $actorId || $expectedVersion < 1) {
+            throw new InvalidArgumentException('Некорректная команда передачи владения');
+        }
+
+        $db = $this->db();
+        $commands = new MutationCommandStore();
+        $hash = $commands->requestHash(['target' => $targetId, 'expected_version' => $expectedVersion]);
+        $db->beginTransaction();
+        try {
+            $workspace = $db->fetchOne('SELECT owner_user_id,version FROM project_workspaces WHERE uid=:uid FOR UPDATE',
+                [':uid' => $uid]);
+            $access = $this->requireWorkspaceAccess($actorId, $uid);
+            // Проверяем текущее владение до квитанции: прежний владелец не получает повтор.
+            if (!$workspace || $access['role'] !== 'owner' || (int) $workspace['owner_user_id'] !== $actorId) {
+                throw new DomainException('Передать пространство может только его владелец', 403);
+            }
+            $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces',
+                'workspace.transfer_ownership', 'workspace', $uid, $hash);
+            $version = (int) $workspace['version'];
+            if (!$receipt['owner']) {
+                $result = $commands->storedResponse($receipt['record']);
+            } elseif ($expectedVersion !== $version) {
+                $result = ['success' => false, 'error' => 'version_conflict', 'current_version' => $version];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
+                    MutationCommandStore::STATUS_CONFLICT, $result, $version);
+            } else {
+                $membership = $db->fetchOne('SELECT role FROM project_workspace_members
+                    WHERE workspace_uid=:uid AND user_id=:target FOR UPDATE', [':uid' => $uid, ':target' => $targetId]);
+                if (!$membership || !(new PermissionService($db))->hasPermission($targetId, 'workspaces.use')) {
+                    throw new DomainException('Новый владелец должен быть активным участником с доступом к модулю', 403);
+                }
+
+                $db->execute('UPDATE project_workspaces SET owner_user_id=:target,version=version+1 WHERE uid=:uid',
+                    [':uid' => $uid, ':target' => $targetId]);
+                $db->execute('DELETE FROM project_workspace_members WHERE workspace_uid=:uid AND user_id=:target',
+                    [':uid' => $uid, ':target' => $targetId]);
+                $db->execute("INSERT INTO project_workspace_members(workspace_uid,user_id,role) VALUES(:uid,:actor,'manager')",
+                    [':uid' => $uid, ':actor' => $actorId]);
+                // Истёкшие предложения остаются истёкшими; все действующие закрываются независимо от автора.
+                $db->execute("UPDATE project_workspace_invitations SET state='revoked'
+                    WHERE workspace_uid=:uid AND state='pending' AND expires_at>UTC_TIMESTAMP()", [':uid' => $uid]);
+
+                ++$version;
+                $result = ['success' => true, 'uid' => $uid, 'version' => $version];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
+                    MutationCommandStore::STATUS_APPLIED, $result, $version);
+            }
+            $db->endTransaction();
+            return $result;
+        } catch (Throwable $e) {
+            $db->endTransaction(false);
+            throw $e;
+        }
+    }
+
     /** Проверяется под общей блокировкой строки пространства. */
     public function assertMemberCapacity(int $actorId, string $uid): void
     {
