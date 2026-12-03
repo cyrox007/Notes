@@ -59,7 +59,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y default-mysql-client
           mysql --protocol=tcp -h127.0.0.1 -uroot -e 'SET GLOBAL log_bin_trust_function_creators = 1'
-          for suffix in check bad drift partial apply repeat; do
+          for suffix in check bad drift partial apply repeat target; do
             mysql --protocol=tcp -h127.0.0.1 -uroot -e "CREATE DATABASE workspace_upgrade_13_ref_${suffix}; GRANT ALL ON workspace_upgrade_13_ref_${suffix}.* TO 'workspace'@'%';"
           done
           mysql --protocol=tcp -h127.0.0.1 -uroot -e "CREATE DATABASE workspace_upgrade_13_restore; GRANT ALL ON workspace_upgrade_13_restore.* TO 'workspace'@'%';"
