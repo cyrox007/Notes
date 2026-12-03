@@ -132,7 +132,8 @@ try {
             }
             await form.locator('[name="operation"]').selectOption(operation);
             const response = page.waitForResponse(resp=>resp.request().method()==='POST'
-                && resp.request().postDataJSON().action==='object_batch');
+                && /\/api\/boards\/[0-9a-f]{32}\/?$/.test(new URL(resp.url()).pathname)
+                && resp.request().postDataJSON()?.action==='object_batch');
             await form.locator('[data-board-object-operate]').click();
             assert.ok((await response).ok(),operation);
             await feedback('Изменения холста сохранены.');
@@ -180,10 +181,71 @@ try {
         await button.click();
         await page.waitForFunction(()=>document.querySelector('[data-board-world]').childElementCount===6);
         assert.equal(await uidLocator(copied).count(),1);
+        const regionNav = boards.locator('[data-board-region-nav]');
+        const regionChoice = boards.locator('[data-board-region-choice]');
+        const dialog = boards.locator('[data-board-presentation]');
+        const enter = boards.locator('[data-board-presentation-open]');
+        const position = boards.locator('[data-board-presentation-position]');
+        assert.equal(await regionNav.isVisible(),false);
+        async function createRegion(type,title) {
+            await objectChoice.selectOption('');
+            await kind.selectOption(type);
+            await form.locator('[name="region_name"]').fill(title);
+            await save.click();
+            await feedback('Объект сохранён.');
+            return objectChoice.inputValue();
+        }
+        const firstFrame = await createRegion('frame','Кадр <1>');
+        assert.equal(await uidLocator(firstFrame).locator('text').textContent(),'Кадр <1>');
+        await form.locator('[name="width"]').fill('2100');
+        await save.click();
+        await feedback('Объект сохранён.');
+        assert.equal(await uidLocator(firstFrame).locator('rect').getAttribute('width'),'2100');
+        await createRegion('frame','Кадр 2');
+        const area = await createRegion('area','Рабочая область');
+        assert.equal(await regionChoice.locator('option').count(),3);
+        await regionChoice.selectOption(area);
+        await boards.locator('[data-board-region-jump]').click();
+        const canvasView = async () => {
+            await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+            return world.getAttribute('transform');
+        };
+        const beforePresentation = await canvasView();
+        await regionChoice.selectOption(firstFrame);
+        await enter.click();
+        assert.equal(await dialog.isVisible(),true);
+        assert.equal(await position.textContent(),'1 / 2: Кадр <1>');
+        assert.equal(await world.getAttribute('clip-path'),'url(#visualBoardPresentationClip)');
+        assert.equal(await world.locator('[data-board-region-kind]').count(),0);
+        const firstView = await canvasView();
+        await page.keyboard.press('ArrowRight');
+        assert.equal(await position.textContent(),'2 / 2: Кадр 2');
+        assert.notEqual(await canvasView(),firstView);
+        assert.equal(await boards.locator('[data-board-presentation-next]').isDisabled(),true);
+        await boards.locator('[data-board-presentation-prev]').click();
+        assert.equal(await position.textContent(),'1 / 2: Кадр <1>');
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({state:'hidden'});
+        await page.waitForFunction(()=>document.querySelector('[data-board-surface-home] [data-board-surface]')!==null);
+        assert.equal(await canvasView(),beforePresentation,'Выход не восстановил камеру редактора');
+        assert.equal(await world.getAttribute('clip-path'),null);
+        assert.equal(await world.locator('[data-board-region-kind]').count(),3);
+        await objectChoice.selectOption(firstFrame);
+        await edit('front');
+        await regionChoice.selectOption(firstFrame);
+        await enter.click();
+        assert.equal(await position.textContent(),'2 / 2: Кадр <1>');
+        await boards.locator('[data-board-presentation-close]').click();
+        await dialog.waitFor({state:'hidden'});
+
         await boards.getByRole('button',{name:'Архивировать',exact:true}).click();
         await feedback('Доска в архиве.');
         assert.equal(await form.isVisible(),false);
-        assert.equal(await objects.count(),6);
+        assert.equal(await objects.count(),9);
+        await enter.click();
+        assert.equal(await dialog.isVisible(),true,'Фреймы доступны на архивной доске без редактирования');
+        await boards.locator('[data-board-presentation-close]').click();
+        await dialog.waitFor({state:'hidden'});
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Объекты перезагрузили документ');
         assert.deepEqual(errors,[]);

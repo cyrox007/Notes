@@ -57,6 +57,11 @@ ob_start();
                 <label><input type="checkbox" data-board-grid checked> Сетка</label>
                 <label><input type="checkbox" data-board-guides checked> Направляющие</label>
             </div>
+            <div class="board-viewport__toolbar board-viewport__regions" data-board-region-nav hidden>
+                <label>Фрейм или область <select data-board-region-choice></select></label>
+                <button type="button" class="ui-button ui-button--secondary" data-board-region-jump>Перейти</button>
+                <button type="button" class="ui-button ui-button--primary" data-board-presentation-open hidden>Режим презентации</button>
+            </div>
             <form class="board-viewport__objects" data-board-object-form hidden>
                 <fieldset disabled>
                     <legend>Объекты холста</legend>
@@ -68,7 +73,7 @@ ob_start();
                             <option value="sticky">Стикер</option><option value="text">Текст</option>
                             <option value="rectangle">Прямоугольник</option><option value="ellipse">Овал</option>
                             <option value="diamond">Ромб</option><option value="line">Линия</option>
-                            <option value="arrow">Стрелка</option><option value="stroke">Карандаш</option><option value="connector">Соединитель</option>
+                            <option value="arrow">Стрелка</option><option value="frame">Фрейм</option><option value="area">Область</option><option value="stroke">Карандаш</option><option value="connector">Соединитель</option>
                         </select>
                     </label>
                     <label>Цвет
@@ -83,6 +88,7 @@ ob_start();
                         <label><input type="checkbox" name="bold"> Полужирный</label>
                         <label><input type="checkbox" name="italic"> Курсив</label>
                     </span>
+                    <label data-board-object-region-name hidden>Название <input name="region_name" maxlength="160" type="text"></label>
                     <span data-board-object-anchors hidden>
                         <label>Из <select name="from"></select></label>
                         <label>В <select name="to"></select></label>
@@ -115,13 +121,26 @@ ob_start();
                 </fieldset>
             </form>
             <p id="visualBoardViewportHelp">Перетащите холст или используйте стрелки. Прокрутка перемещает холст. Для масштаба используйте Ctrl и колесо, щипок на тачпаде или экране либо кнопки. По объекту: щелчок выделяет, Shift + щелчок добавляет или убирает из выделения, перетаскивание перемещает. Нажмите Esc, чтобы выйти к кнопкам.</p>
-            <div class="board-viewport__surface" data-board-surface tabindex="0" role="region"
-                 aria-label="Бесконечный холст" aria-describedby="visualBoardViewportHelp">
-                <svg class="board-viewport__world" aria-hidden="true">
-                    <g data-board-guide-lines><line data-board-axis-x/><line data-board-axis-y/></g>
-                    <g data-board-world></g>
-                </svg>
+            <div data-board-surface-home>
+                <div class="board-viewport__surface" data-board-surface tabindex="0" role="region"
+                     aria-label="Бесконечный холст" aria-describedby="visualBoardViewportHelp">
+                    <svg class="board-viewport__world" aria-hidden="true">
+                        <g data-board-guide-lines><line data-board-axis-x/><line data-board-axis-y/></g>
+                        <defs><clipPath id="visualBoardPresentationClip"><rect data-board-presentation-clip/></clipPath></defs>
+                        <g data-board-world></g>
+                    </svg>
+                </div>
             </div>
+            <dialog class="board-viewport__presentation" data-board-presentation aria-labelledby="visualBoardPresentationTitle">
+                <div class="board-viewport__toolbar">
+                    <h3 id="visualBoardPresentationTitle">Презентация доски</h3>
+                    <button type="button" class="ui-button ui-button--secondary" data-board-presentation-prev>Назад</button>
+                    <button type="button" class="ui-button ui-button--secondary" data-board-presentation-next>Далее</button>
+                    <button type="button" class="ui-button ui-button--secondary" data-board-presentation-close>Выйти</button>
+                    <output data-board-presentation-position aria-live="polite"></output>
+                </div>
+                <div data-board-presentation-stage></div>
+            </dialog>
             <button type="button" class="board-viewport__map ui-button ui-button--secondary" data-board-minimap
                     aria-label="Мини-карта: щёлкните для перехода или нажмите Enter, чтобы показать всё">
                 <svg viewBox="0 0 128 80" aria-hidden="true">

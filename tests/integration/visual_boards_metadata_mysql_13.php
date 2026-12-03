@@ -178,6 +178,23 @@ foreach (['', 'boards_'] as $prefix) {
         checkBoard(($boardObjects()[1]['group'] ?? null) === $group,'Ошибка связи не откатила предыдущую запись');
         $service->change(1,$uid,'object_batch','editor-reset-original',$boardVersion(),objectBatch:[$a,$b]);
         $service->change(1,$uid,'object_remove','editor-remove-stroke',$boardVersion(),objectUid:$stroke['uid']);
+        $frame = ['uid'=>str_repeat('7',32),'type'=>'frame','color'=>'blue','x'=>10,'y'=>12,
+            'width'=>3000,'height'=>2000,'text'=>'  План <2027>  ','rotation'=>15,'layer'=>2];
+        $area = array_replace($frame,['uid'=>str_repeat('8',32),'type'=>'area','text'=>'Черновики','layer'=>1]);
+        $revision = $boardVersion();
+        rejectBoard(422, fn () => $guest->change(2,$uid,'object_save','region-blank-name',$revision,
+            object:array_replace($frame,['text'=>'    '])));
+        rejectBoard(422, fn () => $guest->change(2,$uid,'object_save','region-invalid-size',$revision,
+            object:array_replace($frame,['width'=>10001])));
+        $guest->change(2,$uid,'object_batch','region-create',$revision,objectBatch:[$frame,$area]);
+        $savedRegions = array_slice($boardObjects(),3);
+        checkBoard($savedRegions == [array_replace($frame,['text'=>'План <2027>']),$area],'Не сохранены фрейм и область');
+        rejectBoard(422, fn () => $guest->change(2,$uid,'object_save','region-not-anchor',$boardVersion(),
+            object:array_replace($wire,['from'=>$frame['uid']])));
+        $service->change(1,$uid,'object_remove','region-remove-area',$boardVersion(),objectUid:$area['uid']);
+        $service->change(1,$uid,'object_remove','region-remove-frame',$boardVersion(),objectUid:$frame['uid']);
+        checkBoard($boardObjects() == [$a,$b,$wire],'Удаление пространственной области изменило её содержимое');
+
         $objectCopy = str_repeat('f',32);
         $service->change(1,$uid,'duplicate','object-clone-board',$boardVersion(),copyUid:$objectCopy);
         checkBoard($service->show(1,$objectCopy)['objects'] == [$a,$b,$wire], 'Копия потеряла объекты или связь');
