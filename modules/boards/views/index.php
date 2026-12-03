@@ -58,6 +58,12 @@ ob_start();
                 <label><input type="checkbox" data-board-grid checked> Сетка</label>
                 <label><input type="checkbox" data-board-guides checked> Направляющие</label>
             </div>
+            <div class="board-viewport__toolbar" data-board-saving hidden>
+                <button class="ui-button ui-button--secondary" type="button" data-board-undo>Отменить действие</button>
+                <button class="ui-button ui-button--secondary" type="button" data-board-redo>Повторить действие</button>
+                <button class="ui-button ui-button--secondary" type="button" data-board-save-retry hidden>Повторить сохранение</button>
+                <output data-board-save-state role="status" aria-live="polite"></output>
+            </div>
             <div class="board-viewport__toolbar board-viewport__regions" data-board-region-nav hidden>
                 <label>Фрейм или область <select data-board-region-choice></select></label>
                 <button type="button" class="ui-button ui-button--secondary" data-board-region-jump>Перейти</button>

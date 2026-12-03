@@ -21,6 +21,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     let query = {state:'active',q:''};
     let page = 1;
     let pending = null;
+    let canvasPending = null;
+    let canvasDraft = null;
+    const history = {board:null,version:null,undo:[],redo:[]};
     let busy = false;
     const viewBoard = setupViewport();
 
@@ -60,6 +63,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             busy = false;
             root.setAttribute('aria-busy','false');
             fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
+            updateCanvasControls();
         }
     }
 
@@ -424,6 +428,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         }
 
         function showEditor(requested = null, multiple = null) {
+            if (canvasPending) return;
+            if (canvasDraft) { flushDraft(); return; }
             selection = new Set(multiple === null ? members(requested) : multiple.filter(uid=>items.some(o=>o.uid===uid)));
             const selectedObject = items.find(o => o.uid === requested)
                 ?? items.find(o => selection.has(o.uid));
@@ -484,8 +490,16 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             find('object-save').textContent = activeObject ? 'Сохранить оформление' : kind === 'connector' ? 'Соединить' : 'Добавить в центр';
         }
 
+        let draftTimer = 0;
+        function flushDraft() {
+            if (!canvasDraft || canvasPending || busy) return;
+            clearTimeout(draftTimer);
+            saveObject();
+        }
+        scope.onDispose(() => clearTimeout(draftTimer));
+
         function saveObject(point = null, end = null) {
-            if (!editable || !selected || busy) return;
+            if (!editable || !selected || busy || canvasPending) return;
             const prev = items.find(o => o.uid === activeObject);
             const type = fields.kind.value;
             if (prev?.locked || (type === 'stroke' && !prev)) return;
@@ -531,6 +545,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     if (!o.text) { hint('Укажите название фрейма или области.'); return; }
                 } else Object.assign(o,{text:fields.label.value.replace(/\r\n?/g,'\n'),bold:fields.bold.checked,italic:fields.italic.checked});
             }
+            clearTimeout(draftTimer);
+            canvasDraft = null;
             cancelPlacement();
             mutate('object_save',selected,null,{object:o});
         }
@@ -573,7 +589,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const translate = (o,dx,dy) => transform(o,([x,y])=>[x+dx,y+dy]);
         const hint = (text) => { find('object-hint').textContent = text; };
         function submitBatch(objects, retained = null) {
-            if (!objects.length || !editable || !selected || busy) return;
+            if (!objects.length || !editable || !selected || busy || canvasPending) return;
+            if (canvasDraft) { flushDraft(); return; }
             if (objects.some(o=>fileType(o.type) && !o.file_ref)) return hint('В выделении есть недоступный файл.');
             mutate('object_batch',selected,null,{objects:objects.map(({file,...o})=>o)},retained);
         }
@@ -704,7 +721,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             if (focus && root.isConnected && !panel.hidden) trigger.focus({preventScroll:true});
         }
         function openPresentation() {
-            if (presentation || busy || gesture || pointers.size) return;
+            if (presentation || busy || gesture || pointers.size || canvasPending) return;
+            if (canvasDraft) { flushDraft(); return; }
             const list = frames();
             if (!list.length) return;
             cancelPlacement();
@@ -823,14 +841,27 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             find('file-search').click();
         });
 
-        scope.listen(fields.existing,'change',() => showEditor(fields.existing.value));
+        scope.listen(form,'input',(event)=>{
+            const o = items.find(item=>item.uid===activeObject);
+            if (!editable || busy || canvasPending || !o || o.locked ||
+                !['label','bold','italic','color','width','height','rotation','region_name','connector_caption'].includes(event.target.name)) return;
+            canvasDraft = {uid:selected.uid,flush:flushDraft};
+            setCanvasStatus('Есть несохранённые изменения','unsaved');
+            clearTimeout(draftTimer);
+            draftTimer = setTimeout(flushDraft,650);
+        });
+        scope.listen(fields.existing,'change',() => {
+            if (canvasDraft) { fields.existing.value = activeObject; flushDraft(); return; }
+            showEditor(fields.existing.value);
+        });
         scope.listen(fields.kind,'change',() => { fields.shape_set.value = ''; cancelPlacement(); updateEditorType(); });
         scope.listen(find('object-select-add'),'click',() => {
             if (fields.additional.value) selectObject(fields.additional.value,true);
         });
         scope.listen(find('object-operate'),'click',operate);
         scope.listen(find('object-place'),'click',() => {
-            if (!editable || busy) return;
+            if (!editable || busy || canvasPending) return;
+            if (canvasDraft) { flushDraft(); return; }
             placing = {};
             surface.toggleAttribute('data-placing',true);
             hint(fields.kind.value === 'stroke' ? 'Проведите по холсту, чтобы нарисовать штрих.' :
@@ -839,13 +870,15 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         });
         scope.listen(form,'submit',(event) => { event.preventDefault(); saveObject(); });
         scope.listen(find('object-remove'),'click',() => {
-            if (editable && selected && activeObject && !find('object-remove').disabled) {
+            if (canvasDraft) { flushDraft(); return; }
+            if (editable && selected && activeObject && !canvasPending && !find('object-remove').disabled) {
                 mutate('object_remove',selected,null,{object_uid:activeObject});
             }
         });
         scope.listen(surface,'click',(event) => {
             if (skipClick) { skipClick = false; return; }
-            if (event.target.closest('.board-file-card__link') || presentation || !editable || busy) return;
+            if (event.target.closest('.board-file-card__link') || presentation || !editable || busy || canvasPending) return;
+            if (canvasDraft) { flushDraft(); return; }
             if (!placing) {
                 const hit = event.target.closest('[data-board-object-uid]');
                 if (hit) selectObject(hit.dataset.boardObjectUid,event.shiftKey);
@@ -862,7 +895,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         });
 
         scope.listen(surface,'pointerdown',(event) => {
-            if (event.target.closest('.board-file-card__link') || presentation || event.button !== 0 || gesture) return;
+            if (event.target.closest('.board-file-card__link') || presentation || event.button !== 0 || gesture || canvasPending) return;
+            if (canvasDraft) { flushDraft(); return; }
             skipClick = false;
             const hit = event.target.closest('[data-board-object-uid]');
             const drawing = placing && fields.kind.value === 'stroke';
@@ -958,7 +992,14 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         },{passive:false});
 
         scope.listen(surface,'keydown',(event) => {
-            if (event.ctrlKey || event.metaKey || event.altKey || event.target !== surface) return;
+            if (event.target !== surface || event.altKey) return;
+            if (event.ctrlKey || event.metaKey) {
+                if (!presentation && ['z','y','я','н'].includes(event.key.toLowerCase())) {
+                    event.preventDefault();
+                    applyHistory(event.shiftKey || ['y','н'].includes(event.key.toLowerCase()) ? 'redo' : 'undo');
+                }
+                return;
+            }
             const arrows = {ArrowLeft:[-64,0],ArrowRight:[64,0],ArrowUp:[0,-64],ArrowDown:[0,64]};
             if (gesture || presentation) return;
             if (arrows[event.key]) pan(...arrows[event.key]);
@@ -1044,10 +1085,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         }
     }
 
-    async function show(uid, objectUid = null) {
-        detail.hidden = true;
-        viewBoard();
-        selected = null;
+    async function show(uid, objectUid = null, keepCurrent = false) {
+        if (!keepCurrent) {
+            detail.hidden = true;
+            viewBoard();
+            selected = null;
+        }
         const board = await request(root.dataset.showUrl.replace('BOARD_UID', uid));
         selected = board;
         find('title').textContent = board.title;
@@ -1068,6 +1111,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         }
         detail.hidden = false;
         viewBoard(board, objectUid);
+        if (!keepCurrent) {
+            if (history.board !== board.uid || history.version !== board.version) resetHistory(board);
+            setCanvasStatus('Все изменения сохранены','saved');
+        }
+        updateCanvasControls();
+        return board;
     }
 
     function actionButton(caption, operation) {
@@ -1105,7 +1154,154 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         find('inbox-prev').hidden = next <= 1;
     }
 
+    function setCanvasStatus(message, state) {
+        const node = find('save-state');
+        if (node.textContent !== message) node.textContent = message;
+        node.dataset.state = state;
+    }
+
+    function canEditCanvas(board = selected) {
+        return board?.state === 'active' && ['owner','editor'].includes(board.access_role);
+    }
+
+    function updateCanvasControls() {
+        const editable = canEditCanvas();
+        find('saving').hidden = !editable;
+        const stalled = Boolean(canvasPending);
+        find('save-retry').hidden = !stalled;
+        find('save-retry').disabled = busy || !editable;
+        find('undo').disabled = busy || !editable || stalled || !history.undo.length;
+        find('redo').disabled = busy || !editable || stalled || !history.redo.length;
+        find('object-form').querySelector('fieldset').disabled = busy || stalled;
+    }
+
+    function resetHistory(board) {
+        history.board = board?.uid ?? null;
+        history.version = board?.version ?? null;
+        history.undo = [];
+        history.redo = [];
+    }
+
+    function plainObject(object) {
+        const {file,...plain} = object;
+        return plain;
+    }
+
+    function readPatch(previous, next) {
+        const before = new Map((previous.objects ?? []).map(o=>[o.uid,plainObject(o)]));
+        const after = new Map((next.objects ?? []).map(o=>[o.uid,plainObject(o)]));
+        const backward = {objects:[],remove_uids:[]}, forward = {objects:[],remove_uids:[]};
+        for (const uid of new Set([...before.keys(),...after.keys()])) {
+            const a = before.get(uid), b = after.get(uid);
+            if (JSON.stringify(a) === JSON.stringify(b)) continue;
+            if ([a,b].some(o=>o && ['image','file','link'].includes(o.type) && !o.file_ref)) return null;
+            if (a) backward.objects.push(a); else backward.remove_uids.push(uid);
+            if (b) forward.objects.push(b); else forward.remove_uids.push(uid);
+        }
+        return backward.objects.length || backward.remove_uids.length ? {backward,forward} : null;
+    }
+
+    function settleHistory(operation, board) {
+        const {previous,mode} = operation;
+        if (history.board !== previous.uid || history.version !== previous.version) resetHistory(previous);
+        if (operation.confirmed.version !== board.version) { resetHistory(board); return; }
+        if (mode === 'undo' || mode === 'redo') {
+            const record = history[mode].pop();
+            if (record) history[mode==='undo' ? 'redo' : 'undo'].push(record);
+        } else {
+            const record = readPatch(previous,board);
+            if (record) {
+                history.undo.push(record);
+                if (history.undo.length > 30) history.undo.shift();
+                history.redo = [];
+            } else {
+                // A missing private Files reference cannot be safely resurrected.
+                resetHistory(board);
+            }
+        }
+        history.version = board.version;
+    }
+
+    function canvasActionMessage(action, mode) {
+        if (mode === 'undo') return 'Действие отменено.';
+        if (mode === 'redo') return 'Действие повторено.';
+        if (action === 'object_batch') return 'Изменения холста сохранены.';
+        return action === 'object_save' ? 'Объект сохранён.' : 'Объект удалён.';
+    }
+
+    function retryCanvas() {
+        if (!canvasPending || busy) return;
+        const operation = canvasPending;
+        run(async () => {
+            setCanvasStatus('Сохраняем изменения…','saving');
+            updateCanvasControls();
+            try {
+                operation.confirmed ??= await request(root.dataset.commandUrl.replace('BOARD_UID',operation.previous.uid),operation.payload);
+                const {action} = operation.payload;
+                const visibleSelection = action === 'object_batch' ? operation.retained ?? operation.confirmed.object_uids
+                    : action==='object_save' ? operation.confirmed.object_uid : null;
+                // Keep the command until both acknowledgement and authoritative refresh succeed.
+                canvasPending = null;
+                let board;
+                try { board = await show(operation.confirmed.uid,visibleSelection,true); }
+                catch (error) { canvasPending = operation; throw error; }
+                settleHistory(operation,board);
+                setCanvasStatus('Все изменения сохранены','saved');
+                return canvasActionMessage(action,operation.mode);
+            } catch (error) {
+                if ([401,403,404,409,422].includes(error.status)) {
+                    canvasPending = null;
+                    if (error.status !== 422) resetHistory(null);
+                    if (error.status !== 422) {
+                        selected = null;
+                        detail.hidden = true;
+                        viewBoard();
+                        if (error.status === 409) {
+                            await show(operation.previous.uid);
+                            setCanvasStatus('На сервере есть новая версия. Изменения не применены.','error');
+                        }
+                    } else setCanvasStatus('Изменения не сохранены','error');
+                    return error.message;
+                }
+                canvasPending = operation;
+                setCanvasStatus('Связь прервана. Сохранение не подтверждено; изменения в открытой вкладке.','unsaved');
+                return 'Нет связи. Сохранение можно повторить.';
+            }
+        });
+    }
+
+    function queueCanvas(action, board, fields, retained, mode = null) {
+        if (!canEditCanvas(board) || busy || canvasPending) return;
+        canvasPending = {previous:board,payload:{action,command_id:id(),expected_version:board.version,...fields},retained,mode};
+        retryCanvas();
+    }
+
+    function applyHistory(mode) {
+        if (canvasDraft) { canvasDraft.flush(); return; }
+        if (!canEditCanvas() || busy || canvasPending || history.board !== selected.uid || history.version !== selected.version) return;
+        const entry = history[mode].at(-1);
+        if (entry) queueCanvas('object_patch',selected,mode==='undo' ? entry.backward : entry.forward,null,mode);
+    }
+
+    function canLeaveCanvas() {
+        if (canvasPending) { setCanvasStatus('Сначала подтвердите сохранение изменений','unsaved'); return false; }
+        if (canvasDraft) { canvasDraft.flush(); return false; }
+        return true;
+    }
+
+    scope.listen(find('undo'),'click',()=>applyHistory('undo'));
+    scope.listen(find('redo'),'click',()=>applyHistory('redo'));
+    scope.listen(find('save-retry'),'click',retryCanvas);
+    scope.listen(window,'online',retryCanvas);
+    scope.listen(window,'beforeunload',event=>{
+        if (!canvasPending && !canvasDraft) return;
+        event.preventDefault();
+        event.returnValue = '';
+    });
+
     function mutate(action, board, title = null, fields = {}, retained = null) {
+        if (action.startsWith('object_')) { queueCanvas(action,board,fields,retained); return; }
+        if (!canLeaveCanvas()) return;
         run(async () => {
             const key = JSON.stringify([action,board?.uid,board?.version,title,fields]);
             if (pending?.key !== key) {
@@ -1132,11 +1328,6 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 return error.message;
             }
             pending = null;
-            if (action.startsWith('object_')) {
-                await show(result.uid, action === 'object_batch' ? retained ?? result.object_uids : action === 'object_save' ? result.object_uid : null);
-                if (action === 'object_batch') return 'Изменения холста сохранены.';
-                return action === 'object_save' ? 'Объект сохранён.' : 'Объект удалён.';
-            }
             if (action === 'create') create.reset();
             if (action === 'invite') inviteForm.reset();
             await loadInbox();
@@ -1157,6 +1348,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     });
     scope.listen(filter,'submit',(event) => {
         event.preventDefault();
+        if (!canLeaveCanvas()) return;
         selected = null;
         detail.hidden = true;
         viewBoard();
@@ -1165,7 +1357,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     });
     scope.listen(list,'click',(event) => {
         const button = event.target.closest('button[data-uid]');
-        if (button) run(() => show(button.dataset.uid));
+        if (button && canLeaveCanvas()) run(() => show(button.dataset.uid));
     });
     scope.listen(edit,'submit',(event) => {
         event.preventDefault();

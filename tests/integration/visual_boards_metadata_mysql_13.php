@@ -244,6 +244,27 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'object_remove','diagram-start-remove',$boardVersion(),objectUid:$terminator['uid']);
         $service->change(1,$uid,'object_remove','diagram-data-remove',$boardVersion(),objectUid:$dataNode['uid']);
         checkBoard($boardObjects() == [$a,$b,$wire],'Удаление темы оставило зависимую связь');
+        $snapshot = $boardObjects();
+        $revision = $boardVersion();
+        rejectBoard(422, fn () => $guest->change(2,$uid,'object_patch','patch-same-uid',$revision,
+            objectBatch:[$a],removeUids:[$a['uid']]));
+        rejectBoard(404, fn () => $guest->change(2,$uid,'object_patch','patch-missing-uid',$revision,
+            objectBatch:[],removeUids:[$a['uid'],str_repeat('f',32)]));
+        checkBoard($boardObjects() === $snapshot && $boardVersion() === $revision,'Ошибочная отмена изменила часть графа');
+        $undo = fn () => $guest->change(2,$uid,'object_patch','patch-remove-subgraph',$revision,
+            objectBatch:[],removeUids:[$a['uid'],$wire['uid']]);
+        checkBoard($undo()['version'] === $revision+1 && $undo()['replayed'] && count($boardObjects()) === 1,
+            'Отмена группы не сохранилась одной версией или повторила запись');
+        $redo = fn () => $guest->change(2,$uid,'object_patch','patch-restore-subgraph',$revision+1,
+            objectBatch:[$wire,$a],removeUids:[]);
+        checkBoard($redo()['version'] === $revision+2 && count($boardObjects()) === 3,'Повтор не восстановил привязанную связь');
+        checkBoard($guest->change(2,$uid,'object_patch','patch-stale',$revision,
+            objectBatch:[$a],removeUids:[])['error'] === 'version_conflict' && count($boardObjects()) === 3,
+            'Устаревшая отмена перезаписала новую версию');
+        // Restore the original order for the pre-existing board-copy contract.
+        $service->change(1,$uid,'object_patch','patch-fixture-reorder',$boardVersion(),
+            objectBatch:[],removeUids:[$b['uid'],$wire['uid']]);
+        $service->change(1,$uid,'object_batch','patch-fixture-restore',$boardVersion(),objectBatch:[$b,$wire]);
         $objectCopy = str_repeat('f',32);
         $service->change(1,$uid,'duplicate','object-clone-board',$boardVersion(),copyUid:$objectCopy);
         checkBoard($service->show(1,$objectCopy)['objects'] == [$a,$b,$wire], 'Копия потеряла объекты или связь');

@@ -140,6 +140,35 @@ final class BoardObjectService
         foreach ($objects as $object) if ($object['type'] === 'connector') $this->put($board,$object);
     }
 
+    public static function normalizePatch(array $objects, array $removals): array
+    {
+        if (!array_is_list($removals) || count($removals) > self::LIMIT || ($objects === [] && $removals === [])) {
+            throw new InvalidArgumentException('Некорректный набор изменений');
+        }
+        $objects = $objects === [] ? [] : self::normalizeBatch($objects);
+        $changes = array_fill_keys(array_column($objects,'uid'),true);
+        foreach ($removals as $uid) {
+            if (!is_string($uid) || isset($changes[self::uid($uid)])) throw new InvalidArgumentException('Объект повторён в команде');
+            $changes[$uid] = true;
+        }
+        return [$objects,$removals];
+    }
+
+    /** All changes are under the existing board lock and command transaction. */
+    public function patch(string $board, array $objects, array $removals): void
+    {
+        $typed = [];
+        foreach ($removals as $uid) {
+            $current = $this->selectOne($board,$uid);
+            if ($current === null) throw new DomainException('Объект не найден',404);
+            $typed[$uid] = $current['type'];
+        }
+        // Remove explicit connectors first; anchor removal may cascade to its remaining connectors.
+        foreach ($typed as $uid => $type) if ($type === 'connector') $this->remove($board,(string) $uid);
+        foreach ($typed as $uid => $type) if ($type !== 'connector') $this->remove($board,(string) $uid);
+        $this->putBatch($board,$objects);
+    }
+
     private static function integer(mixed $value, int $min, int $max): int
     {
         if (!is_int($value) || $value < $min || $value > $max) throw new InvalidArgumentException('Некорректный размер или координата');
