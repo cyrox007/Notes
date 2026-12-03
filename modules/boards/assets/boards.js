@@ -201,7 +201,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const palette = {yellow:'#fef08a',blue:'#93c5fd',green:'#86efac',pink:'#f9a8d4',white:'#ffffff',ink:'#302c35'};
         const strokes = {yellow:'#785716',blue:'#1e40af',green:'#166534',pink:'#9d174d',white:'#64748b',ink:'#302c35'};
         const labels = {sticky:'Стикер',text:'Текст',rectangle:'Прямоугольник',ellipse:'Овал',diamond:'Ромб',
-            line:'Линия',arrow:'Стрелка',connector:'Соединитель'};
+            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель'};
         const isBlock = (o) => 'width' in o;
         const spanType = (type) => type === 'line' || type === 'arrow';
         const svg = (tag, values = {}, text = null) => {
@@ -212,31 +212,47 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         };
         let items = [];
         let activeObject = null;
+        let selection = new Set();
+        let gesture = null;
+        let skipClick = false;
         let editable = false;
         let placing = null;
 
+        function rotated(point, center, degrees) {
+            const a = degrees * Math.PI / 180;
+            const x = point[0]-center[0], y = point[1]-center[1];
+            return [center[0]+x*Math.cos(a)-y*Math.sin(a),center[1]+x*Math.sin(a)+y*Math.cos(a)];
+        }
+
         function shapeEdge(o, point) {
             const center = [o.x + o.width/2,o.y + o.height/2];
+            point = rotated(point,center,-(o.rotation ?? 0));
             const dx = (point[0] - center[0]) / (o.width / 2);
             const dy = (point[1] - center[1]) / (o.height / 2);
             const extent = o.type === 'ellipse' ? Math.hypot(dx,dy)
                 : o.type === 'diamond' ? Math.abs(dx) + Math.abs(dy) : Math.max(Math.abs(dx),Math.abs(dy));
             if (!extent) return center;
-            return [center[0] + dx * (o.width/2) / extent,center[1] + dy * (o.height/2) / extent];
+            return rotated([center[0] + dx * (o.width/2) / extent,center[1] + dy * (o.height/2) / extent],center,o.rotation ?? 0);
         }
 
-        function renderObjects() {
-            const indexed = new Map(items.map(o => [o.uid,o]));
+        const layer = (o) => o.layer ?? (isBlock(o) ? 0 : -1);
+        const ordered = (objects) => [...objects].sort((a,b) => layer(a)-layer(b));
+        const polyline = (points) => points.map(p=>p.join(',')).join(' ');
+
+        function renderObjects(objects = items) {
+            const indexed = new Map(objects.map(o => [o.uid,o]));
             const nodes = [];
-            for (const o of [...items.filter(o => !isBlock(o)),...items.filter(isBlock)]) {
+            for (const o of ordered(objects)) {
                 const group = svg('g',{'data-board-object-uid':o.uid});
-                group.toggleAttribute('data-board-object-selected',o.uid === activeObject);
+                group.toggleAttribute('data-board-object-selected',selection.has(o.uid));
+                group.toggleAttribute('data-board-object-locked',o.locked === true);
                 group.append(svg('title',{},labels[o.type] + (o.text ? ': ' + o.text : '')));
                 const stroke = strokes[o.color];
                 if (isBlock(o)) {
                     const {x,y,width:w,height:h} = o;
+                    if (o.rotation) group.setAttribute('transform',`rotate(${o.rotation} ${x+w/2} ${y+h/2})`);
                     const props = {class:'board-object__outline',fill:o.type === 'text' ? 'transparent' : palette[o.color],
-                        stroke:o.type === 'text' && activeObject !== o.uid ? 'transparent' : stroke,'stroke-width':1.5};
+                        stroke:o.type === 'text' && !selection.has(o.uid) ? 'transparent' : stroke,'stroke-width':1.5};
                     if (o.type === 'ellipse') group.append(svg('ellipse',{...props,cx:x+w/2,cy:y+h/2,rx:w/2,ry:h/2}));
                     else if (o.type === 'diamond') group.append(svg('polygon',{...props,points:[[x+w/2,y],[x+w,y+h/2],[x+w/2,y+h],[x,y+h/2]].map(p=>p.join(',')).join(' ')}));
                     else group.append(svg('rect',{...props,x,y,width:w,height:h,rx:o.type === 'sticky' ? 5 : 2}));
@@ -253,6 +269,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                         text.append(label);
                         group.append(text);
                     }
+                } else if (o.type === 'stroke') {
+                    const path = {points:polyline(o.points),fill:'none','stroke-linecap':'round','stroke-linejoin':'round'};
+                    group.append(svg('polyline',{...path,stroke:'transparent','stroke-width':14}),
+                        svg('polyline',{...path,class:'board-object__outline',stroke,'stroke-width':3}));
                 } else {
                     let {x,y,x2,y2} = o;
                     if (o.type === 'connector') {
@@ -287,13 +307,24 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             find('object-hint').textContent = '';
         }
 
-        function showEditor(requested = null) {
-            const selectedObject = items.find(o => o.uid === requested);
+        function members(uid) {
+            const object = items.find(o => o.uid === uid);
+            return object?.group ? items.filter(o => o.group === object.group).map(o=>o.uid) : object ? [uid] : [];
+        }
+
+        function showEditor(requested = null, multiple = null) {
+            selection = new Set(multiple === null ? members(requested) : multiple.filter(uid=>items.some(o=>o.uid===uid)));
+            const selectedObject = items.find(o => o.uid === requested)
+                ?? items.find(o => selection.has(o.uid));
             activeObject = selectedObject?.uid ?? null;
             cancelPlacement();
             const indexes = items.map((o,i) => [o,labels[o.type] + ' ' + (i+1) + (o.text ? ': ' + o.text.slice(0,40) : '')]);
             fields.existing.replaceChildren(option('Новый объект',''),...indexes.map(([o,name])=>option(name,o.uid)));
             fields.existing.value = activeObject ?? '';
+            fields.additional.replaceChildren(option('Выберите объект',''),...indexes.filter(([o])=>!selection.has(o.uid)).map(([o,name])=>option(name,o.uid)));
+            for (const key of ['width','height','rotation']) fields[key].value = selectedObject?.[key] ?? (key === 'rotation' ? 0 : '');
+            find('object-selection').textContent = selection.size ? `Выбрано: ${selection.size}` : '';
+            find('object-tools').hidden = !selection.size;
             for (const key of ['from','to']) {
                 fields[key].replaceChildren(option('Выберите объект',''),...indexes.filter(([o])=>isBlock(o)).map(([o,name])=>option(name,o.uid)));
                 fields[key].value = selectedObject?.[key] ?? '';
@@ -312,10 +343,15 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
 
         function updateEditorType() {
             const kind = fields.kind.value;
-            find('object-style').hidden = kind === 'connector' || spanType(kind);
+            const object = items.find(o=>o.uid===activeObject);
+            find('object-style').hidden = kind === 'connector' || kind === 'stroke' || spanType(kind);
+            find('object-geometry').hidden = !object || !isBlock(object);
+            find('object-remove').disabled = Boolean(object?.locked);
+            find('object-save').disabled = Boolean(object?.locked) || (kind === 'stroke' && !object);
             find('object-anchors').hidden = kind !== 'connector';
             find('object-remove').hidden = !activeObject;
             find('object-place').hidden = Boolean(activeObject) || kind === 'connector';
+            find('object-place').textContent = kind === 'stroke' ? 'Рисовать на холсте' : 'Поставить на холсте';
             find('object-save').textContent = activeObject ? 'Сохранить оформление' : kind === 'connector' ? 'Соединить' : 'Добавить в центр';
         }
 
@@ -323,6 +359,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             if (!editable || !selected || busy) return;
             const prev = items.find(o => o.uid === activeObject);
             const type = fields.kind.value;
+            if (prev?.locked || (type === 'stroke' && !prev)) return;
             const o = prev ? {...prev} : {uid:id(),type};
             o.color = fields.color.value;
             if (type === 'connector') {
@@ -337,7 +374,14 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     const [x2,y2] = end ?? [x+150,y];
                     Object.assign(o,{x,y,x2,y2});
                 }
-            } else {
+            } else if (type !== 'stroke') {
+                if (prev) {
+                    if (!['width','height','rotation'].every(key=>fields[key].value !== '' && fields[key].checkValidity())) {
+                        find('object-hint').textContent = 'Укажите допустимые ширину, высоту и поворот.';
+                        return;
+                    }
+                    Object.assign(o,{width:Number(fields.width.value),height:Number(fields.height.value),rotation:Number(fields.rotation.value)});
+                }
                 if (!prev) {
                     const [x,y] = point ?? [Math.round(camera.x)-80,Math.round(camera.y)-48];
                     Object.assign(o,{x,y,width:160,height:96});
@@ -348,63 +392,256 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             mutate('object_save',selected,null,{object:o});
         }
 
+        function pointAt(event) {
+            const [px,py] = offset(event.clientX,event.clientY);
+            return [Math.round(camera.x+px/camera.zoom),Math.round(camera.y+py/camera.zoom)];
+        }
+        const samePoint = (a,b) => a[0]===b[0] && a[1]===b[1];
+        const movable = (o) => o.type !== 'connector';
+        const coordinate = (n) => Math.round(n);
+        const roundPoint = (point) => point.map(coordinate);
+        function geometry(o) {
+            if (isBlock(o)) {
+                const {x,y,width:w,height:h} = o, c = [x+w/2,y+h/2];
+                return [[x,y],[x+w,y],[x+w,y+h],[x,y+h]].map(p=>rotated(p,c,o.rotation??0));
+            }
+            return o.type === 'stroke' ? o.points : [[o.x,o.y],[o.x2,o.y2]];
+        }
+        function bounds(objects) {
+            let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+            for (const o of objects) for (const [x,y] of geometry(o)) {
+                left = Math.min(left,x); right = Math.max(right,x);
+                top = Math.min(top,y); bottom = Math.max(bottom,y);
+            }
+            return {left,right,top,bottom,centerX:(left+right)/2,centerY:(top+bottom)/2};
+        }
+        function transform(o, fn, factor=1, angle=0) {
+            if (isBlock(o)) {
+                const [cx,cy] = fn([o.x+o.width/2,o.y+o.height/2]);
+                const width = Math.round(o.width*factor), height = Math.round(o.height*factor);
+                const rotation = ((o.rotation??0)+angle+540)%360-180;
+                return {...o,x:coordinate(cx-width/2),y:coordinate(cy-height/2),width,height,
+                    ...(angle ? {rotation} : {})};
+            }
+            if (o.type === 'stroke') return {...o,points:o.points.map(p=>roundPoint(fn(p)))};
+            const [x,y] = roundPoint(fn([o.x,o.y])), [x2,y2] = roundPoint(fn([o.x2,o.y2]));
+            return {...o,x,y,x2,y2};
+        }
+        const translate = (o,dx,dy) => transform(o,([x,y])=>[x+dx,y+dy]);
+        const hint = (text) => { find('object-hint').textContent = text; };
+        function submitBatch(objects, retained = null) {
+            if (!objects.length || !editable || !selected || busy) return;
+            mutate('object_batch',selected,null,{objects},retained);
+        }
+        function selectObject(uid, additive = false) {
+            if (!additive) { showEditor(uid); return; }
+            const group = members(uid);
+            const next = new Set(selection);
+            const toggle = group.every(id=>next.has(id));
+            for (const id of group) toggle ? next.delete(id) : next.add(id);
+            showEditor(toggle ? null : uid,[...next]);
+        }
+        function operate() {
+            if (!editable || busy) return;
+            const objects = ordered(items.filter(o=>selection.has(o.uid)));
+            if (!objects.length) return;
+            const operation = fields.operation.value;
+            const ids = [...selection];
+            if (['lock','unlock'].includes(operation)) {
+                const locked = operation === 'lock';
+                submitBatch(objects.filter(o=>Boolean(o.locked)!==locked).map(o=>({...o,locked})),ids);
+                return;
+            }
+            if (operation === 'duplicate') {
+                const originals = objects.filter(movable);
+                if (!originals.length) return hint('Чтобы скопировать соединитель, выделите обе его фигуры.');
+                const newIds = new Map(originals.map(o=>[o.uid,id()]));
+                const groups = new Map();
+                const copies = originals.map(o=>{
+                    if (o.group && !groups.has(o.group)) groups.set(o.group,id());
+                    return {...translate(o,24,24),uid:newIds.get(o.uid),locked:false,group:groups.get(o.group)??null};
+                });
+                for (const o of items) {
+                    if (o.type==='connector' && newIds.has(o.from) && newIds.has(o.to)) {
+                        copies.push({...o,uid:id(),from:newIds.get(o.from),to:newIds.get(o.to),
+                            group:groups.get(o.group)??null,locked:false});
+                    }
+                }
+                submitBatch(copies);
+                return;
+            }
+            if (objects.some(o=>o.locked)) return hint('Сначала разблокируйте выделенные объекты.');
+            if (operation==='group' || operation==='ungroup') {
+                if (operation==='group' && objects.length<2) return hint('Выберите два или больше объектов.');
+                const group = operation==='group' ? id() : null;
+                submitBatch(objects.map(o=>({...o,group})),ids);
+                return;
+            }
+            if (operation==='front' || operation==='back') {
+                const layers = items.map(layer);
+                const start = operation==='front' ? Math.max(...layers)+1 : Math.min(...layers)-objects.length;
+                if (start < -1000000 || start+objects.length-1 > 1000000) return hint('Достигнут предел порядка слоёв.');
+                submitBatch(objects.map((o,i)=>({...o,layer:start+i})),ids);
+                return;
+            }
+            const units = new Map();
+            for (const o of objects.filter(movable)) {
+                const key = o.group ?? o.uid;
+                if (!units.has(key)) units.set(key,[]);
+                units.get(key).push(o);
+            }
+            const boxes = [...units.values()].map(parts=>({parts,...bounds(parts)}));
+            if (!boxes.length) return hint('Положение соединителя определяется его фигурами.');
+            const all = bounds(boxes.flatMap(box=>box.parts));
+            if (['grow','shrink','turnLeft','turnRight'].includes(operation)) {
+                const factor = operation==='grow' ? 1.2 : operation==='shrink' ? .8 : 1;
+                const angle = operation==='turnLeft' ? -15 : operation==='turnRight' ? 15 : 0;
+                const center = [all.centerX,all.centerY];
+                const fn = ([x,y])=>rotated([center[0]+(x-center[0])*factor,center[1]+(y-center[1])*factor],center,angle);
+                submitBatch(boxes.flatMap(box=>box.parts.map(o=>transform(o,fn,factor,angle))),ids);
+                return;
+            }
+            const distribute = operation.startsWith('spread');
+            const horizontal = ['left','right','centerX','spreadX'].includes(operation);
+            if (boxes.length < (distribute ? 3 : 2)) return hint(distribute ? 'Выберите хотя бы три объекта или группы.' : 'Выберите хотя бы два объекта или группы.');
+            const min = horizontal ? 'left' : 'top', max = horizontal ? 'right' : 'bottom';
+            let cursor = all[min], space = 0;
+            if (distribute) {
+                boxes.sort((a,b)=>a[min]-b[min]);
+                space = (all[max]-all[min]-boxes.reduce((result,box)=>result+box[max]-box[min],0))/(boxes.length-1);
+            }
+            submitBatch(boxes.flatMap(box=>{
+                const delta = distribute ? cursor-box[min] : all[operation]-box[operation];
+                cursor += box[max]-box[min]+space;
+                return box.parts.map(o=>translate(o,horizontal?delta:0,horizontal?0:delta));
+            }),ids);
+        }
+
         scope.listen(fields.existing,'change',() => showEditor(fields.existing.value));
         scope.listen(fields.kind,'change',() => { cancelPlacement(); updateEditorType(); });
+        scope.listen(find('object-select-add'),'click',() => {
+            if (fields.additional.value) selectObject(fields.additional.value,true);
+        });
+        scope.listen(find('object-operate'),'click',operate);
         scope.listen(find('object-place'),'click',() => {
-            if (!editable) return;
+            if (!editable || busy) return;
             placing = {};
             surface.toggleAttribute('data-placing',true);
-            find('object-hint').textContent = spanType(fields.kind.value) ? 'Укажите начало и конец линии.' : 'Укажите место на холсте.';
+            hint(fields.kind.value === 'stroke' ? 'Проведите по холсту, чтобы нарисовать штрих.' :
+                spanType(fields.kind.value) ? 'Укажите начало и конец линии.' : 'Укажите место на холсте.');
             surface.focus({preventScroll:true});
         });
         scope.listen(form,'submit',(event) => { event.preventDefault(); saveObject(); });
         scope.listen(find('object-remove'),'click',() => {
-            if (editable && selected && activeObject) mutate('object_remove',selected,null,{object_uid:activeObject});
+            if (editable && selected && activeObject && !find('object-remove').disabled) {
+                mutate('object_remove',selected,null,{object_uid:activeObject});
+            }
         });
         scope.listen(surface,'click',(event) => {
+            if (skipClick) { skipClick = false; return; }
             if (!editable || busy) return;
             if (!placing) {
                 const hit = event.target.closest('[data-board-object-uid]');
-                if (hit) showEditor(hit.dataset.boardObjectUid);
+                if (hit) selectObject(hit.dataset.boardObjectUid,event.shiftKey);
+                else showEditor();
                 return;
             }
-            const [px,py] = offset(event.clientX,event.clientY);
-            const point = [Math.round(camera.x+px/camera.zoom),Math.round(camera.y+py/camera.zoom)];
+            if (fields.kind.value === 'stroke') return;
+            const point = pointAt(event);
             if (!spanType(fields.kind.value)) saveObject(point);
             else if (!placing.start) {
                 placing.start = point;
-                find('object-hint').textContent = 'Укажите конец линии.';
-            } else if (point[0] !== placing.start[0] || point[1] !== placing.start[1]) saveObject(placing.start,point);
+                hint('Укажите конец линии.');
+            } else if (!samePoint(point,placing.start)) saveObject(placing.start,point);
         });
 
         scope.listen(surface,'pointerdown',(event) => {
-            if (placing || event.button !== 0 || pointers.size >= 2 || event.target.closest('[data-board-object-uid]')) return;
+            if (event.button !== 0 || gesture) return;
+            skipClick = false;
+            const hit = event.target.closest('[data-board-object-uid]');
+            const drawing = placing && fields.kind.value === 'stroke';
+            if (!busy && editable && !pointers.size && (drawing || (!placing && hit && !event.shiftKey))) {
+                gesture = {id:event.pointerId,client:[event.clientX,event.clientY],hit:hit?.dataset.boardObjectUid,
+                    points:drawing ? [pointAt(event)] : null,changes:null};
+                if (drawing) surface.setPointerCapture(event.pointerId);
+                surface.focus({preventScroll:true});
+                return;
+            }
+            if (placing || pointers.size >= 2 || hit) return;
             pointers.set(event.pointerId,[event.clientX,event.clientY]);
             surface.setPointerCapture(event.pointerId);
             surface.toggleAttribute('data-panning',true);
             if (event.pointerType === 'mouse') surface.focus({preventScroll:true});
         });
         scope.listen(surface,'pointermove',(event) => {
+            if (gesture?.id === event.pointerId) {
+                const point = pointAt(event);
+                if (gesture.points) {
+                    if (!samePoint(point,gesture.points.at(-1))) {
+                        gesture.points.push(point);
+                        if (gesture.points.length > 1024) gesture.points = gesture.points.filter((_,i,a)=>i%2===0||i===a.length-1);
+                        renderObjects([...items,{uid:'draft-stroke',type:'stroke',color:fields.color.value,points:gesture.points,layer:1000001}]);
+                    }
+                    return;
+                }
+                if (!gesture.changes && Math.hypot(event.clientX-gesture.client[0],event.clientY-gesture.client[1])<4) return;
+                if (!surface.hasPointerCapture(event.pointerId)) surface.setPointerCapture(event.pointerId);
+                if (!selection.has(gesture.hit)) selectObject(gesture.hit);
+                const objects = items.filter(o=>selection.has(o.uid));
+                if (objects.some(o=>o.locked)) { hint('Сначала разблокируйте выделенные объекты.'); return; }
+                const [dx,dy] = dragDelta(event,gesture);
+                gesture.changes = objects.filter(movable).map(o=>translate(o,dx,dy));
+                const updates = new Map(gesture.changes.map(o=>[o.uid,o]));
+                renderObjects(items.map(o=>updates.get(o.uid)??o));
+                return;
+            }
             const last = pointers.get(event.pointerId);
             if (!last) return;
             const next = [event.clientX,event.clientY];
             const other = [...pointers.entries()].find(([id]) => id !== event.pointerId)?.[1];
             pointers.set(event.pointerId,next);
             if (!other) {
+                if (Math.hypot(next[0]-last[0],next[1]-last[1])>1) skipClick = true;
                 pan(last[0] - next[0],last[1] - next[1]);
                 return;
             }
+            skipClick = true;
             const mid = ([x,y]) => offset((x + other[0]) / 2,(y + other[1]) / 2);
             const distance = ([x,y]) => Math.max(1,Math.hypot(x - other[0],y - other[1]));
             zoomTo(camera.zoom * distance(next) / distance(last),...mid(last),...mid(next));
         });
+        const dragDelta = (event,current) => roundPoint([(event.clientX-current.client[0])/camera.zoom,(event.clientY-current.client[1])/camera.zoom]);
         const endPointer = (event) => {
+            if (gesture?.id === event.pointerId) {
+                const current = gesture;
+                gesture = null;
+                if (current.points || current.changes) renderObjects();
+                if (event.type !== 'pointerup') return;
+                if (current.points) {
+                    skipClick = true;
+                    const point = pointAt(event);
+                    if (!samePoint(point,current.points.at(-1))) current.points.push(point);
+                    const points = current.points.length <= 128 ? current.points :
+                        Array.from({length:128},(_,i)=>current.points[Math.round(i*(current.points.length-1)/127)]);
+                    if (points.length > 1 && points.some(p=>!samePoint(p,points[0]))) {
+                        const object = {uid:id(),type:'stroke',color:fields.color.value,points};
+                        cancelPlacement();
+                        mutate('object_save',selected,null,{object});
+                    }
+                } else if (current.changes) {
+                    skipClick = true;
+                    const [dx,dy] = dragDelta(event,current);
+                    if (dx || dy) submitBatch(items.filter(o=>selection.has(o.uid) && movable(o)).map(o=>translate(o,dx,dy)),[...selection]);
+                }
+                return;
+            }
             pointers.delete(event.pointerId);
             surface.toggleAttribute('data-panning',pointers.size > 0);
         };
         for (const name of ['pointerup','pointercancel','lostpointercapture']) scope.listen(surface,name,endPointer);
         scope.listen(surface,'wheel',(event) => {
             event.preventDefault();
+            if (gesture) return;
             const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? surface.clientHeight : 1;
             if (event.ctrlKey || event.metaKey) {
                 zoomTo(camera.zoom * Math.exp(-clamp(event.deltaY * unit,-200,200) * .003),...offset(event.clientX,event.clientY));
@@ -417,6 +654,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         scope.listen(surface,'keydown',(event) => {
             if (event.ctrlKey || event.metaKey || event.altKey || event.target !== surface) return;
             const arrows = {ArrowLeft:[-64,0],ArrowRight:[64,0],ArrowUp:[0,-64],ArrowDown:[0,64]};
+            if (gesture) return;
             if (arrows[event.key]) pan(...arrows[event.key]);
             else if (event.key === '+' || event.key === '=') zoomTo(camera.zoom * 1.25);
             else if (event.key === '-') zoomTo(camera.zoom / 1.25);
@@ -449,6 +687,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 save();
                 for (const id of pointers.keys()) if (surface.hasPointerCapture(id)) surface.releasePointerCapture(id);
                 pointers.clear();
+                gesture = null;
+                selection.clear();
                 surface.removeAttribute('data-panning');
                 uid = next;
                 camera = next ? read() : fresh();
@@ -459,7 +699,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             panel.hidden = !uid;
             items = next ? board.objects ?? [] : [];
             editable = Boolean(next && board.state === 'active' && ['owner','editor'].includes(board.access_role));
-            showEditor(objectUid);
+            showEditor(Array.isArray(objectUid) ? null : objectUid,Array.isArray(objectUid) ? objectUid : null);
         };
     }
 
@@ -548,7 +788,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         find('inbox-prev').hidden = next <= 1;
     }
 
-    function mutate(action, board, title = null, fields = {}) {
+    function mutate(action, board, title = null, fields = {}, retained = null) {
         run(async () => {
             const key = JSON.stringify([action,board?.uid,board?.version,title,fields]);
             if (pending?.key !== key) {
@@ -576,7 +816,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             }
             pending = null;
             if (action.startsWith('object_')) {
-                await show(result.uid, action === 'object_save' ? result.object_uid : null);
+                await show(result.uid, action === 'object_batch' ? retained ?? result.object_uids : action === 'object_save' ? result.object_uid : null);
+                if (action === 'object_batch') return 'Изменения холста сохранены.';
                 return action === 'object_save' ? 'Объект сохранён.' : 'Объект удалён.';
             }
             if (action === 'create') create.reset();

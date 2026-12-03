@@ -153,6 +153,31 @@ foreach (['', 'boards_'] as $prefix) {
         rejectBoard(422, fn () => $guest->change(2,$other,'object_save','object-foreign-anchors',1,object:$wire));
         $service->change(1,$uid,'object_save','object-save-wire',$boardVersion(),object:$wire);
         checkBoard($guest->show(2,$uid)['objects'] == [$a,$b,$wire], 'Редактор не получил граф объектов');
+        $boardObjects = static fn () => $service->show(1,$uid)['objects'];
+        $group = str_repeat('4',32);
+        $stroke = ['uid'=>str_repeat('5',32),'type'=>'stroke','color'=>'ink','points'=>[[-100,200],[10,230],[20,250]],'layer'=>1];
+        $updates = [$a+['rotation'=>30,'group'=>$group,'locked'=>true,'layer'=>2],$b+['group'=>$group,'layer'=>3],$stroke];
+        $revision = $boardVersion();
+        $batch = fn () => $guest->change(2,$uid,'object_batch','editor-transform-batch',$revision,objectBatch:$updates);
+        checkBoard($batch()['version'] === $revision+1 && $batch()['replayed'] && count($boardObjects()) === 4,
+            'Пакет не сохранился одной версией или не повторился безопасно');
+        checkBoard($boardObjects()[0]['rotation'] === 30 && $boardObjects()[0]['group'] === $group && $boardObjects()[3] == $stroke,
+            'Поворот, группа или штрих не сохранились');
+        $prior = $boardObjects();
+        $revision = $boardVersion();
+        rejectBoard(409, fn () => $guest->change(2,$uid,'object_batch','editor-locked-rollback',$revision,
+            objectBatch:[array_replace($prior[1],['x'=>123]),array_replace($prior[0],['x'=>456,'locked'=>false])]));
+        checkBoard($boardVersion() === $revision && $boardObjects() === $prior,'Неудачный пакет изменил доску частично');
+        rejectBoard(409, fn () => $service->change(1,$uid,'object_remove','editor-locked-remove',$revision,objectUid:$a['uid']));
+        rejectBoard(422, fn () => $guest->change(2,$uid,'object_save','editor-invalid-stroke',$revision,
+            object:array_replace($stroke,['points'=>array_fill(0,129,[1,1])])));
+        rejectBoard(422, fn () => $guest->change(2,$uid,'object_batch','editor-duplicate-uids',$revision,objectBatch:[$stroke,$stroke]));
+        $service->change(1,$uid,'object_batch','editor-unlock',$revision,objectBatch:[array_replace($prior[0],['locked'=>false])]);
+        rejectBoard(422, fn () => $service->change(1,$uid,'object_batch','editor-foreign-connector',$boardVersion(),
+            objectBatch:[$b,array_replace($wire,['to'=>str_repeat('6',32)])]));
+        checkBoard(($boardObjects()[1]['group'] ?? null) === $group,'Ошибка связи не откатила предыдущую запись');
+        $service->change(1,$uid,'object_batch','editor-reset-original',$boardVersion(),objectBatch:[$a,$b]);
+        $service->change(1,$uid,'object_remove','editor-remove-stroke',$boardVersion(),objectUid:$stroke['uid']);
         $objectCopy = str_repeat('f',32);
         $service->change(1,$uid,'duplicate','object-clone-board',$boardVersion(),copyUid:$objectCopy);
         checkBoard($service->show(1,$objectCopy)['objects'] == [$a,$b,$wire], 'Копия потеряла объекты или связь');
@@ -163,6 +188,7 @@ foreach (['', 'boards_'] as $prefix) {
         $ticket = $guest->invitations(2,1)['items'][0]['invite_uid'];
         $guest->change(2,$uid,'accept','object-accept-viewer',$boardVersion(),invitation:$ticket);
         checkBoard(count($guest->show(2,$uid)['objects']) === 3,'Просмотр не показал объекты');
+        rejectBoard(403, fn () => $guest->change(2,$uid,'object_batch','editor-viewer-batch',$boardVersion(),objectBatch:[$a]));
         rejectBoard(403, fn () => $guest->change(2,$uid,'object_remove','object-viewer-remove',$boardVersion(),objectUid:$a['uid']));
         $service->change(1,$uid,'archive','object-archive-board',$boardVersion());
         checkBoard(count($guest->show(2,$uid)['objects']) === 3,'Архив не показал объекты');

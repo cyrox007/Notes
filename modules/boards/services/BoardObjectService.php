@@ -31,10 +31,13 @@ final class BoardObjectService
         $fields = match (true) {
             $block => ['uid','type','color','x','y','width','height','text','bold','italic'],
             $type === 'line', $type === 'arrow' => ['uid','type','color','x','y','x2','y2'],
+            $type === 'stroke' => ['uid','type','color','points'],
             $type === 'connector' => ['uid','type','color','from','to'],
             default => throw new InvalidArgumentException('Неизвестный тип объекта'),
         };
-        if (count($data) !== count($fields) || array_diff($fields,array_keys($data))
+        $optional = ['layer','group','locked'];
+        if ($block) $optional[] = 'rotation';
+        if (array_diff(array_keys($data),[...$fields,...$optional]) || array_diff($fields,array_keys($data))
             || !in_array($data['color'],self::COLORS,true)) throw new InvalidArgumentException('Некорректные поля объекта');
         $out = [];
         foreach ($fields as $field) {
@@ -46,8 +49,19 @@ final class BoardObjectService
                 'text' => is_string($v) && mb_check_encoding($v,'UTF-8') && mb_strlen($v) <= 500
                     && preg_match('/[\x00-\x09\x0B-\x1F\x7F]/',$v) === 0
                     ? $v : throw new InvalidArgumentException('Текст: до 500 символов'),
+                'points' => self::points($v),
                 'bold','italic' => is_bool($v) ? $v : throw new InvalidArgumentException('Некорректное оформление текста'),
                 default => $v,
+            };
+        }
+        foreach ($optional as $key) {
+            if (!array_key_exists($key,$data)) continue;
+            $value = $data[$key];
+            $out[$key] = match ($key) {
+                'layer' => self::integer($value,-1000000,1000000),
+                'rotation' => self::integer($value,-180,180),
+                'group' => $value === null ? null : (is_string($value) ? self::uid($value) : throw new InvalidArgumentException('Некорректная группа')),
+                'locked' => is_bool($value) ? $value : throw new InvalidArgumentException('Некорректная блокировка'),
             };
         }
         if ($type === 'connector' && $out['from'] === $out['to']) throw new InvalidArgumentException('Выберите два разных объекта');
@@ -55,6 +69,44 @@ final class BoardObjectService
             throw new InvalidArgumentException('У линии должны быть две разные точки');
         }
         return $out;
+    }
+
+    private static function points(mixed $value): array
+    {
+        if (!is_array($value) || !array_is_list($value) || count($value) < 2 || count($value) > 128) {
+            throw new InvalidArgumentException('Штрих: от 2 до 128 точек');
+        }
+        $out = [];
+        foreach ($value as $point) {
+            if (!is_array($point) || !array_is_list($point) || count($point) !== 2) {
+                throw new InvalidArgumentException('Некорректная точка штриха');
+            }
+            $out[] = [self::integer($point[0],-10000000,10000000),self::integer($point[1],-10000000,10000000)];
+        }
+        if (count(array_filter($out,static fn (array $point): bool => $point !== $out[0])) === 0) {
+            throw new InvalidArgumentException('Штрих должен содержать разные точки');
+        }
+        return $out;
+    }
+
+    /** Normalize once before hashing; dependent connectors are written after their anchors. */
+    public static function normalizeBatch(array $input): array
+    {
+        if (!array_is_list($input) || !$input || count($input) > self::LIMIT) throw new InvalidArgumentException('Некорректный набор объектов');
+        $objects = [];
+        foreach ($input as $object) {
+            if (!is_array($object)) throw new InvalidArgumentException('Некорректный объект');
+            $item = self::normalize($object);
+            if (isset($objects[$item['uid']])) throw new InvalidArgumentException('Объект повторён в команде');
+            $objects[$item['uid']] = $item;
+        }
+        return array_values($objects);
+    }
+
+    public function putBatch(string $board, array $objects): void
+    {
+        foreach ($objects as $object) if ($object['type'] !== 'connector') $this->put($board,$object);
+        foreach ($objects as $object) if ($object['type'] === 'connector') $this->put($board,$object);
     }
 
     private static function integer(mixed $value, int $min, int $max): int
@@ -96,6 +148,12 @@ final class BoardObjectService
         $uid = $object['uid'];
         $existing = $this->selectOne($board,$uid);
         if ($existing !== null && $existing['type'] !== $object['type']) throw new InvalidArgumentException('Тип существующего объекта не меняется');
+        if ($existing['locked'] ?? false) {
+            $before = self::normalize($existing);
+            $after = $object;
+            unset($before['locked'],$after['locked']);
+            if ($before !== $after) throw new DomainException('Снимите блокировку объекта перед изменением',409);
+        }
         if ($object['type'] === 'connector') {
             foreach (['from','to'] as $side) {
                 $target = $this->selectOne($board,$object[$side]);
@@ -118,7 +176,18 @@ final class BoardObjectService
 
     public function remove(string $board, string $uid): void
     {
-        if ($this->selectOne($board,$uid) === null) throw new DomainException('Объект не найден',404);
+        $existing = $this->selectOne($board,$uid);
+        if ($existing === null) throw new DomainException('Объект не найден',404);
+        if ($existing['locked'] ?? false) throw new DomainException('Заблокированный объект нельзя удалить',409);
+        // A locked connector cannot be removed indirectly by deleting one of its anchors.
+        $dependent = $this->query($board)->limit(self::LIMIT)->rows();
+        foreach ($dependent as $row) {
+            $object = self::decode($row);
+            if (($object['type'] === 'connector') && ($object['locked'] ?? false)
+                && ($object['from'] === $uid || $object['to'] === $uid)) {
+                throw new DomainException('Снимите блокировку связанных соединителей перед удалением',409);
+            }
+        }
         // The atomic multi-object removal must use the already locked board transaction.
         $this->db->execute("DELETE FROM visual_board_objects WHERE board_uid=:board AND
             (uid=:uid OR (JSON_UNQUOTE(JSON_EXTRACT(payload,'$.type'))='connector'

@@ -51,7 +51,6 @@
 .board-viewport__objects fieldset p { flex-basis: 100%; margin: 0; }
 .board-viewport__surface[data-placing] { cursor: crosshair; }
 .board-viewport__world [data-board-object-uid] { pointer-events: visiblePainted; }
-.board-viewport__surface[data-editable] [data-board-object-uid] { cursor: pointer; }
 .board-viewport__world [data-board-object-selected] .board-object__outline { stroke: #1d4ed8; stroke-width: 3; }
 .board-object__label {
     inline-size: 100%;
@@ -65,3 +64,16 @@
     font: 16px/1.25 system-ui, sans-serif;
     pointer-events: none;
 }
+
+.board-viewport__objects [data-board-object-geometry]:not([hidden]),
+.board-viewport__objects [data-board-object-tools]:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .5rem;
+}
+.board-viewport__objects [data-board-object-geometry] input { inline-size: 6rem; }
+.board-viewport__surface[data-editable] [data-board-object-uid] { cursor: move; }
+.board-viewport__surface[data-editable] [data-board-object-locked] { cursor: not-allowed; }
+
+.board-viewport__surface[data-placing] [data-board-object-uid] { cursor: crosshair; }
