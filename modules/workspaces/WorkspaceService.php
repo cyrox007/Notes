@@ -22,7 +22,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
     {
         $this->validateUid($uid);
         (new PermissionService($this->db()))->requirePermission($actorId, 'workspaces.use');
-        $row = $this->db()->fetchOne('SELECT w.uid,w.name,w.version,w.owner_user_id,m.role
+        $row = $this->db()->fetchOne('SELECT w.uid,w.name,w.version,w.owner_user_id,w.lifecycle_state,m.role
             FROM project_workspaces w LEFT JOIN project_workspace_members m
             ON m.workspace_uid=w.uid AND m.user_id=:actor WHERE w.uid=:uid',
             [':actor' => $actorId, ':uid' => $uid]);
@@ -30,8 +30,11 @@ final class WorkspaceService implements WorkspaceAccessProvider
             throw new DomainException('Пространство не найдено или недоступно', 404);
         }
         $role = (int) $row['owner_user_id'] === $actorId ? 'owner' : (string) $row['role'];
+        $state = (string) $row['lifecycle_state'];
         if ($write && $role === 'viewer') throw new DomainException('Изменение пространства недоступно', 403);
-        return ['uid' => $uid, 'name' => (string) $row['name'], 'version' => (int) $row['version'], 'role' => $role];
+        if ($write && $state !== 'active') throw new DomainException('Пространство доступно только для чтения', 409);
+        return ['uid' => $uid, 'name' => (string) $row['name'], 'version' => (int) $row['version'],
+            'role' => $role, 'state' => $state];
     }
 
     /** Клиент задаёт UID, чтобы потерянный ответ создания можно было безопасно повторить. */
@@ -85,15 +88,30 @@ final class WorkspaceService implements WorkspaceAccessProvider
             if (!$leaving && ($access['role'] !== 'owner' && ($access['role'] !== 'manager' || $actual === 'manager' || $role === 'manager'))) {
                 throw new DomainException('Управление этой ролью недоступно', 403);
             }
+            $archivedRoleChange = $access['state'] !== 'active' && $role !== null;
+            if ($archivedRoleChange) {
+                $rank = ['viewer' => 1, 'member' => 2, 'manager' => 3];
+                if ($actual === null || $rank[$role] > $rank[$actual]) {
+                    throw new DomainException('В архиве можно только понизить роль или отозвать членство', 409);
+                }
+            }
             $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces', 'workspace.member', 'workspace', $uid, $hash);
             if (!$receipt['owner']) {
                 $result = $commands->storedResponse($receipt['record']);
+                if ($archivedRoleChange && ($result['state'] ?? null) !== 'archived') {
+                    throw new DomainException('Квитанция не относится к понижению роли в архиве', 409);
+                }
+            } elseif ($archivedRoleChange && $actual === $role) {
+                throw new DomainException('В архиве можно только понизить роль или отозвать членство', 409);
             } elseif ($expectedVersion !== $access['version']) {
                 $result = ['success' => false, 'error' => 'version_conflict', 'current_version' => $access['version']];
+                if ($archivedRoleChange) $result['state'] = 'archived';
                 $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'], MutationCommandStore::STATUS_CONFLICT, $result, $access['version']);
             } else {
                 if ($role !== null) {
-                    (new PermissionService($db))->requirePermission($targetId, 'workspaces.use');
+                    if ($access['state'] === 'active') {
+                        (new PermissionService($db))->requirePermission($targetId, 'workspaces.use');
+                    }
                     if ($actual === null) {
                         $this->assertMemberCapacity($actorId, $uid);
                     }
@@ -113,6 +131,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
                 $db->execute('UPDATE project_workspaces SET version=version+1 WHERE uid=:uid', [':uid' => $uid]);
                 $version = $access['version'] + 1;
                 $result = ['success' => true, 'uid' => $uid, 'version' => $version];
+                if ($archivedRoleChange) $result['state'] = 'archived';
                 $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'], MutationCommandStore::STATUS_APPLIED, $result, $version);
             }
             $db->endTransaction();
@@ -168,6 +187,57 @@ final class WorkspaceService implements WorkspaceAccessProvider
 
                 ++$version;
                 $result = ['success' => true, 'uid' => $uid, 'version' => $version];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
+                    MutationCommandStore::STATUS_APPLIED, $result, $version);
+            }
+            $db->endTransaction();
+            return $result;
+        } catch (Throwable $e) {
+            $db->endTransaction(false);
+            throw $e;
+        }
+    }
+
+    public function changeArchiveState(int $actorId, string $uid, bool $archive, int $expectedVersion, string $commandId): array
+    {
+        $this->validateUid($uid);
+        if ($expectedVersion < 1) {
+            throw new InvalidArgumentException('Некорректная версия пространства');
+        }
+
+        $db = $this->db();
+        $commands = new MutationCommandStore();
+        $state = $archive ? 'archived' : 'active';
+        $action = $archive ? 'workspace.archive' : 'workspace.restore_archive';
+        $hash = $commands->requestHash(['state' => $state, 'expected_version' => $expectedVersion]);
+        $db->beginTransaction();
+        try {
+            $db->fetchOne('SELECT uid FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
+            $access = $this->requireWorkspaceAccess($actorId, $uid);
+            if ($access['role'] !== 'owner') {
+                throw new DomainException('Только владелец может изменить состояние пространства', 403);
+            }
+            $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces',
+                $action, 'workspace', $uid, $hash);
+            $version = $access['version'];
+            if (!$receipt['owner']) {
+                $result = $commands->storedResponse($receipt['record']);
+            } elseif ($expectedVersion !== $version) {
+                $result = ['success' => false, 'error' => 'version_conflict', 'current_version' => $version];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
+                    MutationCommandStore::STATUS_CONFLICT, $result, $version);
+            } else {
+                if ($access['state'] !== ($archive ? 'active' : 'archived')) {
+                    throw new DomainException('Переход из текущего состояния невозможен', 409);
+                }
+                $db->execute('UPDATE project_workspaces SET lifecycle_state=:state,version=version+1 WHERE uid=:uid',
+                    [':uid' => $uid, ':state' => $state]);
+                if ($archive) {
+                    $db->execute("UPDATE project_workspace_invitations SET state='revoked'
+                        WHERE workspace_uid=:uid AND state='pending' AND expires_at>UTC_TIMESTAMP()", [':uid' => $uid]);
+                }
+                ++$version;
+                $result = ['success' => true, 'uid' => $uid, 'state' => $state, 'version' => $version];
                 $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
                     MutationCommandStore::STATUS_APPLIED, $result, $version);
             }

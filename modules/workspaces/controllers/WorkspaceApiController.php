@@ -46,6 +46,28 @@ final class WorkspaceApiController
         });
     }
 
+    public function archive(Request $request, string $uid): void
+    {
+        $this->changeArchiveState($request, $uid, true);
+    }
+
+    public function restoreArchive(Request $request, string $uid): void
+    {
+        $this->changeArchiveState($request, $uid, false);
+    }
+
+    private function changeArchiveState(Request $request, string $uid, bool $archive): void
+    {
+        $this->run(function (WorkspaceService $service) use ($request, $uid, $archive): array {
+            $input = $this->command($request, ['expected_version', 'command_id']);
+            if (!is_int($input['expected_version'])) {
+                throw new InvalidArgumentException('Некорректная версия пространства');
+            }
+            return $service->changeArchiveState((int) $request->session('user_id'), $uid, $archive,
+                $input['expected_version'], $input['command_id']);
+        });
+    }
+
     public function transferOwnership(Request $request, string $uid): void
     {
         $this->run(function (WorkspaceService $service) use ($request, $uid): array {

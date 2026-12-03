@@ -1,4 +1,4 @@
-(() => {
+window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) => {
     'use strict';
     const root = document.querySelector('[data-workspaces]');
     if (!root) return;
@@ -7,6 +7,8 @@
     const open = root.querySelector('[data-workspace-open]');
     const member = root.querySelector('[data-workspace-member]');
     const ownership = root.querySelector('[data-workspace-ownership]');
+    const archive = root.querySelector('[data-workspace-archive]');
+    const leave = root.querySelector('[data-workspace-leave]');
     const detail = root.querySelector('[data-workspace-detail]');
     const inviteCreate = root.querySelector('[data-invitation-create]');
     const inviteOpen = root.querySelector('[data-invitation-open]');
@@ -34,7 +36,7 @@
             headers['Content-Type'] = 'application/json';
             headers['X-CSRF-Token'] = csrf;
         }
-        const response = await fetch(url, {
+        const response = await scope.fetch(url, {
             method, headers, credentials: 'same-origin',
             body: payload ? JSON.stringify(payload) : undefined,
         });
@@ -63,6 +65,8 @@
         if (previousUid !== result.uid) {
             inviteCreate.reset();
             ownership.reset();
+            archive.reset();
+            leave.reset();
         }
         current = result;
         root.querySelector('[data-workspace-name]').textContent = current.name;
@@ -70,10 +74,23 @@
         root.querySelector('[data-workspace-version]').textContent = current.version;
         root.querySelector('[data-workspace-role]').textContent = roles[current.role] || 'Нет данных';
         open.elements.uid.value = current.uid;
+        const archived = current.state === 'archived';
+        root.querySelector('[data-workspace-state]').textContent = archived ? 'В архиве' : 'Активно';
         ownership.hidden = current.role !== 'owner';
+        archive.hidden = ownership.hidden;
+        leave.hidden = !archived || current.role === 'owner';
+        const archiveLabel = archived ? 'Вернуть из архива' : 'Архивировать пространство';
+        root.querySelector('[data-archive-title]').textContent = archiveLabel;
+        root.querySelector('[data-archive-submit]').textContent = archiveLabel;
+        root.querySelector('[data-archive-hint]').textContent = archived
+            ? 'Рабочее пространство снова будет доступно для изменений. Старые приглашения не восстановятся.'
+            : 'Участники смогут читать пространство. Действующие приглашения будут отозваны.';
+        root.querySelector('[data-archived-member-hint]').hidden = !archived;
         member.hidden = !['owner', 'manager'].includes(current.role);
-        member.elements.role.options.namedItem('workspaceManager').disabled = current.role !== 'owner';
-        inviteCreate.hidden = member.hidden;
+        const managerOption = member.elements.role.options.namedItem('workspaceManager');
+        managerOption.disabled = archived || current.role !== 'owner';
+        if (managerOption.disabled && member.elements.role.value === 'manager') member.elements.role.value = '';
+        inviteCreate.hidden = member.hidden || archived;
         inviteCreate.elements.role.querySelector('option[value="manager"]').disabled = current.role !== 'owner';
         detail.hidden = false;
     }
@@ -86,7 +103,9 @@
         try {
             feedback.textContent = await operation();
         } catch (error) {
-            feedback.textContent = error.status ? error.message : 'Нет связи с сервером. Повторите действие.';
+            if (error.name !== 'AbortError') {
+                feedback.textContent = error.status ? error.message : 'Нет связи с сервером. Повторите действие.';
+            }
         } finally {
             fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
             root.setAttribute('aria-busy', 'false');
@@ -100,7 +119,7 @@
         return pending.fields;
     }
 
-    open.addEventListener('submit', (event) => {
+    scope.listen(open, 'submit', (event) => {
         event.preventDefault();
         const uid = open.elements.uid.value;
         run(async () => {
@@ -109,7 +128,7 @@
         });
     });
 
-    create.addEventListener('submit', (event) => {
+    scope.listen(create, 'submit', (event) => {
         event.preventDefault();
         const name = create.elements.name.value.trim();
         run(async () => {
@@ -122,7 +141,7 @@
         });
     });
 
-    member.addEventListener('submit', (event) => {
+    scope.listen(member, 'submit', (event) => {
         event.preventDefault();
         if (!current) return;
         const uid = current.uid;
@@ -162,7 +181,66 @@
         });
     });
 
-    ownership.addEventListener('submit', (event) => {
+    scope.listen(archive, 'submit', (event) => {
+        event.preventDefault();
+        if (current?.role !== 'owner' || !archive.elements.confirmed.checked) return;
+        const {uid, version: expectedVersion, state} = current;
+        const restoring = state === 'archived';
+        const url = (restoring ? root.dataset.restoreArchiveUrl : root.dataset.archiveUrl).replace('WORKSPACE_UID', uid);
+        run(async () => {
+            const payload = command(JSON.stringify(['archive', uid, state, expectedVersion]),
+                () => ({expected_version: expectedVersion}));
+            try {
+                await request(url, 'POST', payload);
+            } catch (error) {
+                if (![403, 404, 409].includes(error.status)) throw error;
+                pending = null;
+                archive.reset();
+                await show(uid);
+                if (error.status !== 409) throw error;
+                return 'Состояние изменилось. Проверьте его и подтвердите действие снова.';
+            }
+
+            pending = null;
+            archive.reset();
+            inviteDetail.hidden = true;
+            openedInvite = null;
+            const message = restoring ? 'Пространство возвращено из архива.' : 'Пространство архивировано.';
+            try { await show(uid); }
+            catch { return message + ' Не удалось обновить сведения пространства.'; }
+            return message;
+        });
+    });
+
+    scope.listen(leave, 'submit', (event) => {
+        event.preventDefault();
+        if (current?.state !== 'archived' || current.role === 'owner' || !leave.elements.confirmed.checked) return;
+        const id = root.dataset.currentUserId;
+        if (!/^[1-9][0-9]*$/.test(id)) return;
+        const {uid, version: expectedVersion} = current;
+        run(async () => {
+            const payload = command(JSON.stringify(['leave', uid, id, expectedVersion]),
+                () => ({role: null, expected_version: expectedVersion}));
+            try {
+                await request(root.dataset.memberUrl.replace('WORKSPACE_UID', uid).replace('MEMBER_ID', id), 'PATCH', payload);
+            } catch (error) {
+                if (error.status !== 409) throw error;
+                pending = null;
+                leave.reset();
+                await show(uid);
+                return 'Состав изменился. Проверьте данные и подтвердите действие снова.';
+            }
+            pending = null;
+            current = null;
+            detail.hidden = true;
+            inviteDetail.hidden = true;
+            openedInvite = null;
+            leave.reset();
+            return 'Вы вышли из пространства.';
+        });
+    });
+
+    scope.listen(ownership, 'submit', (event) => {
         event.preventDefault();
         if (current?.role !== 'owner' || !ownership.elements.confirmed.checked) return;
         const {uid, version: expectedVersion} = current;
@@ -225,7 +303,7 @@
         return result;
     }
 
-    inviteOpen.addEventListener('submit', (event) => {
+    scope.listen(inviteOpen, 'submit', (event) => {
         event.preventDefault();
         const code = inviteOpen.elements.code.value.trim();
         run(async () => {
@@ -235,7 +313,7 @@
         });
     });
 
-    inviteCreate.addEventListener('submit', (event) => {
+    scope.listen(inviteCreate, 'submit', (event) => {
         event.preventDefault();
         if (!current) return;
         const workspace = current.uid;
@@ -271,7 +349,7 @@
         });
     });
 
-    inviteResponse.addEventListener('submit', (event) => {
+    scope.listen(inviteResponse, 'submit', (event) => {
         event.preventDefault();
         const action = event.submitter?.value;
         const invite = openedInvite;
@@ -317,4 +395,4 @@
     });
 
     fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
-})();
+});
