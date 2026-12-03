@@ -282,7 +282,8 @@
 
         function scheduleReconnect() {
             if (!transportEnabled || stopped || reconnectTimer || navigator.onLine === false || socketUrl === '') return;
-            const delay = Math.min(MAX_RECONNECT_DELAY, 1000 * (2 ** Math.min(reconnectAttempt, 3)));
+            const base = 1000 * (2 ** Math.min(reconnectAttempt, 3));
+            const delay = base + Math.floor(Math.random() * (Math.min(MAX_RECONNECT_DELAY, base * 2) - base));
             reconnectAttempt += 1;
             reconnectTimer = window.setTimeout(() => {
                 reconnectTimer = null;

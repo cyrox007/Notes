@@ -22,3 +22,5 @@
 .file-manager__item[data-type="folder"] .file-manager__item-icon{background:var(--ui-warning-soft);color:var(--ui-warning)}
 .file-manager__item[data-extension="pdf"] .file-manager__item-icon{background:var(--ui-danger-soft);color:var(--ui-danger)}
 .file-manager__item[data-extension="xlsx"] .file-manager__item-icon{background:var(--ui-success-soft);color:var(--ui-success)}
+
+.upload-progress-status{grid-column:1/-1;color:var(--ui-muted);font-size:12px}.filespace-upload-progress{grid-column:1/-1;width:100%}.filespace-upload-progress[hidden]{display:none}

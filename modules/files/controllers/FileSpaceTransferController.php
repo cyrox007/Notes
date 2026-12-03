@@ -7,6 +7,7 @@ namespace App\Controllers;
 use App\Services\FileUploadLimitService;
 use App\Services\Files\FileSpaceAccessService;
 use App\Services\Files\FileSpaceTransferService;
+use App\Services\Files\FileDownloadStream;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
@@ -56,6 +57,7 @@ final class FileSpaceTransferController extends Controller
                 $name = 'file';
             }
             $ascii = preg_replace('/[^\x20-\x7e]/', '_', $name) ?: 'file';
+            $stream = FileDownloadStream::open($file['path']);
             header('X-Content-Type-Options: nosniff');
             header('Cache-Control: private, no-store, max-age=0');
             header('Referrer-Policy: no-referrer');
@@ -63,10 +65,7 @@ final class FileSpaceTransferController extends Controller
             header('Content-Disposition: attachment; filename="' . $ascii
                 . '"; filename*=UTF-8' . "''" . rawurlencode($name));
             header('Content-Length: ' . $file['size']);
-            if (session_status() === PHP_SESSION_ACTIVE) {
-                session_write_close();
-            }
-            readfile($file['path']);
+            FileDownloadStream::send($stream);
         } catch (DomainException|InvalidArgumentException $error) {
             http_response_code($this->status($error, 404));
             header('Content-Type: text/plain; charset=utf-8');

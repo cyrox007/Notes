@@ -75,8 +75,9 @@ def fpm_snapshot(origin):
 
 
 def php_snapshot():
+    command = os.environ.get("TEST_PHP_FPM_PROCESS", "php-fpm8.3")
     data = subprocess.run(
-        ["ps", "-C", "php-fpm8.3", "-o", "rss=,%cpu="],
+        ["ps", "-C", command, "-o", "rss=,%cpu="],
         text=True, capture_output=True, check=True, timeout=4,
     ).stdout.splitlines()
     rss = 0
