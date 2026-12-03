@@ -7,6 +7,8 @@ require_once $root . '/core/RuntimeAutoloader.php';
 require_once $root . '/core/PrefixPDO.php';
 require_once $root . '/core/WorkspaceAccessProvider.php';
 require_once $root . '/modules/workspaces/WorkspaceService.php';
+require_once $root . '/core/WorkspaceCalendarLinkTargetProvider.php';
+require_once $root . '/modules/tasks/TasksCalendarLinkProvider.php';
 
 use Core\DatabaseManager;
 use Core\PrefixPDO;
@@ -45,7 +47,8 @@ foreach (['', 'test_'] as $prefix) {
     try {
         $schema = (string) file_get_contents($root . '/database/workspaces_schema.sql');
         $migration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_foundation.sql');
-        wsAssert($schema === $migration, 'Начальная миграция расходится со схемой');
+        $linksMigration = (string)file_get_contents($root . '/database/migrations/20261203_workspace_links.sql');
+        wsAssert(str_replace("\r\n","\n",$schema) === str_replace("\r\n","\n",$migration . $linksMigration), 'Миграции расходятся со схемой');
         $pdo->exec($schema);
         $pdo->exec($migration);
         $pdo->exec((string) file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
@@ -94,10 +97,25 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert((int)$db->fetchValue("SELECT COUNT(*) FROM mutation_commands WHERE command_id='limited-member-002'") === 0,'Квитанция не откатилась');
         $pdo->exec('DELETE FROM role_module_policies');
         $service->changeMember(1,$uid,2,'member',6,'limited-member-002');
+        $pdo->exec('CREATE TABLE tasks(id INT PRIMARY KEY,uid CHAR(32),user_id INT,title VARCHAR(100),status VARCHAR(32),priority VARCHAR(32),due_date DATETIME,is_deleted INT,updated_at DATETIME)');
+        $pdo->exec("INSERT INTO permissions(code,module_id,description) VALUES('tasks.use','tasks','Задачи'); INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='tasks.use'");
+        $taskUid = str_repeat('b',32);
+        $pdo->exec("INSERT INTO tasks VALUES(1,'$taskUid',1,'Личная задача','pending','low',NULL,0,NOW())");
+        $registry = new \Core\ModuleCapabilityRegistry();
+        $registry->register('tasks','workspace.tasks.calendar-links',new \Modules\Tasks\TasksCalendarLinkProvider($db));
+        $linked = new WorkspaceService($db,$registry);
+        wsAssert($linked->changeResourceLink(1,$uid,'task',$taskUid,true,7,'attach-task-001')['version'] === 8,'Добавление связи');
+        wsAssert(count($linked->resourceLinks(1,$uid)) === 1,'Владелец видит свою задачу');
+        wsAssert($linked->resourceLinks(2,$uid) === [],'Участник получил чужую задачу');
+        wsDenied(fn() => $linked->changeResourceLink(4,$uid,'task',$taskUid,true,8,'viewer-attach-001'));
+        $pdo->exec('UPDATE tasks SET is_deleted=1');
+        wsAssert($linked->resourceLinks(1,$uid) === [],'Удалённый ресурс раскрывается');
+        $linked->changeResourceLink(1,$uid,'task',$taskUid,false,8,'detach-task-001');
+        wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Снятие связи удалило исходную задачу');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['project_workspace_members','project_workspaces','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['project_workspace_links','project_workspace_members','project_workspaces','tasks','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

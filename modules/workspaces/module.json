@@ -11,9 +11,9 @@
   "runtime": {"mode": "isolated", "entrypoint": "runtime.php"},
   "storage_namespaces": [],
   "database": {
-    "tables": ["project_workspaces", "project_workspace_members"],
+    "tables": ["project_workspaces", "project_workspace_members", "project_workspace_links"],
     "schemas": ["database/workspaces_schema.sql"],
-    "migrations": ["database/migrations/20261203_workspaces_foundation.sql"]
+    "migrations": ["database/migrations/20261203_workspaces_foundation.sql", "database/migrations/20261203_workspace_links.sql"]
   },
   "background": {"account_purge_guard": "background/account-purge.php", "retention_cleanup": "none"}
 }

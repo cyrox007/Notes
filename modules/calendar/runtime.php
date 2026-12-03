@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 use Modules\Calendar\CalendarRuntimeProvider;
 
+require_once dirname(__DIR__, 2) . '/core/WorkspaceCalendarLinkTargetProvider.php';
+
 $moduleRoot = __DIR__;
 $files = [
     $moduleRoot . '/services/CalendarRecurrence.php',

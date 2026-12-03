@@ -85,6 +85,9 @@ jobs:
       - name: Подготовить зависимости
         run: |
           set -euo pipefail
+          # Сохраняем исходную композицию r2 в одноразовом кандидате этого профиля.
+          rm -rf "$GITHUB_WORKSPACE/modules/workspaces"
+          php -r '$p="database/migrations/manifest.json"; $m=json_decode(file_get_contents($p),true,512,JSON_THROW_ON_ERROR); $m["migrations"]=array_values(array_diff($m["migrations"],["20261203_workspaces_foundation.sql","20261203_workspace_links.sql"])); file_put_contents($p,json_encode($m,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES));'
           composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
           npm install --no-save playwright@1.55.0
           npx playwright install --with-deps chromium

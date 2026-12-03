@@ -9,7 +9,8 @@
   },
   "dependencies": [],
   "capabilities": [
-    "workspace.calendar"
+    "workspace.calendar",
+    "workspace.calendar.calendar-links"
   ],
   "package": {
     "bundled": true,

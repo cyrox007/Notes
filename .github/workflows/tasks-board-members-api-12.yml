@@ -6,6 +6,8 @@ on:
     paths:
       - 'modules/tasks/**'
       - 'modules/workspaces/**'
+      - 'modules/calendar/**'
+      - 'database/migrations/*workspace_links*'
       - 'database/*workspaces*'
       - 'database/migrations/*workspaces*'
       - 'tests/integration/workspaces_foundation_mysql_13.php'
@@ -16,6 +18,8 @@ on:
     paths:
       - 'modules/tasks/**'
       - 'modules/workspaces/**'
+      - 'modules/calendar/**'
+      - 'database/migrations/*workspace_links*'
       - 'database/*workspaces*'
       - 'database/migrations/*workspaces*'
       - 'tests/integration/workspaces_foundation_mysql_13.php'

@@ -79,6 +79,9 @@ jobs:
           UPGRADE_TEST_STORAGE: ${{ runner.temp }}/notes-upgrade-13-storage
         run: |
           set -euo pipefail
+          # Этот профиль проверяет прежнюю композицию r2; новый optional-модуль испытывается отдельно.
+          rm -rf candidate/modules/workspaces
+          php -r '$p="candidate/database/migrations/manifest.json"; $m=json_decode(file_get_contents($p),true,512,JSON_THROW_ON_ERROR); $m["migrations"]=array_values(array_diff($m["migrations"],["20261203_workspaces_foundation.sql","20261203_workspace_links.sql"])); file_put_contents($p,json_encode($m,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES));'
           test "$(git -C published rev-parse HEAD)" = '7c5825a6f8b628196441b5c096495f5c48004d6b'
           if [[ "$UPGRADE_COMPOSITION" == 'without-defects' ]]; then
             # Только копии пакетов в одноразовом runner; не трогаем репозиторий.

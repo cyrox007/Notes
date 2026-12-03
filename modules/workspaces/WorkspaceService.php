@@ -14,7 +14,7 @@ use Throwable;
 /** Все изменения состава сериализуются строкой пространства, квитанция — в той же транзакции. */
 final class WorkspaceService implements WorkspaceAccessProvider
 {
-    public function __construct(private ?DatabaseManager $db = null) {}
+    public function __construct(private ?DatabaseManager $db = null, private ?\Core\ModuleCapabilityRegistry $capabilities = null) {}
     private function db(): DatabaseManager { return $this->db ??= DatabaseManager::getInstance(); }
 
     public function requireWorkspaceAccess(int $actorId, string $uid, bool $write = false): array
@@ -110,6 +110,81 @@ final class WorkspaceService implements WorkspaceAccessProvider
             $db->endTransaction();
             return $result;
         } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
+    }
+
+    /** Ограниченная страница: недоступные цели не возвращают даже UID или счётчик. */
+    public function resourceLinks(int $actorId, string $uid, int $page = 1): array
+    {
+        $this->requireWorkspaceAccess($actorId, $uid);
+        if ($page < 1 || $page > 10000) throw new InvalidArgumentException('Некорректная страница');
+        $rows = $this->db()->fetchAll('SELECT resource_type,resource_uid FROM project_workspace_links
+            WHERE workspace_uid=:uid ORDER BY resource_type,resource_uid LIMIT 50 OFFSET ' . (($page - 1) * 50), [':uid' => $uid]);
+        $result = [];
+        foreach ($rows as $row) {
+            try {
+                $target = $this->resourceProvider($row['resource_type'])->resolveCalendarLinkTarget($actorId, $row['resource_uid']);
+                $result[] = ['type' => $row['resource_type'], ...$target];
+            } catch (DomainException) { /* Отозванная цель не раскрывается. */ }
+        }
+        $this->requireWorkspaceAccess($actorId, $uid);
+        return $result;
+    }
+
+    public function changeResourceLink(int $actorId, string $uid, string $type, string $resourceUid, bool $attach, int $expectedVersion, string $commandId): array
+    {
+        $this->validateUid($uid);
+        if ($resourceUid === '' || strlen($resourceUid) > 64 || preg_match('/[\x00-\x1F\x7F]/', $resourceUid)
+            || $expectedVersion < 1) throw new InvalidArgumentException('Некорректная связь');
+        $provider = $this->resourceProvider($type);
+        $db = $this->db();
+        $commands = new MutationCommandStore();
+        $hash = $commands->requestHash(['type' => $type, 'uid' => $resourceUid, 'attach' => $attach, 'version' => $expectedVersion]);
+        $db->beginTransaction();
+        try {
+            $db->fetchOne('SELECT uid FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
+            $access = $this->requireWorkspaceAccess($actorId, $uid, true);
+            // Снятие недоступной ссылки допустимо, чтобы отозванный ресурс не застревал в проекте.
+            if ($attach) $provider->resolveCalendarLinkTarget($actorId, $resourceUid);
+            $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces', 'workspace.link', 'workspace', $uid, $hash);
+            if (!$receipt['owner']) {
+                $result = $commands->storedResponse($receipt['record']);
+            } elseif ($access['version'] !== $expectedVersion) {
+                $result = ['success' => false, 'error' => 'version_conflict', 'current_version' => $access['version']];
+                $commands->complete($db,(int)$receipt['record']['id'],$receipt['token'],MutationCommandStore::STATUS_CONFLICT,$result,$access['version']);
+            } else {
+                if ($attach) {
+                    $existing = $db->fetchValue('SELECT resource_uid FROM project_workspace_links WHERE workspace_uid=:uid AND resource_type=:type AND resource_uid=:target',
+                        [':uid'=>$uid, ':type'=>$type, ':target'=>$resourceUid]);
+                    if ($existing === null && (int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_links WHERE workspace_uid=:uid', [':uid'=>$uid]) >= 1000) {
+                        throw new DomainException('Достигнут лимит связей пространства',403);
+                    }
+                    $db->execute('INSERT IGNORE INTO project_workspace_links(workspace_uid,resource_type,resource_uid) VALUES(:uid,:type,:target)',
+                        [':uid' => $uid, ':type' => $type, ':target' => $resourceUid]);
+                } else {
+                    $db->execute('DELETE FROM project_workspace_links WHERE workspace_uid=:uid AND resource_type=:type AND resource_uid=:target',
+                        [':uid' => $uid, ':type' => $type, ':target' => $resourceUid]);
+                }
+                $db->execute('UPDATE project_workspaces SET version=version+1 WHERE uid=:uid', [':uid' => $uid]);
+                $version = $access['version'] + 1;
+                $result = ['success' => true, 'uid' => $uid, 'version' => $version];
+                $commands->complete($db,(int)$receipt['record']['id'],$receipt['token'],MutationCommandStore::STATUS_APPLIED,$result,$version);
+            }
+            $db->endTransaction();
+            return $result;
+        } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
+    }
+
+    private function resourceProvider(string $type): \Core\WorkspaceCalendarLinkTargetProvider
+    {
+        $name = match ($type) {
+            'task' => 'workspace.tasks.calendar-links', 'note' => 'workspace.notes.calendar-links',
+            'file' => 'workspace.files.calendar-links', 'event' => 'workspace.calendar.calendar-links',
+            default => throw new InvalidArgumentException('Тип ресурса пока не поддерживается'),
+        };
+        $registry = $this->capabilities;
+        if ($registry === null && \Core\ModuleRuntimeLoader::isBooted()) $registry = \Core\ModuleRuntimeLoader::getInstance()->capabilities();
+        if ($registry === null || !$registry->has($name)) throw new DomainException('Модуль ресурса недоступен', 404);
+        return $registry->require($name, \Core\WorkspaceCalendarLinkTargetProvider::class);
     }
 
     private function validateUid(string $uid): void
