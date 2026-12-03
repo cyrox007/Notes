@@ -5,6 +5,7 @@ $root = dirname(__DIR__, 2);
 require_once $root . '/core/RuntimeAutoloader.php';
 \Core\RuntimeAutoloader::register($root);
 require_once $root . '/modules/boards/services/BoardAccessService.php';
+require_once $root . '/modules/boards/services/BoardObjectService.php';
 require_once $root . '/modules/boards/services/BoardMetadataService.php';
 
 use Core\DatabaseManager;
@@ -18,7 +19,10 @@ function checkBoard(bool $ok, string $message): void
 function rejectBoard(int $expected, callable $call): void
 {
     try { $call(); }
-    catch (DomainException $error) {
+    catch (InvalidArgumentException $error) {
+        checkBoard($expected === 422, 'Неожиданная ошибка проверки: ' . $error->getMessage());
+        return;
+    } catch (DomainException $error) {
         checkBoard($error->getCode() === $expected, 'Неожиданный отказ: ' . $error->getMessage());
         return;
     }
@@ -32,7 +36,8 @@ $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', getenv('TEST_D
 $fresh = file_get_contents($root . '/database/boards_schema.sql');
 $migration = file_get_contents($root . '/database/migrations/20261203_boards_metadata.sql');
 $accessMigration = file_get_contents($root . '/database/migrations/20261203_boards_sharing.sql');
-checkBoard($fresh === $migration . "\n" . $accessMigration, 'Расхождение новой установки и миграции');
+$objectsMigration = file_get_contents($root . '/database/migrations/20261203_boards_objects.sql');
+checkBoard($fresh === $migration . "\n" . $accessMigration . "\n" . $objectsMigration, 'Расхождение новой установки и миграции');
 foreach (['', 'boards_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -45,7 +50,7 @@ foreach (['', 'boards_'] as $prefix) {
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,2),(4,1)");
     try {
-        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration);
+        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration . $objectsMigration);
         $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
         $db = DatabaseManager::forConnection($pdo);
         $service = new BoardMetadataService($db);
@@ -131,14 +136,52 @@ foreach (['', 'boards_'] as $prefix) {
         checkBoard($guest->invitations(4,1)['items'] === [], 'Просроченное приглашение видно');
         rejectBoard(404, fn () => $guest->change(4,$uid,'accept','expired-accept',16,invitation:$expired['invite_uid']));
         checkBoard($service->show(1,$uid)['members'][0]['role'] === 'editor', 'Повтор миграции испортил членство');
+        $pdo->exec($objectsMigration);
+        $boardVersion = static fn () => $service->show(1,$uid)['version'];
+        $a = ['uid'=>str_repeat('1',32),'type'=>'sticky','color'=>'yellow','x'=>-418,'y'=>265,'width'=>160,'height'=>96,
+            'text'=>"План\nДокумент",'bold'=>true,'italic'=>false];
+        $b = array_replace($a,['uid'=>str_repeat('2',32),'type'=>'ellipse','text'=>'Другая','x'=>320]);
+        $wire = ['uid'=>str_repeat('3',32),'type'=>'connector','color'=>'blue','from'=>$a['uid'],'to'=>$b['uid']];
+        $version = $boardVersion();
+        $put = fn () => $guest->change(2,$uid,'object_save','object-save-first',$version,object:$a);
+        checkBoard($put()['object_uid'] === $a['uid'] && $put()['replayed'], 'Потерян повтор редактирования холста');
+        checkBoard($service->show(1,$uid)['objects'] == [$a], 'Сохранение объекта не совпало с проекцией');
+        checkBoard($service->change(1,$uid,'object_save','object-stale-first',$version,object:$b)['error'] === 'version_conflict',
+            'Устаревший редактор перезаписал объект');
+        rejectBoard(422, fn () => $service->change(1,$uid,'object_save','object-cross-link',$boardVersion(),object:$wire));
+        $service->change(1,$uid,'object_save','object-save-second',$boardVersion(),object:$b);
+        rejectBoard(422, fn () => $guest->change(2,$other,'object_save','object-foreign-anchors',1,object:$wire));
+        $service->change(1,$uid,'object_save','object-save-wire',$boardVersion(),object:$wire);
+        checkBoard($guest->show(2,$uid)['objects'] == [$a,$b,$wire], 'Редактор не получил граф объектов');
+        $objectCopy = str_repeat('f',32);
+        $service->change(1,$uid,'duplicate','object-clone-board',$boardVersion(),copyUid:$objectCopy);
+        checkBoard($service->show(1,$objectCopy)['objects'] == [$a,$b,$wire], 'Копия потеряла объекты или связь');
+        rejectBoard(404, fn () => $guest->show(2,$objectCopy));
+        $service->change(1,$uid,'revoke_member','object-revoke-editor',$boardVersion(),subject:2);
+        rejectBoard(404, $put);
+        $invite($boardVersion(),'object-share-viewer');
+        $ticket = $guest->invitations(2,1)['items'][0]['invite_uid'];
+        $guest->change(2,$uid,'accept','object-accept-viewer',$boardVersion(),invitation:$ticket);
+        checkBoard(count($guest->show(2,$uid)['objects']) === 3,'Просмотр не показал объекты');
+        rejectBoard(403, fn () => $guest->change(2,$uid,'object_remove','object-viewer-remove',$boardVersion(),objectUid:$a['uid']));
+        $service->change(1,$uid,'archive','object-archive-board',$boardVersion());
+        checkBoard(count($guest->show(2,$uid)['objects']) === 3,'Архив не показал объекты');
+        rejectBoard(409, fn () => $service->change(1,$uid,'object_remove','object-archive-remove',$boardVersion(),objectUid:$a['uid']));
+        $service->change(1,$uid,'restore','object-restore-board',$boardVersion());
+        $service->change(1,$uid,'object_remove','object-remove-shape',$boardVersion(),objectUid:$a['uid']);
+        checkBoard($service->show(1,$uid)['objects'] == [$b] && count($service->show(1,$objectCopy)['objects']) === 3,
+            'Удаление потеряло независимую копию или оставило висячий соединитель');
+        $service->change(1,$uid,'delete','object-trash-board',$boardVersion());
+        checkBoard(!isset($service->show(1,$uid)['objects']), 'Корзина раскрыла холст');
+        rejectBoard(404, fn () => $guest->show(2,$uid));
         $pdo->exec("UPDATE users SET is_active=0,account_status='deactivated' WHERE id=1");
         rejectBoard(403, $add);
-        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 3, 'Деактивация уничтожила доску');
+        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 4, 'Деактивация уничтожила доску');
         $pdo->exec('DELETE FROM users WHERE id=2');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=2') === 0, 'Каскад физического purge не сработал');
         echo '[OK] Личные/общие визуальные доски, приглашения, отзыв, изоляция, версии и политика аккаунта; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

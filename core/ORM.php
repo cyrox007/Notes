@@ -163,6 +163,13 @@ abstract class ORM {
         return $db->fetchOne($query->buildQuery(), $query->params);
     }
 
+    /** Ассоциативные строки структурированной выборки без гидратации. */
+    public function rows(): array {
+        $db = $this->structuredDatabase();
+        self::$queryCounter++;
+        return $db->fetchAll($this->buildQuery(), $this->params);
+    }
+
     private function rejectStructuredWrite(): void {
         if ($this->selectDatabase !== null) {
             throw new LogicException('ORM::fromTable supports SELECT only');

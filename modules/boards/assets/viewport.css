@@ -37,3 +37,31 @@
 [data-board-map-window] { fill: currentColor; fill-opacity: .12; stroke: currentColor; }
 [data-board-map-content] { fill: currentColor; fill-opacity: .35; }
 [data-board-map-origin] { stroke: currentColor; stroke-opacity: .65; }
+.board-viewport__objects fieldset {
+    display: flex;
+    align-items: end;
+    flex-wrap: wrap;
+    gap: .5rem;
+    margin-block: .75rem;
+    min-inline-size: 0;
+}
+.board-viewport__objects fieldset [hidden] { display: none; }
+.board-viewport__objects fieldset span:not([hidden]) { display: flex; flex-wrap: wrap; gap: .5rem; }
+.board-viewport__objects input, .board-viewport__objects select, .board-viewport__objects textarea { max-inline-size: 100%; }
+.board-viewport__objects fieldset p { flex-basis: 100%; margin: 0; }
+.board-viewport__surface[data-placing] { cursor: crosshair; }
+.board-viewport__world [data-board-object-uid] { pointer-events: visiblePainted; }
+.board-viewport__surface[data-editable] [data-board-object-uid] { cursor: pointer; }
+.board-viewport__world [data-board-object-selected] .board-object__outline { stroke: #1d4ed8; stroke-width: 3; }
+.board-object__label {
+    inline-size: 100%;
+    block-size: 100%;
+    box-sizing: border-box;
+    padding: .5rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: hidden;
+    line-height: 1.25;
+    font: 16px/1.25 system-ui, sans-serif;
+    pointer-events: none;
+}
