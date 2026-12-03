@@ -40,6 +40,13 @@ $baseUrl = isset($base_url) ? rtrim((string) $base_url, '/') : '';
             </a>
         <?php endif; ?>
 
+        <?php if (!empty($access['boards'])): ?>
+            <a href="<?= $view->e($view->route('boards')) ?>" class="sidebar__menu-link"<?= $activeRouteName === 'boards' ? ' aria-current="page"' : '' ?> data-nav-key="boards" title="Визуальные доски">
+                <span class="sidebar__menu-icon"><i class="fa fa-columns" aria-hidden="true"></i></span>
+                <span class="sidebar__menu-label">Визуальные доски</span>
+            </a>
+        <?php endif; ?>
+
         <?php if (!empty($access['workspaces'])): ?>
             <a href="<?= $view->e($view->route('workspaces')) ?>" class="sidebar__menu-link"<?= $activeRouteName === 'workspaces' ? ' aria-current="page"' : '' ?> data-nav-key="workspaces" title="Рабочие пространства">
                 <span class="sidebar__menu-icon"><i class="fa fa-th-large" aria-hidden="true"></i></span>

@@ -1,0 +1,32 @@
+<?php
+declare(strict_types=1);
+
+namespace Modules\Boards;
+
+use App\Middlewares\ApiLoginRequired;
+use App\Middlewares\CSRFMiddleware;
+use App\Middlewares\LoginRequared;
+use Core\ModuleRuntimeProvider;
+use Core\Router;
+use Modules\Boards\Controllers\BoardApiController;
+use Modules\Boards\Controllers\BoardPageController;
+use Modules\Boards\Services\BoardMetadataService;
+
+final class BoardsRuntimeProvider implements ModuleRuntimeProvider
+{
+    public function moduleId(): string { return 'boards'; }
+    public function boot(): void {}
+    public function capabilities(): array { return ['workspace.boards' => new BoardMetadataService()]; }
+
+    public function registerRoutes(Router $router): void
+    {
+        $router->group('/boards')
+            ->add('GET', '/', [BoardPageController::class, 'index'], [LoginRequared::class], 'boards')
+            ->endGroup();
+        $router->group('/api/boards')
+            ->add('GET', '/', [BoardApiController::class, 'index'], [ApiLoginRequired::class], 'boards_list')
+            ->add('GET', '/{str:uid}', [BoardApiController::class, 'show'], [ApiLoginRequired::class], 'boards_show')
+            ->add('POST', '/{str:uid}', [BoardApiController::class, 'command'], [ApiLoginRequired::class, CSRFMiddleware::class], 'boards_command')
+            ->endGroup();
+    }
+}
