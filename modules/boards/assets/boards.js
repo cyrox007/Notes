@@ -8,6 +8,11 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const edit = find('edit');
     const detail = find('detail');
     const list = find('list');
+    const inviteForm = find('invite');
+    const inbox = find('inbox');
+    const access = find('access');
+    const roles = {owner:'Владелец',viewer:'Просмотр',commenter:'Комментарии',editor:'Редактирование'};
+    let inboxPage = 1;
     const feedback = find('feedback');
     const csrf = root.querySelector('[name="csrf_token"]').value;
     const fieldsets = root.querySelectorAll('fieldset');
@@ -75,6 +80,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             button.className = 'ui-button ui-button--secondary';
             button.dataset.uid = board.uid;
             button.textContent = board.title;
+            if (board.access_role !== 'owner') entry.append(document.createTextNode('Общая · ' + roles[board.access_role] + ' '));
             entry.append(button);
             list.append(entry);
         }
@@ -87,19 +93,63 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         selected = board;
         find('title').textContent = board.title;
         find('state').textContent = (labels[board.state] || '') + ' · версия ' + board.version;
+        find('state').append(document.createTextNode(' · ' + roles[board.access_role]));
+        const owner = board.access_role === 'owner';
+        const rename = board.state === 'active' && (owner || board.access_role === 'editor');
         edit.elements.title.value = board.title;
-        find('rename').hidden = board.state !== 'active';
+        find('rename').hidden = !rename;
         for (const action of edit.querySelectorAll('button[name="action"]')) {
-            action.hidden = !({active:['rename','duplicate','archive','delete'], archived:['restore','delete'], deleted:['restore']}[board.state] || []).includes(action.value);
+            action.hidden = !owner ? action.value !== 'rename' || !rename : !({active:['rename','duplicate','archive','delete'], archived:['restore','delete'], deleted:['restore']}[board.state] || []).includes(action.value);
+        }
+        access.hidden = !owner || board.state === 'deleted';
+        inviteForm.hidden = board.state !== 'active';
+        if (!access.hidden) {
+            renderRoster(find('members'), board.members, 'revoke_member', 'Отозвать доступ');
+            renderRoster(find('outgoing'), board.invitations, 'revoke_invitation', 'Отозвать приглашение');
         }
         detail.hidden = false;
     }
 
-    function mutate(action, board, title = null) {
+    function actionButton(caption, operation) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ui-button ui-button--secondary';
+        button.textContent = caption;
+        scope.listen(button,'click',operation);
+        return button;
+    }
+
+    function renderRoster(target, entries, action, caption) {
+        target.replaceChildren();
+        for (const entry of entries) {
+            const row = document.createElement('li');
+            const subject = Number(entry.user_id);
+            row.append(document.createTextNode('ID ' + subject + ' · ' + roles[entry.role] + ' '),
+                actionButton(caption, () => mutate(action, selected, null, {subject})));
+            target.append(row);
+        }
+    }
+
+    async function loadInbox(next = 1) {
+        const result = await request(root.dataset.invitationsUrl + '?' + new URLSearchParams({page:next}));
+        inboxPage = next;
+        inbox.replaceChildren();
+        for (const invite of result.items) {
+            const row = document.createElement('li');
+            row.append(document.createTextNode(invite.title + ' · ' + roles[invite.role] + ' '),
+                actionButton('Принять приглашение', () => mutate('accept',
+                    {uid:invite.uid,version:Number(invite.version)}, null, {invitation:invite.invite_uid})));
+            inbox.append(row);
+        }
+        find('inbox-next').hidden = !result.has_more;
+        find('inbox-prev').hidden = next <= 1;
+    }
+
+    function mutate(action, board, title = null, fields = {}) {
         run(async () => {
-            const key = JSON.stringify([action,board?.uid,board?.version,title]);
+            const key = JSON.stringify([action,board?.uid,board?.version,title,fields]);
             if (pending?.key !== key) {
-                const payload = {action,command_id:id()};
+                const payload = {action,command_id:id(),...fields};
                 if (board) payload.expected_version = board.version;
                 if (title !== null) payload.title = title;
                 if (action === 'duplicate') payload.copy_uid = id();
@@ -115,19 +165,23 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     selected = null;
                     detail.hidden = true;
                     await loadList();
-                    if (board && error.status === 409) await show(board.uid);
+                    await loadInbox();
+                    if (board && action !== 'accept' && error.status === 409) await show(board.uid);
                 }
                 return error.message;
             }
             pending = null;
             if (action === 'create') create.reset();
+            if (action === 'invite') inviteForm.reset();
+            await loadInbox();
             filter.elements.state.value = result.state;
             query = {state:result.state,q:''};
             filter.elements.q.value = '';
             await loadList();
             await show(result.uid);
             return ({create:'Доска создана.',rename:'Название сохранено.',duplicate:'Копия создана.',
-                archive:'Доска в архиве.',restore:'Доска восстановлена.',delete:'Доска в корзине.'})[action];
+                invite:'Приглашение создано.',accept:'Приглашение принято.',revoke_member:'Доступ отозван.',
+                revoke_invitation:'Приглашение отозвано.',archive:'Доска в архиве.',restore:'Доска восстановлена.',delete:'Доска в корзине.'})[action];
         });
     }
 
@@ -140,7 +194,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         selected = null;
         detail.hidden = true;
         query = {state:filter.elements.state.value,q:filter.elements.q.value.trim()};
-        run(() => loadList());
+        run(async () => { await loadList(); await loadInbox(); });
     });
     scope.listen(list,'click',(event) => {
         const button = event.target.closest('button[data-uid]');
@@ -153,5 +207,13 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     });
     scope.listen(find('previous'),'click',() => run(() => loadList(page - 1)));
     scope.listen(find('next'),'click',() => run(() => loadList(page + 1)));
-    run(() => loadList());
+    scope.listen(inviteForm,'submit',(event) => {
+        event.preventDefault();
+        if (selected) mutate('invite', selected, null, {
+            subject:Number(inviteForm.elements.subject.value),role:inviteForm.elements.role.value,
+        });
+    });
+    scope.listen(find('inbox-prev'),'click',() => run(() => loadInbox(inboxPage - 1)));
+    scope.listen(find('inbox-next'),'click',() => run(() => loadInbox(inboxPage + 1)));
+    run(async () => { await loadList(); await loadInbox(); });
 });

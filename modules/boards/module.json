@@ -11,9 +11,9 @@
   "runtime": {"mode": "isolated", "entrypoint": "runtime.php"},
   "storage_namespaces": [],
   "database": {
-    "tables": ["visual_boards"],
+    "tables": ["visual_boards", "visual_board_members", "visual_board_invitations"],
     "schemas": ["database/boards_schema.sql"],
-    "migrations": ["database/migrations/20261203_boards_metadata.sql"]
+    "migrations": ["database/migrations/20261203_boards_metadata.sql", "database/migrations/20261203_boards_sharing.sql"]
   },
   "background": {
     "account_purge_guard": "none",

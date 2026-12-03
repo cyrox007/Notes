@@ -7,7 +7,6 @@ use App\Services\AccountStateTransaction;
 use App\Services\PermissionService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
-use Core\ORM;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
@@ -32,10 +31,16 @@ final class BoardMetadataService
         // Нужны ассоциативные строки и стабильный порядок по двум колонкам.
         $offset = ($page - 1) * self::PAGE_SIZE;
         $pattern = '%' . strtr($search, ['='=>'==','%'=>'=%','_'=>'=_']) . '%';
-        $rows = $this->db()->fetchAll('SELECT uid,title,lifecycle_state,version,created_at,updated_at
-            FROM visual_boards WHERE owner_user_id=:owner AND lifecycle_state=:state
-            AND title LIKE :search ESCAPE \'=\' ORDER BY updated_at DESC,uid DESC LIMIT 51 OFFSET ' . $offset,
-            [':owner'=>$actor, ':state'=>$state, ':search'=>$pattern]);
+        $rows = $this->db()->fetchAll("SELECT uid,title,lifecycle_state,version,created_at,updated_at,'owner' AS access_role
+            FROM visual_boards WHERE owner_user_id=:owner AND lifecycle_state=:state AND title LIKE :search ESCAPE '='
+            UNION ALL
+            SELECT b.uid,b.title,b.lifecycle_state,b.version,b.created_at,b.updated_at,m.role AS access_role
+            FROM visual_board_members m JOIN visual_boards b ON b.uid=m.board_uid
+            WHERE m.user_id=:member AND b.owner_user_id<>:member_owner AND b.lifecycle_state<>'deleted'
+            AND b.lifecycle_state=:member_state AND b.title LIKE :member_search ESCAPE '='
+            ORDER BY updated_at DESC,uid DESC LIMIT 51 OFFSET " . $offset,
+            [':owner'=>$actor, ':state'=>$state, ':search'=>$pattern, ':member'=>$actor,
+                ':member_owner'=>$actor, ':member_state'=>$state, ':member_search'=>$pattern]);
         return ['items'=>array_map(self::publicBoard(...), array_slice($rows, 0, self::PAGE_SIZE)),
             'page'=>$page, 'has_more'=>count($rows) > self::PAGE_SIZE];
     }
@@ -44,18 +49,41 @@ final class BoardMetadataService
     {
         $this->authorize($actor);
         $this->validUid($uid);
-        $row = ORM::fromTable($this->db(), 'visual_boards', 'b', 'b.uid', 'b.title', 'b.lifecycle_state',
-            'b.version', 'b.created_at', 'b.updated_at')->where('b.uid', '=', $uid)
-            ->where('b.owner_user_id', '=', $actor)->firstRow();
+        // A single statement observes both metadata and the live access grant.
+        $row = $this->db()->fetchOne("SELECT b.uid,b.title,b.lifecycle_state,b.version,b.created_at,b.updated_at,
+                CASE WHEN b.owner_user_id=:projection_owner THEN 'owner' ELSE m.role END AS access_role
+            FROM visual_boards b
+            LEFT JOIN visual_board_members m ON m.board_uid=b.uid AND m.user_id=:member
+            WHERE b.uid=:uid AND (b.owner_user_id=:owner OR (m.user_id IS NOT NULL AND b.lifecycle_state<>'deleted'))",
+            [':projection_owner'=>$actor, ':member'=>$actor, ':uid'=>$uid, ':owner'=>$actor]);
         if ($row === null) throw new DomainException('Доска не найдена или недоступна', 404);
-        return self::publicBoard($row);
+        $board = self::publicBoard($row);
+        if ($board['access_role'] === 'owner' && $board['state'] !== 'deleted') {
+            $board += (new BoardAccessService($this->db()))->roster($uid);
+        }
+        return $board;
+    }
+
+    public function invitations(int $actor, int $page): array
+    {
+        $this->authorize($actor);
+        if ($page < 1 || $page > 1000) throw new InvalidArgumentException('Некорректная страница');
+        $rows = (new BoardAccessService($this->db()))->inbox($actor, ($page - 1) * self::PAGE_SIZE);
+        return ['items'=>array_slice($rows, 0, self::PAGE_SIZE), 'has_more'=>count($rows) > self::PAGE_SIZE];
     }
 
     public function change(int $actor, string $uid, string $action, string $commandId,
-        ?int $expectedVersion = null, ?string $title = null, ?string $copyUid = null): array
+        ?int $expectedVersion = null, ?string $title = null, ?string $copyUid = null,
+        ?int $subject = null, ?string $role = null, ?string $invitation = null): array
     {
         $this->validUid($uid);
-        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete'], true)
+        $accessActions = ['invite','accept','revoke_invitation','revoke_member'];
+        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete',...$accessActions], true)
+            || (in_array($action, ['invite','revoke_invitation','revoke_member'], true) !== ($subject !== null))
+            || ($subject !== null && ($subject < 1 || $subject === $actor))
+            || (($action === 'invite') !== ($role !== null))
+            || ($role !== null && !in_array($role, BoardAccessService::ROLES, true))
+            || (($action === 'accept') !== ($invitation !== null))
             || ($action === 'create' ? $expectedVersion !== null : ($expectedVersion ?? 0) < 1)
             || in_array($action, ['create','rename'], true) !== ($title !== null)
             || ($action === 'duplicate') !== ($copyUid !== null)) throw new InvalidArgumentException('Некорректная команда доски');
@@ -66,23 +94,51 @@ final class BoardMetadataService
             $this->validUid($copyUid);
             if ($uid === $copyUid) throw new InvalidArgumentException('Копии нужен новый UID');
         }
+        if ($invitation !== null) $this->validUid($invitation);
+        $access = new BoardAccessService($this->db());
         $commands = new MutationCommandStore();
-        $hash = $commands->requestHash(['uid'=>$uid,'title'=>$title,'copy_uid'=>$copyUid,'version'=>$expectedVersion]);
+        $hash = $commands->requestHash(['uid'=>$uid,'title'=>$title,'copy_uid'=>$copyUid,'version'=>$expectedVersion]
+            + (in_array($action, $accessActions, true) ? ['subject'=>$subject,'role'=>$role,'invitation'=>$invitation] : []));
         $this->db()->beginTransaction();
         try {
-            (new AccountStateTransaction($this->db()))->lockAccounts([$actor], false);
+            (new AccountStateTransaction($this->db()))->lockAccounts($subject === null ? [$actor] : [$actor,$subject], false);
             $this->authorize($actor);
             $uids = $copyUid === null ? [$uid] : [$uid, $copyUid];
             sort($uids, SORT_STRING);
             $locked = [];
-            foreach ($uids as $targetUid) $locked[$targetUid] = $this->lockedBoard($actor, $targetUid);
+            foreach ($uids as $targetUid) $locked[$targetUid] = $this->lockedBoard($actor, $targetUid, $targetUid === $uid && in_array($action, ['rename','accept'], true));
             $row = $locked[$uid];
             if ($action !== 'create' && $row === null) throw new DomainException('Доска не найдена или недоступна', 404);
             $copy = $copyUid === null ? null : $locked[$copyUid];
+            $member = null;
+            if ($row !== null && (int) $row['owner_user_id'] !== $actor) {
+                if ($row['lifecycle_state'] === 'deleted') throw new DomainException('Доска не найдена или недоступна', 404);
+                $member = $access->member($uid, $actor, true);
+                if ($action === 'rename' && $member === null) throw new DomainException('Доска не найдена или недоступна', 404);
+                if ($action === 'rename' && $member !== 'editor') throw new DomainException('Недостаточно прав для операции', 403);
+                if ($row['lifecycle_state'] !== 'active') throw new DomainException('Доска не найдена или недоступна', 404);
+            }
+            $inviteRole = null;
+            if ($action === 'accept') {
+                if ((int) $row['owner_user_id'] === $actor
+                    || (($inviteRole = $access->eligibleAcceptance($uid, $actor, $invitation)) === null
+                        && !$access->accepted($uid, $actor, $invitation))) {
+                    throw new DomainException('Доска не найдена или недоступна', 404);
+                }
+            }
+            if ($action === 'invite' && !(new PermissionService($this->db()))->hasPermission($subject, 'boards.use')) {
+                throw new DomainException('Доска не найдена или недоступна', 404);
+            }
+            if (in_array($action, $accessActions, true) &&
+                ($row['lifecycle_state'] === 'deleted' || ($action === 'invite' && $row['lifecycle_state'] !== 'active'))) {
+                throw new DomainException('Действие недоступно для текущего состояния доски', 409);
+            }
             $receipt = $commands->acquire($this->db(), 'user:' . $actor, $commandId, 'boards', 'board.' . $action,
                 'visual_board', $uid, $hash);
             if (!$receipt['owner']) {
                 $out = $commands->storedResponse($receipt['record']);
+            } elseif ($action === 'accept' && $inviteRole === null) {
+                throw new DomainException('Доска не найдена или недоступна', 404);
             } elseif ($row !== null && $action !== 'create' && (int) $row['version'] !== $expectedVersion) {
                 $out = ['success'=>false,'error'=>'version_conflict','current_version'=>(int) $row['version']];
                 $commands->complete($this->db(), (int) $receipt['record']['id'], $receipt['token'],
@@ -100,18 +156,31 @@ final class BoardMetadataService
                         [':uid'=>$target, ':owner'=>$actor, ':title'=>$title ?? $row['title']]);
                     $version = 1;
                     $state = 'active';
+                } elseif (in_array($action, $accessActions, true)) {
+                    $affectedUser = $subject ?? $actor;
+                    $affectedRole = $inviteRole ?? $role
+                        ?? $access->revokedRole($uid, $affectedUser, $action);
+                    $access->change($uid, $affectedUser, $action, $inviteRole ?? $role, $invitation);
+                    $this->db()->execute('UPDATE visual_boards SET version=version+1 WHERE uid=:uid', [':uid'=>$uid]);
+                    $target = $uid;
+                    $state = $row['lifecycle_state'];
+                    $version = (int) $row['version'] + 1;
                 } else {
                     $target = $uid;
+                    if (in_array($action, ['archive','delete'], true)) $access->clearInvitations($uid);
                     [$state,$previous] = $this->transition($row, $action);
                     $this->db()->execute('UPDATE visual_boards
                         SET title=:title,lifecycle_state=:state,pre_delete_state=:previous,
                             version=version+1,updated_at=CURRENT_TIMESTAMP(6)
                         WHERE uid=:uid AND owner_user_id=:owner',
-                        [':uid'=>$uid, ':owner'=>$actor, ':title'=>$title ?? $row['title'],
+                        [':uid'=>$uid, ':owner'=>(int) $row['owner_user_id'], ':title'=>$title ?? $row['title'],
                             ':state'=>$state, ':previous'=>$previous]);
                     $version = (int) $row['version'] + 1;
                 }
                 $out = ['success'=>true,'uid'=>$target,'state'=>$state,'version'=>$version];
+                if (isset($affectedUser)) {
+                    $out += ['access_subject'=>$affectedUser,'access_role'=>$affectedRole];
+                }
                 $commands->complete($this->db(), (int) $receipt['record']['id'], $receipt['token'],
                     MutationCommandStore::STATUS_APPLIED, $out, $version);
             }
@@ -134,11 +203,11 @@ final class BoardMetadataService
         };
     }
 
-    private function lockedBoard(int $actor, string $uid): ?array
+    private function lockedBoard(int $actor, string $uid, bool $allowShared = false): ?array
     {
         $row = $this->db()->fetchOne('SELECT owner_user_id,title,lifecycle_state,pre_delete_state,version
             FROM visual_boards WHERE uid=:uid FOR UPDATE', [':uid'=>$uid]);
-        if ($row !== null && (int) $row['owner_user_id'] !== $actor) {
+        if (!$allowShared && $row !== null && (int) $row['owner_user_id'] !== $actor) {
             throw new DomainException('Доска не найдена или недоступна', 404);
         }
         return $row;
@@ -162,6 +231,6 @@ final class BoardMetadataService
     private static function publicBoard(array $row): array
     {
         return ['uid'=>$row['uid'],'title'=>$row['title'],'state'=>$row['lifecycle_state'],'version'=>(int) $row['version'],
-            'created_at'=>$row['created_at'],'updated_at'=>$row['updated_at']];
+            'created_at'=>$row['created_at'],'updated_at'=>$row['updated_at'],'access_role'=>$row['access_role']];
     }
 }

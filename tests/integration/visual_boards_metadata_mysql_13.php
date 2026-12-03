@@ -4,6 +4,7 @@ declare(strict_types=1);
 $root = dirname(__DIR__, 2);
 require_once $root . '/core/RuntimeAutoloader.php';
 \Core\RuntimeAutoloader::register($root);
+require_once $root . '/modules/boards/services/BoardAccessService.php';
 require_once $root . '/modules/boards/services/BoardMetadataService.php';
 
 use Core\DatabaseManager;
@@ -30,7 +31,8 @@ $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', getenv('TEST_D
     (int) (getenv('TEST_DB_PORT') ?: 3306), $database);
 $fresh = file_get_contents($root . '/database/boards_schema.sql');
 $migration = file_get_contents($root . '/database/migrations/20261203_boards_metadata.sql');
-checkBoard($fresh === $migration, 'Расхождение новой установки и миграции');
+$accessMigration = file_get_contents($root . '/database/migrations/20261203_boards_sharing.sql');
+checkBoard($fresh === $migration . "\n" . $accessMigration, 'Расхождение новой установки и миграции');
 foreach (['', 'boards_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -40,10 +42,10 @@ foreach (['', 'boards_'] as $prefix) {
         CREATE TABLE permissions(id INT AUTO_INCREMENT PRIMARY KEY,code VARCHAR(96) UNIQUE,module_id VARCHAR(64),description TEXT);
         CREATE TABLE user_roles(user_id INT,role_id INT);
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
-        INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3);
-        INSERT INTO user_roles VALUES(1,1),(2,1),(3,2)");
+        INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4);
+        INSERT INTO user_roles VALUES(1,1),(2,1),(3,2),(4,1)");
     try {
-        $pdo->exec($prefix === '' ? $fresh : $migration);
+        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration);
         $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
         $db = DatabaseManager::forConnection($pdo);
         $service = new BoardMetadataService($db);
@@ -81,14 +83,62 @@ foreach (['', 'boards_'] as $prefix) {
         checkBoard($service->change(1,$uid,'restore','boards-restore-001',4)['state'] === 'archived'
             && $service->change(1,$uid,'restore','boards-unarchive-001',5)['state'] === 'active',
             'Восстановление не сохранило прежнее состояние');
+        $pdo->exec($accessMigration);
+        $guest = new BoardMetadataService(DatabaseManager::forConnection(new PrefixPDO($dsn,
+            getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace')));
+        $invite = fn (int $revision, string $key, string $role='viewer') =>
+            $service->change(1,$uid,'invite',$key,$revision,subject:2,role:$role);
+        rejectBoard(404, fn () => $service->change(1,$uid,'invite','denied-disabled-boards',6,subject:3,role:'viewer'));
+        $invite(6,'share-viewer-first');
+        $incoming = $guest->invitations(2,1)['items'][0];
+        checkBoard($guest->invitations(4,1)['items'] === [], 'Раскрыто чужое приглашение');
+        rejectBoard(404, fn () => $guest->change(4,$uid,'accept','forbidden-accept',7,invitation:$incoming['invite_uid']));
+        rejectBoard(404, fn () => $guest->show(2,$uid));
+        $invite(7,'share-viewer-replace');
+        rejectBoard(404, fn () => $guest->change(2,$uid,'accept','replaced-accept',8,invitation:$incoming['invite_uid']));
+        $incoming = $guest->invitations(2,1)['items'][0];
+        $stale = fn () => $guest->change(2,$uid,'accept','stale-accept-boards',7,invitation:$incoming['invite_uid']);
+        checkBoard($stale()['error'] === 'version_conflict' && $stale()['replayed'], 'Потерян конфликт версии приглашения');
+        $accept = fn () => $guest->change(2,$uid,'accept','share-accept-viewer',8,invitation:$incoming['invite_uid']);
+        checkBoard($accept()['version'] === 9 && $accept()['replayed'], 'Потерян идемпотентный приём приглашения');
+        checkBoard($guest->invitations(2,1)['items'] === [] && $guest->show(2,$uid)['access_role'] === 'viewer'
+            && !isset($guest->show(2,$uid)['members']), 'Некорректная проекция прав/реестра');
+        checkBoard(in_array($uid,array_column($guest->listing(2,'active')['items'],'uid'),true),'Общая доска не видна');
+        rejectBoard(403, fn () => $guest->change(2,$uid,'rename','denied-viewer-edit',9,'Нет'));
+        rejectBoard(404, fn () => $guest->change(2,$uid,'revoke_member','denied-viewer-access',9,subject:1));
+        $service->change(1,$uid,'revoke_member','share-revoke-viewer',9,subject:2);
+        rejectBoard(404, $accept);
+        rejectBoard(404, fn () => $guest->show(2,$uid));
+        $invite(10,'share-editor-third','editor');
+        $editor = $guest->invitations(2,1)['items'][0];
+        $guest->change(2,$uid,'accept','share-accept-editor',11,invitation:$editor['invite_uid']);
+        rejectBoard(404, $accept);
+        $guest->change(2,$uid,'rename','editor-rename-allowed',12,'Общий план');
+        checkBoard($service->show(1,$uid)['title'] === 'Общий план', 'Редактирование не применено');
+        checkBoard($service->show(1,$copy)['members'] === [], 'Копия должна быть личной');
+        $postShareCopy = str_repeat('e',32);
+        $service->change(1,$uid,'duplicate','copy-shared-board',13,copyUid:$postShareCopy);
+        checkBoard($service->show(1,$postShareCopy)['members'] === [], 'Доступ скопирован с общей доски');
+        rejectBoard(404, fn () => $guest->show(2,$postShareCopy));
+        $service->change(1,$postShareCopy,'delete','trash-shared-copy',1);
+        $service->change(1,$uid,'delete','share-delete-board',13);
+        rejectBoard(404, fn () => $guest->show(2,$uid));
+        checkBoard(!in_array($uid,array_column($guest->listing(2,'deleted')['items'],'uid'),true),'Корзина раскрыта');
+        $service->change(1,$uid,'restore','share-restore-board',14);
+        $service->change(1,$uid,'invite','share-expiring-invite',15,subject:4,role:'commenter');
+        $expired = $guest->invitations(4,1)['items'][0];
+        $db->execute("UPDATE visual_board_invitations SET expires_at='2000-01-01' WHERE user_id=4");
+        checkBoard($guest->invitations(4,1)['items'] === [], 'Просроченное приглашение видно');
+        rejectBoard(404, fn () => $guest->change(4,$uid,'accept','expired-accept',16,invitation:$expired['invite_uid']));
+        checkBoard($service->show(1,$uid)['members'][0]['role'] === 'editor', 'Повтор миграции испортил членство');
         $pdo->exec("UPDATE users SET is_active=0,account_status='deactivated' WHERE id=1");
         rejectBoard(403, $add);
-        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 2, 'Деактивация уничтожила доску');
+        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 3, 'Деактивация уничтожила доску');
         $pdo->exec('DELETE FROM users WHERE id=2');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=2') === 0, 'Каскад физического purge не сработал');
-        echo '[OK] Личные визуальные доски, изоляция, повторы/конфликты, корзина/архив и политика аккаунта; DBPREFIX=' . $prefix . PHP_EOL;
+        echo '[OK] Личные/общие визуальные доски, приглашения, отзыв, изоляция, версии и политика аккаунта; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

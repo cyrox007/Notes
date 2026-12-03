@@ -834,10 +834,10 @@
       "source": "modules/boards/services/BoardMetadataService.php",
       "method": "listing",
       "source_methods": {
-        "listing": "5b39d987"
+        "listing": "2c5a29c1"
       },
       "expressions": [
-        "'SELECT uid,title,lifecycle_state,version,created_at,updated_at\n            FROM visual_boards WHERE owner_user_id=:owner AND lifecycle_state=:state\n            AND title LIKE :search ESCAPE \\'=\\' ORDER BY updated_at DESC,uid DESC LIMIT 51 OFFSET ' . $offset"
+        "\"SELECT uid,title,lifecycle_state,version,created_at,updated_at,'owner' AS access_role\n            FROM visual_boards WHERE owner_user_id=:owner AND lifecycle_state=:state AND title LIKE :search ESCAPE '='\n            UNION ALL\n            SELECT b.uid,b.title,b.lifecycle_state,b.version,b.created_at,b.updated_at,m.role AS access_role\n            FROM visual_board_members m JOIN visual_boards b ON b.uid=m.board_uid\n            WHERE m.user_id=:member AND b.owner_user_id<>:member_owner AND b.lifecycle_state<>'deleted'\n            AND b.lifecycle_state=:member_state AND b.title LIKE :member_search ESCAPE '='\n            ORDER BY updated_at DESC,uid DESC LIMIT 51 OFFSET \" . $offset"
       ],
       "substitutions": {
         "$offset": "0"
@@ -845,12 +845,17 @@
       "params": {
         "owner": "owner",
         "state": "board_state",
-        "search": "board_search"
+        "search": "board_search",
+        "member": "owner",
+        "member_owner": "owner",
+        "member_state": "board_state",
+        "member_search": "board_search"
       },
       "tables": [
-        "visual_boards"
+        "visual_boards",
+        "visual_board_members"
       ],
-      "scope": "Первая страница метаданных личных активных визуальных досок"
+      "scope": "Первая страница метаданных личных и общих активных визуальных досок"
     }
   ]
 }

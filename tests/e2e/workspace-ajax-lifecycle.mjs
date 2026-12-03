@@ -92,6 +92,60 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1') {
+        await visit('boards');
+        await page.setViewportSize({width:390,height:844});
+        const guest = await browser.newPage({viewport:{width:1280,height:800}});
+        guest.on('pageerror', error => errors.push(error.message));
+        await guest.goto(base + '/auth/login/');
+        await guest.locator('#login').fill(process.env.E2E_BOARDS_GUEST);
+        await guest.locator('#password').fill(process.env.E2E_BOARDS_GUEST_PASSWORD);
+        await Promise.all([
+            guest.waitForURL(url => !url.pathname.includes('/auth/login')),
+            guest.getByRole('button', {name:'Войти',exact:true}).click(),
+        ]);
+        await guest.locator('.sidebar__menu [data-nav-key="boards"]').click();
+        const guestBoards = guest.locator('[data-visual-boards]');
+        await guestBoards.waitFor();
+        const guestMarker = await guest.evaluate(() => (window.ajaxDocumentMarker = crypto.randomUUID()));
+        const accountId = (await guestBoards.getByText('Ваш ID для приглашений:').textContent()).match(/\d+$/)[0];
+        const boards = page.locator('[data-visual-boards]');
+        const title = 'Общая доска ' + stamp;
+        const waitFeedback = (page, message) => page.waitForFunction(
+            message => document.querySelector('[data-board-feedback]').textContent === message, message);
+        await boards.locator('[data-board-create] [name="title"]').fill(title);
+        await boards.locator('[data-board-create] [name="title"]').press('Enter');
+        await waitFeedback(page,'Доска создана.');
+        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+        const uid = await button.getAttribute('data-uid');
+        const url = base + '/api/boards/' + uid;
+        assert.equal((await guest.request.get(url)).status(),404);
+        assert.equal((await guest.request.post(url,{data:{action:'rename'}})).status(),403,
+            'Выдача доступа должна оставаться защищённой CSRF');
+        const invite = boards.locator('[data-board-invite]');
+        await invite.locator('[name="subject"]').fill(accountId);
+        await invite.locator('[name="role"]').selectOption('editor');
+        await invite.getByRole('button',{name:'Пригласить'}).click();
+        await waitFeedback(page,'Приглашение создано.');
+        await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
+        await guestBoards.getByRole('button',{name:'Принять приглашение',exact:true}).click();
+        await waitFeedback(guest,'Приглашение принято.');
+        assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
+        assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
+        await guestBoards.locator('[data-board-edit] [name="title"]').fill(title + ' обновлена');
+        await guestBoards.getByRole('button',{name:'Переименовать'}).click();
+        await waitFeedback(guest,'Название сохранено.');
+        assert.equal((await page.request.get(url)).status(),200);
+        await button.click();
+        await boards.getByRole('button',{name:'Отозвать доступ'}).click();
+        await waitFeedback(page,'Доступ отозван.');
+        assert.equal((await guest.request.get(url)).status(),404,'Старая живая сессия сохранила доступ');
+        assert.equal((await guest.request.get(base + '/api/boards/')).status(),200);
+        assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker);
+        assert.equal(await guest.evaluate(() => window.ajaxDocumentMarker),guestMarker);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+        assert.deepEqual(errors,[]);
+        console.log('Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; Chromium ' + browser.version());
     } else if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
         const noteUid = process.env.E2E_LINK_NOTE_UID;
         const fileUid = process.env.E2E_LINK_FILE_UID;

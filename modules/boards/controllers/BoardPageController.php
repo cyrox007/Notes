@@ -17,6 +17,6 @@ final class BoardPageController extends Controller
             echo 'Недостаточно прав для работы с досками';
             return;
         }
-        $this->render_template('@boards/index');
+        $this->render_template('@boards/index', ['viewer_id'=>(int) $request->session('user_id')]);
     }
 }
