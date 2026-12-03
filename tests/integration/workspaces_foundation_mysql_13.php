@@ -14,6 +14,11 @@ if (PHP_SAPI === 'cli-server') {
     }
     require_once $root . '/core/Config.php';
     $router = \Core\Router::getInstance();
+    if (!defined('SITEPATH')) define('SITEPATH', $root);
+    $registry = \Core\ModuleRegistry::discover($root . '/modules', \Core\Version::VERSION);
+    \Core\ModuleRuntimeLoader::boot($registry, ['profile'])->registerRoutes($router);
+    $router->add('GET', '/auth/login', [\App\Controllers\ProfileController::class, 'index'], [], 'authpage');
+    $router->add('GET', '/module-assets', [\Core\ModuleAssetController::class, 'serve'], [], 'module_asset');
     (require $root . '/modules/workspaces/runtime.php')->registerRoutes($router);
     $router->dispatch();
     return;
@@ -24,6 +29,7 @@ require_once $root . '/core/WorkspaceAccessProvider.php';
 require_once $root . '/modules/workspaces/WorkspaceService.php';
 require_once $root . '/core/WorkspaceCalendarLinkTargetProvider.php';
 require_once $root . '/modules/tasks/TasksCalendarLinkProvider.php';
+require_once $root . '/modules/admin/services/AdminUserService.php';
 
 use Core\DatabaseManager;
 use Core\PrefixPDO;
@@ -57,7 +63,7 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 'auth|b:1;user_id|' . serialize($actor) . '_csrf_token|' . serialize($token));
         }
         $log = $dir . '/server.log';
-        $process = proc_open([PHP_BINARY, '-d', 'session.save_path=' . $dir, '-d', 'session.name=PHPSESSID',
+        $process = proc_open([PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=1', '-d', 'session.save_path=' . $dir, '-d', 'session.name=PHPSESSID',
             '-d', 'session.serialize_handler=php', '-S', $address, __FILE__],
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
             $pipes, dirname(__DIR__, 2), array_replace(getenv(), [
@@ -132,6 +138,33 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         echo '[OK] 28 HTTP-запросов: сессия, CSRF, состав, повторы, права и версия; DBPREFIX=' . $prefix . PHP_EOL;
         wsInvitations($call, $pdo);
         wsOwnership($call, $pdo);
+        $profileCall = static function (int $status, string $method, string $path, int $actor, bool $csrf = true) use ($address, $sessions, $token): string {
+            $context = stream_context_create(['http' => [
+                'method' => $method, 'ignore_errors' => true, 'follow_location' => 0, 'timeout' => 5,
+                'header' => ['Accept: application/json', 'Content-Type: application/x-www-form-urlencoded', 'Cookie: PHPSESSID=' . $sessions[$actor]],
+                'content' => $method === 'POST' ? http_build_query([
+                    'confirm_delete' => 'yes', 'current_password' => 'workspaces-test-profile-password',
+                    'csrf_token' => $csrf ? $token : 'invalid-test-csrf-token',
+                ]) : '',
+            ]]);
+            $body = file_get_contents('http://' . $address . '/notes-test/profile/' . $path, false, $context);
+            $headers = http_get_last_response_headers() ?? [];
+            wsAssert(is_string($body) && preg_match('~^HTTP/\S+ ' . $status . '\b~', $headers[0] ?? '') === 1,
+                "Profile $method $path: ожидался $status, получен " . ($headers[0] ?? 'нет ответа') . ' ' . substr((string) $body, 0, 1000));
+            return $body;
+        };
+        $profileCall(403, 'POST', 'delete-user', 1, false);
+        $ownerProfile = $profileCall(409, 'POST', 'delete-user', 1);
+        wsAssert(str_contains($ownerProfile, 'Перед изменением состояния аккаунта передайте все принадлежащие ему рабочие пространства'),
+            'Настоящий HTML Profile сообщает о блокирующем владении');
+        $profileCall(200, 'GET', '', 1);
+        wsAssert((int) $pdo->query('SELECT is_active FROM users WHERE id=1')->fetchColumn() === 1,
+            'Сессия и аккаунт владельца сохраняются при отказе');
+        $profileCall(302, 'POST', 'delete-user', 4);
+        wsAssert((int) $pdo->query('SELECT is_active FROM users WHERE id=4')->fetchColumn() === 0,
+            'Обычный пользователь может отключить аккаунт');
+        $profileCall(302, 'GET', '', 4);
+        echo '[OK] Profile: сессия, CSRF, native 409 владельца и обычная деактивация; DBPREFIX=' . $prefix . PHP_EOL;
         echo '[OK] HTTP: атомарная передача владения и отзыв приглашений; DBPREFIX=' . $prefix . PHP_EOL;
         echo '[OK] HTTP: дополнительно приглашения и неизменность ACL; DBPREFIX=' . $prefix . PHP_EOL;
     } catch (Throwable $e) {
@@ -307,6 +340,130 @@ $user = getenv('TEST_DB_USER') ?: 'workspace';
 $pass = getenv('TEST_DB_PASS') === false ? 'workspace' : getenv('TEST_DB_PASS');
 $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC];
 
+function wsAccountAdmin(DatabaseManager $db): \App\Services\AdminUserService
+{
+    $registry = new \Core\ModuleCapabilityRegistry();
+    $noOwnership = new class implements \Core\AccountDeactivationGuard {
+        public function accountDeactivationBlocker(int $userId): ?array { return null; }
+    };
+    $registry->register('messenger', 'workspace.messenger', $noOwnership);
+    $registry->register('tasks', 'workspace.tasks', $noOwnership);
+    $registry->seal();
+    return new \App\Services\AdminUserService($db, null, $registry);
+}
+
+function wsAccountWorker(string $action, string $uid, string $prefix): array
+{
+    $env = array_replace(getenv(), ['DBPREFIX' => $prefix]);
+    $worker = proc_open([PHP_BINARY, __FILE__, 'account-worker', $action, $uid],
+        [0 => ['file', '/dev/null', 'r'], 1 => ['pipe','w'], 2 => ['file','/dev/null','w']], $pipes, null, $env);
+    wsAssert(is_resource($worker), 'Не удалось запустить конкурирующий запрос');
+    stream_set_timeout($pipes[1], 12);
+    wsAssert(trim((string) fgets($pipes[1])) === 'ready', 'Дочерний запрос не начал работу');
+    return [$worker, $pipes[1]];
+}
+
+function wsAccountResult(array $worker, string $expected): void
+{
+    [$process, $out] = $worker;
+    $result = stream_get_contents($out);
+    fclose($out);
+    $status = proc_close($process);
+    wsAssert($status === 0 && trim((string) $result) === $expected, 'Конкурирующий запрос: ' . $result);
+}
+
+function wsAccountRaces(PrefixPDO $pdo, DatabaseManager $db, string $dsn, string $user, string $pass, array $options, string $prefix): void
+{
+    // В standalone AdminUserService использует штатный автозагрузчик общих сервисов.
+    $admin = wsAccountAdmin($db);
+    $tx = new \App\Services\AccountStateTransaction($db);
+    $service = new WorkspaceService($db);
+    $first = str_repeat('6', 32);
+    $second = str_repeat('7', 32);
+    foreach ([$first, $second] as $i => $uid) {
+        $service->create(1, $uid, 'Состояние аккаунта', 'state-space-' . $i);
+        $service->changeMember(1, $uid, 2, 'viewer', 1, 'state-member-' . $i);
+    }
+    foreach (['disabled', 'enabled'] as $state) {
+        $pdo->exec("UPDATE module_lifecycle SET configured_state='$state',effective_state='$state'");
+        foreach (['deactivate', 'requestDeletion'] as $method) {
+            try {
+                $admin->$method(6, 1);
+                throw new RuntimeException('Администратор отключил владельца');
+            } catch (DomainException $error) {
+                wsAssert($error->getCode() === 409 && str_contains($error->getMessage(), 'рабочие пространства'),
+                    'Нужен предметный отказ владения, а не ошибка другого модуля');
+            }
+        }
+        wsAssert($tx->run([1], fn() => $tx->workspaceDeactivationBlocker(1))['code'] === 'owned_project_workspace'
+            && $tx->run([4], fn() => $tx->workspaceDeactivationBlocker(4)) === null, 'Индивидуальный guard для профиля');
+    }
+    $pdo->exec("UPDATE module_lifecycle SET configured_state='disabled',effective_state='disabled'");
+    $admin->deactivate(6, 4);
+    wsAssert((int) $db->fetchValue('SELECT is_active FROM users WHERE id=4') === 0, 'Обычный аккаунт можно отключить');
+    $pdo->exec("UPDATE users SET is_active=1,account_status='active' WHERE id=4");
+
+    // Деактивация начала первой и держит общий барьер до фиксации.
+    $transfer = $tx->run([2], function () use ($tx, $db, $first, $prefix): array {
+        wsAssert($tx->workspaceDeactivationBlocker(2) === null, 'Участник ещё не владелец');
+        $worker = wsAccountWorker('transfer', $first, $prefix);
+        usleep(100000);
+        wsAssert(proc_get_status($worker[0])['running'], 'Передача обошла заблокированный аккаунт');
+        (new \App\Services\UserLifecycleService($db))->schedule(2, 1);
+        return $worker;
+    });
+    wsAccountResult($transfer, 'denied:403');
+    wsAssert((int) $db->fetchValue('SELECT owner_user_id FROM project_workspaces WHERE uid=:uid', [':uid'=>$first]) === 1,
+        'Передача не назначает отключённый аккаунт');
+    $pdo->exec("UPDATE users SET is_active=1,account_status='active',deletion_requested_at=NULL,purge_after=NULL WHERE id=2");
+
+    // Передача первой получила shared-блокировки аккаунтов и ожидает строку пространства.
+    $probe = new PrefixPDO($dsn, $user, $pass, $options);
+    $probe->exec('SET innodb_lock_wait_timeout=1');
+    $pdo->beginTransaction();
+    try {
+        $lock = $pdo->prepare('SELECT uid FROM project_workspaces WHERE uid=? FOR UPDATE');
+        $lock->execute([$second]);
+        $transfer = wsAccountWorker('transfer', $second, $prefix);
+        $seen = false;
+        for ($i = 0; !$seen && $i < 3; ++$i) {
+            $probe->beginTransaction();
+            try {
+                $probe->query('SELECT id FROM users WHERE id=2 FOR UPDATE')->fetchColumn();
+            } catch (PDOException $error) {
+                wsAssert((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался конфликт с shared-блокировкой');
+                $seen = true;
+            } finally { $probe->rollBack(); }
+            if (!$seen) usleep(50000);
+        }
+        wsAssert($seen, 'Не удалось подтвердить, что передача первой взяла барьер аккаунта');
+        $delete = wsAccountWorker('delete', $second, $prefix);
+    } finally { $pdo->rollBack(); }
+    wsAccountResult($transfer, 'ok');
+    wsAccountResult($delete, 'denied:409');
+    wsAssert((int) $db->fetchValue('SELECT owner_user_id FROM project_workspaces WHERE uid=:uid', [':uid'=>$second]) === 2
+        && (int) $db->fetchValue('SELECT is_active FROM users WHERE id=2') === 1,
+        'Зафиксированный владелец остаётся активным');
+}
+
+if (($argv[1] ?? '') === 'account-worker') {
+    $db = DatabaseManager::forConnection(new PrefixPDO($dsn, $user, $pass, $options));
+    echo "ready\n";
+    try {
+        if ($argv[2] === 'transfer') {
+            (new WorkspaceService($db))->transferOwnership(1, $argv[3], 2, 2, 'state-race-transfer');
+        } elseif ($argv[2] === 'delete') {
+            wsAccountAdmin($db)->requestDeletion(6, 2, 1);
+        } else {
+            throw new RuntimeException('Неизвестный сценарий');
+        }
+        echo "ok\n";
+    } catch (DomainException $error) {
+        echo 'denied:' . $error->getCode() . "\n";
+    }
+    exit;
+}
+
 foreach (['', 'test_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, $user, $pass, $options);
@@ -396,10 +553,30 @@ foreach (['', 'test_'] as $prefix) {
         $linked->changeResourceLink(1,$uid,'task',$taskUid,false,8,'detach-task-001');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Снятие связи удалило исходную задачу');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
+        $pdo->exec("ALTER TABLE users ADD uid CHAR(32), ADD username VARCHAR(80), ADD email VARCHAR(80),
+            ADD firstname VARCHAR(80), ADD lastname VARCHAR(80), ADD patronymic VARCHAR(80), ADD phone VARCHAR(50),
+            ADD role INT, ADD avatar VARCHAR(80), ADD deletion_requested_at DATETIME, ADD purge_after DATETIME,
+            ADD anonymized_at DATETIME, ADD updated_at DATETIME, ADD auth_session_epoch INT NOT NULL DEFAULT 1,
+            ADD password_hash VARCHAR(255), ADD property TEXT, ADD totp_enabled INT NOT NULL DEFAULT 0,
+            ADD totp_confirmed_at DATETIME, ADD created_at DATETIME;
+            CREATE TABLE system_settings(setting_key VARCHAR(64) PRIMARY KEY,setting_value TEXT);
+            CREATE TABLE user_fields(id INT PRIMARY KEY, field_name VARCHAR(50),field_type VARCHAR(50),field_label VARCHAR(50),is_required INT);
+            INSERT INTO permissions(code,module_id,description) VALUES('profile.use','profile','Проверка');
+            INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='profile.use';
+            CREATE TABLE module_lifecycle(module_id VARCHAR(50),configured_state VARCHAR(50),effective_state VARCHAR(50));
+            INSERT INTO module_lifecycle VALUES('workspaces','disabled','disabled');
+            INSERT INTO roles VALUES(2,'admin'); INSERT INTO users(id) VALUES(6); INSERT INTO user_roles VALUES(6,2);
+            INSERT INTO permissions(code,module_id,description) VALUES('admin.users.manage','admin','Проверка');
+            INSERT INTO role_permissions SELECT 2,id FROM permissions WHERE code='admin.users.manage'");
+        $passwordHash = password_hash('workspaces-test-profile-password', PASSWORD_BCRYPT);
+        $prepareProfile = $pdo->prepare("UPDATE users SET password_hash=?,username=CONCAT('profile-',id), role=999 WHERE id IN (1,4)");
+        $prepareProfile->execute([$passwordHash]);
+        wsAccountRaces($pdo, $db, $dsn, $user, $pass, $options, $prefix);
+        echo '[OK] Учётные записи, владение и два порядка конкурентных операций; DBPREFIX=' . $prefix . PHP_EOL;
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','tasks','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

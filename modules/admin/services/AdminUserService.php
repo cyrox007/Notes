@@ -158,7 +158,6 @@ final class AdminUserService
             return 'Аккаунт уже деактивирован';
         }
 
-        $this->requireReleasedModuleOwnership($targetId);
         $registry = $this->moduleCapabilities();
         if (!$registry?->has('workspace.profile') && !empty($target['avatar'])) {
             throw new DomainException(
@@ -167,14 +166,17 @@ final class AdminUserService
             );
         }
 
-        $this->db->execute(
-            "UPDATE users SET is_active = 0, account_status = 'inactive', avatar = NULL, updated_at = :updated_at "
-            . 'WHERE id = :id AND is_active = 1',
-            [
-                ':updated_at' => date('Y-m-d H:i:s'),
-                ':id' => $targetId,
-            ]
-        );
+        (new AccountStateTransaction($this->db))->run([$targetId], function () use ($targetId): void {
+            $this->requireReleasedModuleOwnership($targetId);
+            $this->db->execute(
+                "UPDATE users SET is_active = 0, account_status = 'inactive', avatar = NULL, updated_at = :updated_at "
+                . 'WHERE id = :id AND is_active = 1',
+                [
+                    ':updated_at' => date('Y-m-d H:i:s'),
+                    ':id' => $targetId,
+                ]
+            );
+        });
 
         if ($registry?->has('workspace.profile')) {
             try {
@@ -289,8 +291,6 @@ final class AdminUserService
             return 'Персональные данные аккаунта уже очищены';
         }
 
-        $this->requireReleasedModuleOwnership($targetId);
-
         if ($retentionDays === null) {
             $configured = trim((string) (getenv('RETENTION_ACCOUNT_DELETE_DAYS') ?: ''));
             $retentionDays = ctype_digit($configured)
@@ -299,7 +299,10 @@ final class AdminUserService
         }
         $retentionDays = max(1, min(365, $retentionDays));
 
-        $purgeAfter = (new UserLifecycleService($this->db))->schedule($targetId, $retentionDays);
+        $purgeAfter = (new AccountStateTransaction($this->db))->run([$targetId], function () use ($targetId, $retentionDays): string {
+            $this->requireReleasedModuleOwnership($targetId);
+            return (new UserLifecycleService($this->db))->schedule($targetId, $retentionDays);
+        });
         return 'Аккаунт помечен на удаление. Персональные данные будут очищены после ' . $purgeAfter;
     }
 
@@ -440,6 +443,10 @@ final class AdminUserService
      */
     private function requireReleasedModuleOwnership(int $userId): void
     {
+        $workspace = (new AccountStateTransaction($this->db))->workspaceDeactivationBlocker($userId);
+        if ($workspace !== null) {
+            throw new DomainException($workspace['message'], 409);
+        }
         $registry = $this->moduleCapabilities();
         foreach (['workspace.messenger', 'workspace.tasks'] as $capability) {
             if ($registry === null || !$registry->has($capability)) {

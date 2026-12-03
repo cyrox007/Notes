@@ -451,7 +451,25 @@ final class ProfileController extends Controller
             return;
         }
 
-        $blocker = $this->accountDeactivationBlocker((int) $user->id);
+        $db = DatabaseManager::getInstance();
+        $transaction = new \App\Services\AccountStateTransaction($db);
+        $blocker = $transaction->run([(int) $user->id], function () use ($transaction, $db, $user): ?array {
+            $blocker = $transaction->workspaceDeactivationBlocker((int) $user->id)
+                ?? $this->accountDeactivationBlocker((int) $user->id);
+            if ($blocker !== null) {
+                return $blocker;
+            }
+            $db->execute(
+                'UPDATE users
+                 SET is_active = 0, account_status = \'inactive\', avatar = NULL, updated_at = :updated_at
+                 WHERE id = :id AND is_active = 1 AND account_status = \'active\'',
+                [
+                    ':updated_at' => date('Y-m-d H:i:s'),
+                    ':id' => (int) $user->id,
+                ]
+            );
+            return null;
+        });
         if ($blocker !== null) {
             $this->renderProfile($user, [[
                 'CODE' => $blocker['code'],
@@ -459,17 +477,6 @@ final class ProfileController extends Controller
             ]], 409);
             return;
         }
-
-        $db = DatabaseManager::getInstance();
-        $db->execute(
-            'UPDATE users
-             SET is_active = 0, account_status = \'inactive\', avatar = NULL, updated_at = :updated_at
-             WHERE id = :id AND is_active = 1 AND account_status = \'active\'',
-            [
-                ':updated_at' => date('Y-m-d H:i:s'),
-                ':id' => (int) $user->id,
-            ]
-        );
 
         (new UserAvatarService($db))->removeStoredAvatar($user);
         $this->invalidateSession($request);

@@ -53,6 +53,39 @@ final class BackgroundAccountRetention
         return null;
     }
 
+    /**
+     * Запускает интерактивный контракт модуля без включения runtime.
+     *
+     * @return array{code:string,message:string}|null
+     */
+    public function interactiveBlocker(string $moduleId, int $userId): ?array
+    {
+        try {
+            $registry = $this->registry ?? ModuleRegistry::discover($this->modulesRoot, Version::VERSION);
+            $manifest = $registry->all()[$moduleId] ?? null;
+            if ($manifest === null) {
+                $known = $this->db->fetchValue(
+                    "SELECT module_id FROM module_lifecycle WHERE module_id=:id AND configured_state <> 'discovered'",
+                    [':id' => $moduleId]
+                );
+                if ($known !== null) {
+                    throw new RuntimeException('Установленный модуль с данными недоступен');
+                }
+                return null;
+            }
+            $guard = $this->loadGuard($moduleId, $manifest);
+            if (!$guard instanceof AccountDeactivationGuard) {
+                throw new RuntimeException('Интерактивная политика модуля недоступна');
+            }
+            return $guard->accountDeactivationBlocker($userId);
+        } catch (Throwable) {
+            return [
+                'code' => 'account_ownership_check_unavailable',
+                'message' => 'Проверка владельца пространства недоступна. Состояние аккаунта не изменено.',
+            ];
+        }
+    }
+
     /** @return array<string,BackgroundAccountRetentionGuard> */
     private function guards(): array
     {
@@ -92,33 +125,43 @@ final class BackgroundAccountRetention
                 continue;
             }
 
-            $moduleRoot = realpath(dirname($manifest->manifestPath()));
-            if ($moduleRoot === false || is_link(dirname($manifest->manifestPath()))) {
-                throw new RuntimeException('Недоступен каталог модуля: ' . $moduleId);
-            }
-            $entry = $moduleRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $entrypoint);
-            $resolved = realpath($entry);
-            if (
-                $resolved === false
-                || !is_file($resolved)
-                || is_link($entry)
-                || !str_starts_with($resolved, $moduleRoot . DIRECTORY_SEPARATOR)
-            ) {
-                throw new RuntimeException('Отсутствует безопасная фоновая проверка: ' . $moduleId);
-            }
-
-            // Требуется конкретный интерфейс ядра. Сервис получает только
-            // контролируемый DatabaseManager, не подключает обычный runtime.
-            $database = $this->db;
-            $guard = require $resolved;
-            if (
-                !$guard instanceof BackgroundAccountRetentionGuard
-                || $guard->moduleId() !== $moduleId
-            ) {
-                throw new RuntimeException('Некорректный фоновый сервис: ' . $moduleId);
-            }
-            $guards[$moduleId] = $guard;
+            $guards[$moduleId] = $this->loadGuard($moduleId, $manifest);
         }
         return $this->guards = $guards;
+    }
+
+    private function loadGuard(string $moduleId, ModuleManifest $manifest): BackgroundAccountRetentionGuard
+    {
+        $entrypoint = $manifest->backgroundAccountGuard();
+        if ($entrypoint === null || $entrypoint === 'none') {
+            throw new RuntimeException('Модуль не объявил проверку владения: ' . $moduleId);
+        }
+
+        $moduleRoot = realpath(dirname($manifest->manifestPath()));
+        if ($moduleRoot === false || is_link(dirname($manifest->manifestPath()))) {
+            throw new RuntimeException('Недоступен каталог модуля: ' . $moduleId);
+        }
+        $entry = $moduleRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $entrypoint);
+        $resolved = realpath($entry);
+        if (
+            $resolved === false
+            || !is_file($resolved)
+            || is_link($entry)
+            || !str_starts_with($resolved, $moduleRoot . DIRECTORY_SEPARATOR)
+        ) {
+            throw new RuntimeException('Отсутствует безопасная фоновая проверка: ' . $moduleId);
+        }
+
+        // Требуется конкретный интерфейс ядра. Сервис получает только
+        // контролируемый DatabaseManager, не подключает обычный runtime.
+        $database = $this->db;
+        $guard = require $resolved;
+        if (
+            !$guard instanceof BackgroundAccountRetentionGuard
+            || $guard->moduleId() !== $moduleId
+        ) {
+            throw new RuntimeException('Некорректный фоновый сервис: ' . $moduleId);
+        }
+        return $guard;
     }
 }

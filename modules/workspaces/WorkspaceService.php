@@ -2,6 +2,7 @@
 declare(strict_types=1);
 namespace Modules\Workspaces;
 
+use App\Services\AccountStateTransaction;
 use App\Services\PermissionService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
@@ -40,11 +41,12 @@ final class WorkspaceService implements WorkspaceAccessProvider
         $name = trim($name);
         if ($name === '' || mb_strlen($name) > 160) throw new InvalidArgumentException('Название: от 1 до 160 символов');
         $db = $this->db();
-        (new PermissionService($db))->requirePermission($actorId, 'workspaces.use');
         $commands = new MutationCommandStore();
         $hash = $commands->requestHash(['uid' => $uid, 'name' => $name]);
         $db->beginTransaction();
         try {
+            (new AccountStateTransaction($db))->lockAccounts([$actorId], false);
+            (new PermissionService($db))->requirePermission($actorId, 'workspaces.use');
             // Существующая строка сначала закрывает повтор для отозванного владельца.
             $existing = $db->fetchOne('SELECT owner_user_id FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
             if ($existing && (int) $existing['owner_user_id'] !== $actorId) throw new DomainException('Пространство недоступно', 404);
@@ -130,6 +132,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
         $hash = $commands->requestHash(['target' => $targetId, 'expected_version' => $expectedVersion]);
         $db->beginTransaction();
         try {
+            (new AccountStateTransaction($db))->lockAccounts([$actorId, $targetId], false);
             $workspace = $db->fetchOne('SELECT owner_user_id,version FROM project_workspaces WHERE uid=:uid FOR UPDATE',
                 [':uid' => $uid]);
             $access = $this->requireWorkspaceAccess($actorId, $uid);

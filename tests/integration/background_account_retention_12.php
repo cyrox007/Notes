@@ -11,6 +11,7 @@ foreach ([
     '/core/ModuleManifest.php',
     '/core/ModuleRegistry.php',
     '/core/BackgroundAccountRetentionGuard.php',
+    '/core/AccountDeactivationGuard.php',
     '/core/BackgroundAccountRetention.php',
 ] as $file) {
     require_once $root . $file;
@@ -37,7 +38,8 @@ $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 $pdo->exec('CREATE TABLE module_lifecycle (module_id TEXT,configured_state TEXT,effective_state TEXT)');
 $pdo->exec("INSERT INTO module_lifecycle VALUES
     ('messenger','disabled','disabled'),
-    ('tasks','enabled','unlicensed')");
+    ('tasks','enabled','unlicensed'),
+    ('workspaces','disabled','disabled')");
 $pdo->exec('CREATE TABLE dialogs (id INTEGER PRIMARY KEY,type TEXT,name TEXT)');
 $pdo->exec('CREATE TABLE user_to_dialogs (dialog_id INT,user_id INT,role TEXT,is_deleted INT)');
 $pdo->exec('CREATE TABLE task_boards (id INTEGER PRIMARY KEY,owner_user_id INT,name TEXT,audience TEXT)');
@@ -75,6 +77,12 @@ retentionGuardAssert($checker->blockingReason(17) === null,
 $pdo->exec("INSERT INTO project_workspaces VALUES ('project',17)");
 retentionGuardAssert($checker->blockingReason(17) === 'owned_project_workspace',
     'Владелец пространства защищён при выключенном runtime');
+retentionGuardAssert($checker->interactiveBlocker('workspaces', 17)['code'] === 'owned_project_workspace'
+    && $checker->interactiveBlocker('workspaces', 42) === null,
+    'Отключение Workspaces не позволяет деактивировать его владельца и не мешает остальным');
+$pdo->exec("UPDATE module_lifecycle SET configured_state='enabled',effective_state='enabled' WHERE module_id='workspaces'");
+retentionGuardAssert($checker->interactiveBlocker('workspaces', 17)['code'] === 'owned_project_workspace',
+    'Интерактивная защита владельца не меняется при включении Workspaces');
 $pdo->exec('DELETE FROM project_workspaces');
 
 $pdo->exec('DROP TABLE task_boards');
@@ -97,6 +105,12 @@ $manifest = json_decode((string) file_get_contents($root . '/modules/tasks/modul
 file_put_contents($tmp . '/tasks/module.json', json_encode($manifest, JSON_THROW_ON_ERROR));
 try {
     $notInstalled = new BackgroundAccountRetention($db, $tmp);
+    retentionGuardAssert($notInstalled->interactiveBlocker('workspaces', 17) === null,
+        'Состав без Workspaces не влияет на интерактивное отключение');
+    $pdo->exec("INSERT INTO module_lifecycle VALUES ('workspaces','disabled','disabled')");
+    retentionGuardAssert($notInstalled->interactiveBlocker('workspaces', 17)['code'] === 'account_ownership_check_unavailable',
+        'Исчезнувший установленный Workspaces не разрешает отключение');
+    $pdo->exec("DELETE FROM module_lifecycle WHERE module_id='workspaces'");
     retentionGuardAssert($notInstalled->blockingReason(17) === 'account_guard_registry_unavailable',
         'Отсутствующий файл фонового контракта блокирует удаление');
     unset($manifest['background']);
