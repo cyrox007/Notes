@@ -178,6 +178,20 @@ try {
         clearstatcache(true,$path);
         assertDiskBudget((int) filesize($path)<=1048576, 'остаток аварийного вывода превышает предел');
     }
+    // Метка cancelled сообщает об остановке дочерней команды, но
+    // приёмник может ещё удерживать унаследованную блокировку до выхода.
+    $recoveryLock = fopen($tmp . 'notes-up-bounded.lock', 'c+b');
+    assertDiskBudget(is_resource($recoveryLock), 'не удалось открыть блокировку для проверки восстановления');
+    try {
+        $unlockDeadline = microtime(true) + 10;
+        do {
+            $released = flock($recoveryLock, LOCK_EX | LOCK_NB);
+            if (!$released) usleep(20000);
+        } while (!$released && microtime(true) < $unlockDeadline);
+        assertDiskBudget($released, 'приёмник не освободил блокировку после отмены');
+    } finally {
+        fclose($recoveryLock);
+    }
     $recovered = $invoke([PHP_BINARY,'-r','echo "recovered";'],10);
     assertDiskBudget($recovered['code']===0 && $recovered['stdout']==='recovered'
         && $findArtifacts()===$initialArtifacts, 'повтор после аварии не очистил ограниченный вывод');
