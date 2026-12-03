@@ -85,6 +85,7 @@
     "20261203_workspaces_foundation.sql",
     "20261203_workspace_links.sql",
     "20261203_workspaces_invitations.sql",
-    "20261203_workspaces_archive.sql"
+    "20261203_workspaces_archive.sql",
+    "20261203_workspaces_soft_delete.sql"
   ]
 }

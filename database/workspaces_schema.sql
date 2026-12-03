@@ -3,7 +3,8 @@ CREATE TABLE IF NOT EXISTS `project_workspaces` (
     `owner_user_id` INT NOT NULL,
     `name` VARCHAR(160) NOT NULL,
     `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,
-    `lifecycle_state` ENUM('active','archived') NOT NULL DEFAULT 'active',
+    `lifecycle_state` ENUM('active','archived','deleted') NOT NULL DEFAULT 'active',
+    `pre_delete_state` ENUM('active','archived') DEFAULT NULL,
     KEY `idx_project_workspaces_owner` (`owner_user_id`),
     CONSTRAINT `fk_project_workspaces_owner` FOREIGN KEY (`owner_user_id`) REFERENCES `users` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

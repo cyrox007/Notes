@@ -20,6 +20,24 @@ final class WorkspaceService implements WorkspaceAccessProvider
 
     public function requireWorkspaceAccess(int $actorId, string $uid, bool $write = false): array
     {
+        $access = $this->requireCurrentMembership($actorId, $uid);
+        if ($write && $access['role'] === 'viewer') throw new DomainException('Изменение пространства недоступно', 403);
+        if ($write && $access['state'] !== 'active') throw new DomainException('Пространство доступно только для чтения', 409);
+        return $access;
+    }
+
+    /** Для владельца корзина возвращает только сведения, необходимые для восстановления. */
+    public function showWorkspace(int $actorId, string $uid): array
+    {
+        $access = $this->requireCurrentMembership($actorId, $uid, true);
+        if ($access['state'] === 'deleted') {
+            unset($access['name']);
+        }
+        return $access;
+    }
+
+    private function requireCurrentMembership(int $actorId, string $uid, bool $allowDeletedOwner = false): array
+    {
         $this->validateUid($uid);
         (new PermissionService($this->db()))->requirePermission($actorId, 'workspaces.use');
         $row = $this->db()->fetchOne('SELECT w.uid,w.name,w.version,w.owner_user_id,w.lifecycle_state,m.role
@@ -31,8 +49,9 @@ final class WorkspaceService implements WorkspaceAccessProvider
         }
         $role = (int) $row['owner_user_id'] === $actorId ? 'owner' : (string) $row['role'];
         $state = (string) $row['lifecycle_state'];
-        if ($write && $role === 'viewer') throw new DomainException('Изменение пространства недоступно', 403);
-        if ($write && $state !== 'active') throw new DomainException('Пространство доступно только для чтения', 409);
+        if ($state === 'deleted' && (!$allowDeletedOwner || $role !== 'owner')) {
+            throw new DomainException('Пространство не найдено или недоступно', 404);
+        }
         return ['uid' => $uid, 'name' => (string) $row['name'], 'version' => (int) $row['version'],
             'role' => $role, 'state' => $state];
     }
@@ -51,8 +70,11 @@ final class WorkspaceService implements WorkspaceAccessProvider
             (new AccountStateTransaction($db))->lockAccounts([$actorId], false);
             (new PermissionService($db))->requirePermission($actorId, 'workspaces.use');
             // Существующая строка сначала закрывает повтор для отозванного владельца.
-            $existing = $db->fetchOne('SELECT owner_user_id FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
-            if ($existing && (int) $existing['owner_user_id'] !== $actorId) throw new DomainException('Пространство недоступно', 404);
+            $existing = $db->fetchOne('SELECT owner_user_id,lifecycle_state FROM project_workspaces WHERE uid=:uid FOR UPDATE',
+                [':uid' => $uid]);
+            if ($existing && ((int) $existing['owner_user_id'] !== $actorId || $existing['lifecycle_state'] === 'deleted')) {
+                throw new DomainException('Пространство недоступно', 404);
+            }
             $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces', 'workspace.create', 'workspace', $uid, $hash);
             if (!$receipt['owner']) {
                 $result = $commands->storedResponse($receipt['record']);
@@ -80,7 +102,10 @@ final class WorkspaceService implements WorkspaceAccessProvider
         $db->beginTransaction();
         try {
             $workspace = $db->fetchOne('SELECT owner_user_id FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
-            $access = $this->requireWorkspaceAccess($actorId, $uid);
+            $access = $this->requireCurrentMembership($actorId, $uid, true);
+            if ($access['state'] === 'deleted' && $role !== null) {
+                throw new DomainException('В удалённом пространстве можно только отозвать членство', 409);
+            }
             $actual = $db->fetchValue('SELECT role FROM project_workspace_members WHERE workspace_uid=:uid AND user_id=:target',
                 [':uid' => $uid, ':target' => $targetId]);
             if (!$workspace || $targetId === (int) $workspace['owner_user_id']) throw new DomainException('Нельзя изменить владельца командой членства', 403);
@@ -200,6 +225,16 @@ final class WorkspaceService implements WorkspaceAccessProvider
 
     public function changeArchiveState(int $actorId, string $uid, bool $archive, int $expectedVersion, string $commandId): array
     {
+        return $this->changeLifecycle($actorId, $uid, $archive ? 'archive' : 'restore_archive', $expectedVersion, $commandId);
+    }
+
+    public function changeDeletionState(int $actorId, string $uid, bool $delete, int $expectedVersion, string $commandId): array
+    {
+        return $this->changeLifecycle($actorId, $uid, $delete ? 'delete' : 'restore_deleted', $expectedVersion, $commandId);
+    }
+
+    private function changeLifecycle(int $actorId, string $uid, string $operation, int $expectedVersion, string $commandId): array
+    {
         $this->validateUid($uid);
         if ($expectedVersion < 1) {
             throw new InvalidArgumentException('Некорректная версия пространства');
@@ -207,13 +242,19 @@ final class WorkspaceService implements WorkspaceAccessProvider
 
         $db = $this->db();
         $commands = new MutationCommandStore();
-        $state = $archive ? 'archived' : 'active';
-        $action = $archive ? 'workspace.archive' : 'workspace.restore_archive';
-        $hash = $commands->requestHash(['state' => $state, 'expected_version' => $expectedVersion]);
+        [$from, $to] = match ($operation) {
+            'archive' => [['active'], 'archived'],
+            'restore_archive' => [['archived'], 'active'],
+            'delete' => [['active', 'archived'], 'deleted'],
+            'restore_deleted' => [['deleted'], null],
+        };
+        // Идентификатор действия и отпечатки уже выданных архивных квитанций не меняются.
+        $action = 'workspace.' . $operation;
+        $hash = $commands->requestHash(['state' => $to ?? 'restore_deleted', 'expected_version' => $expectedVersion]);
         $db->beginTransaction();
         try {
-            $db->fetchOne('SELECT uid FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
-            $access = $this->requireWorkspaceAccess($actorId, $uid);
+            $row = $db->fetchOne('SELECT pre_delete_state FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
+            $access = $this->requireCurrentMembership($actorId, $uid, in_array($operation, ['delete', 'restore_deleted'], true));
             if ($access['role'] !== 'owner') {
                 throw new DomainException('Только владелец может изменить состояние пространства', 403);
             }
@@ -227,12 +268,14 @@ final class WorkspaceService implements WorkspaceAccessProvider
                 $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
                     MutationCommandStore::STATUS_CONFLICT, $result, $version);
             } else {
-                if ($access['state'] !== ($archive ? 'active' : 'archived')) {
+                $state = $to ?? ($row['pre_delete_state'] ?? null);
+                if (!in_array($access['state'], $from, true) || !in_array($state, ['active', 'archived', 'deleted'], true)) {
                     throw new DomainException('Переход из текущего состояния невозможен', 409);
                 }
-                $db->execute('UPDATE project_workspaces SET lifecycle_state=:state,version=version+1 WHERE uid=:uid',
-                    [':uid' => $uid, ':state' => $state]);
-                if ($archive) {
+                $db->execute('UPDATE project_workspaces
+                    SET lifecycle_state=:state,pre_delete_state=:previous,version=version+1 WHERE uid=:uid',
+                    [':uid' => $uid, ':state' => $state, ':previous' => $operation === 'delete' ? $access['state'] : null]);
+                if (in_array($operation, ['archive', 'delete'], true)) {
                     $db->execute("UPDATE project_workspace_invitations SET state='revoked'
                         WHERE workspace_uid=:uid AND state='pending' AND expires_at>UTC_TIMESTAMP()", [':uid' => $uid]);
                 }

@@ -25,7 +25,7 @@ final class WorkspaceApiController
     public function show(Request $request, string $uid): void
     {
         $this->run(static fn (WorkspaceService $service): array =>
-            $service->requireWorkspaceAccess((int) $request->session('user_id'), $uid));
+            $service->showWorkspace((int) $request->session('user_id'), $uid));
     }
 
     public function changeMember(Request $request, string $uid, string $userId): void
@@ -48,23 +48,35 @@ final class WorkspaceApiController
 
     public function archive(Request $request, string $uid): void
     {
-        $this->changeArchiveState($request, $uid, true);
+        $this->changeLifecycle($request, $uid, false, true);
     }
 
     public function restoreArchive(Request $request, string $uid): void
     {
-        $this->changeArchiveState($request, $uid, false);
+        $this->changeLifecycle($request, $uid, false, false);
     }
 
-    private function changeArchiveState(Request $request, string $uid, bool $archive): void
+    public function softDelete(Request $request, string $uid): void
     {
-        $this->run(function (WorkspaceService $service) use ($request, $uid, $archive): array {
+        $this->changeLifecycle($request, $uid, true, true);
+    }
+
+    public function restoreDeleted(Request $request, string $uid): void
+    {
+        $this->changeLifecycle($request, $uid, true, false);
+    }
+
+    private function changeLifecycle(Request $request, string $uid, bool $deletion, bool $apply): void
+    {
+        $this->run(function (WorkspaceService $service) use ($request, $uid, $deletion, $apply): array {
             $input = $this->command($request, ['expected_version', 'command_id']);
             if (!is_int($input['expected_version'])) {
                 throw new InvalidArgumentException('Некорректная версия пространства');
             }
-            return $service->changeArchiveState((int) $request->session('user_id'), $uid, $archive,
-                $input['expected_version'], $input['command_id']);
+            $actor = (int) $request->session('user_id');
+            return $deletion
+                ? $service->changeDeletionState($actor, $uid, $apply, $input['expected_version'], $input['command_id'])
+                : $service->changeArchiveState($actor, $uid, $apply, $input['expected_version'], $input['command_id']);
         });
     }
 

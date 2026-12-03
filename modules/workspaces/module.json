@@ -13,7 +13,7 @@
   "database": {
     "tables": ["project_workspaces", "project_workspace_members", "project_workspace_links", "project_workspace_invitations"],
     "schemas": ["database/workspaces_schema.sql"],
-    "migrations": ["database/migrations/20261203_workspaces_foundation.sql", "database/migrations/20261203_workspace_links.sql", "database/migrations/20261203_workspaces_invitations.sql", "database/migrations/20261203_workspaces_archive.sql"]
+    "migrations": ["database/migrations/20261203_workspaces_foundation.sql", "database/migrations/20261203_workspace_links.sql", "database/migrations/20261203_workspaces_invitations.sql", "database/migrations/20261203_workspaces_archive.sql", "database/migrations/20261203_workspaces_soft_delete.sql"]
   },
   "background": {"account_purge_guard": "background/account-purge.php", "retention_cleanup": "none"}
 }

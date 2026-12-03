@@ -28,6 +28,8 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
             ->add('PATCH', '/{str:uid}/members/{str:userId}', [WorkspaceApiController::class, 'changeMember'], $mutation, 'workspace_member_change')
             ->add('POST', '/{str:uid}/archive', [WorkspaceApiController::class, 'archive'], $mutation, 'workspace_archive')
             ->add('POST', '/{str:uid}/restore-archive', [WorkspaceApiController::class, 'restoreArchive'], $mutation, 'workspace_restore_archive')
+            ->add('POST', '/{str:uid}/soft-delete', [WorkspaceApiController::class, 'softDelete'], $mutation, 'workspace_soft_delete')
+            ->add('POST', '/{str:uid}/restore-deleted', [WorkspaceApiController::class, 'restoreDeleted'], $mutation, 'workspace_restore_deleted')
             ->add('POST', '/{str:uid}/ownership', [WorkspaceApiController::class, 'transferOwnership'], $mutation, 'workspace_ownership_transfer')
             ->add('POST', '/{str:uid}/invitations', [WorkspaceApiController::class, 'createInvitation'], $mutation, 'workspace_invitation_create')
             ->add('GET', '/{str:uid}/invitations/{str:invite}', [WorkspaceApiController::class, 'showInvitation'], $session, 'workspace_invitation_show')
