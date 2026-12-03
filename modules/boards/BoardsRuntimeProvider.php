@@ -26,6 +26,7 @@ final class BoardsRuntimeProvider implements ModuleRuntimeProvider
         $router->group('/api/boards')
             ->add('GET', '/', [BoardApiController::class, 'index'], [ApiLoginRequired::class], 'boards_list')
             ->add('GET', '/invitations/list', [BoardApiController::class, 'invitations'], [ApiLoginRequired::class], 'boards_invitations')
+            ->add('GET', '/file-targets', [BoardApiController::class, 'fileTargets'], [ApiLoginRequired::class], 'boards_file_targets')
             ->add('GET', '/{str:uid}', [BoardApiController::class, 'show'], [ApiLoginRequired::class], 'boards_show')
             ->add('POST', '/{str:uid}', [BoardApiController::class, 'command'], [ApiLoginRequired::class, CSRFMiddleware::class], 'boards_command')
             ->endGroup();

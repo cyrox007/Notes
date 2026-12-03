@@ -50,19 +50,23 @@ final class FileSpaceTransferController extends Controller
 
     public function download(Request $request, int $fileId): void
     {
+        header('X-Content-Type-Options: nosniff');
+        header('Cache-Control: private, no-store, max-age=0');
+        header('Referrer-Policy: no-referrer');
         try {
             $file = $this->service()->download($this->actorId($request), $fileId);
+            $preview = $request->get('preview') === '1';
+            if ($preview && !FileDownloadStream::supportsRasterPreview($file['mime_type'], $file['size'])) {
+                throw new DomainException('Предпросмотр недоступен', 404);
+            }
             $name = str_replace(["\r", "\n", '"', '\\', '/'], '_', $file['name']);
             if ($name === '') {
                 $name = 'file';
             }
             $ascii = preg_replace('/[^\x20-\x7e]/', '_', $name) ?: 'file';
             $stream = FileDownloadStream::open($file['path']);
-            header('X-Content-Type-Options: nosniff');
-            header('Cache-Control: private, no-store, max-age=0');
-            header('Referrer-Policy: no-referrer');
             header('Content-Type: ' . $file['mime_type']);
-            header('Content-Disposition: attachment; filename="' . $ascii
+            header('Content-Disposition: ' . ($preview ? 'inline' : 'attachment') . '; filename="' . $ascii
                 . '"; filename*=UTF-8' . "''" . rawurlencode($name));
             header('Content-Length: ' . $file['size']);
             FileDownloadStream::send($stream);

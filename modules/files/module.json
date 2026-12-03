@@ -11,7 +11,8 @@
   "capabilities": [
     "workspace.files",
     "workspace.files.calendar-links",
-    "workspace.files.resource-links"
+    "workspace.files.resource-links",
+    "workspace.files.board-links"
   ],
   "package": {
     "bundled": true,

@@ -51,6 +51,7 @@ final class FilesRuntimeProvider implements ModuleRuntimeProvider
             'workspace.files' => $this->capability,
             'workspace.files.calendar-links' => $this->calendarLinks,
             'workspace.files.resource-links' => new FilesCalendarLinkProvider(exactFileHref: true),
+            'workspace.files.board-links' => new FilesCalendarLinkProvider(exactFileHref: true, boardAttachments: true),
         ];
     }
 

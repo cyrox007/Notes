@@ -8,13 +8,18 @@ use App\Services\PermissionService;
 use Core\DatabaseManager;
 use Core\RouteTemplate;
 use App\Services\FileShareService;
+use App\Services\Files\FileDownloadStream;
+use App\Services\Files\FileSpaceAccessService;
+use App\Services\Files\FileSpaceTransferService;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use DomainException;
 use InvalidArgumentException;
+use RuntimeException;
 
 final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider
 {
-    public function __construct(private ?DatabaseManager $db = null, private readonly bool $exactFileHref = false)
+    public function __construct(private ?DatabaseManager $db = null, private readonly bool $exactFileHref = false,
+        private readonly bool $boardAttachments = false)
     {
     }
 
@@ -31,8 +36,8 @@ final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         $params = [':user_id' => $userId];
         $where = "user_id = :user_id AND is_deleted = 0 AND type <> 'folder' AND uid IS NOT NULL";
         if ($query !== '') {
-            $where .= ' AND (name LIKE :query OR extension LIKE :query)';
-            $params[':query'] = '%' . $query . '%';
+            $where .= ' AND (name LIKE :name_search OR extension LIKE :extension_search)';
+            $params[':name_search'] = $params[':extension_search'] = '%' . $query . '%';
         }
 
         $rows = $this->database()->fetchAll(
@@ -40,6 +45,9 @@ final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             . ' ORDER BY updated_at DESC, id DESC LIMIT ' . $limit,
             $params
         );
+        if ($this->boardAttachments) {
+            return array_values($this->resolveCalendarLinkTargets($userId, array_column($rows, 'uid')));
+        }
         return array_values(array_map(fn (array $row): array => $this->target($row), $rows));
     }
 
@@ -57,7 +65,13 @@ final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         $this->requireAccess($userId);
         $uids = array_values(array_unique(array_map($this->normalizeUid(...), $uids)));
         $targets = [];
+        if ($this->boardAttachments) {
+            $global = array_values(array_filter($uids, static fn (string $uid): bool => str_starts_with($uid, 'global:')));
+            $uids = array_values(array_diff($uids, $global));
+            if ($global !== []) $targets = $this->globalBoardTargets($userId, $global);
+        }
         $detail = $this->exactFileHref ? ',target.id,target.user_id,target.parent_id,target.path' : '';
+        if ($this->boardAttachments) $detail .= ',target.mime_type';
         $ancestors = $this->exactFileHref ? new FileShareService($this->database()) : null;
         foreach (array_chunk($uids, 100) as $batch) {
             // Сохраняем запрошенный UID и сравнение по collation таблицы:
@@ -79,10 +93,35 @@ final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
                 }
                 $target = $this->target($row);
                 if ($ancestors !== null) $target['href'] = RouteTemplate::normalize('/files/get/' . (int) $row['id']);
+                if ($this->boardAttachments && FileDownloadStream::supportsRasterPreview((string) $row['mime_type'], (int) $row['size'])) {
+                    $target['preview_href'] = $target['href'];
+                }
                 $targets[(string) $row['requested_uid']] = $target;
             }
         }
         return $targets;
+    }
+
+    private function globalBoardTargets(int $userId, array $references): array
+    {
+        $db = $this->database();
+        $service = new FileSpaceTransferService($db, new FileSpaceAccessService($db));
+        $items = [];
+        foreach ($references as $ref) {
+            if (preg_match('/^global:([1-9][0-9]{0,17})$/D', $ref, $match) !== 1) continue;
+            $id = (int) $match[1];
+            try { $file = $service->download($userId, $id); }
+            catch (DomainException) { continue; }
+            catch (RuntimeException) {
+                error_log('Не удалось разрешить общее вложение Notes Files');
+                continue;
+            }
+            $href = RouteTemplate::normalize('/files/spaces/global/download/' . $id);
+            $target = ['uid'=>$ref, 'title'=>$file['name'], 'subtitle'=>$this->formatBytes($file['size']), 'href'=>$href];
+            if (FileDownloadStream::supportsRasterPreview($file['mime_type'], $file['size'])) $target['preview_href'] = $href . '?preview=1';
+            $items[$ref] = $target;
+        }
+        return $items;
     }
 
     private function requireAccess(int $userId): void

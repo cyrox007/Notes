@@ -367,7 +367,7 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
-    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1') {
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const guest = await browser.newPage({viewport:{width:1280,height:800}});
@@ -397,6 +397,68 @@ try {
         assert.equal((await guest.request.get(url)).status(),404);
         assert.equal((await guest.request.post(url,{data:{action:'rename'}})).status(),403,
             'Выдача доступа должна оставаться защищённой CSRF');
+        const testFiles = process.env.E2E_VISUAL_BOARDS_FILES === '1';
+        let privateHref, sharedHref, textHref;
+        if (testFiles) {
+            const editor = boards.locator('[data-board-object-form]');
+            const kind = editor.locator('[name="kind"]');
+            const ref = editor.locator('[name="file_reference"]');
+            const pick = editor.locator('[name="file_choice"]');
+            const save = editor.locator('[data-board-object-save]');
+            const privateName = 'Личное изображение <1>';
+            const openFile = href => new URL(href,base).href;
+            const assertRaster = async (session, href) => {
+                const response = await session.request.get(openFile(href));
+                assert.equal(response.status(),200);
+                assert.equal(response.headers()['content-type'],'image/png');
+                assert.match(response.headers()['cache-control'],/no-store/);
+                assert.match(response.headers()['content-disposition'],/^inline/);
+                assert.deepEqual((await response.body()).subarray(0,8),Buffer.from([137,80,78,71,13,10,26,10]));
+            };
+            const world = boards.locator('[data-board-world]');
+            await kind.selectOption('image');
+            await editor.locator('[name="file_query"]').fill('Личное изображение');
+            const searchResponse = page.waitForResponse(resp=>new URL(resp.url()).pathname.endsWith('/api/boards/file-targets/'));
+            await editor.locator('[data-board-file-search]').click();
+            const result = await searchResponse;
+            assert.equal(result.status(),200,await result.text());
+            await pick.selectOption({label:privateName});
+            await save.click();
+            await waitFeedback(page,'Объект сохранён.');
+            const privateImage = world.locator('img').first();
+            await privateImage.scrollIntoViewIfNeeded();
+            await page.waitForFunction(()=>document.querySelector('[data-board-world] img')?.naturalWidth>0);
+            privateHref = await privateImage.getAttribute('src');
+            await assertRaster(page,privateHref);
+            assert.equal((await guest.request.get(openFile(privateHref))).status(),404);
+            await editor.locator('[name="existing"]').selectOption('');
+            await kind.selectOption('image');
+            await ref.fill('https://unrelated.invalid/files/spaces/global/download/1/');
+            await save.click();
+            assert.match(await editor.locator('[data-board-object-hint]').textContent(),/Выберите файл/);
+            sharedHref = base + '/files/spaces/global/download/' + process.env.E2E_BOARDS_SHARED_IMAGE + '/';
+            await ref.fill(sharedHref);
+            await save.click();
+            await waitFeedback(page,'Объект сохранён.');
+            await assertRaster(page,sharedHref+'?preview=1');
+            assert.match((await page.request.get(sharedHref)).headers()['content-disposition'],/^attachment/);
+            textHref = base + '/files/spaces/global/download/' + process.env.E2E_BOARDS_SHARED_TEXT + '/';
+            await editor.locator('[name="existing"]').selectOption('');
+            await kind.selectOption('image');
+            await ref.fill(textHref);
+            await save.click();
+            await waitFeedback(page,'Для вставки изображения нужен поддерживаемый растровый файл до 20 МБ');
+            assert.equal((await page.request.get(textHref+'?preview=1')).status(),404);
+            await kind.selectOption('file');
+            await save.click();
+            await waitFeedback(page,'Объект сохранён.');
+            await editor.locator('[name="existing"]').selectOption('');
+            await kind.selectOption('link');
+            await ref.fill(textHref);
+            await save.click();
+            await waitFeedback(page,'Объект сохранён.');
+            assert.equal(await world.locator('.board-file-card__link').count(),4);
+        }
         const invite = boards.locator('[data-board-invite]');
         await invite.locator('[name="subject"]').fill(accountId);
         await invite.locator('[name="role"]').selectOption('editor');
@@ -405,6 +467,19 @@ try {
         await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
         await guestBoards.getByRole('button',{name:'Принять приглашение',exact:true}).click();
         await waitFeedback(guest,'Приглашение принято.');
+        if (testFiles) {
+            const response = await guest.request.get(url);
+            const board = await response.json();
+            assert.equal(response.status(),200);
+            assert.equal(board.objects.length,4);
+            assert.ok(!board.objects[0].file_ref && !board.objects[0].file,'Имя, адрес или ссылка личного файла раскрыты участнику');
+            assert.ok(board.objects[1].file.preview_href.endsWith('?preview=1'));
+            assert.equal(await guestBoards.locator('[data-board-world] img').count(),1);
+            const shared = await guest.request.get(sharedHref+'?preview=1');
+            assert.equal(shared.status(),200);
+            assert.match(shared.headers()['cache-control'],/no-store/);
+            assert.equal((await guest.request.get(textHref)).status(),200);
+        }
         assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
         assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
         await guestBoards.locator('[data-board-edit] [name="title"]').fill(title + ' обновлена');

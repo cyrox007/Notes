@@ -9,6 +9,12 @@ use DomainException;
 /** Передача уже разрешённого локального файла без mmap-выдачи одним большим блоком. */
 final class FileDownloadStream
 {
+    public static function supportsRasterPreview(string $mime, int $bytes): bool
+    {
+        return $bytes >= 1 && $bytes <= 20 * 1024 * 1024
+            && in_array($mime, ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'], true);
+    }
+
     /** @return resource */
     public static function open(string $path)
     {
