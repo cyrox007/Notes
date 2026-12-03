@@ -3,7 +3,7 @@ declare(strict_types=1);
 /** @var \Core\NativeViewRenderer $view */
 ob_start();
 ?>
-<section class="ui-form" data-visual-boards
+<section class="ui-form" data-visual-boards data-viewer-id="<?= (int) $viewer_id ?>"
          data-invitations-url="<?= $view->e($view->route('boards_invitations')) ?>"
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
@@ -47,6 +47,33 @@ ob_start();
     <section data-board-detail hidden aria-labelledby="visualBoardTitle">
         <h2 id="visualBoardTitle" data-board-title></h2>
         <p data-board-state></p>
+        <section class="board-viewport" data-board-viewport hidden aria-labelledby="visualBoardViewportTitle">
+            <h3 id="visualBoardViewportTitle">Холст</h3>
+            <div class="board-viewport__toolbar">
+                <button type="button" class="ui-button ui-button--secondary" data-board-zoom-out aria-label="Уменьшить масштаб">−</button>
+                <output data-board-zoom-level aria-live="off">100%</output>
+                <button type="button" class="ui-button ui-button--secondary" data-board-zoom-in aria-label="Увеличить масштаб">+</button>
+                <button type="button" class="ui-button ui-button--secondary" data-board-fit>Показать всё</button>
+                <label><input type="checkbox" data-board-grid checked> Сетка</label>
+                <label><input type="checkbox" data-board-guides checked> Направляющие</label>
+            </div>
+            <p id="visualBoardViewportHelp">Перетащите холст или используйте стрелки. Прокрутка перемещает холст. Для масштаба используйте Ctrl и колесо, щипок на тачпаде или экране либо кнопки. Нажмите Esc, чтобы выйти к кнопкам.</p>
+            <div class="board-viewport__surface" data-board-surface tabindex="0" role="region"
+                 aria-label="Бесконечный холст" aria-describedby="visualBoardViewportHelp">
+                <svg class="board-viewport__world" aria-hidden="true">
+                    <g data-board-guide-lines><line data-board-axis-x/><line data-board-axis-y/></g>
+                    <g data-board-world></g>
+                </svg>
+            </div>
+            <button type="button" class="board-viewport__map ui-button ui-button--secondary" data-board-minimap
+                    aria-label="Мини-карта: щёлкните для перехода или нажмите Enter, чтобы показать всё">
+                <svg viewBox="0 0 128 80" aria-hidden="true">
+                    <rect data-board-map-content/>
+                    <path data-board-map-origin/>
+                    <rect data-board-map-window/>
+                </svg>
+            </button>
+        </section>
         <form data-board-edit>
             <fieldset disabled>
                 <legend>Действия с доской</legend>
@@ -85,5 +112,6 @@ ob_start();
 $content = (string) ob_get_clean();
 echo $view->layout('core/base', [
     'title'=>'Визуальные доски',
+    'module_styles'=>[$view->moduleAsset('boards', 'viewport.css')],
     'module_scripts'=>[$view->moduleAsset('boards', 'boards.js')],
 ], $content);
