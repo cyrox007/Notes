@@ -80,18 +80,20 @@ jobs:
         run: |
           set -euo pipefail
           # Этот профиль проверяет прежнюю композицию r2; новый optional-модуль испытывается отдельно.
-          if [[ -d candidate/modules/workspaces ]]; then
+          for new_module in workspaces boards; do
+            [[ -d "candidate/modules/$new_module" ]] || continue
             php -r '
-              $root = $argv[1];
+              [$root, $moduleId] = array_slice($argv, 1);
+              if (!in_array($moduleId, ["workspaces", "boards"], true)) exit(1);
               $path = $root . "/database/migrations/manifest.json";
               $manifest = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
-              $module = json_decode(file_get_contents($root . "/modules/workspaces/module.json"), true, 512, JSON_THROW_ON_ERROR);
+              $module = json_decode(file_get_contents($root . "/modules/" . $moduleId . "/module.json"), true, 512, JSON_THROW_ON_ERROR);
               $owned = array_map("basename", $module["database"]["migrations"]);
               $manifest["migrations"] = array_values(array_diff($manifest["migrations"], $owned));
               file_put_contents($path, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
-            ' candidate
-            rm -rf candidate/modules/workspaces
-          fi
+            ' candidate "$new_module"
+            rm -rf "candidate/modules/$new_module"
+          done
           test "$(git -C published rev-parse HEAD)" = '7c5825a6f8b628196441b5c096495f5c48004d6b'
           if [[ "$UPGRADE_COMPOSITION" == 'without-defects' ]]; then
             # Только копии пакетов в одноразовом runner; не трогаем репозиторий.

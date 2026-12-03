@@ -1,0 +1,76 @@
+<?php
+declare(strict_types=1);
+
+namespace Modules\Boards\Controllers;
+
+use Core\Request;
+use DomainException;
+use InvalidArgumentException;
+use Modules\Boards\Services\BoardMetadataService;
+
+final class BoardApiController
+{
+    public function index(Request $request): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request): array {
+            $state = $request->get('state', 'active');
+            $query = $request->get('q', '');
+            $page = filter_var($request->get('page', '1'), FILTER_VALIDATE_INT);
+            if (!is_string($state) || !is_string($query) || $page === false) throw new InvalidArgumentException('Некорректный фильтр');
+            return $service->listing($actor, $state, $query, $page);
+        });
+    }
+
+    public function show(Request $request, string $uid): void
+    {
+        $this->respond($request, static fn (BoardMetadataService $service, int $actor): array => $service->show($actor, $uid));
+    }
+
+    public function command(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request, $uid): array {
+            $body = $request->rawJson();
+            if (!is_array($body) || !is_string($body['action'] ?? null) || !is_string($body['command_id'] ?? null)) {
+                throw new InvalidArgumentException('Некорректная команда');
+            }
+            $action = $body['action'];
+            $expected = match ($action) {
+                'create' => ['title'],
+                'rename' => ['expected_version','title'],
+                'duplicate' => ['expected_version','copy_uid'],
+                'archive','restore','delete' => ['expected_version'],
+                default => throw new InvalidArgumentException('Неизвестная команда'),
+            };
+            $keys = ['action','command_id',...$expected];
+            if (count($body) !== count($keys) || array_diff($keys, array_keys($body))
+                || (in_array('expected_version', $expected, true) && !is_int($body['expected_version']))
+                || (in_array('title', $expected, true) && !is_string($body['title']))
+                || (in_array('copy_uid', $expected, true) && !is_string($body['copy_uid']))) {
+                throw new InvalidArgumentException('Некорректные поля команды');
+            }
+            return $service->change($actor, $uid, $action, $body['command_id'],
+                $body['expected_version'] ?? null, $body['title'] ?? null, $body['copy_uid'] ?? null);
+        });
+    }
+
+    private function respond(Request $request, callable $operation): void
+    {
+        try {
+            $result = $operation(new BoardMetadataService(), (int) $request->session('user_id'));
+            $status = ($result['error'] ?? '') === 'version_conflict' ? 409 : 200;
+        } catch (InvalidArgumentException $e) {
+            $status = 422;
+            $result = ['error'=>'invalid_command','message'=>$e->getMessage()];
+        } catch (DomainException $e) {
+            $status = (int) $e->getCode();
+            $result = ['error'=>match ($status) {
+                401 => 'authentication_required', 403 => 'forbidden', 404 => 'not_found',
+                409 => 'board_conflict', default => throw $e,
+            }];
+        }
+        http_response_code($status);
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+    }
+}

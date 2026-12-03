@@ -1,0 +1,8 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/services/BoardMetadataService.php';
+require_once __DIR__ . '/controllers/BoardApiController.php';
+require_once __DIR__ . '/controllers/BoardPageController.php';
+require_once __DIR__ . '/BoardsRuntimeProvider.php';
+return new \Modules\Boards\BoardsRuntimeProvider();

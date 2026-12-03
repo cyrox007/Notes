@@ -45,7 +45,54 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
-    if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
+    if (process.env.E2E_VISUAL_BOARDS_METADATA === '1') {
+        await visit('boards');
+        await page.setViewportSize({width:390,height:844});
+        const boards = page.locator('[data-visual-boards]');
+        const feedback = boards.locator('[data-board-feedback]');
+        const create = boards.locator('[data-board-create]');
+        const detail = boards.locator('[data-board-detail]');
+        const list = boards.locator('[data-board-list]');
+        const title = 'Личная доска ' + stamp;
+        const renamed = title + ' обновлена';
+        let writes = 0;
+        page.on('request', request => {
+            if (request.method() === 'POST' && /\/api\/boards\/[0-9a-f]{32}\/?$/.test(new URL(request.url()).pathname)) ++writes;
+        });
+        await create.locator('[name="title"]').fill(title);
+        await create.locator('[name="title"]').press('Enter');
+        await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска создана.');
+        await detail.locator('[name="title"]').fill(renamed);
+        await detail.getByRole('button',{name:'Переименовать'}).click();
+        await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Название сохранено.');
+        await detail.getByRole('button',{name:'Дублировать'}).click();
+        await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Копия создана.');
+        assert.equal(await list.getByRole('button',{name:renamed,exact:true}).count(),2);
+        await detail.getByRole('button',{name:'Архивировать'}).click();
+        await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска в архиве.');
+        assert.equal(await detail.getByRole('button',{name:'Переименовать'}).count(),0);
+        await detail.getByRole('button',{name:'Переместить в корзину'}).click();
+        await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска в корзине.');
+        await detail.getByRole('button',{name:'Восстановить'}).click();
+        await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска восстановлена.');
+        assert.equal(await boards.locator('[data-board-filter] [name="state"]').inputValue(),'archived');
+        await detail.getByRole('button',{name:'Восстановить'}).click();
+        await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска восстановлена.');
+        assert.equal(await boards.locator('[data-board-filter] [name="state"]').inputValue(),'active');
+        await boards.locator('[data-board-filter] [name="q"]').fill('ненайденное название');
+        await boards.getByRole('button',{name:'Найти',exact:true}).click();
+        await page.waitForFunction(() => document.querySelector('[data-board-list-status]').textContent === 'Досок не найдено.');
+        await boards.locator('[data-board-filter] [name="q"]').fill(renamed);
+        await boards.getByRole('button',{name:'Найти',exact:true}).click();
+        await list.getByRole('button',{name:renamed,exact:true}).first().waitFor();
+        assert.equal(await list.getByRole('button',{name:renamed,exact:true}).count(),2);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+            'Мобильный список не должен выходить за ширину окна');
+        assert.equal(writes,7,'Одно действие должно отправлять ровно одну команду');
+        assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
+        assert.deepEqual(errors,[]);
+        console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
+    } else if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
         const noteUid = process.env.E2E_LINK_NOTE_UID;
         const fileUid = process.env.E2E_LINK_FILE_UID;
         const expectedFile = process.env.E2E_LINK_FILE_CONTENT;

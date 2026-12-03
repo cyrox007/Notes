@@ -39,8 +39,9 @@ function runtimeCompositionAssert(bool $condition, string $message): void
     }
 }
 
-$expected = ['admin', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
+$expected = ['admin', 'boards', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
 $providerClasses = [
+    'boards' => 'Modules\\Boards\\BoardsRuntimeProvider',
     'workspaces' => 'Modules\\Workspaces\\WorkspaceRuntimeProvider',
     'calendar' => 'Modules\\Calendar\\CalendarRuntimeProvider',
     'defects' => 'Modules\\Defects\\DefectsRuntimeProvider',
@@ -53,6 +54,7 @@ $providerClasses = [
     'work-permits' => 'Modules\\WorkPermits\\WorkPermitsRuntimeProvider',
 ];
 $routeControllerClasses = [
+    'boards' => 'Modules\\Boards\\Controllers\\BoardPageController',
     'workspaces' => 'Modules\\Workspaces\\WorkspacePageController',
     'calendar' => 'Modules\\Calendar\\Controllers\\CalendarController',
     'defects' => 'Modules\\Defects\\Controllers\\DefectsPageController',
@@ -201,6 +203,19 @@ foreach ($routeControllerClasses as $moduleId => $controllerClass) {
         isset($routeControllers[$controllerClass]) === $active,
         "route registration state drifted for {$moduleId}"
     );
+}
+
+$boardsActive = in_array('boards', $composition, true);
+runtimeCompositionAssert(($router->getRoute('boards') !== '') === $boardsActive
+    && $capabilities->has('workspace.boards') === $boardsActive, 'boards runtime must follow module lifecycle');
+if ($boardsActive) {
+    $mutations = array_values(array_filter($routes, static fn (array $route): bool => ($route['name'] ?? '') === 'boards_command'));
+    runtimeCompositionAssert(count($mutations) === 1 && $mutations[0]['method'] === 'POST'
+        && in_array(\App\Middlewares\ApiLoginRequired::class, $mutations[0]['middlewares'], true)
+        && in_array(\App\Middlewares\CSRFMiddleware::class, $mutations[0]['middlewares'], true),
+        'boards commands must require session and CSRF');
+    runtimeCompositionAssert(is_file($viewRoots['boards'] . '/index.php')
+        && is_file($assetRoots['boards'] . '/boards.js'), 'boards assets/views must be owned by boards');
 }
 
 $workspacesActive = in_array('workspaces', $composition, true);

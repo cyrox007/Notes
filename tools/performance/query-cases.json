@@ -827,6 +827,30 @@
         "project_workspaces"
       ],
       "scope": "Проверка владения пространством перед деактивацией или очисткой аккаунта"
+    },
+    {
+      "id": "boards.personal.metadata",
+      "module": "boards",
+      "source": "modules/boards/services/BoardMetadataService.php",
+      "method": "listing",
+      "source_methods": {
+        "listing": "5b39d987"
+      },
+      "expressions": [
+        "'SELECT uid,title,lifecycle_state,version,created_at,updated_at\n            FROM visual_boards WHERE owner_user_id=:owner AND lifecycle_state=:state\n            AND title LIKE :search ESCAPE \\'=\\' ORDER BY updated_at DESC,uid DESC LIMIT 51 OFFSET ' . $offset"
+      ],
+      "substitutions": {
+        "$offset": "0"
+      },
+      "params": {
+        "owner": "owner",
+        "state": "board_state",
+        "search": "board_search"
+      },
+      "tables": [
+        "visual_boards"
+      ],
+      "scope": "Первая страница метаданных личных активных визуальных досок"
     }
   ]
 }
