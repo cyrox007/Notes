@@ -167,6 +167,7 @@ final class AdminUserService
         }
 
         (new AccountStateTransaction($this->db))->run([$targetId], function () use ($targetId): void {
+            $this->requireReleasedWorkspaceOwnership($targetId);
             $this->requireReleasedModuleOwnership($targetId);
             $this->db->execute(
                 "UPDATE users SET is_active = 0, account_status = 'inactive', avatar = NULL, updated_at = :updated_at "
@@ -300,6 +301,7 @@ final class AdminUserService
         $retentionDays = max(1, min(365, $retentionDays));
 
         $purgeAfter = (new AccountStateTransaction($this->db))->run([$targetId], function () use ($targetId, $retentionDays): string {
+            $this->requireReleasedWorkspaceOwnership($targetId);
             $this->requireReleasedModuleOwnership($targetId);
             return (new UserLifecycleService($this->db))->schedule($targetId, $retentionDays);
         });
@@ -436,6 +438,14 @@ final class AdminUserService
         }
     }
 
+    private function requireReleasedWorkspaceOwnership(int $userId): void
+    {
+        $workspace = (new AccountStateTransaction($this->db))->workspaceDeactivationBlocker($userId);
+        if ($workspace !== null) {
+            throw new DomainException($workspace['message'], 409);
+        }
+    }
+
     /**
      * При отключённом модуле нельзя достоверно проверить владение.
      * Поэтому операция закрывается с отказом вместо обхода изоляции
@@ -443,10 +453,6 @@ final class AdminUserService
      */
     private function requireReleasedModuleOwnership(int $userId): void
     {
-        $workspace = (new AccountStateTransaction($this->db))->workspaceDeactivationBlocker($userId);
-        if ($workspace !== null) {
-            throw new DomainException($workspace['message'], 409);
-        }
         $registry = $this->moduleCapabilities();
         foreach (['workspace.messenger', 'workspace.tasks'] as $capability) {
             if ($registry === null || !$registry->has($capability)) {
