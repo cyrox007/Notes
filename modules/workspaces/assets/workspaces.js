@@ -7,11 +7,19 @@
     const open = root.querySelector('[data-workspace-open]');
     const member = root.querySelector('[data-workspace-member]');
     const detail = root.querySelector('[data-workspace-detail]');
+    const inviteCreate = root.querySelector('[data-invitation-create]');
+    const inviteOpen = root.querySelector('[data-invitation-open]');
+    const inviteDetail = root.querySelector('[data-invitation-detail]');
+    const inviteResponse = root.querySelector('[data-invitation-response]');
+    const inviteHandoff = root.querySelector('[data-invitation-handoff]');
+    const inviteActions = Array.from(inviteResponse.querySelectorAll('button[name="action"]'));
+    const inviteStates = {pending: 'Ожидает принятия', accepted: 'Принято', revoked: 'Отозвано', expired: 'Срок истёк'};
     const feedback = root.querySelector('[data-workspace-feedback]');
     const csrf = root.querySelector('[name="csrf_token"]').value;
     const fieldsets = Array.from(root.querySelectorAll('fieldset'));
     const roles = {owner: 'Владелец', manager: 'Руководитель', member: 'Участник', viewer: 'Наблюдатель'};
     let current = null;
+    let openedInvite = null;
     let pending = null;
 
     function randomId() {
@@ -40,15 +48,18 @@
             };
             const error = new Error(messages[response.status] || 'Сервер не подтвердил операцию.');
             error.status = response.status;
+            error.code = data?.error;
             throw error;
         }
         return data;
     }
 
     async function show(uid) {
+        const previousUid = current?.uid;
         current = null;
         detail.hidden = true;
         const result = await request(root.dataset.showUrl.replace('WORKSPACE_UID', uid));
+        if (previousUid !== result.uid) inviteCreate.reset();
         current = result;
         root.querySelector('[data-workspace-name]').textContent = current.name;
         root.querySelector('[data-workspace-uid]').textContent = current.uid;
@@ -57,6 +68,8 @@
         open.elements.uid.value = current.uid;
         member.hidden = !['owner', 'manager'].includes(current.role);
         member.elements.role.options.namedItem('workspaceManager').disabled = current.role !== 'owner';
+        inviteCreate.hidden = member.hidden;
+        inviteCreate.elements.role.querySelector('option[value="manager"]').disabled = current.role !== 'owner';
         detail.hidden = false;
     }
 
@@ -141,6 +154,126 @@
             pending = null;
             member.reset();
             return 'Состав изменён.';
+        });
+    });
+
+    function invitationUrl(template, workspace, uid) {
+        return template.replace('WORKSPACE_UID', workspace).replace('INVITATION_UID', uid);
+    }
+
+    async function showInvitation(workspace, uid) {
+        openedInvite = null;
+        inviteDetail.hidden = true;
+        const result = await request(invitationUrl(root.dataset.invitationShowUrl, workspace, uid));
+        openedInvite = {workspace, ...result};
+        inviteOpen.elements.code.value = workspace + '.' + uid;
+        root.querySelector('[data-invitation-role]').textContent = roles[result.role] || 'Нет данных';
+        root.querySelector('[data-invitation-state]').textContent = inviteStates[result.state] || 'Нет данных';
+
+        const date = new Date(result.expires_at);
+        const expiry = root.querySelector('[data-invitation-expiry]');
+        expiry.dateTime = result.expires_at;
+        expiry.textContent = Number.isNaN(date.getTime()) ? 'Нет данных' : date.toLocaleString('ru-RU');
+
+        const pending = result.state === 'pending';
+        for (const action of inviteActions) {
+            action.hidden = !pending || result['can_' + action.value] !== true;
+        }
+        inviteResponse.hidden = inviteActions.every((action) => action.hidden);
+        inviteHandoff.hidden = !pending || result.can_revoke !== true;
+        root.querySelector('[data-invitation-code]').value = inviteOpen.elements.code.value;
+        inviteDetail.hidden = false;
+        return result;
+    }
+
+    inviteOpen.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const code = inviteOpen.elements.code.value.trim();
+        run(async () => {
+            if (!/^[a-f0-9]{32}\.[a-f0-9]{32}$/.test(code)) return 'Проверьте код приглашения.';
+            await showInvitation(...code.split('.'));
+            return 'Приглашение открыто.';
+        });
+    });
+
+    inviteCreate.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!current) return;
+        const workspace = current.uid;
+        const expectedVersion = current.version;
+        const recipientId = Number(inviteCreate.elements.recipient_id.value);
+        const role = inviteCreate.elements.role.value;
+        const ttl = Number(inviteCreate.elements.ttl.value);
+        run(async () => {
+            if (!Number.isInteger(recipientId) || recipientId < 1 || recipientId > 2147483647) {
+                return 'Проверьте ID аккаунта адресата.';
+            }
+            const payload = command(JSON.stringify(['invite', workspace, recipientId, role, ttl, expectedVersion]),
+                () => ({uid: randomId(), recipient_id: recipientId, role, expires_in_seconds: ttl, expected_version: expectedVersion}));
+            try {
+                await request(invitationUrl(root.dataset.invitationCreateUrl, workspace, ''), 'POST', payload);
+            } catch (error) {
+                if (error.code !== 'version_conflict') throw error;
+                pending = null;
+                await show(workspace);
+                return 'Версия пространства обновлена. Проверьте приглашение и подтвердите снова.';
+            }
+
+            // При потере чтения предложения оставляем ту же команду и UID для повтора.
+            await showInvitation(workspace, payload.uid);
+            pending = null;
+            inviteCreate.reset();
+            try {
+                await show(workspace);
+            } catch {
+                return 'Приглашение создано. Не удалось обновить сведения пространства.';
+            }
+            return 'Приглашение создано.';
+        });
+    });
+
+    inviteResponse.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const action = event.submitter?.value;
+        const invite = openedInvite;
+        if (!invite || !['accept', 'revoke'].includes(action) || invite['can_' + action] !== true) return;
+        run(async () => {
+            const template = action === 'accept' ? root.dataset.invitationAcceptUrl : root.dataset.invitationRevokeUrl;
+            const key = JSON.stringify(['invite-response', action, invite.workspace, invite.uid, invite.version]);
+            const payload = command(key, () => ({expected_version: invite.version}));
+            try {
+                await request(invitationUrl(template, invite.workspace, invite.uid), 'POST', payload);
+            } catch (error) {
+                if (error.status === 403 || error.status === 404) {
+                    openedInvite = null;
+                    inviteDetail.hidden = true;
+                    pending = null;
+                    throw error;
+                }
+                if (error.status !== 409) throw error;
+                pending = null;
+                const latest = await showInvitation(invite.workspace, invite.uid);
+                return latest.state === 'pending'
+                    ? 'Версия обновлена. Проверьте приглашение и подтвердите действие снова.'
+                    : 'Приглашение больше не действует.';
+            }
+
+            pending = null;
+            const message = action === 'accept' ? 'Приглашение принято.' : 'Приглашение отозвано.';
+            try {
+                await showInvitation(invite.workspace, invite.uid);
+            } catch {
+                // Не показываем устаревшие кнопки после успешного ответа команды.
+                return message + ' Не удалось обновить сведения о приглашении.';
+            }
+            if (action === 'accept' || current?.uid === invite.workspace) {
+                try {
+                    await show(invite.workspace);
+                } catch {
+                    return message + ' Не удалось обновить сведения пространства.';
+                }
+            }
+            return message;
         });
     });
 

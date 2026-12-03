@@ -77,6 +77,9 @@ final class WorkspaceInvitationService
         if ($row['state'] === 'pending') {
             $this->assertActiveIssuer((int) $row['inviter_id'], $workspace, (string) $row['role']);
             $result['version'] = (int) $row['version'];
+            $result['can_accept'] = $actor === (int) $row['recipient_id'] && !$this->memberExists($workspace, $actor);
+            // assertAudience и assertActiveIssuer уже проверили актуальные полномочия автора.
+            $result['can_revoke'] = $actor === (int) $row['owner_user_id'] || $actor === (int) $row['inviter_id'];
         }
         return $result;
     }

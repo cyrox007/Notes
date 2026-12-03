@@ -167,8 +167,13 @@ function wsInvitations(callable $call, PrefixPDO $pdo): void
     $call(404, 'GET', $firstUrl, 4);
     $call(404, 'GET', $path, 2);
     $offerView = $call(200, 'GET', $firstUrl, 2);
-    wsAssert($offerView['role'] === 'manager' && $offerView['state'] === 'pending' && $offerView['version'] === 2,
-        'Адресат получает только активное предложение');
+    wsAssert($offerView['role'] === 'manager' && $offerView['state'] === 'pending' && $offerView['version'] === 2
+        && $offerView['can_accept'] === true && $offerView['can_revoke'] === false
+        && !array_key_exists('recipient_id', $offerView) && !array_key_exists('inviter_id', $offerView),
+        'Адресат видит только своё предложение и разрешённое действие');
+    $ownerView = $call(200, 'GET', $firstUrl, 1);
+    wsAssert($ownerView['can_accept'] === false && $ownerView['can_revoke'] === true,
+        'Владелец может отозвать, но не принять приглашение за адресата');
     $call(404, 'POST', $firstUrl . '/accept', 4, $response(2, 'invite-foreign-004'));
     $call(403, 'POST', $firstUrl . '/accept', 2, $response(2, 'invite-accept-002'), false);
     wsAssert($call(409, 'POST', $firstUrl . '/accept', 2, $response(1, 'invite-stale-002'))['current_version'] === 2,
@@ -211,7 +216,9 @@ function wsInvitations(callable $call, PrefixPDO $pdo): void
     $stmt = $pdo->prepare('UPDATE project_workspace_invitations SET expires_at=UTC_TIMESTAMP() WHERE workspace_uid=? AND uid=?');
     $stmt->execute([$uid, $expire['uid']]);
     $view = $call(200, 'GET', $expireUrl, 4);
-    wsAssert($view['state'] === 'expired' && !array_key_exists('version', $view), 'Истечение срока не раскрывает версию');
+    wsAssert($view['state'] === 'expired' && !array_key_exists('version', $view)
+        && !array_key_exists('can_accept', $view) && !array_key_exists('can_revoke', $view),
+        'Истекшее приглашение не раскрывает версию и не предлагает действий');
     $expired = $call(409, 'POST', $expireUrl . '/accept', 4, $response(1, 'invite-expired-004'));
     wsAssert(!array_key_exists('current_version', $expired), 'Просроченная команда не раскрывает версию даже при конфликте');
 
