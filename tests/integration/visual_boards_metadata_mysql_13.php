@@ -226,6 +226,24 @@ foreach (['', 'boards_'] as $prefix) {
             && $editor[1]['file']['title'] === 'Общий файл','Доска раскрыла недоступный файл или потеряла общий');
         $files->change(1,$uid,'object_remove','file-detach-image',$boardVersion(),objectUid:$image['uid']);
         $files->change(1,$uid,'object_remove','file-detach-link',$boardVersion(),objectUid:$link['uid']);
+        $terminator = array_replace($a,['uid'=>str_repeat('a',32),'type'=>'terminator','text'=>'Старт']);
+        $dataNode = array_replace($a,['uid'=>str_repeat('b',32),'type'=>'data','text'=>'Ввод данных']);
+        $topic = array_replace($a,['uid'=>str_repeat('c',32),'type'=>'topic','text'=>'Тема']);
+        $branch = array_replace($wire,['uid'=>str_repeat('d',32),'from'=>$topic['uid'],'to'=>$dataNode['uid'],'caption'=>'  Да <1>  ']);
+        $revision = $boardVersion();
+        rejectBoard(422, fn () => $guest->change(2,$uid,'object_batch','diagram-long-caption',$revision,
+            objectBatch:[$terminator,$dataNode,$topic,array_replace($branch,['caption'=>str_repeat('а',81)])]));
+        checkBoard($boardVersion() === $revision && count($boardObjects()) === 3,'Некорректный шаблон сохранился частично');
+        $template = fn () => $guest->change(2,$uid,'object_batch','diagram-create-template',$revision,
+            objectBatch:[$branch,$terminator,$dataNode,$topic]);
+        checkBoard($template()['version'] === $revision+1 && $template()['replayed'],'Шаблон не сохранился атомарно / не повторился безопасно');
+        $diagram = array_slice($boardObjects(),3);
+        checkBoard(array_column($diagram,'type') === ['terminator','data','topic','connector']
+            && $diagram[3]['caption'] === 'Да <1>' && $diagram[3]['from'] === $topic['uid'],'Типы фигур, подпись или связь потеряны');
+        $service->change(1,$uid,'object_remove','diagram-topic-remove',$boardVersion(),objectUid:$topic['uid']);
+        $service->change(1,$uid,'object_remove','diagram-start-remove',$boardVersion(),objectUid:$terminator['uid']);
+        $service->change(1,$uid,'object_remove','diagram-data-remove',$boardVersion(),objectUid:$dataNode['uid']);
+        checkBoard($boardObjects() == [$a,$b,$wire],'Удаление темы оставило зависимую связь');
         $objectCopy = str_repeat('f',32);
         $service->change(1,$uid,'duplicate','object-clone-board',$boardVersion(),copyUid:$objectCopy);
         checkBoard($service->show(1,$objectCopy)['objects'] == [$a,$b,$wire], 'Копия потеряла объекты или связь');

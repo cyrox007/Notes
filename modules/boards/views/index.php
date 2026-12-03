@@ -66,6 +66,21 @@ ob_start();
             <form class="board-viewport__objects" data-board-object-form hidden>
                 <fieldset disabled>
                     <legend>Объекты холста</legend>
+                    <div class="board-viewport__diagram-tools">
+                        <label>Набор фигур
+                            <select name="shape_set">
+                                <option value="">Выберите фигуру</option>
+                                <optgroup label="Блок-схема">
+                                    <option value="terminator">Начало / конец</option><option value="rectangle">Процесс</option>
+                                    <option value="diamond">Решение</option><option value="data">Ввод / вывод</option>
+                                </optgroup>
+                                <optgroup label="Интеллект-карта"><option value="topic">Тема</option></optgroup>
+                            </select>
+                        </label>
+                        <label>Библиотека шаблонов <select name="diagram_template"></select></label>
+                        <button class="ui-button ui-button--secondary" type="button" data-board-template-insert>Вставить шаблон</button>
+                        <span data-board-template-description></span>
+                    </div>
                     <label>Объект
                         <select name="existing"><option value="">Новый объект</option></select>
                     </label>
@@ -74,6 +89,7 @@ ob_start();
                             <option value="sticky">Стикер</option><option value="text">Текст</option>
                             <option value="rectangle">Прямоугольник</option><option value="ellipse">Овал</option>
                             <option value="diamond">Ромб</option><option value="line">Линия</option>
+                            <option value="terminator">Начало / конец</option><option value="data">Ввод / вывод</option><option value="topic">Тема карты</option>
                             <option value="arrow">Стрелка</option><option value="image">Изображение из Files</option><option value="file">Вложение из Files</option><option value="link">Ссылка на файл</option>
                             <option value="frame">Фрейм</option><option value="area">Область</option><option value="stroke">Карандаш</option><option value="connector">Соединитель</option>
                         </select>
@@ -103,6 +119,7 @@ ob_start();
                     <span data-board-object-anchors hidden>
                         <label>Из <select name="from"></select></label>
                         <label>В <select name="to"></select></label>
+                        <label>Подпись связи <input type="text" name="connector_caption" maxlength="80"></label>
                     </span>
                     <span data-board-object-geometry hidden>
                         <label>Ширина <input type="number" name="width" min="24" max="1600" step="1"></label>
@@ -112,6 +129,10 @@ ob_start();
                     <button class="ui-button ui-button--primary" type="submit" data-board-object-save>Добавить в центр</button>
                     <button class="ui-button ui-button--secondary" type="button" data-board-object-place>Поставить на холсте</button>
                     <button class="ui-button ui-button--danger" type="button" data-board-object-remove hidden>Удалить объект</button>
+                    <div class="board-viewport__diagram-tools" data-board-topic-tools hidden>
+                        <label>Дочерняя тема <input type="text" name="child_topic" maxlength="160" autocomplete="off"></label>
+                        <button class="ui-button ui-button--secondary" type="button" data-board-topic-add>Добавить ветвь</button>
+                    </div>
                     <div data-board-object-tools hidden>
                         <label>Добавить к выделению <select name="additional" aria-label="Добавить к выделению"></select></label>
                         <button class="ui-button ui-button--secondary" type="button" data-board-object-select-add>Добавить</button>
