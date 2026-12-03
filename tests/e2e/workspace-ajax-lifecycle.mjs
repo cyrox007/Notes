@@ -45,7 +45,84 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
-    if (process.env.E2E_VISUAL_BOARDS_DIAGRAMS === '1') {
+    if (process.env.E2E_VISUAL_BOARDS_SAVING === '1') {
+        await visit('boards');
+        await page.setViewportSize({width:390,height:844});
+        const boards = page.locator('[data-visual-boards]');
+        const title = 'Сохранение ' + stamp;
+        const feedback = message => page.waitForFunction(
+            message => document.querySelector('[data-board-feedback]').textContent===message,message);
+        const create = boards.locator('[data-board-create] [name="title"]');
+        await create.fill(title);
+        await create.press('Enter');
+        await feedback('Доска создана.');
+        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+        const uid = await button.getAttribute('data-uid');
+        const api = base + '/api/boards/' + uid + '/';
+        const form = boards.locator('[data-board-object-form]');
+        const text = form.locator('[name="label"]');
+        const save = form.locator('[data-board-object-save]');
+        const undo = boards.locator('[data-board-undo]');
+        const redo = boards.locator('[data-board-redo]');
+        const state = boards.locator('[data-board-save-state]');
+        const objects = boards.locator('[data-board-world] [data-board-object-uid]');
+        const read = async () => (await page.request.get(api)).json();
+        assert.equal(await undo.isDisabled(),true);
+        await text.fill('Начальный текст');
+        await save.click();
+        await feedback('Объект сохранён.');
+        assert.equal(await objects.count(),1);
+        await text.fill('Автосохранение');
+        await page.waitForFunction(()=>document.querySelector('[data-board-save-state]').dataset.state==='unsaved');
+        await page.waitForFunction(()=>document.querySelector('[data-board-world] .board-object__label')?.textContent==='Автосохранение');
+        await feedback('Объект сохранён.');
+        assert.equal((await read()).objects[0].text,'Автосохранение');
+        await undo.click();
+        await feedback('Действие отменено.');
+        assert.equal((await read()).objects[0].text,'Начальный текст');
+        await undo.click();
+        await feedback('Действие отменено.');
+        assert.equal(await objects.count(),0);
+        await redo.click();
+        await feedback('Действие повторено.');
+        assert.equal(await objects.count(),1);
+        await redo.click();
+        await feedback('Действие повторено.');
+        assert.equal((await read()).objects[0].text,'Автосохранение');
+        const before = await read();
+        const seen = [];
+        const path = new URL(api).pathname.replace(/\/$/,'');
+        const commands = (url) => url.pathname.replace(/\/$/,'')===path;
+        await page.route(commands, async route=>{
+            if (route.request().method()!=='POST') return route.continue();
+            const payload = route.request().postDataJSON();
+            seen.push(payload.command_id);
+            const saved = await route.fetch();
+            assert.ok(saved.ok());
+            if (seen.length===1) await route.abort('failed');
+            else await route.fulfill({response:saved});
+        });
+        await form.locator('[name="existing"]').selectOption(before.objects[0].uid);
+        await text.fill('Ответ потерян после записи');
+        await page.waitForFunction(()=>document.querySelector('[data-board-save-state]').textContent.includes('Связь прервана'));
+        const confirmed = await read();
+        assert.equal(confirmed.objects[0].text,'Ответ потерян после записи');
+        assert.equal(confirmed.version,before.version+1);
+        await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+        await feedback('Объект сохранён.');
+        assert.equal((await read()).version,confirmed.version,'Повтор после потери ответа создал вторую ревизию');
+        assert.equal(seen.length,2);
+        assert.equal(seen[0],seen[1],'Автоповтор отправил новый command_id');
+        assert.equal(await state.getAttribute('data-state'),'saved');
+        await page.unroute(commands);
+        await undo.click();
+        await feedback('Действие отменено.');
+        assert.equal((await read()).objects[0].text,'Автосохранение');
+        assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+        assert.deepEqual(errors,[]);
+        console.log('Visual Boards autosave, undo/redo and lost acknowledgement AJAX OK; Chromium '+browser.version());
+    } else if (process.env.E2E_VISUAL_BOARDS_DIAGRAMS === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const boards = page.locator('[data-visual-boards]');

@@ -149,3 +149,10 @@
     stroke-linejoin: round;
     pointer-events: none;
 }
+
+
+.board-viewport__toolbar[data-board-saving][hidden],
+.board-viewport__toolbar[data-board-saving] [hidden] { display: none; }
+[data-board-save-state] { overflow-wrap: anywhere; }
+[data-board-save-state][data-state="unsaved"],
+[data-board-save-state][data-state="error"] { color: var(--ui-danger, #a32323); }
