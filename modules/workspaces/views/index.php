@@ -8,6 +8,7 @@ ob_start();
 <section class="ui-form" data-workspaces
          data-create-url="<?= $view->e($view->route('workspace_create')) ?>"
          data-show-url="<?= $view->e($view->route('workspace_show', ['uid' => 'WORKSPACE_UID'])) ?>"
+         data-ownership-url="<?= $view->e($view->route('workspace_ownership_transfer', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-member-url="<?= $view->e($view->route('workspace_member_change', ['uid' => 'WORKSPACE_UID', 'userId' => 'MEMBER_ID'])) ?>"
          data-invitation-create-url="<?= $view->e($view->route('workspace_invitation_create', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-invitation-show-url="<?= $view->e($view->route('workspace_invitation_show', ['uid' => 'WORKSPACE_UID', 'invite' => 'INVITATION_UID'])) ?>"
@@ -97,6 +98,16 @@ ob_start();
                 <button type="submit" class="ui-button ui-button--primary">Создать приглашение</button>
             </fieldset>
         </form>
+        <form data-workspace-ownership hidden>
+            <fieldset disabled>
+                <legend>Передать владение</legend>
+                <p>Новый владелец должен быть участником пространства. Вы останетесь руководителем; действующие приглашения будут отозваны.</p>
+                <label>ID участника <input name="recipient_id" type="number" min="1" step="1" required></label>
+                <label><input name="confirmed" type="checkbox" required> Подтверждаю передачу владения</label>
+                <button type="submit" class="ui-button ui-button--danger">Передать владение</button>
+            </fieldset>
+        </form>
+
         <form data-workspace-member hidden>
             <fieldset disabled>
                 <legend>Управление участником</legend>

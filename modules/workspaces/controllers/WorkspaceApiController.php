@@ -46,6 +46,19 @@ final class WorkspaceApiController
         });
     }
 
+    public function transferOwnership(Request $request, string $uid): void
+    {
+        $this->run(function (WorkspaceService $service) use ($request, $uid): array {
+            $input = $this->command($request, ['recipient_id', 'expected_version', 'command_id']);
+            if (!is_int($input['recipient_id']) || !is_int($input['expected_version'])) {
+                throw new InvalidArgumentException('Некорректные данные передачи владения');
+            }
+
+            return $service->transferOwnership((int) $request->session('user_id'), $uid,
+                $input['recipient_id'], $input['expected_version'], $input['command_id']);
+        });
+    }
+
     public function createInvitation(Request $request, string $uid): void
     {
         $this->run(function () use ($request, $uid): array {
