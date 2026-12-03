@@ -11,6 +11,7 @@ use App\Services\ListQuery;
 use App\Services\Files\FileUploadTypes;
 use App\Services\RolePolicyService;
 use App\Services\FileShareService;
+use App\Services\Files\FileDownloadStream;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
@@ -417,15 +418,19 @@ class FileController extends Controller
         $downloadName = $safeName . ($extension !== '' ? '.' . $extension : '');
         $disposition = in_array((string) $file->type, ['image', 'audio', 'video'], true) ? 'inline' : 'attachment';
 
+        try {
+            $stream = FileDownloadStream::open($fullPath);
+        } catch (\DomainException) {
+            http_response_code(404);
+            echo 'File not found on disk';
+            return;
+        }
         header('X-Content-Type-Options: nosniff');
         header('Content-Type: ' . (string) $file->mime_type);
         header('Content-Length: ' . (string) filesize($fullPath));
         header('Content-Disposition: ' . $disposition . '; filename="' . $downloadName . '"');
         header('Cache-Control: private, no-store, max-age=0');
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            session_write_close();
-        }
-        readfile($fullPath);
+        FileDownloadStream::send($stream);
         exit;
     }
 
