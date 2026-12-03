@@ -8,6 +8,7 @@ use App\Services\Notifications\DatabaseNotificationStore;
 use App\Services\Notifications\NotificationEvent;
 use App\Services\Notifications\NotificationService;
 use Core\DatabaseManager;
+use Core\ORM;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
@@ -594,31 +595,37 @@ final class TaskBoardService
     public function taskForUser(int $userId, string $taskUid, bool $sharedAudienceOnly = false): array
     {
         $this->ensureSchema();
-        // Граница Workspace не принимает закрытую доску, доступную одному владельцу.
-        // Остальные потребители сохраняют исходную проверку ACL без этого ограничения.
-        $audience = $sharedAudienceOnly ? "
-               AND (b.audience = 'all_active' OR (b.audience = 'members' AND EXISTS (
-                   SELECT 1 FROM task_board_members shared_member
-                   INNER JOIN users participant ON participant.id = shared_member.user_id
-                       AND participant.is_active = 1 AND participant.account_status = 'active'
-                   WHERE shared_member.board_id = b.id AND shared_member.user_id <> b.owner_user_id
-               )))" : '';
-        $row = $this->db->fetchOne(
-            "SELECT i.*,b.uid AS board_uid
-             FROM task_board_items i
-             INNER JOIN task_boards b ON b.id = i.board_id AND b.is_archived = 0
-             LEFT JOIN task_board_members bm ON bm.board_id = b.id AND bm.user_id = :user_id_member
-             INNER JOIN users me ON me.id = :user_id_active AND me.is_active = 1 AND me.account_status = 'active'
-             WHERE i.uid = :task_uid AND i.is_deleted = 0
-               AND (b.owner_user_id = :user_id_owner OR bm.user_id IS NOT NULL OR b.audience = 'all_active')"
-               . $audience . ' LIMIT 1',
-            [
-                ':user_id_member' => $userId,
-                ':user_id_active' => $userId,
-                ':task_uid' => trim($taskUid),
-                ':user_id_owner' => $userId,
-            ]
-        );
+        $query = ORM::fromTable($this->db, 'task_board_items', 'i', 'i.*', 'b.uid AS board_uid')
+            ->joinTable('task_boards', 'b', 'b.id', 'i.board_id')
+            ->where('i.uid', '=', trim($taskUid))
+            ->where('i.is_deleted', '=', 0)
+            ->where('b.is_archived', '=', 0)
+            ->whereExists('users', 'me', static fn (ORM $actor) => $actor
+                ->where('me.id', '=', $userId)
+                ->where('me.is_active', '=', 1)
+                ->where('me.account_status', '=', 'active'))
+            ->whereGroup(static fn (ORM $access) => $access
+                ->where('b.owner_user_id', '=', $userId)
+                ->whereExists('task_board_members', 'bm', static fn (ORM $member) => $member
+                    ->whereColumn('bm.board_id', '=', 'b.id')
+                    ->where('bm.user_id', '=', $userId), or: true)
+                ->whereOR('b.audience', '=', 'all_active'));
+
+        if ($sharedAudienceOnly) {
+            // Отдельное ограничение Workspace: доска не должна остаться только у владельца.
+            $query->whereGroup(static fn (ORM $audience) => $audience
+                ->where('b.audience', '=', 'all_active')
+                ->whereGroup(static fn (ORM $members) => $members
+                    ->where('b.audience', '=', 'members')
+                    ->whereExists('task_board_members', 'shared_member', static fn (ORM $shared) => $shared
+                        ->joinTable('users', 'participant', 'participant.id', 'shared_member.user_id')
+                        ->whereColumn('shared_member.board_id', '=', 'b.id')
+                        ->whereColumn('shared_member.user_id', '<>', 'b.owner_user_id')
+                        ->where('participant.is_active', '=', 1)
+                        ->where('participant.account_status', '=', 'active')), or: true));
+        }
+
+        $row = $query->firstRow();
         if (!$row) {
             throw new DomainException('Задача общей доски не найдена или недоступна', 404);
         }
