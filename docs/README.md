@@ -53,7 +53,7 @@
 - [1.2 — Наряды и допуски](plans/1.2-work-permits.md)
 - [1.2 — Messenger E2EE](plans/1.2-messenger-e2ee.md)
 - [1.2 — Файловые пространства](plans/1.2-filespaces.md)
-- [Исторический план 1.3 — Наряды и допуски (объединён с 1.2)](plans/1.3-work-permits.md)
+- [План Нарядов и допусков: исторический объём 1.2, остаток в 1.3](plans/1.2-work-permits.md)
 - [1.4 — Общий медиаслой](plans/1.4-media.md)
 - [1.5 — CodeExplorer / Workspace IDE](plans/1.5-code-explorer.md)
 - [1.6 — Офисный контур](plans/1.6-office.md)
