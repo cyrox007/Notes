@@ -8,6 +8,9 @@ ob_start();
 <section class="ui-form" data-workspaces
          data-create-url="<?= $view->e($view->route('workspace_create')) ?>"
          data-show-url="<?= $view->e($view->route('workspace_show', ['uid' => 'WORKSPACE_UID'])) ?>"
+         data-current-user-id="<?= $view->e($user['id'] ?? '') ?>"
+         data-archive-url="<?= $view->e($view->route('workspace_archive', ['uid' => 'WORKSPACE_UID'])) ?>"
+         data-restore-archive-url="<?= $view->e($view->route('workspace_restore_archive', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-ownership-url="<?= $view->e($view->route('workspace_ownership_transfer', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-member-url="<?= $view->e($view->route('workspace_member_change', ['uid' => 'WORKSPACE_UID', 'userId' => 'MEMBER_ID'])) ?>"
          data-invitation-create-url="<?= $view->e($view->route('workspace_invitation_create', ['uid' => 'WORKSPACE_UID'])) ?>"
@@ -73,6 +76,7 @@ ob_start();
             <dt>UID</dt><dd data-workspace-uid></dd>
             <dt>Версия</dt><dd data-workspace-version></dd>
             <dt>Ваша роль</dt><dd data-workspace-role></dd>
+            <dt>Состояние</dt><dd data-workspace-state></dd>
         </dl>
         <form data-invitation-create hidden>
             <fieldset disabled>
@@ -98,6 +102,21 @@ ob_start();
                 <button type="submit" class="ui-button ui-button--primary">Создать приглашение</button>
             </fieldset>
         </form>
+        <form data-workspace-archive hidden>
+            <fieldset disabled>
+                <legend data-archive-title></legend>
+                <p data-archive-hint></p>
+                <label><input name="confirmed" type="checkbox" required> Подтверждаю действие</label>
+                <button type="submit" class="ui-button ui-button--secondary" data-archive-submit></button>
+            </fieldset>
+        </form>
+        <form data-workspace-leave hidden>
+            <fieldset disabled>
+                <legend>Выйти из архивного пространства</legend>
+                <label><input name="confirmed" type="checkbox" required> Подтверждаю выход</label>
+                <button type="submit" class="ui-button ui-button--secondary">Выйти</button>
+            </fieldset>
+        </form>
         <form data-workspace-ownership hidden>
             <fieldset disabled>
                 <legend>Передать владение</legend>
@@ -111,6 +130,7 @@ ob_start();
         <form data-workspace-member hidden>
             <fieldset disabled>
                 <legend>Управление участником</legend>
+                <p data-archived-member-hint hidden>В архиве можно понизить существующую роль или отозвать доступ.</p>
                 <label>ID пользователя <input name="user_id" required inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19"></label>
                 <label>Действие
                     <select name="role" required>

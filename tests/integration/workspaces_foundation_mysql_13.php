@@ -57,7 +57,7 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
     $sessions = [];
     $token = bin2hex(random_bytes(32));
     try {
-        foreach ([1, 2, 4] as $actor) {
+        foreach ([1, 2, 4, 5] as $actor) {
             $sessions[$actor] = bin2hex(random_bytes(16));
             file_put_contents($dir . '/sess_' . $sessions[$actor],
                 'auth|b:1;user_id|' . serialize($actor) . '_csrf_token|' . serialize($token));
@@ -138,6 +138,8 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         echo '[OK] 28 HTTP-запросов: сессия, CSRF, состав, повторы, права и версия; DBPREFIX=' . $prefix . PHP_EOL;
         wsInvitations($call, $pdo);
         wsOwnership($call, $pdo);
+        wsArchive($call, $pdo);
+        echo '[OK] HTTP: архив, восстановление, права, отзыв приглашений и квитанции; DBPREFIX=' . $prefix . PHP_EOL;
         $profileCall = static function (int $status, string $method, string $path, int $actor, bool $csrf = true) use ($address, $sessions, $token): string {
             $context = stream_context_create(['http' => [
                 'method' => $method, 'ignore_errors' => true, 'follow_location' => 0, 'timeout' => 5,
@@ -178,6 +180,70 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
         rmdir($dir);
     }
+}
+
+function wsArchive(callable $call, PrefixPDO $pdo): void
+{
+    $uid = str_repeat('5', 32);
+    $invite = str_repeat('4', 32);
+    $path = '/' . $uid;
+    $members = $path . '/members/';
+    $inbox = $path . '/invitations';
+    $call(201, 'POST', '/', 1, ['uid' => $uid, 'name' => 'Архив', 'command_id' => 'archive-space-create']);
+    $member = static fn (?string $role, int $version, string $id): array =>
+        ['role' => $role, 'expected_version' => $version, 'command_id' => 'archive-' . $id];
+    $call(200, 'PATCH', $members . '2', 1, $member('manager', 1, 'grant-manager'));
+    $call(200, 'PATCH', $members . '4', 1, $member('member', 2, 'grant-member'));
+    $offer = ['uid' => $invite, 'recipient_id' => 5, 'role' => 'viewer',
+        'expires_in_seconds' => 3600, 'expected_version' => 3, 'command_id' => 'archive-first-invite'];
+    $call(201, 'POST', $inbox, 1, $offer);
+    $archive = ['expected_version' => 4, 'command_id' => 'archive-do-archive'];
+    $call(401, 'POST', $path . '/archive', null, $archive);
+    $call(403, 'POST', $path . '/archive', 1, $archive, false);
+    $call(403, 'POST', $path . '/archive', 2, $archive);
+    $call(404, 'POST', $path . '/archive', 5, $archive);
+    $call(422, 'POST', $path . '/archive', 1, array_replace($archive, ['expected_version' => '4']));
+    $stale = ['expected_version' => 3, 'command_id' => 'archive-stale-archive'];
+    wsAssert($call(409, 'POST', $path . '/archive', 1, $stale)['current_version'] === 4, 'Конфликт версии архива');
+    wsAssert($call(409, 'POST', $path . '/archive', 1, $stale)['replayed'] === true, 'Повтор конфликта не меняет версию');
+    wsAssert($call(200, 'POST', $path . '/archive', 1, $archive)['version'] === 5, 'Версия архива');
+    wsAssert($call(200, 'POST', $path . '/archive', 1, $archive)['replayed'] === true, 'Повтор архива');
+    $call(422, 'POST', $path . '/archive', 1, array_replace($archive, ['expected_version' => 5]));
+    $call(409, 'POST', $path . '/archive', 1, ['expected_version' => 5, 'command_id' => 'archive-again-unique']);
+    wsAssert($call(200, 'GET', $path, 4)['state'] === 'archived', 'Архив виден текущему участнику');
+    $call(404, 'GET', $path, 5);
+    $call(409, 'POST', $inbox, 1, array_replace($offer, ['uid' => str_repeat('3', 32),
+        'expected_version' => 5, 'command_id' => 'archive-new-invite']));
+    $call(409, 'POST', $inbox . '/' . $invite . '/accept', 5,
+        ['expected_version' => 5, 'command_id' => 'archive-accept-invite']);
+    $call(409, 'PATCH', $members . '5', 1, $member('viewer', 5, 'new-grant'));
+    $call(409, 'PATCH', $members . '4', 1, $member('manager', 5, 'new-promotion'));
+    $call(409, 'PATCH', $members . '4', 2, $member('member', 5, 'same-role'));
+    $call(409, 'PATCH', $members . '4', 1, $member('member', 2, 'grant-member'));
+    wsAssert($call(200, 'PATCH', $members . '4', 2, $member('viewer', 5, 'demote-member'))['version'] === 6,
+        'В архиве разрешено понижение фактической роли');
+    wsAssert($call(200, 'PATCH', $members . '4', 2, $member('viewer', 5, 'demote-member'))['replayed'] === true,
+        'Подтверждённое понижение в архиве можно повторить');
+    $call(409, 'PATCH', $members . '4', 2, $member('viewer', 6, 'same-viewer-role'));
+    wsAssert($call(200, 'PATCH', $members . '4', 4, $member(null, 6, 'leave'))['version'] === 7,
+        'В архиве разрешён самостоятельный выход');
+    $call(404, 'GET', $path, 4);
+    $call(200, 'POST', $path . '/ownership', 1, ['recipient_id' => 2, 'expected_version' => 7,
+        'command_id' => 'archive-transfer']);
+    $restore = ['expected_version' => 8, 'command_id' => 'archive-restore'];
+    $call(403, 'POST', $path . '/archive', 1, $archive);
+    $call(403, 'POST', $path . '/restore-archive', 1, $restore);
+    wsAssert($call(200, 'POST', $path . '/restore-archive', 2, $restore)['version'] === 9, 'Новый владелец возвращает архив');
+    wsAssert($call(200, 'POST', $path . '/restore-archive', 2, $restore)['replayed'] === true, 'Повтор восстановления');
+    $call(409, 'POST', $path . '/restore-archive', 2, ['expected_version' => 9, 'command_id' => 'archive-restore-again']);
+    wsAssert($call(200, 'GET', $path, 2)['state'] === 'active', 'Архив возвращён в работу');
+    $call(404, 'GET', $path, 4);
+    $result = $call(200, 'GET', $inbox . '/' . $invite, 5);
+    wsAssert($result['state'] === 'revoked' && !isset($result['version']), 'Архивное приглашение не оживает');
+    $call(409, 'POST', $inbox . '/' . $invite . '/accept', 5,
+        ['expected_version' => 9, 'command_id' => 'archive-accept-after-restore']);
+    wsAssert($call(200, 'PATCH', $members . '5', 2, $member('viewer', 9, 'grant-after-restore'))['version'] === 10,
+        'После восстановления разрешены явные новые выдачи');
 }
 
 function wsOwnership(callable $call, PrefixPDO $pdo): void
@@ -481,13 +547,34 @@ foreach (['', 'test_'] as $prefix) {
         $migration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_foundation.sql');
         $linksMigration = (string)file_get_contents($root . '/database/migrations/20261203_workspace_links.sql');
         $invitationsMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_invitations.sql');
-        wsAssert(str_replace("\r\n","\n",$schema) === str_replace("\r\n","\n",$migration . $linksMigration . $invitationsMigration), 'Миграции расходятся со схемой');
+        $archiveMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_archive.sql');
+        $fresh = str_replace('    `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,',
+            "    `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,\n    `lifecycle_state` ENUM('active','archived') NOT NULL DEFAULT 'active',",
+            str_replace("\r\n", "\n", $migration));
+        wsAssert(str_replace("\r\n","\n",$schema) === $fresh . str_replace("\r\n", "\n", $linksMigration . $invitationsMigration),
+            'Схема новой установки расходится с ожидаемым результатом миграций');
         $pdo->exec($migration . $linksMigration);
         $old = str_repeat('0', 32);
         $pdo->exec("INSERT INTO project_workspaces(uid,owner_user_id,name,version) VALUES ('$old',1,'До обновления',5)");
         $pdo->exec("INSERT INTO project_workspace_members(workspace_uid,user_id,role) VALUES ('$old',2,'viewer')");
         $pdo->exec($invitationsMigration);
         $pdo->exec($invitationsMigration);
+        // Динамическая DDL в SQL-строке должна пройти тот же schema-aware
+        // prefix rewrite, что и пакетный мигратор (не PrefixPDO runtime).
+        $schemaDb = new \Core\PrefixMysqli(getenv('TEST_DB_HOST') ?: '127.0.0.1', $user, $pass, $name,
+            (int) (getenv('TEST_DB_PORT') ?: 3306));
+        try {
+            for ($run = 0; $run < 2; ++$run) {
+                wsAssert($schemaDb->multi_query($archiveMigration), 'Не удалось применить миграцию архива');
+                do {
+                    $result = $schemaDb->store_result();
+                    if ($result instanceof mysqli_result) $result->free();
+                } while ($schemaDb->more_results() && $schemaDb->next_result());
+                wsAssert($schemaDb->errno === 0, 'Ошибка SQL миграции архива');
+            }
+        } finally { $schemaDb->close(); }
+        wsAssert($pdo->query("SELECT lifecycle_state FROM project_workspaces WHERE uid='$old'")->fetchColumn() === 'active',
+            'Существующее пространство мигрирует в active');
         wsAssert((int) $db->fetchValue('SELECT version FROM project_workspaces WHERE uid=:uid', [':uid' => $old]) === 5
             && $db->fetchValue('SELECT role FROM project_workspace_members WHERE workspace_uid=:uid', [':uid' => $old]) === 'viewer',
             'Миграция приглашений не меняет существующие пространства или членство');
@@ -552,6 +639,18 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert($linked->resourceLinks(1,$uid) === [],'Удалённый ресурс раскрывается');
         $linked->changeResourceLink(1,$uid,'task',$taskUid,false,8,'detach-task-001');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Снятие связи удалило исходную задачу');
+        $pdo->exec('UPDATE tasks SET is_deleted=0');
+        $linked->changeResourceLink(1,$uid,'task',$taskUid,true,9,'archive-link-attach');
+        $linked->changeArchiveState(1,$uid,true,10,'archive-linked-space');
+        wsAssert(count($linked->resourceLinks(1,$uid)) === 1 && $linked->resourceLinks(2,$uid) === [],
+            'Архив не скрывает разрешённую связь и не расширяет права исходной задачи');
+        try {
+            $linked->changeResourceLink(1,$uid,'task',$taskUid,false,11,'archive-link-denied');
+            throw new RuntimeException('Архив позволил изменить связь');
+        } catch (DomainException $error) { wsAssert($error->getCode() === 409,'Изменение связи в архиве закрыто'); }
+        $linked->changeArchiveState(1,$uid,false,11,'archive-linked-restore');
+        $pdo->exec('UPDATE tasks SET is_deleted=1');
+        wsAssert($linked->resourceLinks(1,$uid) === [],'После восстановления исходное право проверено заново');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
         $pdo->exec("ALTER TABLE users ADD uid CHAR(32), ADD username VARCHAR(80), ADD email VARCHAR(80),
             ADD firstname VARCHAR(80), ADD lastname VARCHAR(80), ADD patronymic VARCHAR(80), ADD phone VARCHAR(50),

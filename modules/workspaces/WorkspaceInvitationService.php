@@ -36,7 +36,7 @@ final class WorkspaceInvitationService
         return $this->mutate($actor, $workspace, $invite, $version, $command, 'create',
             ['recipient_id' => $recipient, 'role' => $role, 'expires_in_seconds' => $expiresIn],
             function (array $space) use ($actor, $workspace, $recipient, $role): void {
-                $this->assertInviter($actor, $workspace, $role);
+                $this->assertInviter($actor, $workspace, $role, true);
                 $this->permissions->requirePermission($recipient, 'workspaces.use');
                 if ($recipient === (int) $space['owner_user_id']) {
                     throw new DomainException('Уже владелец пространства', 409);
@@ -75,7 +75,7 @@ final class WorkspaceInvitationService
         $result = ['uid' => $invite, 'role' => (string) $row['role'], 'state' => (string) $row['state'],
             'expires_at' => str_replace(' ', 'T', (string) $row['expires_at']) . 'Z'];
         if ($row['state'] === 'pending') {
-            $this->assertActiveIssuer((int) $row['inviter_id'], $workspace, (string) $row['role']);
+            $this->assertActiveIssuer((int) $row['inviter_id'], $workspace, (string) $row['role'], true);
             $result['version'] = (int) $row['version'];
             $result['can_accept'] = $actor === (int) $row['recipient_id'] && !$this->memberExists($workspace, $actor);
             // assertAudience и assertActiveIssuer уже проверили актуальные полномочия автора.
@@ -92,6 +92,9 @@ final class WorkspaceInvitationService
                     throw new DomainException('Приглашение недоступно', 404);
                 }
                 $this->assertActiveIssuer((int) $row['inviter_id'], $workspace, (string) $row['role']);
+                if ($space['lifecycle_state'] !== 'active') {
+                    throw new DomainException('Принятие приглашения в архиве недоступно', 409);
+                }
                 if ($row['state'] === 'accepted' && !$this->memberExists($workspace, $actor)) {
                     throw new DomainException('Приглашение недоступно', 404);
                 }
@@ -137,7 +140,7 @@ final class WorkspaceInvitationService
         $hash = $commands->requestHash($input + ['workspace_uid' => $workspace, 'expected_version' => $version]);
         $db->beginTransaction();
         try {
-            $space = $db->fetchOne('SELECT owner_user_id,version FROM project_workspaces WHERE uid=:uid FOR UPDATE',
+            $space = $db->fetchOne('SELECT owner_user_id,version,lifecycle_state FROM project_workspaces WHERE uid=:uid FOR UPDATE',
                 [':uid' => $workspace]);
             $this->permissions->requirePermission($actor, 'workspaces.use');
             if ($space === null) {
@@ -193,18 +196,21 @@ final class WorkspaceInvitationService
         $this->assertInviter($actor, $workspace, (string) $row['role']);
     }
 
-    private function assertActiveIssuer(int $actor, string $workspace, string $role): void
+    private function assertActiveIssuer(int $actor, string $workspace, string $role, bool $requireActive = false): void
     {
         try {
-            $this->assertInviter($actor, $workspace, $role);
+            $this->assertInviter($actor, $workspace, $role, $requireActive);
         } catch (DomainException) {
             throw new DomainException('Приглашение недоступно', 404);
         }
     }
 
-    private function assertInviter(int $actor, string $workspace, string $role): void
+    private function assertInviter(int $actor, string $workspace, string $role, bool $requireActive = false): void
     {
         $access = $this->workspaces->requireWorkspaceAccess($actor, $workspace);
+        if ($requireActive && $access['state'] !== 'active') {
+            throw new DomainException('Приглашения в архивном пространстве недоступны', 409);
+        }
         if (!$this->canInvite((string) $access['role'], $role)) {
             throw new DomainException('Нельзя пригласить на эту роль', 403);
         }
