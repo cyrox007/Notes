@@ -14,7 +14,7 @@ use DomainException;
 /** Только точные ссылки на общие задачи Tasks, отдельно от поиска личных задач Calendar. */
 final class SharedTaskLinkProvider implements WorkspaceCalendarLinkTargetProvider
 {
-    public function __construct(private ?DatabaseManager $db = null) {}
+    public function __construct(private ?DatabaseManager $db = null, private readonly bool $includeWorkRoles = false) {}
 
     public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array
     {
@@ -30,16 +30,21 @@ final class SharedTaskLinkProvider implements WorkspaceCalendarLinkTargetProvide
             throw new DomainException('Общая задача не найдена или недоступна', 404);
         }
 
-        $item = (new TaskBoardService($db))->taskForUser($userId, $uid, sharedAudienceOnly: true);
+        $tasks = new TaskBoardService($db);
+        $item = $tasks->taskForUser($userId, $uid, sharedAudienceOnly: true);
         $boardUid = (string) $item['board_uid'];
         if (preg_match('/^[a-f0-9]{32}$/D', $boardUid) !== 1) {
             throw new DomainException('Общая задача не найдена или недоступна', 404);
         }
         // Как и у остальных поставщиков, href относителен корню установки.
         // Представление добавляет BASE_PATH один раз; UID передаются только в query.
-        return ['uid' => $uid, 'title' => (string) $item['title'], 'subtitle' => '',
+        $target = ['uid' => $uid, 'title' => (string) $item['title'], 'subtitle' => '',
             'href' => RouteTemplate::normalize('/tasks/boards') . '?'
                 . http_build_query(['board' => $boardUid, 'task' => $uid], '', '&', PHP_QUERY_RFC3986)];
+        if ($this->includeWorkRoles) {
+            $target['work_roles'] = $tasks->sharedTaskRoleSnapshot($userId, $item);
+        }
+        return $target;
     }
 
     public function resolveCalendarLinkTargets(int $userId, array $uids): array

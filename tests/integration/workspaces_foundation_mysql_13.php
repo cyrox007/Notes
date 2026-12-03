@@ -16,7 +16,7 @@ if (PHP_SAPI === 'cli-server') {
     $router = \Core\Router::getInstance();
     if (!defined('SITEPATH')) define('SITEPATH', $root);
     $registry = \Core\ModuleRegistry::discover($root . '/modules', \Core\Version::VERSION);
-    \Core\ModuleRuntimeLoader::boot($registry, ['profile'])->registerRoutes($router);
+    \Core\ModuleRuntimeLoader::boot($registry, getenv('WORKSPACE_HTTP_WORK_ROLES') === '1' ? ['tasks'] : ['profile'])->registerRoutes($router);
     $router->add('GET', '/auth/login', [\App\Controllers\ProfileController::class, 'index'], [], 'authpage');
     $router->add('GET', '/module-assets', [\Core\ModuleAssetController::class, 'serve'], [], 'module_asset');
     (require $root . '/modules/workspaces/runtime.php')->registerRoutes($router);
@@ -45,7 +45,7 @@ function wsDenied(callable $operation): void {
     throw new RuntimeException('Ожидался отказ доступа');
 }
 
-function wsHttp(string $name, string $user, string $pass, string $prefix, PrefixPDO $pdo): void
+function wsHttp(string $name, string $user, string $pass, string $prefix, PrefixPDO $pdo, bool $workRoles = false): void
 {
     $listener = stream_socket_server('tcp://127.0.0.1:0');
     wsAssert(is_resource($listener), 'Не удалось зарезервировать HTTP-порт');
@@ -67,7 +67,7 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             '-d', 'session.serialize_handler=php', '-S', $address, __FILE__],
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
             $pipes, dirname(__DIR__, 2), array_replace(getenv(), [
-                'WORKSPACE_HTTP_TEST' => '1', 'BASE_PATH' => '/notes-test/', 'DBDRIVER' => 'mysql',
+                'WORKSPACE_HTTP_TEST' => '1', 'WORKSPACE_HTTP_WORK_ROLES' => $workRoles ? '1' : '0', 'BASE_PATH' => '/notes-test/', 'DBDRIVER' => 'mysql',
                 'DBNAME' => $name, 'DBUSER' => $user, 'DBPASS' => $pass, 'DBPREFIX' => $prefix,
                 'DBHOST' => getenv('TEST_DB_HOST') ?: '127.0.0.1', 'DBPORT' => getenv('TEST_DB_PORT') ?: '3306',
             ]));
@@ -98,6 +98,30 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             wsAssert(in_array('Content-Type: application/json; charset=utf-8', $responseHeaders, true), 'Ожидался JSON');
             return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         };
+
+        if ($workRoles) {
+            $roleWorkspace = '/' . str_repeat('ab', 16);
+            $roleTask = $roleWorkspace . '/shared-tasks/' . str_repeat('c', 32);
+            $call(401, 'GET', $roleTask . '/roles');
+            $call(404, 'GET', $roleTask . '/roles', 4);
+            wsAssert($call(200, 'GET', $roleTask . '/roles', 1)['creator_id'] === 1, 'HTTP показывает постановщика из Tasks');
+            $call(200, 'PATCH', $roleWorkspace . '/members/4', 1,
+                ['role'=>'viewer','expected_version'=>2,'command_id'=>'http-roles-member']);
+            $watch = ['user_id'=>4,'watch'=>true,'expected_version'=>3,'command_id'=>'http-roles-watch'];
+            $call(403, 'PATCH', $roleTask . '/watcher', 1, $watch, false);
+            $call(422, 'PATCH', $roleTask . '/watcher', 1, array_replace($watch, ['watch'=>'true']));
+            $call(403, 'PATCH', $roleTask . '/watcher', 4, $watch);
+            wsAssert($call(200, 'PATCH', $roleTask . '/watcher', 1, $watch)['version'] === 4
+                && $call(200, 'PATCH', $roleTask . '/watcher', 1, $watch)['replayed'] === true,
+                'Подтверждённое назначение наблюдателя и повтор через HTTP');
+            wsAssert($call(200, 'GET', $roleTask . '/roles', 4)['watcher_ids'] === [4],
+                'Привязанная задача показывает назначение наблюдателя без повышения прав');
+            $call(200, 'PATCH', $roleTask . '/watcher', 1,
+                array_replace($watch, ['watch'=>false,'expected_version'=>4,'command_id'=>'http-roles-unwatch']));
+            wsAssert($call(200, 'GET', $roleTask . '/roles', 4)['watcher_ids'] === [], 'HTTP удаляет назначение наблюдателя');
+            echo "[OK] HTTP: роли и назначение наблюдателя, CSRF, отказ и повтор; DBPREFIX=$prefix\n";
+            return;
+        }
 
         $uid = str_repeat('c', 32);
         $path = '/' . $uid;
@@ -498,7 +522,7 @@ $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH
 function wsSharedTaskLinks(PrefixPDO $pdo, DatabaseManager $db, string $root): void
 {
     $schema = (string) file_get_contents($root . '/database/tasks_schema.sql');
-    foreach (['task_boards', 'task_board_members', 'task_board_items'] as $table) {
+    foreach (['task_boards', 'task_board_members', 'task_board_items', 'task_board_assignees'] as $table) {
         wsAssert(preg_match('/CREATE TABLE IF NOT EXISTS \x60'. $table .'\x60[\s\S]+?;/', $schema, $match) === 1,
             'Схема исходной доски отсутствует');
         $pdo->exec($match[0]);
@@ -590,12 +614,23 @@ function wsSharedTaskLinks(PrefixPDO $pdo, DatabaseManager $db, string $root): v
 
     $sourceCaps = $runtime->capabilities();
     wsAssert($sourceCaps['workspace.tasks.shared-task-links'] instanceof \Core\WorkspaceCalendarLinkTargetProvider
+        && $sourceCaps['workspace.tasks.shared-task-roles'] instanceof \Core\WorkspaceCalendarLinkTargetProvider
         && $sourceCaps['workspace.tasks.calendar-links'] instanceof \Modules\Tasks\TasksCalendarLinkProvider,
         'Отдельный optional-поставщик в реальном Tasks runtime');
     $registry = new \Core\ModuleCapabilityRegistry();
     $registry->register('tasks', 'workspace.tasks.shared-task-links', new \Modules\Tasks\SharedTaskLinkProvider($db));
+    $registry->register('tasks', 'workspace.tasks.shared-task-roles', new \Modules\Tasks\SharedTaskLinkProvider($db, includeWorkRoles: true));
     $registry->register('tasks', 'workspace.tasks.calendar-links', new \Modules\Tasks\TasksCalendarLinkProvider($db));
     $registry->seal();
+    $queries = $db->getQueryStats()['total_queries'];
+    (new \App\Services\PermissionService($db))->requirePermission(2, 'tasks.use');
+    $source->taskForUser(2, $task, sharedAudienceOnly: true);
+    $priorBudget = $db->getQueryStats()['total_queries'] - $queries;
+    $queries = $db->getQueryStats()['total_queries'];
+    $basic = $registry->require('workspace.tasks.shared-task-links')->resolveCalendarLinkTarget(2, $task);
+    wsAssert(array_keys($basic) === ['uid','title','subtitle','href']
+        && $db->getQueryStats()['total_queries'] - $queries === $priorBudget,
+        'Обычная ссылка не читает данные ролей и сохраняет исходный бюджет запросов');
     $service = new WorkspaceService($db, $registry);
     $withoutTasks = new WorkspaceService($db, new \Core\ModuleCapabilityRegistry());
     $other = str_repeat('ab', 16);
@@ -631,6 +666,52 @@ function wsSharedTaskLinks(PrefixPDO $pdo, DatabaseManager $db, string $root): v
             'href'=>'/tasks/boards/?board='.$board.'&task='.$task]];
         wsAssert($service->resourceLinks(1,$project) === $expected && $service->resourceLinks(2,$project) === $expected,
             'Пересечение двух ACL и минимальная карточка');
+        $roleProject = str_repeat('ac', 16);
+        $service->create(1,$roleProject,'Роли задач','roles-project-create');
+        $service->changeMember(1,$roleProject,2,'member',1,'roles-member-join');
+        $service->changeMember(1,$roleProject,4,'viewer',2,'roles-viewer-join');
+        $service->changeResourceLink(1,$roleProject,'shared_task',$task,true,3,'roles-attach-task');
+        $pdo->exec("INSERT INTO task_board_assignees(task_id,user_id)
+            SELECT id,2 FROM task_board_items WHERE uid='$task'");
+        $roles = $service->sharedTaskRoles(2,$roleProject,$task);
+        wsAssert($roles === ['task_uid'=>$task,'creator_id'=>1,'assignee_ids'=>[2],'watcher_ids'=>[],
+            'version'=>4,'can_edit_watchers'=>true], 'Роли получены из исходной задачи, а не из членства');
+        $reject(404, fn() => $service->sharedTaskRoles(1,$other,$task));
+        $reject(404, fn() => $service->sharedTaskRoles(3,$roleProject,$task));
+        $reject(404, fn() => $service->sharedTaskRoles(4,$roleProject,$task));
+        $reject(404, fn() => $service->changeSharedTaskWatcher(1,$roleProject,$task,4,true,4,'roles-foreign-task'));
+        $reject(404, fn() => $service->changeSharedTaskWatcher(1,$roleProject,$task,3,true,4,'roles-foreign-workspace'));
+        $pdo->exec("UPDATE task_board_members SET role='viewer' WHERE board_id=1 AND user_id=2");
+        $reject(403, fn() => $service->changeSharedTaskWatcher(2,$roleProject,$task,2,true,4,'roles-deny-board-viewer'));
+        $addWatch = fn() => $service->changeSharedTaskWatcher(1,$roleProject,$task,2,true,4,'roles-add-watcher');
+        wsAssert($addWatch()['version'] === 5 && $addWatch()['replayed'] === true
+            && $service->sharedTaskRoles(2,$roleProject,$task)['watcher_ids'] === [2],
+            'Наблюдателем может стать существующий читатель, но это не даёт ему запись');
+        $conflict = $service->changeSharedTaskWatcher(1,$roleProject,$task,2,false,4,'roles-stale-version');
+        wsAssert($conflict['error'] === 'version_conflict' && $conflict['current_version'] === 5, 'Устаревшая версия отклоняется');
+        $reject(403, fn() => $service->changeSharedTaskWatcher(2,$roleProject,$task,2,false,5,'roles-still-viewer'));
+        $pdo->exec('DELETE FROM task_board_members WHERE board_id=1 AND user_id=2');
+        wsAssert($service->sharedTaskRoles(1,$roleProject,$task)['watcher_ids'] === [], 'Отзыв ACL источника скрывает наблюдателя');
+        $reject(404, $addWatch);
+        wsAssert($service->changeSharedTaskWatcher(1,$roleProject,$task,2,false,5,'roles-remove-withdrawn')['version'] === 6,
+            'Редактор может снять назначение, даже когда наблюдатель утратил доступ');
+        $pdo->exec('INSERT INTO task_board_members(board_id,user_id) VALUES (1,2)');
+        $service->changeSharedTaskWatcher(1,$roleProject,$task,2,true,6,'roles-watch-for-detach');
+        $service->changeResourceLink(1,$roleProject,'shared_task',$task,false,7,'roles-detach-task');
+        $service->changeResourceLink(1,$roleProject,'shared_task',$task,true,8,'roles-reattach-task');
+        wsAssert($service->sharedTaskRoles(1,$roleProject,$task)['watcher_ids'] === [], 'Снятие связи удалило наблюдателей');
+        $service->changeSharedTaskWatcher(1,$roleProject,$task,2,true,9,'roles-watch-for-archive');
+        $service->changeArchiveState(1,$roleProject,true,10,'roles-archive');
+        $reject(409, fn() => $service->changeSharedTaskWatcher(1,$roleProject,$task,2,false,11,'roles-deny-archived'));
+        wsAssert($service->sharedTaskRoles(1,$roleProject,$task)['watcher_ids'] === [2]
+            && !$service->sharedTaskRoles(1,$roleProject,$task)['can_edit_watchers'], 'Архив только для чтения');
+        $service->changeDeletionState(1,$roleProject,true,11,'roles-delete');
+        $reject(404, fn() => $service->sharedTaskRoles(1,$roleProject,$task));
+        $service->changeDeletionState(1,$roleProject,false,12,'roles-restore');
+        wsAssert($service->sharedTaskRoles(1,$roleProject,$task)['watcher_ids'] === [], 'Восстановление не возрождает наблюдателей');
+        $pdo->exec("DELETE FROM task_board_assignees WHERE task_id=(SELECT id FROM task_board_items WHERE uid='$task')");
+        wsAssert($service->sharedTaskRoles(1,$roleProject,$task)['assignee_ids'] === [], 'Смена исполнителя читается из Tasks');
+        echo "[OK] Роли привязанной задачи, пересечение ACL, квитанции, архив и отзыв; DBPREFIX=" . getenv('DBPREFIX') . "\n";
         $router = \Core\Router::getInstance();
         if ($router->getRoute('task_boards') === '') $runtime->registerRoutes($router);
         wsAssert('/nested/team' . parse_url($expected[0]['href'], PHP_URL_PATH) === $router->getRoute('task_boards'),
@@ -847,10 +928,11 @@ foreach (['', 'test_'] as $prefix) {
         $invitationsMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_invitations.sql');
         $archiveMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_archive.sql');
         $deleteMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_soft_delete.sql');
+        $watchersMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspace_task_watchers.sql');
         $fresh = str_replace('    `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,',
             "    `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,\n    `lifecycle_state` ENUM('active','archived','deleted') NOT NULL DEFAULT 'active',\n    `pre_delete_state` ENUM('active','archived') DEFAULT NULL,",
             str_replace("\r\n", "\n", $migration));
-        wsAssert(str_replace("\r\n","\n",$schema) === $fresh . str_replace("\r\n", "\n", $linksMigration . $invitationsMigration),
+        wsAssert(str_replace("\r\n","\n",$schema) === $fresh . str_replace("\r\n", "\n", $linksMigration . $invitationsMigration . $watchersMigration),
             'Схема новой установки расходится с ожидаемым результатом миграций');
         $pdo->exec($migration . $linksMigration);
         $old = str_repeat('0', 32);
@@ -880,6 +962,8 @@ foreach (['', 'test_'] as $prefix) {
                 wsAssert($schemaDb->errno === 0, 'Ошибка SQL миграции мягкого удаления');
             }
         } finally { $schemaDb->close(); }
+        $pdo->exec($watchersMigration);
+        $pdo->exec($watchersMigration);
         wsAssert($pdo->query("SELECT lifecycle_state FROM project_workspaces WHERE uid='$old'")->fetchColumn() === 'active',
             'Существующее пространство мигрирует в active');
         wsAssert((int) $db->fetchValue('SELECT version FROM project_workspaces WHERE uid=:uid', [':uid' => $old]) === 5
@@ -1019,10 +1103,11 @@ foreach (['', 'test_'] as $prefix) {
         ), 'При конкуренции архив/удаление проходит ровно один переход');
         echo '[OK] Конкурентный архив/удаление одной версии; DBPREFIX=' . $prefix . PHP_EOL;
         echo '[OK] Учётные записи, владение и два порядка конкурентных операций; DBPREFIX=' . $prefix . PHP_EOL;
+        wsHttp($name, $user, $pass, $prefix, $pdo, true);
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

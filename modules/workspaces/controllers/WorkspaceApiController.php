@@ -28,6 +28,25 @@ final class WorkspaceApiController
             $service->showWorkspace((int) $request->session('user_id'), $uid));
     }
 
+    public function sharedTaskRoles(Request $request, string $uid, string $taskUid): void
+    {
+        $this->run(static fn (WorkspaceService $service): array =>
+            $service->sharedTaskRoles((int) $request->session('user_id'), $uid, $taskUid));
+    }
+
+    public function changeSharedTaskWatcher(Request $request, string $uid, string $taskUid): void
+    {
+        $this->run(function (WorkspaceService $service) use ($request, $uid, $taskUid): array {
+            $input = $this->command($request, ['user_id', 'watch', 'expected_version', 'command_id']);
+            if (!is_int($input['user_id']) || !is_bool($input['watch']) || !is_int($input['expected_version'])) {
+                throw new InvalidArgumentException('Некорректная команда наблюдателя');
+            }
+
+            return $service->changeSharedTaskWatcher((int) $request->session('user_id'), $uid, $taskUid,
+                $input['user_id'], $input['watch'], $input['expected_version'], $input['command_id']);
+        });
+    }
+
     public function changeMember(Request $request, string $uid, string $userId): void
     {
         $this->run(function (WorkspaceService $service) use ($request, $uid, $userId): array {

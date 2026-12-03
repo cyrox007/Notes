@@ -48,6 +48,7 @@ final class TasksRuntimeProvider implements ModuleRuntimeProvider
             'workspace.tasks' => $this->capability,
             'workspace.tasks.calendar-links' => $this->calendarLinks,
             'workspace.tasks.shared-task-links' => new SharedTaskLinkProvider(),
+            'workspace.tasks.shared-task-roles' => new SharedTaskLinkProvider(includeWorkRoles: true),
         ];
     }
 

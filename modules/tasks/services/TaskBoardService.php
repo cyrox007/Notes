@@ -632,6 +632,18 @@ final class TaskBoardService
         return $row;
     }
 
+    /** @param array<string,mixed> $task already authorized by taskForUser() */
+    public function sharedTaskRoleSnapshot(int $actorId, array $task): array
+    {
+        $board = $this->boardForUser($actorId, (string) $task['board_uid']);
+        $projected = $this->attachTaskAssignees([$task])[0];
+        return [
+            'creator_id' => (int) $task['creator_user_id'],
+            'assignee_ids' => array_map(static fn (array $user): int => (int) $user['id'], $projected['assignees']),
+            'can_edit' => $board['can_write'] && empty($task['archived_at']),
+        ];
+    }
+
     /** @param array<string,mixed> $board */
     private function requireWrite(array $board): void
     {

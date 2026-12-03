@@ -7,6 +7,7 @@ use App\Services\PermissionService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
+use Core\ORM;
 use Core\WorkspaceAccessProvider;
 use DomainException;
 use InvalidArgumentException;
@@ -144,6 +145,8 @@ final class WorkspaceService implements WorkspaceAccessProvider
                         ON DUPLICATE KEY UPDATE role=VALUES(role)', [':uid' => $uid, ':target' => $targetId, ':role' => $role]);
                 } else {
                     $db->execute('DELETE FROM project_workspace_members WHERE workspace_uid=:uid AND user_id=:target', [':uid' => $uid, ':target' => $targetId]);
+                    $db->execute('DELETE FROM project_workspace_task_watchers WHERE workspace_uid=:uid AND user_id=:target',
+                        [':uid' => $uid, ':target' => $targetId]);
                     $db->execute("UPDATE project_workspace_invitations SET state='revoked'
                         WHERE workspace_uid=:uid AND recipient_id=:target AND state='pending' AND expires_at>UTC_TIMESTAMP()",
                         [':uid' => $uid, ':target' => $targetId]);
@@ -275,6 +278,9 @@ final class WorkspaceService implements WorkspaceAccessProvider
                 $db->execute('UPDATE project_workspaces
                     SET lifecycle_state=:state,pre_delete_state=:previous,version=version+1 WHERE uid=:uid',
                     [':uid' => $uid, ':state' => $state, ':previous' => $operation === 'delete' ? $access['state'] : null]);
+                if ($operation === 'delete') {
+                    $db->execute('DELETE FROM project_workspace_task_watchers WHERE workspace_uid=:uid', [':uid' => $uid]);
+                }
                 if (in_array($operation, ['archive', 'delete'], true)) {
                     $db->execute("UPDATE project_workspace_invitations SET state='revoked'
                         WHERE workspace_uid=:uid AND state='pending' AND expires_at>UTC_TIMESTAMP()", [':uid' => $uid]);
@@ -367,6 +373,109 @@ final class WorkspaceService implements WorkspaceAccessProvider
         } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
     }
 
+    /** Роли конкретной привязанной задачи, а не права или членство. */
+    public function sharedTaskRoles(int $actorId, string $uid, string $taskUid): array
+    {
+        $this->requireWorkspaceAccess($actorId, $uid);
+        $this->requireSharedTaskLink($uid, $taskUid);
+        $provider = $this->resourceProvider('shared_task');
+        $provider->resolveCalendarLinkTarget($actorId, $taskUid);
+        $stored = $this->db()->fetchAll("SELECT user_id FROM project_workspace_task_watchers
+            WHERE workspace_uid=:uid AND resource_type='shared_task' AND resource_uid=:task ORDER BY user_id",
+            [':uid' => $uid, ':task' => $taskUid]);
+
+        $watchers = [];
+        foreach ($stored as $row) {
+            $watcher = (int) $row['user_id'];
+            try {
+                $this->requireWorkspaceAccess($watcher, $uid);
+                $provider->resolveCalendarLinkTarget($watcher, $taskUid);
+                $watchers[] = $watcher;
+            } catch (DomainException $error) {
+                if (!in_array($error->getCode(), [403, 404], true)) throw $error;
+            }
+        }
+
+        $access = $this->requireWorkspaceAccess($actorId, $uid);
+        $this->requireSharedTaskLink($uid, $taskUid);
+        $roles = $this->sharedTaskRoleData($actorId, $taskUid);
+        return [
+            'task_uid' => $taskUid, 'creator_id' => $roles['creator_id'], 'assignee_ids' => $roles['assignee_ids'],
+            'watcher_ids' => $watchers, 'version' => $access['version'],
+            'can_edit_watchers' => $roles['can_edit'] && $access['state'] === 'active' && $access['role'] !== 'viewer',
+        ];
+    }
+
+    public function changeSharedTaskWatcher(int $actorId, string $uid, string $taskUid, int $targetId,
+        bool $watch, int $expectedVersion, string $commandId): array
+    {
+        $this->validateUid($uid);
+        if ($targetId < 1 || $expectedVersion < 1) throw new InvalidArgumentException('Некорректный наблюдатель или версия');
+        $db = $this->db();
+        $commands = new MutationCommandStore();
+        $hash = $commands->requestHash(['task_uid' => $taskUid, 'target' => $targetId, 'watch' => $watch, 'version' => $expectedVersion]);
+        $db->beginTransaction();
+        try {
+            $db->fetchOne('SELECT uid FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
+            $access = $this->requireWorkspaceAccess($actorId, $uid, true);
+            $this->requireSharedTaskLink($uid, $taskUid);
+            $provider = $this->resourceProvider('shared_task');
+            if (!$this->sharedTaskRoleData($actorId, $taskUid)['can_edit']) {
+                throw new DomainException('Изменение наблюдателей недоступно', 403);
+            }
+            if ($watch) {
+                $this->requireWorkspaceAccess($targetId, $uid);
+                $provider->resolveCalendarLinkTarget($targetId, $taskUid);
+            }
+            $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces',
+                'workspace.shared_task_watcher', 'workspace', $uid, $hash);
+            if (!$receipt['owner']) {
+                $result = $commands->storedResponse($receipt['record']);
+            } elseif ($expectedVersion !== $access['version']) {
+                $result = ['success' => false, 'error' => 'version_conflict', 'current_version' => $access['version']];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
+                    MutationCommandStore::STATUS_CONFLICT, $result, $access['version']);
+            } else {
+                $params = [':uid' => $uid, ':task' => $taskUid, ':target' => $targetId];
+                if ($watch) {
+                    $db->execute("INSERT INTO project_workspace_task_watchers (workspace_uid,resource_type,resource_uid,user_id)
+                        VALUES (:uid,'shared_task',:task,:target) ON DUPLICATE KEY UPDATE user_id=user_id", $params);
+                } else {
+                    $db->execute("DELETE FROM project_workspace_task_watchers
+                        WHERE workspace_uid=:uid AND resource_type='shared_task' AND resource_uid=:task AND user_id=:target", $params);
+                }
+                $db->execute('UPDATE project_workspaces SET version=version+1 WHERE uid=:uid', [':uid' => $uid]);
+                $version = $access['version'] + 1;
+                $result = ['success' => true, 'uid' => $uid, 'version' => $version];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
+                    MutationCommandStore::STATUS_APPLIED, $result, $version);
+            }
+            $db->endTransaction();
+            return $result;
+        } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
+    }
+
+    private function requireSharedTaskLink(string $uid, string $taskUid): void
+    {
+        $this->validateUid($taskUid);
+        $link = ORM::fromTable($this->db(), 'project_workspace_links', 'link', 'link.resource_uid')
+            ->where('link.workspace_uid', '=', $uid)
+            ->where('link.resource_type', '=', 'shared_task')
+            ->where('link.resource_uid', '=', $taskUid)
+            ->firstRow();
+        if ($link === null) {
+            throw new DomainException('Связанная задача не найдена или недоступна', 404);
+        }
+    }
+
+    private function sharedTaskRoleData(int $actorId, string $taskUid): array
+    {
+        $data = $this->requireResourceCapability('workspace.tasks.shared-task-roles')
+            ->resolveCalendarLinkTarget($actorId, $taskUid)['work_roles'] ?? null;
+        if ($data === null) throw new DomainException('Роли связанной задачи недоступны', 404);
+        return $data;
+    }
+
     private function resourceProvider(string $type): \Core\WorkspaceCalendarLinkTargetProvider
     {
         $name = match ($type) {
@@ -375,6 +484,11 @@ final class WorkspaceService implements WorkspaceAccessProvider
             'file' => 'workspace.files.calendar-links', 'event' => 'workspace.calendar.calendar-links',
             default => throw new InvalidArgumentException('Тип ресурса пока не поддерживается'),
         };
+        return $this->requireResourceCapability($name);
+    }
+
+    private function requireResourceCapability(string $name): \Core\WorkspaceCalendarLinkTargetProvider
+    {
         $registry = $this->capabilities;
         if ($registry === null && \Core\ModuleRuntimeLoader::isBooted()) $registry = \Core\ModuleRuntimeLoader::getInstance()->capabilities();
         if ($registry === null || !$registry->has($name)) throw new DomainException('Модуль ресурса недоступен', 404);
