@@ -22,14 +22,21 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
         const states = new Map();
         let folder = 'active';
 
-        const stateFor = (dialogUid) => states.get(dialogUid) || {
-            dialog_uid: dialogUid,
-            pinned: false,
-            pinned_at: null,
-            archived: false,
-            archived_at: null,
-            muted: false,
-            muted_until: null
+        const stateFor = (dialogUid) => {
+            const row = app.dialogMap.get(dialogUid) || (app.currentDialog?.uid === dialogUid ? app.currentDialog : null);
+            const state = app.dialogPageMode && row ? {
+                dialog_uid: dialogUid,
+                pinned: Boolean(row.pinned_at),
+                pinned_at: row.pinned_at || null,
+                archived: Boolean(row.archived_at),
+                archived_at: row.archived_at || null,
+                muted: Boolean(row.muted),
+                muted_until: row.muted_until || null
+            } : null;
+            return state || states.get(dialogUid) || {
+                dialog_uid: dialogUid, pinned: false, pinned_at: null,
+                archived: false, archived_at: null, muted: false, muted_until: null
+            };
         };
 
         const mergeState = (incoming) => {
@@ -68,10 +75,15 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
         const updateFolderCounters = (dialogs = app.dialogs) => {
             let active = 0;
             let archived = 0;
-            dialogs.forEach((dialog) => {
-                if (stateFor(dialog.uid).archived) archived += 1;
-                else active += 1;
-            });
+            if (app.dialogPageMode && app.dialogFolderCounts) {
+                active = Number(app.dialogFolderCounts.active || 0);
+                archived = Number(app.dialogFolderCounts.archive || 0);
+            } else {
+                dialogs.forEach(dialog => {
+                    if (stateFor(dialog.uid).archived) archived += 1;
+                    else active += 1;
+                });
+            }
             if (activeCount) activeCount.textContent = String(active);
             if (archiveCount) archiveCount.textContent = String(archived);
         };
@@ -90,8 +102,8 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
 
         const decorateDialogs = (visibleDialogs) => {
             const nodes = Array.from(app.el.dialogList.querySelectorAll('.messenger-dialog-item'));
-            visibleDialogs.forEach((dialog, index) => {
-                const node = nodes[index];
+            visibleDialogs.forEach(dialog => {
+                const node = nodes.find(item => item.dataset.dialogUid === dialog.uid);
                 if (!node) return;
                 node.dataset.dialogUid = dialog.uid;
 
@@ -125,6 +137,13 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
         const originalRenderDialogs = app.renderDialogs.bind(app);
         app.renderDialogs = () => {
             const allDialogs = app.dialogs;
+            if (app.dialogPageMode) {
+                originalRenderDialogs();
+                decorateDialogs(allDialogs);
+                updateFolderCounters(allDialogs);
+                updateFolderUi();
+                return;
+            }
             const visibleDialogs = allDialogs
                 .filter((dialog) => stateFor(dialog.uid).archived === (folder === 'archive'))
                 .sort((left, right) => {
@@ -157,11 +176,13 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
 
         activeTab.addEventListener('click', () => {
             folder = 'active';
+            app.setDialogFolder(folder);
             app.renderDialogs();
         });
 
         archiveTab.addEventListener('click', () => {
             folder = 'archive';
+            app.setDialogFolder(folder);
             app.renderDialogs();
         });
 
@@ -192,12 +213,6 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
                 return originalHandle(event);
             }
 
-            if (data?.action === 'Authorized') {
-                const result = originalHandle(event);
-                app.sendEvent('DialogStateSocket:list', {});
-                return result;
-            }
-
             if (data?.action === 'dialog_states') {
                 states.clear();
                 (Array.isArray(data.states) ? data.states : []).forEach(mergeState);
@@ -208,6 +223,17 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
 
             if (data?.action === 'dialog_state' && data.dialog_uid) {
                 mergeState(data);
+                if (app.dialogPageMode) {
+                    const row = app.dialogMap.get(data.dialog_uid);
+                    const current = app.currentDialog?.uid === data.dialog_uid ? app.currentDialog : null;
+                    for (const target of [row,current]) {
+                        if (!target) continue;
+                        for (const key of ['pinned_at','archived_at','muted_until','muted']) {
+                            if (Object.hasOwn(data,key)) target[key] = data[key];
+                        }
+                    }
+                    app.refreshDialogPage();
+                }
                 app.renderDialogs();
                 updateHeaderActions();
 

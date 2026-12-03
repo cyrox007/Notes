@@ -224,7 +224,7 @@ ob_start();
     </div>
     <?php endif; ?>
 
-    <?php if ($trashItems !== []): ?>
+    <?php if ($trashItems !== [] || isset($trash_next_offset) || !empty($trash_offset)): ?>
         <section class="file-manager__content">
             <h2>Корзина общих файлов</h2>
             <p>Удалённые папки скрывают всё содержимое. Восстановление возвращает папку вместе с файлами.</p>
@@ -246,6 +246,19 @@ ob_start();
                     </form>
                 </div>
             <?php endforeach; ?>
+            <nav class="file-manager__toolbar" aria-label="Страницы корзины">
+                <?php
+                $trashQuery = [];
+                if ($folderId !== null) { $trashQuery['folder'] = $folderId; }
+                if (!empty($catalog_cursor)) { $trashQuery['cursor'] = $catalog_cursor; }
+                ?>
+                <?php if (!empty($trash_offset)): ?>
+                    <a class="file-manager__btn file-manager__btn--secondary" href="<?= $view->e($rootLink . '?' . http_build_query($trashQuery)) ?>">Начало корзины</a>
+                <?php endif; ?>
+                <?php if (isset($trash_next_offset)): ?>
+                    <a class="file-manager__btn file-manager__btn--secondary" href="<?= $view->e($rootLink . '?' . http_build_query($trashQuery + ['trash_offset' => $trash_next_offset])) ?>">Далее в корзине</a>
+                <?php endif; ?>
+            </nav>
         </section>
     <?php endif; ?>
 

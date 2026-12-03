@@ -6,6 +6,7 @@ namespace App\Controllers;
 
 use App\Models\UserModel;
 use App\Services\FileShareService;
+use App\Services\ListQuery;
 use Core\Controller;
 use Core\Request;
 use Core\Router;
@@ -127,7 +128,7 @@ final class FileShareController extends Controller
             $service = new FileShareService();
             $root = $service->resolveRoot($token);
             if ((string) $root['type'] === 'folder') {
-                $this->renderSharedFolder($service->folderView($token), $token);
+                $this->renderSharedFolder($service->folderView($token, null, ListQuery::pageNumber($request->get('page', 1))), $token);
                 return;
             }
             $this->streamFile($root);
@@ -139,7 +140,7 @@ final class FileShareController extends Controller
     public function folder(Request $request, string $token, string $uid): void
     {
         try {
-            $this->renderSharedFolder((new FileShareService())->folderView($token, $uid), $token);
+            $this->renderSharedFolder((new FileShareService())->folderView($token, $uid, ListQuery::pageNumber($request->get('page', 1))), $token);
         } catch (Throwable) {
             $this->publicNotFound();
         }
@@ -161,6 +162,8 @@ final class FileShareController extends Controller
             'share_root' => $viewData['root'],
             'current_folder' => $viewData['current'],
             'files' => $viewData['items'],
+            'filesPage' => $viewData['page'],
+            'filesHasNextPage' => $viewData['has_more'],
             'breadcrumb' => $viewData['breadcrumb'],
             'share_token' => $token,
         ]);
@@ -192,6 +195,9 @@ final class FileShareController extends Controller
             . '; filename="' . $downloadName . '"'
             . "; filename*=UTF-8''" . rawurlencode($downloadName)
         );
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         readfile($path);
         exit;
     }

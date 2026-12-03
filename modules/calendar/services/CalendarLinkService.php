@@ -78,7 +78,32 @@ final class CalendarLinkService
             ]
         );
 
-        return array_values(array_map(fn (array $row): array => $this->resolveRow($userId, $row), $rows));
+        // Поставщик каждого типа проверяет права один раз и читает цели пакетом.
+        // Порядок исходных связей сохраняется, даже когда часть целей недоступна.
+        $grouped = [];
+        foreach ($rows as &$row) {
+            $row['target_type'] = $this->targetType((string) $row['target_type']);
+            $row['target_uid'] = $this->targetUid((string) $row['target_uid']);
+            $grouped[$row['target_type']][] = $row['target_uid'];
+        }
+        unset($row);
+        $resolved = [];
+        foreach ($grouped as $type => $uids) {
+            $provider = $this->provider($type);
+            if ($provider === null) {
+                continue;
+            }
+            try {
+                $resolved[$type] = $provider->resolveCalendarLinkTargets($userId, $uids);
+            } catch (Throwable) {
+                // Как и ранее, недоступная capability не раскрывает метаданные.
+                $resolved[$type] = [];
+            }
+        }
+        return array_values(array_map(
+            fn (array $row): array => $this->resolveRow($row, $resolved[$row['target_type']][$row['target_uid']] ?? null),
+            $rows
+        ));
     }
 
     /** @param mixed $links @return list<array<string,mixed>> */
@@ -122,10 +147,10 @@ final class CalendarLinkService
     }
 
     /** @param array<string,mixed> $row @return array<string,mixed> */
-    private function resolveRow(int $userId, array $row): array
+    private function resolveRow(array $row, ?array $target): array
     {
-        $type = $this->targetType((string) ($row['target_type'] ?? ''));
-        $uid = $this->targetUid((string) ($row['target_uid'] ?? ''));
+        $type = $row['target_type'];
+        $uid = $row['target_uid'];
         $base = [
             'type' => $type,
             'uid' => $uid,
@@ -136,13 +161,7 @@ final class CalendarLinkService
             'href' => null,
         ];
 
-        $provider = $this->provider($type);
-        if ($provider === null) {
-            return $base;
-        }
-        try {
-            $target = $provider->resolveCalendarLinkTarget($userId, $uid);
-        } catch (Throwable) {
+        if ($target === null) {
             return $base;
         }
         return [

@@ -28,39 +28,14 @@ final class PermissionService
         }
         $permissionCode = $this->normalizePermissionCode($permissionCode);
 
-        $account = $this->db->fetchOne(
-            'SELECT is_active,account_status FROM users WHERE id = :id LIMIT 1',
-            [':id' => $userId]
-        );
-        if (
-            !$account
-            || (int) $account['is_active'] !== 1
-            || (string) $account['account_status'] !== 'active'
-        ) {
-            return false;
-        }
-
-        // Unknown permission codes fail closed, including for superadmin. This
-        // catches typos and prevents an accidental arbitrary-string bypass.
-        $permissionId = $this->db->fetchValue(
-            'SELECT id FROM permissions WHERE code = :code LIMIT 1',
-            [':code' => $permissionCode]
-        );
-        if ($permissionId === null) {
-            return false;
-        }
-
-        if ($this->hasRole($userId, 'superadmin')) {
-            return true;
-        }
-
+        // Require an active account and a registered permission in the same read.
         $allowed = $this->db->fetchValue(
-            'SELECT 1 '
-            . 'FROM user_roles ur '
-            . 'JOIN role_permissions rp ON rp.role_id = ur.role_id '
-            . 'JOIN permissions p ON p.id = rp.permission_id '
-            . 'WHERE ur.user_id = :user_id AND p.code = :permission '
-            . 'LIMIT 1',
+            'SELECT 1 FROM users u JOIN permissions p ON p.code = :permission '
+            . "WHERE u.id = :user_id AND u.is_active = 1 AND u.account_status = 'active' "
+            . 'AND (EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id '
+            . "WHERE ur.user_id = u.id AND r.code = 'superadmin') "
+            . 'OR EXISTS (SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role_id = ur.role_id '
+            . 'WHERE ur.user_id = u.id AND rp.permission_id = p.id)) LIMIT 1',
             [':user_id' => $userId, ':permission' => $permissionCode]
         );
 

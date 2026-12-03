@@ -39,6 +39,8 @@ final class TaskBoardService
     }
 
     public const BOARD_PAGE_SIZE = 50;
+    public const TASK_PAGE_SIZE = 30;
+    public const PEOPLE_PAGE_SIZE = 50;
 
     /** @return list<array<string,mixed>> */
     public function listBoards(int $userId, ?int $page = null): array
@@ -128,23 +130,27 @@ final class TaskBoardService
     }
 
     /** @return list<array<string,mixed>> */
-    public function activeUsers(): array
+    public function activeUsers(?int $page = null, ?int $excludeId = null): array
     {
         $this->ensureSchema();
+        $exclude = $excludeId === null ? '' : ' AND id <> :excluded';
+        $pagination = $page === null ? '' : ' LIMIT ' . (self::PEOPLE_PAGE_SIZE + 1)
+            . ' OFFSET ' . ((ListQuery::pageNumber($page, self::PEOPLE_PAGE_SIZE) - 1) * self::PEOPLE_PAGE_SIZE);
         return $this->db->fetchAll(
             "SELECT id,uid,username,firstname,lastname
              FROM users
-             WHERE is_active = 1 AND account_status = 'active'
-             ORDER BY firstname ASC,lastname ASC,username ASC,id ASC"
+             WHERE is_active = 1 AND account_status = 'active'" . $exclude .
+             " ORDER BY firstname ASC,lastname ASC,username ASC,id ASC" . $pagination,
+            $excludeId === null ? [] : [':excluded' => $excludeId]
         );
     }
 
     /** @return list<array<string,mixed>> */
-    public function members(int $userId, string $boardUid): array
+    public function members(int $userId, string $boardUid, ?int $page = null): array
     {
         $board = $this->boardForUser($userId, $boardUid);
         if ((string) $board['audience'] === 'all_active') {
-            $users = $this->activeUsers();
+            $users = $this->activeUsers($page);
             foreach ($users as &$user) {
                 $user['board_role'] = (int) $user['id'] === (int) $board['owner_user_id'] ? 'owner' : 'member';
             }
@@ -152,6 +158,8 @@ final class TaskBoardService
             return $users;
         }
 
+        $pagination = $page === null ? '' : ' LIMIT ' . (self::PEOPLE_PAGE_SIZE + 1)
+            . ' OFFSET ' . ((ListQuery::pageNumber($page, self::PEOPLE_PAGE_SIZE) - 1) * self::PEOPLE_PAGE_SIZE);
         return $this->db->fetchAll(
             "SELECT u.id,u.uid,u.username,u.firstname,u.lastname,
                     CASE WHEN u.id = :owner_id THEN 'owner' ELSE bm.role END AS board_role
@@ -160,12 +168,29 @@ final class TaskBoardService
              WHERE bm.board_id = :board_id
                AND u.is_active = 1
                AND u.account_status = 'active'
-             ORDER BY (u.id = :owner_id_order) DESC,u.firstname,u.lastname,u.username",
+             ORDER BY (u.id = :owner_id_order) DESC,u.firstname,u.lastname,u.username,u.id" . $pagination,
             [
                 ':owner_id' => (int) $board['owner_user_id'],
                 ':board_id' => (int) $board['id'],
                 ':owner_id_order' => (int) $board['owner_user_id'],
             ]
+        );
+    }
+
+    /** Кандидаты состава: действующий участник отмечен до применения LIMIT. */
+    public function memberCandidates(int $userId, string $boardUid, int $page = 1): array
+    {
+        $board = $this->boardForUser($userId, $boardUid);
+        if (!$board['can_manage'] || $board['audience'] !== 'members') {
+            throw new DomainException('Управление составом недоступно', 403);
+        }
+        $offset = (ListQuery::pageNumber($page, self::PEOPLE_PAGE_SIZE) - 1) * self::PEOPLE_PAGE_SIZE;
+        return $this->db->fetchAll(
+            "SELECT u.id,u.uid,u.username,u.firstname,u.lastname,bm.role AS board_role
+             FROM users u LEFT JOIN task_board_members bm ON bm.user_id=u.id AND bm.board_id=:board
+             WHERE u.is_active=1 AND u.account_status='active' AND u.id<>:owner
+             ORDER BY u.firstname,u.lastname,u.username,u.id LIMIT " . (self::PEOPLE_PAGE_SIZE + 1) . ' OFFSET ' . $offset,
+            [':board'=>(int) $board['id'], ':owner'=>(int) $board['owner_user_id']]
         );
     }
 
@@ -238,7 +263,7 @@ final class TaskBoardService
         return $uid;
     }
 
-    public function replaceMembers(int $userId, string $boardUid, array $memberIds): void
+    public function replaceMembers(int $userId, string $boardUid, array $memberIds, ?array $visibleIds = null): void
     {
         $this->db->beginTransaction();
         try {
@@ -262,6 +287,12 @@ final class TaskBoardService
             $ownerId = (int) $board['owner_user_id'];
             $members = $this->normalizeMemberIds($memberIds, $ownerId);
             $desired = array_fill_keys($members, true);
+            // Веб-форма изменяет только показанные строки. Старый полный
+            // контракт остаётся для существующих вызовов без visibleIds.
+            $visible = $visibleIds === null ? null : array_fill_keys($this->normalizeIds($visibleIds), true);
+            if ($visible !== null && array_diff_key($desired, $visible)) {
+                throw new InvalidArgumentException('Выбран участник вне загруженного списка');
+            }
             $existing = [];
             $rows = $this->db->fetchAll(
                 'SELECT user_id,role FROM task_board_members WHERE board_id=:board_id FOR UPDATE',
@@ -271,6 +302,9 @@ final class TaskBoardService
                 $id = (int) $row['user_id'];
                 if ($id === $ownerId) continue;
                 $existing[$id] = (string) $row['role'];
+                if ($visible !== null && !isset($visible[$id])) {
+                    $desired[$id] = true;
+                }
                 // Руководитель не может исключить другого руководителя или себя.
                 if ($board['access_role'] !== 'owner' && $row['role'] === 'manager') {
                     $desired[$id] = true;
@@ -309,21 +343,65 @@ final class TaskBoardService
     public function listTasks(int $userId, string $boardUid, ?string $taskUid = null): array
     {
         $board = $this->boardForUser($userId, $boardUid);
-        $params = [':board_id' => (int) $board['id']];
-        $focusSql = '';
-        if ($taskUid !== null) {
-            $focusSql = ' AND i.uid = :focused_uid';
-            $params[':focused_uid'] = $taskUid;
+        return $this->attachTaskAssignees($this->taskRows((int) $board['id'], null, 1, $taskUid));
+    }
+
+    /** Независимая страница для каждой колонки, включая архив; итоги по всей доске. */
+    public function listTaskPages(int $userId, string $boardUid, array $pages): array
+    {
+        $board = $this->boardForUser($userId, $boardUid);
+        $boardId = (int) $board['id'];
+        $rows = [];
+        $hasMore = [];
+        foreach ([...self::STATUSES, 'archive'] as $column) {
+            $page = ListQuery::pageNumber($pages[$column] ?? 1, self::TASK_PAGE_SIZE);
+            $part = $this->taskRows($boardId, $column, $page);
+            $hasMore[$column] = count($part) > self::TASK_PAGE_SIZE;
+            if ($hasMore[$column]) array_pop($part);
+            array_push($rows, ...$part);
         }
-        $rows = $this->db->fetchAll(
+        $counts = array_fill_keys([...self::STATUSES, 'archive'], 0);
+        foreach ($this->db->fetchAll(
+            "SELECT CASE WHEN archived_at IS NULL THEN status ELSE 'archive' END AS column_code, COUNT(*) AS total
+             FROM task_board_items WHERE board_id=:board AND is_deleted=0 GROUP BY column_code",
+            [':board'=>$boardId]
+        ) as $count) {
+            $counts[$count['column_code']] = (int) $count['total'];
+        }
+        return ['items'=>$this->attachTaskAssignees($rows), 'has_more'=>$hasMore, 'counts'=>$counts];
+    }
+
+    private function taskRows(int $boardId, ?string $column, int $page, ?string $taskUid = null): array
+    {
+        $filter = '';
+        $pagination = '';
+        $params = [':board_id'=>$boardId];
+        if ($taskUid !== null) {
+            $filter = ' AND i.uid = :focused_uid';
+            $params[':focused_uid'] = $taskUid;
+            $pagination = ' LIMIT 1';
+        } elseif ($column !== null) {
+            if ($column === 'archive') {
+                $filter = ' AND i.archived_at IS NOT NULL';
+            } else {
+                $filter = ' AND i.archived_at IS NULL AND i.status=:column';
+                $params[':column'] = $this->status($column);
+            }
+            $pagination = ' LIMIT ' . (self::TASK_PAGE_SIZE + 1)
+                . ' OFFSET ' . ((ListQuery::pageNumber($page, self::TASK_PAGE_SIZE) - 1) * self::TASK_PAGE_SIZE);
+        }
+        return $this->db->fetchAll(
             "SELECT i.*,creator.username AS creator_username
              FROM task_board_items i
              INNER JOIN users creator ON creator.id = i.creator_user_id
-             WHERE i.board_id = :board_id AND i.is_deleted = 0" . $focusSql . "
-             ORDER BY FIELD(i.status,'pending','studying','in_progress','review','completed'),i.updated_at DESC,i.id DESC",
+             WHERE i.board_id = :board_id AND i.is_deleted = 0" . $filter .
+            " ORDER BY FIELD(i.status,'pending','studying','in_progress','review','completed'),i.updated_at DESC,i.id DESC" . $pagination,
             $params
         );
+    }
 
+    private function attachTaskAssignees(array $rows): array
+    {
         if ($rows === []) {
             return [];
         }

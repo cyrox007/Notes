@@ -6,6 +6,7 @@ namespace App\Controllers;
 
 use App\Models\UserModel;
 use App\Services\TaskBoardService;
+use App\Services\ListQuery;
 use Core\Controller;
 use Core\Request;
 use Core\Router;
@@ -29,6 +30,13 @@ final class TaskBoardController extends Controller
         $tasks = [];
         $members = [];
         $activeUsers = [];
+        $candidates = [];
+        $pickerMore = ['create'=>false, 'members'=>false, 'assignees'=>false];
+        $taskMore = [];
+        $taskPages = [];
+        foreach (['pending','studying','in_progress','review','completed','archive'] as $column) {
+            $taskPages[$column] = ListQuery::pageNumber($request->get('task_page_' . $column, 1), TaskBoardService::TASK_PAGE_SIZE);
+        }
         $stats = ['pending' => 0, 'in_progress' => 0, 'studying' => 0, 'review' => 0, 'completed' => 0];
         $operational = null;
         $page = filter_var($request->get('page', 1), FILTER_VALIDATE_INT, [
@@ -55,28 +63,37 @@ final class TaskBoardController extends Controller
             $canEditMembers = false;
             if ($boardUid !== '') {
                 $selected = $service->boardForUser($userId, $boardUid);
-                $tasks = $service->listTasks($userId, $boardUid, $focusedTask !== '' ? $focusedTask : null);
-                if ($focusedTask !== '' && $tasks === []) {
-                    throw new DomainException('Задача не найдена или недоступна', 404);
+                if ($focusedTask !== '') {
+                    $tasks = $service->listTasks($userId, $boardUid, $focusedTask);
+                    if ($tasks === []) {
+                        throw new DomainException('Задача не найдена или недоступна', 404);
+                    }
+                    $taskPages = [];
+                    $status = (string) ($tasks[0]['status'] ?? '');
+                    if (empty($tasks[0]['archived_at']) && array_key_exists($status, $stats)) {
+                        $stats[$status]++;
+                    }
+                } else {
+                    $taskPageData = $service->listTaskPages($userId, $boardUid, $taskPages);
+                    $tasks = $taskPageData['items'];
+                    $stats = $taskPageData['counts'];
+                    $taskMore = $taskPageData['has_more'];
                 }
                 $canEditMembers = !empty($selected['can_manage']) && ($selected['audience'] ?? null) === 'members';
-                if ($canEditMembers || (!empty($selected['can_write']) && !empty($policies['can_assign_tasks']))) {
-                    $members = $service->members($userId, $boardUid);
+                if ($canEditMembers) {
+                    $candidates = $this->pickerPage($service->memberCandidates($userId, $boardUid, 1), $pickerMore['members']);
+                }
+                if (!empty($selected['can_write']) && !empty($policies['can_assign_tasks'])) {
+                    $members = $this->pickerPage($service->members($userId, $boardUid, 1), $pickerMore['assignees']);
                 }
                 if (!empty($selected['can_manage'])) {
                     $operational = (new \Modules\Tasks\TaskBoardOperationalSummary(
                         \Core\DatabaseManager::getInstance()
                     ))->forBoard($userId, $boardUid);
                 }
-                foreach ($tasks as $task) {
-                    $status = (string) ($task['status'] ?? '');
-                    if (empty($task['archived_at']) && array_key_exists($status, $stats)) {
-                        $stats[$status]++;
-                    }
-                }
             }
-            if (!empty($policies['can_create_shared_boards']) || $canEditMembers) {
-                $activeUsers = $service->activeUsers();
+            if (!empty($policies['can_create_shared_boards'])) {
+                $activeUsers = $this->pickerPage($service->activeUsers(1, $userId), $pickerMore['create']);
             }
         } catch (DomainException $e) {
             if ($focusedTask !== '' && (int) $e->getCode() === 404) {
@@ -109,11 +126,59 @@ final class TaskBoardController extends Controller
             'focusedTask' => $focusedTask,
             'boardMembers' => $members,
             'activeUsers' => $activeUsers,
+            'boardCandidates' => $candidates,
+            'pickerMore' => $pickerMore,
+            'taskPages' => $taskPages,
+            'taskMore' => $taskMore,
             'boardPolicies' => $policies,
             'boardStats' => $stats,
             'boardOperational' => $operational,
             'task_boards_flash' => is_array($flash) ? $flash : null,
         ]);
+    }
+
+    /** Страницы справочников; доступ проверяется при каждой дозагрузке. */
+    public function picker(Request $request): void
+    {
+        try {
+            $userId = $this->userId($request);
+            $service = new TaskBoardService();
+            $kind = (string) $request->get('kind', '');
+            $uid = trim((string) $request->get('board', ''));
+            $page = ListQuery::pageNumber($request->get('page', 1), TaskBoardService::PEOPLE_PAGE_SIZE);
+            $policies = $service->policySnapshot($userId);
+            if ($kind === 'create' && !empty($policies['can_create_shared_boards'])) {
+                $rows = $service->activeUsers($page, $userId);
+            } elseif ($kind === 'members' && $uid !== '') {
+                $rows = $service->memberCandidates($userId, $uid, $page);
+            } elseif ($kind === 'assignees' && $uid !== '' && !empty($policies['can_assign_tasks'])) {
+                $board = $service->boardForUser($userId, $uid);
+                if (empty($board['can_write'])) {
+                    throw new DomainException('Назначение исполнителей недоступно', 403);
+                }
+                $rows = $service->members($userId, $uid, $page);
+            } else {
+                throw new DomainException('Справочник недоступен', 403);
+            }
+            $hasMore = false;
+            $items = $this->pickerPage($rows, $hasMore);
+            $this->responseJson(['success'=>true, 'items'=>$items, 'has_more'=>$hasMore,
+                'next_page'=>$hasMore ? $page + 1 : null]);
+        } catch (DomainException|InvalidArgumentException $e) {
+            http_response_code($this->status($e, 422));
+            $this->responseJson(['success'=>false, 'message'=>$e->getMessage()]);
+        } catch (Throwable $e) {
+            error_log('Не удалось загрузить справочник доски: ' . $e->getMessage());
+            http_response_code(500);
+            $this->responseJson(['success'=>false, 'message'=>'Не удалось загрузить справочник']);
+        }
+    }
+
+    private function pickerPage(array $rows, bool &$hasMore): array
+    {
+        $hasMore = count($rows) > TaskBoardService::PEOPLE_PAGE_SIZE;
+        if ($hasMore) array_pop($rows);
+        return $rows;
     }
 
     public function createBoard(Request $request): void
@@ -141,10 +206,30 @@ final class TaskBoardController extends Controller
     {
         try {
             $members = $request->post('member_ids', []);
+            $visible = $request->post('visible_member_ids', null);
+            if ($request->post('paged_members', '') === '1') {
+                if ($request->post('paged_members_complete', '') !== '1') {
+                    throw new InvalidArgumentException('Получен неполный состав участников. Изменения не сохранены.');
+                }
+                $packed = $request->rawPost('member_selection', null);
+                if ($packed !== null) {
+                    $selection = is_string($packed) && strlen($packed) <= 1048576 ? json_decode($packed, true) : null;
+                    if (!is_array($selection) || !is_array($selection['members'] ?? null) || !is_array($selection['visible'] ?? null)
+                        || !array_is_list($selection['members']) || !array_is_list($selection['visible'])) {
+                        throw new InvalidArgumentException('Некорректный состав участников');
+                    }
+                    $members = $selection['members'];
+                    $visible = $selection['visible'];
+                }
+                $visible = is_array($visible) ? $visible : [];
+            } else {
+                $visible = null;
+            }
             (new TaskBoardService())->replaceMembers(
                 $this->userId($request),
                 $uid,
-                is_array($members) ? $members : []
+                is_array($members) ? $members : [],
+                $visible
             );
             $this->flash($request, 'success', 'Состав доски обновлён');
             $this->redirectBoard($uid);

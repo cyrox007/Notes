@@ -197,7 +197,7 @@ try {
     if (isset($options['help'])) {
         echo "Подготовка автономного исполнителя опубликованной r2 для перехода на 1.3.\n"
             . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ [--composition=full|without-defects] [--target-root=КАТАЛОГ_КАНДИДАТА] [--bridge]\n"
-            . "Команда формирует отдельный реестр; --bridge дополнительно формирует два файла проверок r2. Исходная установка не меняется.\n";
+            . "Команда формирует отдельный реестр и при необходимости точечное дополнение владения БД; --bridge дополнительно формирует два файла проверок r2. Исходная установка не меняется.\n";
         exit(0);
     }
     $source = realpath((string) ($options['source-root'] ?? ''));
@@ -247,10 +247,23 @@ try {
     }
     $plan = sourceRuntimeAssertTarget($source, $candidate, $pins, $bridge);
     $files = [];
+    // Список платформенных миграций заморожен в опубликованной r2.
+    // Дополняем только подтверждённый исходный файл и только известным SQL
+    // из manifest кандидата. Для самой r2 состав миграций не меняется.
+    $directoryMigration = '20261201_users_active_directory_index.sql';
+    if (in_array($directoryMigration, (new Core\MigrationManifest($candidate))->names(), true)) {
+        $ownership = sourceRuntimePinnedBytes($source, 'core/DatabaseOwnership.php', 'bc086185347d1d075e16ac878592aee6c8fc80d6');
+        $anchor = "        '20261017_mutation_commands.sql',";
+        if (substr_count($ownership, $anchor) !== 1) {
+            throw new RuntimeException('Исходный список платформенных миграций r2 не подтверждён.');
+        }
+        $files['DatabaseOwnership.php'] = str_replace($anchor,
+            $anchor . "\n        '" . $directoryMigration . "',", $ownership);
+    }
     if ($bridge) {
         $oldPreflight = sourceRuntimePinnedBytes($source, 'core/UpdateMigrationPreflight.php', '673c2776decdfbc40942e00a8809d3cfdb8aa869');
         $oldPrefix = sourceRuntimePinnedBytes($source, 'core/PrefixMysqli.php', '6215d485eb2d1f20fcabd756f0738f1fcec0d669');
-        $files = Core\Source12000CompositionBridge::build($oldPreflight, $oldPrefix, $plan);
+        $files += Core\Source12000CompositionBridge::build($oldPreflight, $oldPrefix, $plan);
     }
     // Читается только известный статический PHP-массив с проверенным Git SHA.
     $definitions = require $source . '/core/DatabaseIdentifiers.php';

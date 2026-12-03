@@ -7,6 +7,7 @@ namespace App\Controllers;
 use App\Models\FileModel;
 use App\Models\UserModel;
 use App\Services\FileUploadLimitService;
+use App\Services\ListQuery;
 use App\Services\Files\FileUploadTypes;
 use App\Services\RolePolicyService;
 use App\Services\FileShareService;
@@ -31,18 +32,28 @@ class FileController extends Controller
             return;
         }
 
+        $page = ListQuery::pageNumber($request->get('page', 1));
         $files = FileModel::select()
             ->where('user_id', '=', $user->id)
             ->where('parent_id', 'IS', null)
             ->where('is_deleted', '=', 0)
             ->orderBy('type', 'DESC')
             ->orderBy('name', 'ASC')
+            ->orderBy('id', 'ASC')
+            ->limit(ListQuery::PAGE_SIZE + 1)
+            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
             ->get();
+        $hasNext = count($files) > ListQuery::PAGE_SIZE;
+        if ($hasNext) {
+            array_pop($files);
+        }
 
         $uploadLimits = $this->uploadLimitContext();
         $this->render_template('@files/index', [
             'user' => $user,
             'files' => $files,
+            'filesPage' => $page,
+            'filesHasNextPage' => $hasNext,
             'current_folder' => null,
             'breadcrumb' => [['name' => 'Главная', 'id' => 0]],
             'can_share_files' => $this->canShareFiles((int) $user->id),
@@ -79,18 +90,28 @@ class FileController extends Controller
             return;
         }
 
+        $page = ListQuery::pageNumber($request->get('page', 1));
         $files = FileModel::select()
             ->where('user_id', '=', $user->id)
             ->where('parent_id', '=', $folderId)
             ->where('is_deleted', '=', 0)
             ->orderBy('type', 'DESC')
             ->orderBy('name', 'ASC')
+            ->orderBy('id', 'ASC')
+            ->limit(ListQuery::PAGE_SIZE + 1)
+            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
             ->get();
+        $hasNext = count($files) > ListQuery::PAGE_SIZE;
+        if ($hasNext) {
+            array_pop($files);
+        }
 
         $uploadLimits = $this->uploadLimitContext();
         $this->render_template('@files/index', [
             'user' => $user,
             'files' => $files,
+            'filesPage' => $page,
+            'filesHasNextPage' => $hasNext,
             'current_folder' => $folder,
             'breadcrumb' => $this->buildBreadcrumb($folderId, (int) $user->id),
             'can_share_files' => $this->canShareFiles((int) $user->id),
@@ -401,6 +422,9 @@ class FileController extends Controller
         header('Content-Length: ' . (string) filesize($fullPath));
         header('Content-Disposition: ' . $disposition . '; filename="' . $downloadName . '"');
         header('Cache-Control: private, no-store, max-age=0');
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         readfile($fullPath);
         exit;
     }

@@ -8,21 +8,43 @@ $root = \Core\CliRuntime::loadEnvironment();
 
 use Core\DatabaseManager;
 
-$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'since:', 'before:', 'after:', 'help']);
+$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'sql-transactions', 'explain-cases', 'case:', 'fixture-prefix:', 'since:', 'before:', 'after:', 'help']);
 if (isset($options['help'])) {
     echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--output=FILE]\n";
     echo "Пишет NDJSON с CPU/RAM/swap/process/storage/network/MySQL и очередями приложения.\n";
     echo "SQL: --sql-snapshot [--sql-quiescent] или --sql-delta --before=FILE --after=FILE (или JSON из stdin); --sql-slow-log для отдельной диагностической пробы.\n";
+    echo "Транзакции: --sql-transactions (диагностический кольцевой буфер отдельного MySQL).\n";
+    echo "Планы: --explain-cases [--case=ID] [--fixture-prefix=perf_11_] (только изолированный стенд).\n";
     exit(0);
 }
 
-if (isset($options['sql-snapshot']) || isset($options['sql-delta']) || isset($options['sql-general-counts'])) {
+if (isset($options['explain-cases'])) {
+    require_once __DIR__ . '/QueryPlans.php';
+    try {
+        if (array_intersect(['sql-snapshot','sql-delta','sql-general-counts','sql-slow-log','sql-transactions'], array_keys($options))) {
+            throw new InvalidArgumentException('Выберите один режим диагностики');
+        }
+        $report = QueryPlans::run($root, (string) ($options['fixture-prefix'] ?? 'perf_11_'), $options['case'] ?? null);
+        \Core\CliRuntime::writeJson($report, true);
+        exit($report['valid'] ? 0 : 2);
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'Не удалось исследовать планы: ' . ($e instanceof PDOException ? 'ошибка MySQL' : $e->getMessage()) . PHP_EOL);
+        exit(1);
+    }
+}
+
+if (isset($options['sql-snapshot']) || isset($options['sql-delta']) || isset($options['sql-general-counts']) || isset($options['sql-transactions'])) {
     require_once __DIR__ . '/SqlProfile.php';
     try {
-        if (count(array_intersect(['sql-snapshot','sql-delta','sql-general-counts'], array_keys($options))) !== 1) {
+        if (count(array_intersect(['sql-snapshot','sql-delta','sql-general-counts','sql-transactions'], array_keys($options))) !== 1) {
             throw new InvalidArgumentException('Выберите один режим SQL-профиля');
         }
-        if (isset($options['sql-general-counts'])) {
+        if (isset($options['sql-transactions'])) {
+            if (isset($options['sql-slow-log'])) {
+                throw new InvalidArgumentException('Журнал SQL и выборка транзакций — разные режимы');
+            }
+            $result = SqlProfile::connect()->transactionHistory();
+        } elseif (isset($options['sql-general-counts'])) {
             $profile = SqlProfile::connect();
             $profile->waitForQuiet();
             $result = $profile->generalCounts((string) ($options['since'] ?? ''));

@@ -78,6 +78,20 @@ final class TaskVersionMutationService
             throw new RuntimeException('TaskVersionMutationService требует самостоятельную транзакцию');
         }
 
+        return $this->db->retryRolledBackWrite(fn (): array => $this->mutateOwnedAttempt(
+            $userId, $taskUid, $expectedVersion, $commandId, $action, $normalized, $requestHash
+        ));
+    }
+
+    private function mutateOwnedAttempt(
+        int $userId,
+        string $taskUid,
+        int $expectedVersion,
+        string $commandId,
+        string $action,
+        array $normalized,
+        string $requestHash
+    ): array {
         $this->db->beginTransaction();
         try {
             $receipt = $this->commands->acquire(
@@ -186,9 +200,9 @@ final class TaskVersionMutationService
             $this->db->endTransaction();
             return $response;
         } catch (Throwable $exception) {
-            if ($this->db->inTransaction()) {
-                $this->db->endTransaction(false);
-            }
+            // После дедлока MySQL мог уже откатить транзакцию. Сбрасываем
+            // также локальное состояние менеджера перед безопасным повтором.
+            $this->db->endTransaction(false);
             throw $exception;
         }
     }

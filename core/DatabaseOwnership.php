@@ -79,6 +79,7 @@ final class DatabaseOwnership
         '20261201_notification_sms_quota.sql',
         '20261017_mutation_commands.sql',
         '20261108_auth_session_epoch.sql',
+        '20261201_users_active_directory_index.sql',
     ];
 
     /**

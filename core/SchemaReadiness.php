@@ -39,19 +39,23 @@ final class SchemaReadiness
     /**
      * @return array{ready:bool,missing_tables:list<string>,missing_user_columns:list<string>}
      */
-    public static function inspect(string $root): array
+    public static function inspect(string $root, ?DatabaseManager $database = null): array
     {
         $ownership = DatabaseOwnership::fromPackageRoot($root);
         $requiredTables = $ownership->tables();
 
-        $db = self::connect();
+        $db = $database === null ? self::connect() : $database->getPdo();
+        if (!$db instanceof PrefixMysqli && !$db instanceof PrefixPDO) {
+            throw new RuntimeException('Для проверки схемы требуется соединение с DBPREFIX');
+        }
         try {
             $db->namespace->includeTargetIdentifiers($requiredTables);
             $existingTables = [];
             $existingUserColumns = [];
 
-            // Схему проверяем заново при запуске запроса, но обе группы
-            // сведений получаем за одно чтение метаданных СУБД.
+            // Сохраняем живую проверку схемы при каждом HTTP-запросе.
+            // Читаем только таблицы текущего пакета, а не соседние установки.
+            $names = implode(',', array_map(static fn(string $name): string => "'" . $db->namespace->name($name) . "'", $requiredTables));
             $result = $db->query(
                 'SELECT t.table_name, c.column_name '
                 . 'FROM information_schema.tables t '
@@ -60,15 +64,21 @@ final class SchemaReadiness
                 . 'AND c.table_name = t.table_name '
                 . "AND t.table_name = 'users' "
                 . 'WHERE t.table_schema = DATABASE()'
+                . ' AND t.table_name IN (' . $names . ')'
             );
-            while ($row = $result->fetch_row()) {
+            $rows = $db instanceof PrefixPDO ? $result->fetchAll(\PDO::FETCH_NUM) : $result->fetch_all(MYSQLI_NUM);
+            foreach ($rows as $row) {
                 $table = $db->namespace->logical((string) ($row[0] ?? ''));
                 $existingTables[$table] = true;
                 if ($table === 'users' && isset($row[1])) {
                     $existingUserColumns[(string) $row[1]] = true;
                 }
             }
-            $result->free();
+            if ($db instanceof PrefixMysqli) {
+                $result->free();
+            } else {
+                $result->closeCursor();
+            }
 
             $missingTables = [];
             foreach ($requiredTables as $table) {
@@ -93,7 +103,9 @@ final class SchemaReadiness
                 'missing_user_columns' => $missingUserColumns,
             ];
         } finally {
-            $db->close();
+            if ($database === null) {
+                $db->close();
+            }
         }
     }
 

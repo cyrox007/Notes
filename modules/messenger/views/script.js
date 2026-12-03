@@ -35,6 +35,15 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
             this.dialogs = [];
             this.dialogMap = new Map();
+            this.dialogFolder = 'active';
+            this.dialogOffset = 0;
+            this.dialogSearch = '';
+            this.dialogHistory = [];
+            this.dialogRequestId = 0;
+            this.dialogPageMode = false;
+            this.dialogNextOffset = null;
+            this.dialogFolderCounts = null;
+            this.dialogOpenRequest = 0;
             this.dialogSnapshotState = 'loading';
             this.dialogSnapshotTimer = null;
             this.currentDialog = null;
@@ -50,6 +59,9 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 connectionText: document.getElementById('messenger-connection-text'),
                 dialogSearch: document.getElementById('dialog-search'),
                 dialogList: document.getElementById('dialog-list'),
+                dialogPagination: document.getElementById('dialog-pagination'),
+                dialogPrevious: document.getElementById('dialog-previous'),
+                dialogNext: document.getElementById('dialog-next'),
                 dialogLoading: document.getElementById('dialog-list-loading'),
                 dialogEmpty: document.getElementById('dialog-list-empty'),
                 dialogEmptyTitle: document.getElementById('dialog-list-empty-title'),
@@ -134,10 +146,29 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 pageScope.listen(document, 'click', event => {if (!tools.contains(event.target)) close();});
                 pageScope.observer(MutationObserver, () => {for (const child of Array.from(tools.childNodes)) if (child !== toggle && child !== panel) panel.append(child);}).observe(tools, {childList:true});
             }, 0);
-            this.el.dialogSearch?.addEventListener('input', () => this.renderDialogs());
+            let searchTimer;
+            this.el.dialogSearch?.addEventListener('input', () => {
+                clearTimeout(searchTimer);
+                searchTimer = setTimeout(() => {
+                    this.dialogSearch = this.el.dialogSearch.value.trim().slice(0,160);
+                    this.resetDialogPage();
+                }, 250);
+            });
+            this.el.dialogPrevious?.addEventListener('click', () => {
+                if (!this.dialogHistory.length) return;
+                this.dialogOffset = this.dialogHistory.pop();
+                this.refreshDialogPage();
+            });
+            this.el.dialogNext?.addEventListener('click', () => {
+                if (this.dialogNextOffset === null) return;
+                this.dialogHistory.push(this.dialogOffset);
+                this.dialogOffset = this.dialogNextOffset;
+                this.refreshDialogPage();
+            });
             this.el.newChatButton?.addEventListener('click', () => this.openNewChatDialog());
             this.el.dialogRetry?.addEventListener('click', () => void this.loadInitialDialogs());
-            this.el.contactSearch?.addEventListener('input', () => this.filterContacts());
+            this.contactPicker = this.bindContactPicker(this.el.contactList, this.el.contactSearch,
+                document.getElementById('contact-more'));
             this.el.createChatButton?.addEventListener('click', () => this.createChat());
             this.el.chatBack?.addEventListener('click', () => this.root.classList.remove('messenger-app--chat-open'));
             [this.el.chatAvatar, this.el.chatIdentity].forEach((element) => {
@@ -290,7 +321,9 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                     this.sendEvent('MessangerSocket:get_dialogs', {});
                     break;
                 case 'get_dialogs':
-                    this.applyDialogs(Array.isArray(data.dialogs) ? data.dialogs : []);
+                    if (data.scope === 'open' || data.scope === 'forward' || data.scope === 'notifications') break;
+                    if (data.scope === 'page' && (data.request_id !== this.dialogRequestId || data.folder !== this.dialogFolder || data.offset !== this.dialogOffset || data.search !== this.dialogSearch)) break;
+                    this.applyDialogs(Array.isArray(data.dialogs) ? data.dialogs : [], data);
                     break;
                 case 'get_messages':
                     this.applyMessages(data);
@@ -334,14 +367,38 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         syncDurableState() {
             this.sendEvent('MessangerSocket:get_dialogs', {});
-            this.sendEvent('DialogStateSocket:list', {});
             if (this.currentDialog?.uid) {
                 this.sendEvent('MessangerSocket:load', { dialog_uid: this.currentDialog.uid });
                 this.sendEvent('ReceiptSocket:list', { dialog_uid: this.currentDialog.uid });
             }
         }
 
+        dialogPageRequest() {
+            return {scope:'page', folder:this.dialogFolder, offset:this.dialogOffset, search:this.dialogSearch, request_id:this.dialogRequestId, current_dialog_uid:this.currentDialog?.uid || ''};
+        }
+
+        resetDialogPage() {
+            this.dialogOffset = 0;
+            this.dialogHistory = [];
+            this.refreshDialogPage();
+        }
+
+        setDialogFolder(folder) {
+            if (this.dialogFolder === folder) return;
+            this.dialogFolder = folder;
+            this.resetDialogPage();
+        }
+
+        refreshDialogPage() {
+            this.dialogRequestId++;
+            this.dialogNextOffset = null;
+            if (this.el.dialogPrevious) this.el.dialogPrevious.disabled = true;
+            if (this.el.dialogNext) this.el.dialogNext.disabled = true;
+            this.sendEvent('MessangerSocket:get_dialogs', {});
+        }
+
         sendEvent(action, data = {}) {
+            if (action === 'MessangerSocket:get_dialogs' && !data.scope) data = {...this.dialogPageRequest(), ...data};
             if (this.socket && this.socket.readyState === WebSocket.OPEN && this.socketAuthorized) {
                 this.socket.send(JSON.stringify({ action, data }));
                 return true;
@@ -418,6 +475,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
         }
 
         async performHttpEvent(action, data = {}) {
+            if (action === 'MessangerSocket:get_dialogs' && !data.scope) data = {...this.dialogPageRequest(), ...data};
             const body = new URLSearchParams();
             body.set('action', String(action || ''));
             body.set('data', JSON.stringify(data || {}));
@@ -569,6 +627,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                     query.set('activity_cursor', this.longPollActivityCursor);
                 }
                 if (this.currentDialog?.uid) query.set('dialog_uid', this.currentDialog.uid);
+                const page = this.dialogPageRequest();
+                for (const [key,value] of Object.entries(page)) query.set('dialog_' + key, String(value));
 
                 const path = `/messenger/realtime/poll?${query.toString()}`;
                 const endpoint = typeof window.wspace?.path === 'function'
@@ -679,7 +739,13 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 || (state !== 'online' && state !== 'fallback');
         }
 
-        applyDialogs(dialogs) {
+        applyDialogs(dialogs, snapshot = {}) {
+            this.dialogPageMode = snapshot.scope === 'page';
+            this.dialogFolderCounts = this.dialogPageMode ? snapshot.folder_counts : null;
+            this.dialogNextOffset = this.dialogPageMode && Number.isInteger(snapshot.next_offset) ? snapshot.next_offset : null;
+            if (this.el.dialogPagination) this.el.dialogPagination.hidden = !this.dialogPageMode || (!this.dialogHistory.length && this.dialogNextOffset === null);
+            if (this.el.dialogPrevious) this.el.dialogPrevious.disabled = !this.dialogHistory.length;
+            if (this.el.dialogNext) this.el.dialogNext.disabled = this.dialogNextOffset === null;
             this.dialogSnapshotState = 'loaded';
             if (this.dialogSnapshotTimer !== null) {
                 window.clearTimeout(this.dialogSnapshotTimer);
@@ -690,22 +756,28 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.renderDialogSnapshotState();
             this.renderDialogs();
             document.dispatchEvent(new CustomEvent('wspace:messenger-dialogs', {
-                detail: { dialogs: this.dialogs }
+                detail: { dialogs: this.dialogPageMode ? (snapshot.notification_dialogs || []) : this.dialogs }
             }));
 
             if (this.currentDialog && this.dialogMap.has(this.currentDialog.uid)) {
                 this.currentDialog = this.dialogMap.get(this.currentDialog.uid);
                 this.renderChatHeader();
-            } else if (this.currentDialog) {
-                // Сервер больше не подтверждает членство: прежние данные не показываем.
+            } else if (this.currentDialog && (!this.dialogPageMode ||
+                (snapshot.current_dialog_uid === this.currentDialog.uid && snapshot.current_dialog_available !== true))) {
+                // Отсутствие на странице не равно отзыву доступа; проверяем отдельное подтверждение.
                 this.closeCurrentDialog();
+            } else if (this.currentDialog && snapshot.current_dialog_uid === this.currentDialog.uid && snapshot.current_dialog_state) {
+                this.currentDialog = {...this.currentDialog, ...snapshot.current_dialog_state};
+                this.renderChatHeader();
             }
 
-            if (this.pendingOpenUid && !this.dialogMap.has(this.pendingOpenUid)) {
-                // Ссылка из адреса не является разрешением на чтение.
-                if (this.pendingOpenUid === this.requestedDialogUid) {
-                    this.replaceDialogLocation('');
-                }
+            if (this.dialogPageMode && this.pendingOpenUid && !this.dialogMap.has(this.pendingOpenUid)) {
+                const uid = this.pendingOpenUid;
+                this.pendingOpenUid = null;
+                this.openDialog(uid);
+            }
+            if (!this.dialogPageMode && this.pendingOpenUid && !this.dialogMap.has(this.pendingOpenUid)) {
+                if (this.pendingOpenUid === this.requestedDialogUid) this.replaceDialogLocation('');
                 this.pendingOpenUid = null;
             }
             if (this.pendingOpenUid && this.dialogMap.has(this.pendingOpenUid)) {
@@ -788,7 +860,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             const query = (this.el.dialogSearch?.value || '').trim().toLocaleLowerCase('ru');
             const dialogs = this.dialogs.filter((dialog) => {
                 const haystack = `${dialog.title || ''} ${dialog.last_message_preview || ''}`.toLocaleLowerCase('ru');
-                return !query || haystack.includes(query);
+                return this.dialogPageMode || !query || haystack.includes(query);
             });
 
             this.el.dialogList.replaceChildren();
@@ -809,6 +881,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'messenger-dialog-item';
+                button.dataset.dialogUid = dialog.uid;
                 if (this.currentDialog?.uid === dialog.uid) {
                     button.classList.add('messenger-dialog-item--active');
                 }
@@ -870,6 +943,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
         }
 
         closeCurrentDialog() {
+            this.dialogOpenRequest++;
             this.root.dataset.dialogMode = 'unknown';
             if (this.el.input) this.el.input.disabled = true;
             if (this.el.send) this.el.send.disabled = true;
@@ -887,9 +961,24 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         openDialog(uid) {
             const dialog = this.dialogMap.get(uid);
-            if (!dialog) return;
-            this.replaceDialogLocation(uid);
+            const openRequest = ++this.dialogOpenRequest;
+            if (!dialog) {
+                void this.performHttpEvent('MessangerSocket:get_dialogs', {scope:'open',dialog_uid:uid})
+                    .then(payload => {
+                        if (this.dialogOpenRequest !== openRequest || this.sessionUnavailable) return;
+                        const item = payload?.events?.find(e => e.action === 'get_dialogs' && e.scope === 'open')?.dialogs?.[0];
+                        if (!item || item.uid !== uid) {
+                            if (this.requestedDialogUid === uid) this.replaceDialogLocation('');
+                            this.showToast('Диалог больше недоступен');
+                            return;
+                        }
+                        this.dialogMap.set(uid,item);
+                        this.openDialog(uid);
+                    }).catch(() => this.showToast('Не удалось открыть диалог'));
+                return;
+            }
 
+            this.replaceDialogLocation(uid);
             if (this.currentDialog?.uid !== uid && this.el.input) {
                 this.el.input.value = '';
                 this.autosizeComposer();
@@ -1397,11 +1486,10 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             }
             if (!this.el.newChatDialog) return;
             this.el.newChatName.value = '';
-            this.el.contactSearch.value = '';
-            this.filterContacts();
             this.el.newChatDialog.querySelectorAll('.messenger-contact__checkbox').forEach((input) => {
                 input.checked = false;
             });
+            this.contactPicker?.reset();
             window.wspace.modalMotion.openDialog(this.el.newChatDialog);
         }
 
@@ -1409,12 +1497,85 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             if (this.el.newChatDialog?.open) window.wspace.modalMotion.closeDialog(this.el.newChatDialog);
         }
 
-        filterContacts() {
-            const query = (this.el.contactSearch?.value || '').trim().toLocaleLowerCase('ru');
-            this.el.contactList?.querySelectorAll('.messenger-contact').forEach((contact) => {
-                const value = (contact.dataset.contactSearch || '').toLocaleLowerCase('ru');
-                contact.hidden = Boolean(query) && !value.includes(query);
+        // Один интерфейс справочника для нового чата и редактирования группы.
+        bindContactPicker(list, search, more, groupMode = false, onChange = () => {}) {
+            if (!list || !search || !more) return null;
+            let nextPage = Number(more.dataset.nextPage) || null;
+            let term = '';
+            let sequence = 0;
+            let timer;
+            const append = (user) => {
+                const uid = String(user.uid || '');
+                if (!uid || [...list.querySelectorAll('input[type="checkbox"]')].some(input => input.value === uid)) return;
+                const label = document.createElement('label');
+                label.className = 'messenger-contact' + (groupMode ? ' messenger-group-add-contact' : '');
+                label.dataset.contactUid = uid;
+                const input = document.createElement('input');
+                input.type = 'checkbox';
+                input.className = 'messenger-contact__checkbox' + (groupMode ? ' messenger-group-add-checkbox' : '');
+                input.value = uid;
+                const avatar = this.createAvatar(this.displayUser(user), 'messenger-avatar messenger-avatar--small', user);
+                const identity = document.createElement('span');
+                identity.className = 'messenger-contact__identity';
+                const title = document.createElement('strong');
+                title.textContent = this.displayUser(user);
+                const sub = document.createElement('small');
+                sub.textContent = '@' + (user.username || '');
+                identity.append(title, sub);
+                label.append(input, avatar, identity);
+                list.append(label);
+            };
+            const load = async (page, replace) => {
+                const request = ++sequence;
+                more.disabled = true;
+                try {
+                    const query = new URLSearchParams({q:term,page:String(page)});
+                    const response = await pageScope.fetch('/messenger/contacts?' + query.toString(), {headers:{Accept:'application/json'}});
+                    const data = await response.json();
+                    if (request !== sequence) return;
+                    if (!response.ok || !data.success || !Array.isArray(data.items)) throw new Error('Не удалось загрузить пользователей');
+                    if (replace) {
+                        // Выбранные пользователи остаются доступны даже при новом поиске.
+                        for (const row of list.querySelectorAll('.messenger-contact')) {
+                            if (!row.querySelector('input:checked:not([disabled])')) row.remove();
+                        }
+                    }
+                    list.querySelector('.messenger-contact-list__empty')?.remove();
+                    for (const user of data.items) append(user);
+                    if (!list.querySelector('.messenger-contact')) {
+                        const empty = document.createElement('div');
+                        empty.className = 'messenger-contact-list__empty';
+                        empty.textContent = 'Нет доступных пользователей';
+                        list.append(empty);
+                    }
+                    nextPage = Number.isInteger(data.next_page) ? data.next_page : null;
+                    more.hidden = nextPage === null;
+                    onChange();
+                } catch (error) {
+                    if (request === sequence) this.showToast(error.message || 'Не удалось загрузить пользователей');
+                } finally {
+                    if (request === sequence) more.disabled = false;
+                }
+            };
+            search.addEventListener('input', () => {
+                clearTimeout(timer);
+                sequence++;
+                more.disabled = true;
+                timer = pageScope.setTimeout(() => {
+                    term = search.value.trim().slice(0,100);
+                    void load(1, true);
+                }, 250);
             });
+            more.addEventListener('click', () => {
+                if (nextPage !== null && !more.disabled) void load(nextPage, false);
+            });
+            return {reset: () => {
+                clearTimeout(timer);
+                if (term === '' && search.value === '') return;
+                search.value = '';
+                term = '';
+                void load(1, true);
+            }};
         }
 
         createChat() {

@@ -199,10 +199,29 @@ final class MessengerRealtimeController extends Controller
         }
 
         [$server, $connection, $connections] = $this->transport($user);
-        $actions = [
-            ['MessangerSocket:get_dialogs', []],
-            ['DialogStateSocket:list', []],
-        ];
+        // Старые клиенты сохраняют полный снимок; интерфейс реестра
+        // передаёт ту же страницу, которую запросил через WebSocket.
+        $dialogPayload = [];
+        $scope = (string) $request->get('dialog_scope', '');
+        if ($scope === 'notifications') {
+            $dialogPayload = ['scope'=>'notifications'];
+        } elseif ($scope === 'page') {
+            $dialogPayload = [
+                'scope' => 'page',
+                'folder' => (string) $request->get('dialog_folder', 'active'),
+                'search' => htmlspecialchars_decode((string) $request->get('dialog_search', ''), ENT_QUOTES),
+                'offset' => $request->get('dialog_offset', 0),
+                'request_id' => (int) $request->get('dialog_request_id', 0),
+                'current_dialog_uid' => $dialogUid,
+            ];
+        }
+        $actions = [];
+        if ($scope === 'notifications') {
+            $actions[] = ['DialogStateSocket:list', ['scope'=>'muted']];
+        } elseif ($scope !== 'page') {
+            $actions[] = ['DialogStateSocket:list', []];
+        }
+        $actions[] = $dialogPayload === [] ? ['MessangerSocket:get_dialogs', []] : ['MessangerSocket:get_dialogs', $dialogPayload];
         if ($dialogUid !== '') {
             $actions[] = ['MessangerSocket:load', ['dialog_uid' => $dialogUid]];
             $actions[] = ['ReceiptSocket:list', ['dialog_uid' => $dialogUid]];

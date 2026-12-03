@@ -7,6 +7,8 @@ namespace App\Controllers;
 use App\Handlers\SocketTicket;
 use App\Models\UserModel;
 use App\Services\MessengerMediaService;
+use App\Services\MessengerService;
+use App\Services\ListQuery;
 use App\Services\PermissionService;
 use Core\Controller;
 use Core\ModuleRuntimeLoader;
@@ -29,17 +31,7 @@ final class MessagerController extends Controller
             return;
         }
 
-        $contacts = UserModel::select(
-            'uid',
-            'username',
-            'firstname',
-            'lastname',
-            'avatar'
-        )
-            ->where('id', '!=', (int) $user->id)
-            ->where('is_active', '=', 1)
-            ->orderBy('firstname', 'ASC')
-            ->get();
+        $contacts = (new MessengerService())->contactPage((int) $user->id);
 
         $socketTicket = '';
         $socketUrl = '';
@@ -75,7 +67,8 @@ final class MessagerController extends Controller
 
         $this->render_template('@messenger/index', [
             'user' => get_object_vars($user),
-            'contacts' => $contacts,
+            'contacts' => $contacts['items'],
+            'contacts_next_page' => $contacts['next_page'],
             'workspace_actions' => $workspaceActions,
             'socket_ticket' => $socketTicket,
             'socket_url' => $socketUrl,
@@ -85,6 +78,19 @@ final class MessagerController extends Controller
     /**
      * Issue a short-lived ticket from the authenticated HTTP session.
      */
+    public function contacts(Request $request): void
+    {
+        $user = UserModel::select('id', 'is_active')
+            ->where('id', '=', (int) $request->session('user_id', 0))->first();
+        if (!$user || (int) $user->is_active !== 1) {
+            $this->jsonError('Пользователь недоступен', 403);
+            return;
+        }
+        $page = ListQuery::pageNumber($request->get('page', 1));
+        $search = htmlspecialchars_decode((string) $request->get('q', ''), ENT_QUOTES);
+        $this->responseJson(['success'=>true, ...(new MessengerService())->contactPage((int) $user->id, $page, $search)]);
+    }
+
     public function socketTicket(Request $request): void
     {
         $userId = (int) $request->session('user_id');
@@ -264,6 +270,9 @@ final class MessagerController extends Controller
             header(sprintf('Content-Range: bytes %d-%d/%d', $start, $end, $size));
         }
 
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         $handle = fopen($path, 'rb');
         if ($handle === false) {
             http_response_code(500);

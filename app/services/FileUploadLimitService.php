@@ -15,6 +15,9 @@ final class FileUploadLimitService
     public const MAX_LIMIT_BYTES = 10 * 1024 * 1024 * 1024 * 1024;
     public const SETTING_KEY = 'file_manager_max_upload_bytes';
 
+    /** @var \WeakMap<DatabaseManager,int>|null */
+    private static ?\WeakMap $httpLimits = null;
+
     private DatabaseManager $db;
     private ?PermissionService $permissions;
 
@@ -25,6 +28,18 @@ final class FileUploadLimitService
     }
 
     public function configuredLimitBytes(): int
+    {
+        // PHP HTTP request state is reset between requests. CLI workers may
+        // live indefinitely and always read the current setting.
+        if (PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg' || $this->db->getPdo()->inTransaction()) {
+            return $this->readConfiguredLimitBytes();
+        }
+
+        self::$httpLimits ??= new \WeakMap();
+        return self::$httpLimits[$this->db] ??= $this->readConfiguredLimitBytes();
+    }
+
+    private function readConfiguredLimitBytes(): int
     {
         $value = $this->db->fetchValue(
             'SELECT setting_value FROM system_settings WHERE setting_key = :setting_key LIMIT 1',
@@ -52,6 +67,10 @@ final class FileUploadLimitService
              ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = CURRENT_TIMESTAMP",
             [':setting_key' => self::SETTING_KEY, ':setting_value' => (string) $limitBytes]
         );
+        if (self::$httpLimits !== null) {
+            // Different services may use different connections in one request.
+            self::$httpLimits = null;
+        }
     }
 
     /**
