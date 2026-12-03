@@ -46,6 +46,52 @@ final class WorkspaceApiController
         });
     }
 
+    public function createInvitation(Request $request, string $uid): void
+    {
+        $this->run(function () use ($request, $uid): array {
+            $input = $this->command($request, ['uid', 'recipient_id', 'role', 'expires_in_seconds', 'expected_version', 'command_id']);
+            if (!is_string($input['uid']) || !is_int($input['recipient_id']) || !is_string($input['role'])
+                || !is_int($input['expires_in_seconds']) || !is_int($input['expected_version'])) {
+                throw new InvalidArgumentException('Некорректные данные приглашения');
+            }
+
+            return (new WorkspaceInvitationService())->create((int) $request->session('user_id'), $uid, $input['uid'],
+                $input['recipient_id'], $input['role'], $input['expires_in_seconds'], $input['expected_version'], $input['command_id']);
+        }, 201);
+    }
+
+    public function showInvitation(Request $request, string $uid, string $invite): void
+    {
+        $this->run(static fn (): array => (new WorkspaceInvitationService())
+            ->show((int) $request->session('user_id'), $uid, $invite));
+    }
+
+    public function acceptInvitation(Request $request, string $uid, string $invite): void
+    {
+        $this->respondToInvitation($request, $uid, $invite, true);
+    }
+
+    public function revokeInvitation(Request $request, string $uid, string $invite): void
+    {
+        $this->respondToInvitation($request, $uid, $invite, false);
+    }
+
+    private function respondToInvitation(Request $request, string $uid, string $invite, bool $accept): void
+    {
+        $this->run(function () use ($request, $uid, $invite, $accept): array {
+            $input = $this->command($request, ['expected_version', 'command_id']);
+            if (!is_int($input['expected_version'])) {
+                throw new InvalidArgumentException('Некорректная версия пространства');
+            }
+
+            $service = new WorkspaceInvitationService();
+            $actor = (int) $request->session('user_id');
+            return $accept
+                ? $service->accept($actor, $uid, $invite, $input['expected_version'], $input['command_id'])
+                : $service->revoke($actor, $uid, $invite, $input['expected_version'], $input['command_id']);
+        });
+    }
+
     private function command(Request $request, array $fields): array
     {
         $input = $request->rawJson();

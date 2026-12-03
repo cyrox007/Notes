@@ -93,14 +93,20 @@ final class WorkspaceService implements WorkspaceAccessProvider
                 if ($role !== null) {
                     (new PermissionService($db))->requirePermission($targetId, 'workspaces.use');
                     if ($actual === null) {
-                        $count = (int) $db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE workspace_uid=:uid', [':uid' => $uid]);
-                        $limit = (int) (new RolePolicyService($db))->effectiveValue($actorId, 'workspaces', 'max_members');
-                        if ($count + 2 > min(1000, $limit > 0 ? $limit : 1000)) throw new DomainException('Достигнут лимит участников', 403);
+                        $this->assertMemberCapacity($actorId, $uid);
                     }
                     $db->execute('INSERT INTO project_workspace_members(workspace_uid,user_id,role) VALUES(:uid,:target,:role)
                         ON DUPLICATE KEY UPDATE role=VALUES(role)', [':uid' => $uid, ':target' => $targetId, ':role' => $role]);
                 } else {
                     $db->execute('DELETE FROM project_workspace_members WHERE workspace_uid=:uid AND user_id=:target', [':uid' => $uid, ':target' => $targetId]);
+                    $db->execute("UPDATE project_workspace_invitations SET state='revoked'
+                        WHERE workspace_uid=:uid AND recipient_id=:target AND state='pending' AND expires_at>UTC_TIMESTAMP()",
+                        [':uid' => $uid, ':target' => $targetId]);
+                }
+                if ($actual === 'manager' && $role !== 'manager') {
+                    $db->execute("UPDATE project_workspace_invitations SET state='revoked'
+                        WHERE workspace_uid=:uid AND inviter_id=:target AND state='pending' AND expires_at>UTC_TIMESTAMP()",
+                        [':uid' => $uid, ':target' => $targetId]);
                 }
                 $db->execute('UPDATE project_workspaces SET version=version+1 WHERE uid=:uid', [':uid' => $uid]);
                 $version = $access['version'] + 1;
@@ -110,6 +116,17 @@ final class WorkspaceService implements WorkspaceAccessProvider
             $db->endTransaction();
             return $result;
         } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
+    }
+
+    /** Проверяется под общей блокировкой строки пространства. */
+    public function assertMemberCapacity(int $actorId, string $uid): void
+    {
+        $db = $this->db();
+        $count = (int) $db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE workspace_uid=:uid', [':uid' => $uid]);
+        $limit = (int) (new RolePolicyService($db))->effectiveValue($actorId, 'workspaces', 'max_members');
+        if ($count + 2 > min(1000, $limit > 0 ? $limit : 1000)) {
+            throw new DomainException('Достигнут лимит участников', 403);
+        }
     }
 
     /** Ограниченная страница: недоступные цели не возвращают даже UID или счётчик. */

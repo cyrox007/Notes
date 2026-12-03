@@ -39,7 +39,7 @@ function wsDenied(callable $operation): void {
     throw new RuntimeException('Ожидался отказ доступа');
 }
 
-function wsHttp(string $name, string $user, string $pass, string $prefix): void
+function wsHttp(string $name, string $user, string $pass, string $prefix, PrefixPDO $pdo): void
 {
     $listener = stream_socket_server('tcp://127.0.0.1:0');
     wsAssert(is_resource($listener), 'Не удалось зарезервировать HTTP-порт');
@@ -130,6 +130,8 @@ function wsHttp(string $name, string $user, string $pass, string $prefix): void
         $call(404, 'PATCH', $path . '/members/4', 2, $grant);
         wsAssert($call(200, 'GET', $path, 1)['version'] === 4, 'Отказы и повторы не меняют версию');
         echo '[OK] 28 HTTP-запросов: сессия, CSRF, состав, повторы, права и версия; DBPREFIX=' . $prefix . PHP_EOL;
+        wsInvitations($call, $pdo);
+        echo '[OK] HTTP: дополнительно приглашения и неизменность ACL; DBPREFIX=' . $prefix . PHP_EOL;
     } catch (Throwable $e) {
         if (is_file($dir . '/server.log')) fwrite(STDERR, (string) file_get_contents($dir . '/server.log'));
         throw $e;
@@ -141,6 +143,105 @@ function wsHttp(string $name, string $user, string $pass, string $prefix): void
         foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
         rmdir($dir);
     }
+}
+
+function wsInvitations(callable $call, PrefixPDO $pdo): void
+{
+    $uid = str_repeat('d', 32);
+    $path = '/' . $uid;
+    $inbox = $path . '/invitations';
+    $call(201, 'POST', '/', 1, ['uid' => $uid, 'name' => 'Приглашения', 'command_id' => 'invite-space-001']);
+    $offer = static fn (string $id, int $recipient, string $role, int $version): array =>
+        ['uid' => str_repeat($id, 32), 'recipient_id' => $recipient, 'role' => $role,
+         'expires_in_seconds' => 600, 'expected_version' => $version, 'command_id' => 'invite-create-' . $id];
+    $response = static fn (int $version, string $command): array =>
+        ['expected_version' => $version, 'command_id' => $command];
+    $first = $offer('1', 2, 'manager', 1);
+    $firstUrl = $inbox . '/' . $first['uid'];
+    $call(403, 'POST', $inbox, 1, $first, false);
+    $call(422, 'POST', $inbox, 1, array_replace($first, ['role' => 'owner']));
+    $call(422, 'POST', $inbox, 1, array_replace($first, ['expires_in_seconds' => 604801]));
+    wsAssert($call(201, 'POST', $inbox, 1, $first)['version'] === 2, 'Приглашение повышает версию');
+    wsAssert($call(200, 'POST', $inbox, 1, $first)['replayed'] === true, 'Повтор выдачи');
+    $call(409, 'POST', $inbox, 1, $offer('2', 2, 'viewer', 2));
+    $call(404, 'GET', $firstUrl, 4);
+    $call(404, 'GET', $path, 2);
+    $offerView = $call(200, 'GET', $firstUrl, 2);
+    wsAssert($offerView['role'] === 'manager' && $offerView['state'] === 'pending' && $offerView['version'] === 2,
+        'Адресат получает только активное предложение');
+    $call(404, 'POST', $firstUrl . '/accept', 4, $response(2, 'invite-foreign-004'));
+    $call(403, 'POST', $firstUrl . '/accept', 2, $response(2, 'invite-accept-002'), false);
+    wsAssert($call(409, 'POST', $firstUrl . '/accept', 2, $response(1, 'invite-stale-002'))['current_version'] === 2,
+        'Конфликт версии не создаёт членство');
+    wsAssert($call(200, 'POST', $firstUrl . '/accept', 2, $response(2, 'invite-accept-002'))['version'] === 3,
+        'Принятие создаёт членство');
+    wsAssert($call(200, 'POST', $firstUrl . '/accept', 2, $response(2, 'invite-accept-002'))['replayed'] === true,
+        'Принятие повторяется идемпотентно');
+    $call(409, 'POST', $firstUrl . '/accept', 2, $response(3, 'invite-again-002'));
+    wsAssert($call(200, 'GET', $path, 2)['role'] === 'manager', 'Руководитель получил предложенную роль');
+    $call(403, 'POST', $inbox, 2, $offer('2', 4, 'manager', 3));
+    $delegated = $offer('2', 4, 'member', 3);
+    $delegatedUrl = $inbox . '/' . $delegated['uid'];
+    $call(201, 'POST', $inbox, 2, $delegated);
+    $pdo->exec("UPDATE users SET account_status='blocked' WHERE id=2");
+    $call(404, 'GET', $delegatedUrl, 4);
+    $call(404, 'POST', $delegatedUrl . '/accept', 4, $response(4, 'invite-issuer-blocked'));
+    $pdo->exec("UPDATE users SET account_status='active' WHERE id=2");
+    $call(200, 'PATCH', $path . '/members/2', 1,
+        $response(4, 'invite-issuer-downgrade') + ['role' => 'viewer']);
+    $terminal = $call(200, 'GET', $delegatedUrl, 4);
+    wsAssert($terminal['state'] === 'revoked' && !array_key_exists('version', $terminal), 'Понижение отзывает предложение');
+    $call(404, 'POST', $delegatedUrl . '/accept', 4, $response(5, 'invite-after-downgrade'));
+    $call(404, 'GET', $path, 4);
+    $call(403, 'POST', $inbox, 2, $offer('3', 4, 'viewer', 5));
+
+    $toRevoke = $offer('3', 4, 'viewer', 5);
+    $revokedUrl = $inbox . '/' . $toRevoke['uid'];
+    $call(201, 'POST', $inbox, 1, $toRevoke);
+    $call(404, 'POST', $revokedUrl . '/revoke', 4, $response(6, 'invite-revoke-unauthorized'));
+    $call(200, 'POST', $revokedUrl . '/revoke', 1, $response(6, 'invite-revoke-001'));
+    wsAssert($call(200, 'POST', $revokedUrl . '/revoke', 1, $response(6, 'invite-revoke-001'))['replayed'] === true,
+        'Отзыв повторяется идемпотентно');
+    $call(409, 'POST', $revokedUrl . '/accept', 4, $response(7, 'invite-accept-revoked'));
+    $call(409, 'POST', $inbox, 1, $toRevoke);
+
+    $expire = $offer('4', 4, 'viewer', 7);
+    $expireUrl = $inbox . '/' . $expire['uid'];
+    $call(201, 'POST', $inbox, 1, $expire);
+    $stmt = $pdo->prepare('UPDATE project_workspace_invitations SET expires_at=UTC_TIMESTAMP() WHERE workspace_uid=? AND uid=?');
+    $stmt->execute([$uid, $expire['uid']]);
+    $view = $call(200, 'GET', $expireUrl, 4);
+    wsAssert($view['state'] === 'expired' && !array_key_exists('version', $view), 'Истечение срока не раскрывает версию');
+    $expired = $call(409, 'POST', $expireUrl . '/accept', 4, $response(1, 'invite-expired-004'));
+    wsAssert(!array_key_exists('current_version', $expired), 'Просроченная команда не раскрывает версию даже при конфликте');
+
+    // Прямое изменение состава не превращает старое приглашение в повышение роли.
+    $direct = $offer('5', 4, 'member', 8);
+    $directUrl = $inbox . '/' . $direct['uid'];
+    $call(201, 'POST', $inbox, 1, $direct);
+    $call(200, 'PATCH', $path . '/members/4', 1, $response(9, 'invite-direct-viewer') + ['role' => 'viewer']);
+    $call(409, 'POST', $directUrl . '/accept', 4, $response(10, 'invite-existing-member'));
+    wsAssert($call(200, 'GET', $path, 4)['role'] === 'viewer', 'Приглашение не повышает действующую роль');
+    $call(200, 'PATCH', $path . '/members/4', 1, $response(10, 'invite-direct-revoke') + ['role' => null]);
+    wsAssert($call(200, 'GET', $directUrl, 4)['state'] === 'revoked', 'Отзыв членства отменяет предложение');
+    $call(409, 'POST', $directUrl . '/accept', 4, $response(11, 'invite-after-member-revoke'));
+
+    // Старое подтверждение принятия недоступно после отзыва членства.
+    $call(200, 'PATCH', $path . '/members/2', 1, $response(11, 'invite-accept-revoke') + ['role' => null]);
+    $call(404, 'POST', $firstUrl . '/accept', 2, $response(2, 'invite-accept-002'));
+    wsAssert($call(200, 'GET', $path, 1)['version'] === 12, 'Отказы, повторы и истечение не меняют версию');
+
+    $limited = $offer('6', 4, 'member', 12);
+    $limitedUrl = $inbox . '/' . $limited['uid'];
+    $call(201, 'POST', $inbox, 1, $limited);
+    $call(200, 'PATCH', $path . '/members/2', 1, $response(13, 'invite-capacity-filler') + ['role' => 'viewer']);
+    $pdo->exec("INSERT INTO role_module_policies VALUES(1,'workspaces','max_members','int','2')");
+    $capacity = $response(14, 'invite-capacity-accept');
+    $call(403, 'POST', $limitedUrl . '/accept', 4, $capacity);
+    wsAssert($call(200, 'GET', $limitedUrl, 4)['state'] === 'pending', 'Отказ по лимиту не потребляет приглашение');
+    $pdo->exec("DELETE FROM role_module_policies WHERE module_id='workspaces' AND policy_key='max_members'");
+    wsAssert($call(200, 'POST', $limitedUrl . '/accept', 4, $capacity)['version'] === 15,
+        'При отказе откатывается и квитанция команды');
 }
 
 $name = getenv('TEST_DB_NAME') ?: '';
@@ -167,9 +268,17 @@ foreach (['', 'test_'] as $prefix) {
         $schema = (string) file_get_contents($root . '/database/workspaces_schema.sql');
         $migration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_foundation.sql');
         $linksMigration = (string)file_get_contents($root . '/database/migrations/20261203_workspace_links.sql');
-        wsAssert(str_replace("\r\n","\n",$schema) === str_replace("\r\n","\n",$migration . $linksMigration), 'Миграции расходятся со схемой');
-        $pdo->exec($schema);
-        $pdo->exec($migration);
+        $invitationsMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_invitations.sql');
+        wsAssert(str_replace("\r\n","\n",$schema) === str_replace("\r\n","\n",$migration . $linksMigration . $invitationsMigration), 'Миграции расходятся со схемой');
+        $pdo->exec($migration . $linksMigration);
+        $old = str_repeat('0', 32);
+        $pdo->exec("INSERT INTO project_workspaces(uid,owner_user_id,name,version) VALUES ('$old',1,'До обновления',5)");
+        $pdo->exec("INSERT INTO project_workspace_members(workspace_uid,user_id,role) VALUES ('$old',2,'viewer')");
+        $pdo->exec($invitationsMigration);
+        $pdo->exec($invitationsMigration);
+        wsAssert((int) $db->fetchValue('SELECT version FROM project_workspaces WHERE uid=:uid', [':uid' => $old]) === 5
+            && $db->fetchValue('SELECT role FROM project_workspace_members WHERE workspace_uid=:uid', [':uid' => $old]) === 'viewer',
+            'Миграция приглашений не меняет существующие пространства или членство');
         $pdo->exec((string) file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
         $service = new WorkspaceService($db);
         $uid = str_repeat('a',32);
@@ -232,10 +341,10 @@ foreach (['', 'test_'] as $prefix) {
         $linked->changeResourceLink(1,$uid,'task',$taskUid,false,8,'detach-task-001');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Снятие связи удалило исходную задачу');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
-        wsHttp($name, $user, $pass, $prefix);
+        wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['project_workspace_links','project_workspace_members','project_workspaces','tasks','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','tasks','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }
