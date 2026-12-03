@@ -11,6 +11,8 @@ ob_start();
          data-current-user-id="<?= $view->e($user['id'] ?? '') ?>"
          data-archive-url="<?= $view->e($view->route('workspace_archive', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-restore-archive-url="<?= $view->e($view->route('workspace_restore_archive', ['uid' => 'WORKSPACE_UID'])) ?>"
+         data-soft-delete-url="<?= $view->e($view->route('workspace_soft_delete', ['uid' => 'WORKSPACE_UID'])) ?>"
+         data-restore-deleted-url="<?= $view->e($view->route('workspace_restore_deleted', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-ownership-url="<?= $view->e($view->route('workspace_ownership_transfer', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-member-url="<?= $view->e($view->route('workspace_member_change', ['uid' => 'WORKSPACE_UID', 'userId' => 'MEMBER_ID'])) ?>"
          data-invitation-create-url="<?= $view->e($view->route('workspace_invitation_create', ['uid' => 'WORKSPACE_UID'])) ?>"
@@ -108,6 +110,7 @@ ob_start();
                 <p data-archive-hint></p>
                 <label><input name="confirmed" type="checkbox" required> Подтверждаю действие</label>
                 <button type="submit" class="ui-button ui-button--secondary" data-archive-submit></button>
+                <button type="submit" class="ui-button ui-button--danger" data-soft-delete-submit hidden>Мягко удалить</button>
             </fieldset>
         </form>
         <form data-workspace-leave hidden>

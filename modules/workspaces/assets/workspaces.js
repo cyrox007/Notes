@@ -69,28 +69,43 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
             leave.reset();
         }
         current = result;
-        root.querySelector('[data-workspace-name]').textContent = current.name;
+        const deleted = current.state === 'deleted';
+        root.querySelector('[data-workspace-name]').textContent = deleted ? 'Удалённое пространство' : current.name;
         root.querySelector('[data-workspace-uid]').textContent = current.uid;
         root.querySelector('[data-workspace-version]').textContent = current.version;
         root.querySelector('[data-workspace-role]').textContent = roles[current.role] || 'Нет данных';
         open.elements.uid.value = current.uid;
         const archived = current.state === 'archived';
-        root.querySelector('[data-workspace-state]').textContent = archived ? 'В архиве' : 'Активно';
-        ownership.hidden = current.role !== 'owner';
-        archive.hidden = ownership.hidden;
-        leave.hidden = !archived || current.role === 'owner';
-        const archiveLabel = archived ? 'Вернуть из архива' : 'Архивировать пространство';
-        root.querySelector('[data-archive-title]').textContent = archiveLabel;
+        root.querySelector('[data-workspace-state]').textContent = deleted ? 'Удалено' : archived ? 'В архиве' : 'Активно';
+        const owner = current.role === 'owner';
+        ownership.hidden = !owner || deleted;
+        archive.hidden = !owner;
+        leave.hidden = !archived || owner;
+        const archiveLabel = deleted ? 'Восстановить пространство' : archived ? 'Вернуть из архива' : 'Архивировать пространство';
+        root.querySelector('[data-archive-title]').textContent = deleted ? archiveLabel : 'Состояние пространства';
         root.querySelector('[data-archive-submit]').textContent = archiveLabel;
-        root.querySelector('[data-archive-hint]').textContent = archived
-            ? 'Рабочее пространство снова будет доступно для изменений. Старые приглашения не восстановятся.'
-            : 'Участники смогут читать пространство. Действующие приглашения будут отозваны.';
-        root.querySelector('[data-archived-member-hint]').hidden = !archived;
+        root.querySelector('[data-soft-delete-submit]').hidden = deleted;
+        root.querySelector('[data-archive-hint]').textContent = deleted
+            ? 'Пространство вернётся в прежнее состояние. Отозванный доступ и приглашения не восстановятся.'
+            : archived
+                ? 'Возврат из архива разрешит изменения. Мягкое удаление скроет пространство от участников, не удаляя исходные материалы.'
+                : 'Архив сохранит чтение для участников. Мягкое удаление скроет пространство от них. Оба действия отзывают приглашения.';
+        const memberHint = root.querySelector('[data-archived-member-hint]');
+        memberHint.hidden = !archived && !deleted;
+        memberHint.textContent = deleted ? 'В удалённом пространстве можно только отозвать доступ.'
+            : 'В архиве можно понизить существующую роль или отозвать доступ.';
         member.hidden = !['owner', 'manager'].includes(current.role);
-        const managerOption = member.elements.role.options.namedItem('workspaceManager');
-        managerOption.disabled = archived || current.role !== 'owner';
-        if (managerOption.disabled && member.elements.role.value === 'manager') member.elements.role.value = '';
-        inviteCreate.hidden = member.hidden || archived;
+        const roleOptions = member.elements.role.options;
+        for (const option of roleOptions) {
+            option.disabled = option.value === 'manager' ? archived || deleted || !owner
+                : deleted && ['member', 'viewer'].includes(option.value);
+        }
+        if (roleOptions[roleOptions.selectedIndex]?.disabled) member.elements.role.value = '';
+        inviteCreate.hidden = member.hidden || archived || deleted;
+        if (deleted) {
+            inviteDetail.hidden = true;
+            openedInvite = null;
+        }
         inviteCreate.elements.role.querySelector('option[value="manager"]').disabled = current.role !== 'owner';
         detail.hidden = false;
     }
@@ -185,10 +200,14 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
         event.preventDefault();
         if (current?.role !== 'owner' || !archive.elements.confirmed.checked) return;
         const {uid, version: expectedVersion, state} = current;
-        const restoring = state === 'archived';
-        const url = (restoring ? root.dataset.restoreArchiveUrl : root.dataset.archiveUrl).replace('WORKSPACE_UID', uid);
+        const deleting = event.submitter?.hasAttribute('data-soft-delete-submit') === true;
+        if (deleting && state === 'deleted') return;
+        const action = deleting ? 'delete' : state === 'deleted' ? 'restoreDeleted' : state === 'archived' ? 'restoreArchive' : 'archive';
+        const urls = {delete: root.dataset.softDeleteUrl, restoreDeleted: root.dataset.restoreDeletedUrl,
+            restoreArchive: root.dataset.restoreArchiveUrl, archive: root.dataset.archiveUrl};
+        const url = urls[action].replace('WORKSPACE_UID', uid);
         run(async () => {
-            const payload = command(JSON.stringify(['archive', uid, state, expectedVersion]),
+            const payload = command(JSON.stringify([action, uid, state, expectedVersion]),
                 () => ({expected_version: expectedVersion}));
             try {
                 await request(url, 'POST', payload);
@@ -205,7 +224,9 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
             archive.reset();
             inviteDetail.hidden = true;
             openedInvite = null;
-            const message = restoring ? 'Пространство возвращено из архива.' : 'Пространство архивировано.';
+            const messages = {delete: 'Пространство удалено.', restoreDeleted: 'Пространство восстановлено.',
+                restoreArchive: 'Пространство возвращено из архива.', archive: 'Пространство архивировано.'};
+            const message = messages[action];
             try { await show(uid); }
             catch { return message + ' Не удалось обновить сведения пространства.'; }
             return message;

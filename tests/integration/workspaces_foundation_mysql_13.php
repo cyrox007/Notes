@@ -139,6 +139,8 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         wsInvitations($call, $pdo);
         wsOwnership($call, $pdo);
         wsArchive($call, $pdo);
+        wsSoftDelete($call, $pdo);
+        echo '[OK] HTTP: мягкое удаление, минимальный обзор, защищённый владелец, отзыв и возврат прежнего состояния; DBPREFIX=' . $prefix . PHP_EOL;
         echo '[OK] HTTP: архив, восстановление, права, отзыв приглашений и квитанции; DBPREFIX=' . $prefix . PHP_EOL;
         $profileCall = static function (int $status, string $method, string $path, int $actor, bool $csrf = true) use ($address, $sessions, $token): string {
             $context = stream_context_create(['http' => [
@@ -179,6 +181,93 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         }
         foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
         rmdir($dir);
+    }
+}
+
+function wsSoftDelete(callable $call, PrefixPDO $pdo): void
+{
+    $owner = 5;
+    foreach (['active', 'archived'] as $index => $before) {
+        $uid = str_repeat((string) ($index + 1), 32);
+        $invite = str_repeat('f', 32);
+        $path = '/' . $uid;
+        $inbox = $path . '/invitations';
+        $id = 'soft-delete-' . $index . '-';
+        $creation = ['uid' => $uid, 'name' => 'Приватное название', 'command_id' => $id . 'create'];
+        $call(201, 'POST', '/', $owner, $creation);
+        $call(200, 'PATCH', $path . '/members/2', $owner,
+            ['role' => 'manager', 'expected_version' => 1, 'command_id' => $id . 'manager']);
+        $call(200, 'PATCH', $path . '/members/4', $owner,
+            ['role' => 'viewer', 'expected_version' => 2, 'command_id' => $id . 'viewer']);
+        $offer = ['uid' => $invite, 'recipient_id' => 1, 'role' => 'member',
+            'expires_in_seconds' => 3600, 'expected_version' => 3, 'command_id' => $id . 'invite'];
+        $call(201, 'POST', $inbox, $owner, $offer);
+        $version = 4;
+        if ($before === 'archived') {
+            $call(200, 'POST', $path . '/archive', $owner,
+                ['expected_version' => $version, 'command_id' => $id . 'archive']);
+            ++$version;
+        }
+
+        $delete = ['expected_version' => $version, 'command_id' => $id . 'delete'];
+        $call(401, 'POST', $path . '/soft-delete', null, $delete);
+        $call(403, 'POST', $path . '/soft-delete', $owner, $delete, false);
+        $call(403, 'POST', $path . '/soft-delete', 2, $delete);
+        $call(404, 'POST', $path . '/soft-delete', 1, $delete);
+        $stale = ['expected_version' => $version - 1, 'command_id' => $id . 'stale'];
+        wsAssert($call(409, 'POST', $path . '/soft-delete', $owner, $stale)['current_version'] === $version, 'Конфликт версии удаления');
+        $deleted = $call(200, 'POST', $path . '/soft-delete', $owner, $delete);
+        ++$version;
+        wsAssert($deleted['state'] === 'deleted' && $deleted['version'] === $version, 'Версия мягкого удаления');
+        wsAssert($call(200, 'POST', $path . '/soft-delete', $owner, $delete)['replayed'] === true, 'Повтор удаления');
+        $call(422, 'POST', $path . '/soft-delete', $owner, array_replace($delete, ['expected_version' => $version]));
+        $call(409, 'POST', $path . '/soft-delete', $owner,
+            ['expected_version' => $version, 'command_id' => $id . 'again']);
+        $minimal = $call(200, 'GET', $path, $owner);
+        wsAssert($minimal === ['uid' => $uid, 'version' => $version, 'role' => 'owner', 'state' => 'deleted'],
+            'Владелец получает только сведения для восстановления');
+        foreach ([1, 2, 4] as $actor) $call(404, 'GET', $path, $actor);
+        $call(404, 'POST', '/', $owner, $creation);
+        $call(404, 'GET', $inbox . '/' . $invite, $owner);
+        $call(404, 'GET', $inbox . '/' . $invite, 1);
+        $call(404, 'POST', $inbox, $owner, $offer);
+        $denied = ['expected_version' => $version, 'command_id' => $id . 'hidden'];
+        $call(404, 'POST', $inbox . '/' . $invite . '/accept', 1, $denied);
+        $call(404, 'POST', $path . '/archive', $owner, $denied);
+        $call(404, 'POST', $path . '/restore-archive', $owner, $denied);
+        $call(404, 'POST', $path . '/ownership', $owner, $denied + ['recipient_id' => 2]);
+        $call(404, 'PATCH', $path . '/members/2', 2, $denied + ['role' => null]);
+        $call(404, 'POST', $path . '/restore-deleted', 2, $denied);
+        $call(409, 'PATCH', $path . '/members/2', $owner, $denied + ['role' => 'viewer']);
+        $call(200, 'PATCH', $path . '/members/4', $owner,
+            ['role' => null, 'expected_version' => $version, 'command_id' => $id . 'revoke']);
+        ++$version;
+
+        $db = DatabaseManager::forConnection($pdo);
+        $state = $db->fetchOne('SELECT owner_user_id,name,pre_delete_state FROM project_workspaces WHERE uid=:uid', [':uid'=>$uid]);
+        wsAssert((int) $state['owner_user_id'] === $owner && $state['name'] === 'Приватное название' && $state['pre_delete_state'] === $before,
+            'Сохранены владелец, содержимое и исходное состояние');
+        if ($index === 0) {
+            wsAssert((int) $db->fetchValue('SELECT COUNT(*) FROM project_workspaces WHERE owner_user_id=5') === 1,
+                'Учётная запись владеет только удалённым пространством');
+            $tx = new \App\Services\AccountStateTransaction($db);
+            wsAssert($tx->run([5], fn() => $tx->workspaceDeactivationBlocker(5))['code'] === 'owned_project_workspace',
+                'Удалённое пространство сохраняет защиту от деактивации владельца');
+        }
+
+        $restore = ['expected_version' => $version, 'command_id' => $id . 'restore'];
+        wsAssert($call(200, 'POST', $path . '/restore-deleted', $owner, $restore)['state'] === $before, 'Возвращено прежнее состояние');
+        wsAssert($call(200, 'POST', $path . '/restore-deleted', $owner, $restore)['replayed'] === true, 'Повтор восстановления');
+        ++$version;
+        $call(409, 'POST', $path . '/restore-deleted', $owner,
+            ['expected_version' => $version, 'command_id' => $id . 'restore-again']);
+        wsAssert($call(200, 'GET', $path, 2)['name'] === 'Приватное название', 'Текущий участник снова видит обзор');
+        $call(404, 'GET', $path, 4);
+        wsAssert($call(200, 'GET', $inbox . '/' . $invite, 1)['state'] === 'revoked', 'Приглашение не оживает');
+        $call(409, 'POST', $inbox . '/' . $invite . '/accept', 1,
+            ['expected_version' => $version, 'command_id' => $id . 'accept']);
+        wsAssert($db->fetchValue('SELECT pre_delete_state FROM project_workspaces WHERE uid=:uid', [':uid'=>$uid]) === null,
+            'Сохранённое состояние очищено после успешного восстановления');
     }
 }
 
@@ -431,11 +520,17 @@ function wsAccountWorker(string $action, string $uid, string $prefix): array
 
 function wsAccountResult(array $worker, string $expected): void
 {
+    wsAssert(wsWorkerOutcome($worker) === $expected, 'Неожиданный результат конкурентной команды: ' . $expected);
+}
+
+function wsWorkerOutcome(array $worker): string
+{
     [$process, $out] = $worker;
     $result = stream_get_contents($out);
     fclose($out);
     $status = proc_close($process);
-    wsAssert($status === 0 && trim((string) $result) === $expected, 'Конкурирующий запрос: ' . $result);
+    wsAssert($status === 0, 'Ошибка конкурирующего запроса: ' . $result);
+    return trim((string) $result);
 }
 
 function wsAccountRaces(PrefixPDO $pdo, DatabaseManager $db, string $dsn, string $user, string $pass, array $options, string $prefix): void
@@ -520,6 +615,13 @@ if (($argv[1] ?? '') === 'account-worker') {
             (new WorkspaceService($db))->transferOwnership(1, $argv[3], 2, 2, 'state-race-transfer');
         } elseif ($argv[2] === 'delete') {
             wsAccountAdmin($db)->requestDeletion(6, 2, 1);
+        } elseif (in_array($argv[2], ['lifecycle-archive', 'lifecycle-delete'], true)) {
+            $service = new WorkspaceService($db);
+            $result = $argv[2] === 'lifecycle-delete'
+                ? $service->changeDeletionState(1, $argv[3], true, 1, 'lifecycle-delete-race')
+                : $service->changeArchiveState(1, $argv[3], true, 1, 'lifecycle-archive-race');
+            echo ($result['error'] ?? null) === 'version_conflict' ? "conflict\n" : "ok\n";
+            exit;
         } else {
             throw new RuntimeException('Неизвестный сценарий');
         }
@@ -548,8 +650,9 @@ foreach (['', 'test_'] as $prefix) {
         $linksMigration = (string)file_get_contents($root . '/database/migrations/20261203_workspace_links.sql');
         $invitationsMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_invitations.sql');
         $archiveMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_archive.sql');
+        $deleteMigration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_soft_delete.sql');
         $fresh = str_replace('    `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,',
-            "    `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,\n    `lifecycle_state` ENUM('active','archived') NOT NULL DEFAULT 'active',",
+            "    `version` BIGINT UNSIGNED NOT NULL DEFAULT 1,\n    `lifecycle_state` ENUM('active','archived','deleted') NOT NULL DEFAULT 'active',\n    `pre_delete_state` ENUM('active','archived') DEFAULT NULL,",
             str_replace("\r\n", "\n", $migration));
         wsAssert(str_replace("\r\n","\n",$schema) === $fresh . str_replace("\r\n", "\n", $linksMigration . $invitationsMigration),
             'Схема новой установки расходится с ожидаемым результатом миграций');
@@ -571,6 +674,14 @@ foreach (['', 'test_'] as $prefix) {
                     if ($result instanceof mysqli_result) $result->free();
                 } while ($schemaDb->more_results() && $schemaDb->next_result());
                 wsAssert($schemaDb->errno === 0, 'Ошибка SQL миграции архива');
+            }
+            for ($run = 0; $run < 2; ++$run) {
+                wsAssert($schemaDb->multi_query($deleteMigration), 'Не удалось применить миграцию мягкого удаления');
+                do {
+                    $result = $schemaDb->store_result();
+                    if ($result instanceof mysqli_result) $result->free();
+                } while ($schemaDb->more_results() && $schemaDb->next_result());
+                wsAssert($schemaDb->errno === 0, 'Ошибка SQL миграции мягкого удаления');
             }
         } finally { $schemaDb->close(); }
         wsAssert($pdo->query("SELECT lifecycle_state FROM project_workspaces WHERE uid='$old'")->fetchColumn() === 'active',
@@ -651,6 +762,24 @@ foreach (['', 'test_'] as $prefix) {
         $linked->changeArchiveState(1,$uid,false,11,'archive-linked-restore');
         $pdo->exec('UPDATE tasks SET is_deleted=1');
         wsAssert($linked->resourceLinks(1,$uid) === [],'После восстановления исходное право проверено заново');
+        $pdo->exec('UPDATE tasks SET is_deleted=0');
+        $linked->changeDeletionState(1,$uid,true,12,'soft-delete-linked-space');
+        foreach ([1,2,4] as $actor) {
+            try {
+                $linked->resourceLinks($actor,$uid);
+                throw new RuntimeException('Источник раскрыт после удаления пространства');
+            } catch (DomainException $error) { wsAssert($error->getCode() === 404,'Даже владелец не получает связанные материалы'); }
+        }
+        try {
+            $linked->changeResourceLink(1,$uid,'task',$taskUid,false,13,'delete-link-denied');
+            throw new RuntimeException('Удалённое пространство позволило изменить связь');
+        } catch (DomainException $error) { wsAssert($error->getCode() === 404,'Изменение связи после удаления закрыто'); }
+        wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Мягкое удаление затронуло исходную задачу');
+        $pdo->exec('UPDATE tasks SET is_deleted=1');
+        $linked->changeDeletionState(1,$uid,false,13,'soft-delete-linked-restore');
+        wsAssert($linked->resourceLinks(1,$uid) === [],'Восстановление не присваивает отозванное исходное право');
+        $pdo->exec('UPDATE tasks SET is_deleted=0');
+        wsAssert(count($linked->resourceLinks(1,$uid)) === 1,'Исходная связь сохранена');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
         $pdo->exec("ALTER TABLE users ADD uid CHAR(32), ADD username VARCHAR(80), ADD email VARCHAR(80),
             ADD firstname VARCHAR(80), ADD lastname VARCHAR(80), ADD patronymic VARCHAR(80), ADD phone VARCHAR(50),
@@ -671,6 +800,26 @@ foreach (['', 'test_'] as $prefix) {
         $prepareProfile = $pdo->prepare("UPDATE users SET password_hash=?,username=CONCAT('profile-',id), role=999 WHERE id IN (1,4)");
         $prepareProfile->execute([$passwordHash]);
         wsAccountRaces($pdo, $db, $dsn, $user, $pass, $options, $prefix);
+        $raceUid = str_repeat('e', 32);
+        $service->create(1, $raceUid, 'Архив и удаление одновременно', 'lifecycle-race-create');
+        $pdo->beginTransaction();
+        try {
+            $hold = $pdo->prepare('SELECT uid FROM project_workspaces WHERE uid=? FOR UPDATE');
+            $hold->execute([$raceUid]);
+            $archiveWorker = wsAccountWorker('lifecycle-archive', $raceUid, $prefix);
+            $deleteWorker = wsAccountWorker('lifecycle-delete', $raceUid, $prefix);
+            usleep(100000);
+            wsAssert(proc_get_status($archiveWorker[0])['running'] && proc_get_status($deleteWorker[0])['running'],
+                'Конкурирующие переходы ожидают один барьер пространства');
+        } finally { $pdo->rollBack(); }
+        $archivedResult = wsWorkerOutcome($archiveWorker);
+        $deletedResult = wsWorkerOutcome($deleteWorker);
+        $race = $service->showWorkspace(1, $raceUid);
+        wsAssert($race['version'] === 2 && (
+            ($archivedResult === 'ok' && $deletedResult === 'conflict' && $race['state'] === 'archived')
+            || ($archivedResult === 'denied:404' && $deletedResult === 'ok' && $race['state'] === 'deleted')
+        ), 'При конкуренции архив/удаление проходит ровно один переход');
+        echo '[OK] Конкурентный архив/удаление одной версии; DBPREFIX=' . $prefix . PHP_EOL;
         echo '[OK] Учётные записи, владение и два порядка конкурентных операций; DBPREFIX=' . $prefix . PHP_EOL;
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;

@@ -67,7 +67,7 @@ final class WorkspaceInvitationService
                      THEN 'expired' ELSE i.state END AS state,
                 w.owner_user_id,w.version
             FROM project_workspace_invitations i JOIN project_workspaces w ON w.uid=i.workspace_uid
-            WHERE i.workspace_uid=:workspace AND i.uid=:invite",
+            WHERE i.workspace_uid=:workspace AND i.uid=:invite AND w.lifecycle_state<>'deleted'",
             [':workspace' => $workspace, ':invite' => $invite]);
         $this->assertAudience($actor, $workspace, $row);
         // Версия нужна только для ответа на действующее предложение. После его
@@ -143,7 +143,7 @@ final class WorkspaceInvitationService
             $space = $db->fetchOne('SELECT owner_user_id,version,lifecycle_state FROM project_workspaces WHERE uid=:uid FOR UPDATE',
                 [':uid' => $workspace]);
             $this->permissions->requirePermission($actor, 'workspaces.use');
-            if ($space === null) {
+            if ($space === null || $space['lifecycle_state'] === 'deleted') {
                 throw new DomainException('Приглашение недоступно', 404);
             }
             $row = $db->fetchOne("SELECT inviter_id,recipient_id,role,
