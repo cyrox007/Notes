@@ -10,7 +10,8 @@
   "dependencies": [],
   "capabilities": [
     "workspace.tasks",
-    "workspace.tasks.calendar-links"
+    "workspace.tasks.calendar-links",
+    "workspace.tasks.shared-task-links"
   ],
   "package": {
     "bundled": true,

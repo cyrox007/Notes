@@ -326,7 +326,9 @@ final class WorkspaceService implements WorkspaceAccessProvider
         $this->validateUid($uid);
         if ($resourceUid === '' || strlen($resourceUid) > 64 || preg_match('/[\x00-\x1F\x7F]/', $resourceUid)
             || $expectedVersion < 1) throw new InvalidArgumentException('Некорректная связь');
-        $provider = $this->resourceProvider($type);
+        // Тип общей задачи сохраняет ссылку даже при временно выключенном Tasks:
+        // владелец рабочего пространства всё равно может снять её по известному UID.
+        $provider = $type === 'shared_task' ? null : $this->resourceProvider($type);
         $db = $this->db();
         $commands = new MutationCommandStore();
         $hash = $commands->requestHash(['type' => $type, 'uid' => $resourceUid, 'attach' => $attach, 'version' => $expectedVersion]);
@@ -335,7 +337,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
             $db->fetchOne('SELECT uid FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
             $access = $this->requireWorkspaceAccess($actorId, $uid, true);
             // Снятие недоступной ссылки допустимо, чтобы отозванный ресурс не застревал в проекте.
-            if ($attach) $provider->resolveCalendarLinkTarget($actorId, $resourceUid);
+            if ($attach) ($provider ?? $this->resourceProvider($type))->resolveCalendarLinkTarget($actorId, $resourceUid);
             $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces', 'workspace.link', 'workspace', $uid, $hash);
             if (!$receipt['owner']) {
                 $result = $commands->storedResponse($receipt['record']);
@@ -369,6 +371,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
     {
         $name = match ($type) {
             'task' => 'workspace.tasks.calendar-links', 'note' => 'workspace.notes.calendar-links',
+            'shared_task' => 'workspace.tasks.shared-task-links',
             'file' => 'workspace.files.calendar-links', 'event' => 'workspace.calendar.calendar-links',
             default => throw new InvalidArgumentException('Тип ресурса пока не поддерживается'),
         };

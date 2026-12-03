@@ -591,9 +591,18 @@ final class TaskBoardService
     }
 
     /** @return array<string,mixed> */
-    public function taskForUser(int $userId, string $taskUid): array
+    public function taskForUser(int $userId, string $taskUid, bool $sharedAudienceOnly = false): array
     {
         $this->ensureSchema();
+        // Граница Workspace не принимает закрытую доску, доступную одному владельцу.
+        // Остальные потребители сохраняют исходную проверку ACL без этого ограничения.
+        $audience = $sharedAudienceOnly ? "
+               AND (b.audience = 'all_active' OR (b.audience = 'members' AND EXISTS (
+                   SELECT 1 FROM task_board_members shared_member
+                   INNER JOIN users participant ON participant.id = shared_member.user_id
+                       AND participant.is_active = 1 AND participant.account_status = 'active'
+                   WHERE shared_member.board_id = b.id AND shared_member.user_id <> b.owner_user_id
+               )))" : '';
         $row = $this->db->fetchOne(
             "SELECT i.*,b.uid AS board_uid
              FROM task_board_items i
@@ -601,8 +610,8 @@ final class TaskBoardService
              LEFT JOIN task_board_members bm ON bm.board_id = b.id AND bm.user_id = :user_id_member
              INNER JOIN users me ON me.id = :user_id_active AND me.is_active = 1 AND me.account_status = 'active'
              WHERE i.uid = :task_uid AND i.is_deleted = 0
-               AND (b.owner_user_id = :user_id_owner OR bm.user_id IS NOT NULL OR b.audience = 'all_active')
-             LIMIT 1",
+               AND (b.owner_user_id = :user_id_owner OR bm.user_id IS NOT NULL OR b.audience = 'all_active')"
+               . $audience . ' LIMIT 1',
             [
                 ':user_id_member' => $userId,
                 ':user_id_active' => $userId,

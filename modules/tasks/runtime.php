@@ -41,6 +41,7 @@ $files = [
     '/controllers/TaskBoardController.php',
     '/TasksCapability.php',
     '/TasksCalendarLinkProvider.php',
+    '/SharedTaskLinkProvider.php',
     '/TasksRuntimeProvider.php',
 ];
 
