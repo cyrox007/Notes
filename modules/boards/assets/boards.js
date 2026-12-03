@@ -1176,6 +1176,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         }
         detail.hidden = false;
         viewBoard(board, objectUid);
+        setDiscussionControls();
         if (!keepCurrent) {
             if (history.board !== board.uid || history.version !== board.version) resetHistory(board);
             setCanvasStatus('Все изменения сохранены','saved');
@@ -1206,6 +1207,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         canvasPending = null;
         canvasDraft = null;
         clearConflict();
+        wipeDiscussions();
         resetHistory(null);
         detail.hidden = true;
         viewBoard();
@@ -1233,7 +1235,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             if (changed || JSON.stringify(board) !== JSON.stringify(newer)) {
                 applyBoard(newer,viewBoard.selection(),true);
                 if (newer.version !== board.version) {
-                    resetHistory(newer);
+                    if (discussions.open) readDiscussions();
+                    if (history.board===board.uid && history.version===board.version && newer.access_role===board.access_role &&
+                        newer.state===board.state && JSON.stringify(newer.objects)===JSON.stringify(board.objects)) {
+                        history.version = newer.version;
+                        updateCanvasControls();
+                    } else resetHistory(newer);
                     setCanvasStatus('Показана новая сохранённая версия доски','saved');
                 }
             }
@@ -1253,6 +1260,208 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         if (document.hidden) viewBoard.showPeers([]);
         else { syncAt = 0; syncBoard(); }
     });
+
+    const discussions = find('discussions');
+    const threadList = find('thread-list');
+    const threadCreate = find('thread-create');
+    const threadReply = find('thread-reply');
+    const threadStatus = find('discussion-status');
+    const threadDetail = find('thread-detail');
+    const threadToggle = find('thread-toggle');
+    const boardUidPattern = /^[a-f0-9]{32}$/;
+    let discussionBoard = null, threadListPage = 1, replyPage = 1, activeThread = null, threadEpoch = 0;
+    let pendingDiscussion = null, ignoreDiscussionToggle = false;
+
+    function canDiscuss() {
+        return selected?.state === 'active' && ['owner','commenter','editor'].includes(selected.access_role);
+    }
+
+    function hasDiscussionDraft() {
+        return Boolean(threadCreate.elements.body.value.trim() || threadReply.elements.body.value.trim());
+    }
+
+    function discussionLabel(anchor) {
+        const object = selected?.objects?.find(o=>o.uid===anchor);
+        if (!object) return 'Объект удалён или недоступен';
+        const kinds = {frame:'Фрейм',area:'Область',sticky:'Стикер',text:'Текст',connector:'Соединитель',
+            link:'Ссылка',image:'Изображение',file:'Вложение'};
+        return (kinds[object.type] ?? 'Объект') + ' · ' + (object.text || object.caption || object.uid.slice(0,8)).slice(0,80);
+    }
+
+    function threadAuthor(author) {
+        return author ? 'ID ' + author : 'Удалённый пользователь';
+    }
+
+    function wipeDiscussions() {
+        ++threadEpoch;
+        discussionBoard = null;
+        pendingDiscussion = null;
+        activeThread = null;
+        threadListPage = replyPage = 1;
+        discussions.open = false;
+        discussions.hidden = true;
+        threadDetail.hidden = true;
+        threadList.replaceChildren();
+        find('thread-replies').replaceChildren();
+        find('thread-body').textContent = '';
+        find('thread-author').textContent = '';
+        find('thread-anchor').textContent = '';
+        find('thread-state').textContent = '';
+        threadStatus.textContent = '';
+        threadCreate.reset();
+        threadReply.reset();
+    }
+
+    function setDiscussionControls() {
+        if (!selected || selected.state === 'deleted') { wipeDiscussions(); return; }
+        if (discussionBoard !== selected.uid) {
+            wipeDiscussions();
+            discussionBoard = selected.uid;
+        }
+        discussions.hidden = false;
+        threadCreate.hidden = !canDiscuss() || !selected.objects.length;
+        const chosen = threadCreate.elements.anchor.value || viewBoard.selection()[0];
+        const ids = selected.objects.map(o=>o.uid);
+        threadCreate.elements.anchor.replaceChildren(new Option('Выберите объект',''),
+            ...ids.map(uid=>new Option(discussionLabel(uid),uid)));
+        if (ids.includes(chosen)) threadCreate.elements.anchor.value = chosen;
+        if (activeThread) {
+            const allowed = canDiscuss();
+            threadReply.hidden = !allowed || Boolean(activeThread.resolved_at);
+            threadToggle.hidden = !allowed || (selected.access_role==='commenter'
+                && Number(activeThread.author_id)!==Number(root.dataset.viewerId));
+            find('thread-anchor').textContent = discussionLabel(activeThread.anchor_uid);
+        }
+    }
+
+    function threadUrl(uid, page, thread = null) {
+        const params = new URLSearchParams({page});
+        if (thread) params.set('thread',thread);
+        return root.dataset.discussionsUrl.replace('BOARD_UID',uid) + '?' + params;
+    }
+
+    async function readDiscussions(page = threadListPage, thread = activeThread?.uid, replies = replyPage) {
+        const board = selected;
+        if (!board || !discussions.open) return;
+        const epoch = ++threadEpoch;
+        try {
+            const [listing, result] = await Promise.all([request(threadUrl(board.uid,page)),
+                thread ? request(threadUrl(board.uid,replies,thread)) : null]);
+            if (epoch !== threadEpoch || scope.disposed || selected?.uid !== board.uid || !discussions.open) return;
+            threadListPage = listing.page;
+            threadList.replaceChildren(...listing.items.map(entry=>{
+                const item = document.createElement('li');
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'ui-button ui-button--secondary';
+                button.dataset.thread = entry.uid;
+                button.textContent = (entry.resolved_at ? 'Закрыто: ' : '') + entry.body.slice(0,100);
+                item.append(button,document.createTextNode(' ' + discussionLabel(entry.anchor_uid)));
+                return item;
+            }));
+            find('thread-prev').hidden = listing.page <= 1;
+            find('thread-next').hidden = !listing.has_more;
+            threadStatus.textContent = listing.items.length ? '' : 'Обсуждений пока нет.';
+            if (!result) return;
+            activeThread = result.thread;
+            replyPage = result.page;
+            threadDetail.hidden = false;
+            find('thread-body').textContent = activeThread.body;
+            find('thread-author').textContent = threadAuthor(activeThread.author_id);
+            find('thread-state').textContent = activeThread.resolved_at ? 'Обсуждение закрыто' : 'Обсуждение открыто';
+            threadToggle.textContent = activeThread.resolved_at ? 'Открыть обсуждение снова' : 'Закрыть обсуждение';
+            find('thread-replies').replaceChildren(...result.replies.map(entry=>{
+                const node = document.createElement('li');
+                const name = document.createElement('strong');
+                const text = document.createElement('p');
+                name.textContent = threadAuthor(entry.author_id);
+                text.className = 'board-discussion__text';
+                text.textContent = entry.body;
+                node.append(name,text);
+                return node;
+            }));
+            find('reply-prev').hidden = replyPage <= 1;
+            find('reply-next').hidden = !result.has_more;
+            setDiscussionControls();
+        } catch (error) {
+            if (scope.disposed || epoch !== threadEpoch || selected?.uid !== board.uid) return;
+            if ([401,403].includes(error.status)) removeBoardAccess(error);
+            else if (error.status === 404) {
+                try { await request(root.dataset.showUrl.replace('BOARD_UID',board.uid)); }
+                catch (accessError) {
+                    if (epoch === threadEpoch && selected?.uid===board.uid && [401,403,404].includes(accessError.status)) removeBoardAccess(accessError);
+                    return;
+                }
+                if (epoch === threadEpoch && selected?.uid===board.uid) threadStatus.textContent = 'Обсуждение не найдено или недоступно.';
+            } else threadStatus.textContent = error.message || 'Не удалось загрузить обсуждения.';
+        }
+    }
+
+    function sendDiscussion(action, form = null) {
+        if (!canDiscuss() || busy || !canLeaveCanvas()) return;
+        const board = selected;
+        const comment = form?.elements.body.value.trim();
+        const anchor = action==='thread_open' ? form.elements.anchor.value : null;
+        const target = action==='thread_open' ? null : activeThread?.uid;
+        if (action==='thread_open' ? !boardUidPattern.test(anchor) : !target) return;
+        run(async ()=>{
+            // A confirmed-but-lost response must still retry the original ID, even after sync sees a newer version.
+            const key = JSON.stringify([board.uid,action,target,anchor,comment]);
+            if (pendingDiscussion?.key !== key) {
+                pendingDiscussion = {key,body:{action,command_id:id(),expected_version:board.version,thread_uid:target ?? id(),
+                    ...(anchor ? {anchor_uid:anchor} : {}),...(comment===undefined ? {} : {comment})}};
+            }
+            const operation = pendingDiscussion.body;
+            try {
+                const result = await request(root.dataset.commandUrl.replace('BOARD_UID',board.uid),operation);
+                pendingDiscussion = null;
+                if (form) form.elements.body.value = '';
+                await show(board.uid,viewBoard.selection(),true);
+                if (history.board===board.uid && history.version===board.version && selected.version===result.version) {
+                    history.version = result.version; // A discussion does not modify canvas objects.
+                    updateCanvasControls();
+                } else resetHistory(selected);
+                await readDiscussions(1,result.thread_uid,1);
+                return ({thread_open:'Обсуждение создано.',thread_reply:'Ответ отправлен.',
+                    thread_resolve:'Обсуждение закрыто.',thread_reopen:'Обсуждение снова открыто.'})[action];
+            } catch (error) {
+                if ([401,403,404,409,422].includes(error.status)) pendingDiscussion = null;
+                if ([401,404].includes(error.status)) {
+                    try { await request(root.dataset.showUrl.replace('BOARD_UID',board.uid)); }
+                    catch (accessError) { if ([401,403,404].includes(accessError.status)) removeBoardAccess(accessError); }
+                }
+                if (error.status === 409) {
+                    await show(board.uid,viewBoard.selection(),true);
+                    resetHistory(selected);
+                    await readDiscussions();
+                }
+                threadStatus.textContent = error.status ? error.message : 'Нет связи. Текст сохранён в открытой вкладке, повторите отправку.';
+                return threadStatus.textContent;
+            }
+        });
+    }
+
+    scope.listen(discussions,'toggle',()=>{
+        if (ignoreDiscussionToggle) { ignoreDiscussionToggle = false; return; }
+        if (discussions.open) readDiscussions();
+        else ++threadEpoch;
+    });
+    scope.listen(threadList,'click',event=>{
+        const target = event.target.closest('button[data-thread]')?.dataset.thread;
+        if (!target) return;
+        if (threadReply.elements.body.value.trim() && activeThread?.uid !== target) {
+            threadStatus.textContent = 'Отправьте или очистите черновик ответа перед сменой обсуждения.';
+            return;
+        }
+        readDiscussions(threadListPage,target,1);
+    });
+    scope.listen(find('thread-prev'),'click',()=>readDiscussions(threadListPage-1));
+    scope.listen(find('thread-next'),'click',()=>readDiscussions(threadListPage+1));
+    scope.listen(find('reply-prev'),'click',()=>readDiscussions(threadListPage,activeThread?.uid,replyPage-1));
+    scope.listen(find('reply-next'),'click',()=>readDiscussions(threadListPage,activeThread?.uid,replyPage+1));
+    scope.listen(threadCreate,'submit',event=>{event.preventDefault(); sendDiscussion('thread_open',threadCreate);});
+    scope.listen(threadReply,'submit',event=>{event.preventDefault(); sendDiscussion('thread_reply',threadReply);});
+    scope.listen(threadToggle,'click',()=>sendDiscussion(activeThread?.resolved_at ? 'thread_reopen' : 'thread_resolve'));
 
     function actionButton(caption, operation) {
         const button = document.createElement('button');
@@ -1435,7 +1644,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     scope.listen(find('save-retry'),'click',retryCanvas);
     scope.listen(window,'online',retryCanvas);
     scope.listen(window,'beforeunload',event=>{
-        if (!canvasPending && !canvasDraft && !conflict) return;
+        if (!canvasPending && !canvasDraft && !conflict && !hasDiscussionDraft()) return;
         event.preventDefault();
         event.returnValue = '';
     });
@@ -1443,6 +1652,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     function mutate(action, board, title = null, fields = {}, retained = null) {
         if (action.startsWith('object_')) { queueCanvas(action,board,fields,retained); return; }
         if (!canLeaveCanvas()) return;
+        if (hasDiscussionDraft() && (['create','duplicate','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
+            threadStatus.textContent = 'Отправьте или очистите черновик комментария перед этим действием.';
+            return;
+        }
         if (conflict && (['create','duplicate','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
             setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения','unsaved');
             return;
@@ -1498,11 +1711,30 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         detail.hidden = true;
         viewBoard();
         query = {state:filter.elements.state.value,q:filter.elements.q.value.trim()};
-        run(async () => { await loadList(); await loadInbox(); });
+        run(async () => {
+        await loadList();
+        await loadInbox();
+        const params = new URLSearchParams(location.search);
+        const board = params.get('board');
+        const thread = params.get('thread');
+        if (board && boardUidPattern.test(board)) {
+            await show(board);
+            if (thread && boardUidPattern.test(thread) && !discussions.hidden) {
+                ignoreDiscussionToggle = true;
+                discussions.open = true;
+                await readDiscussions(1,thread,1);
+                if (!threadDetail.hidden) threadDetail.scrollIntoView({block:'nearest'});
+            }
+        }
+    });
     });
     scope.listen(list,'click',(event) => {
         const button = event.target.closest('button[data-uid]');
         if (!button || !canLeaveCanvas()) return;
+        if (hasDiscussionDraft() && selected?.uid !== button.dataset.uid) {
+            threadStatus.textContent = 'Отправьте или очистите черновик комментария перед сменой доски.';
+            return;
+        }
         if (conflict && selected?.uid !== button.dataset.uid) {
             setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения перед сменой доски','unsaved');
             return;
@@ -1524,5 +1756,20 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     });
     scope.listen(find('inbox-prev'),'click',() => run(() => loadInbox(inboxPage - 1)));
     scope.listen(find('inbox-next'),'click',() => run(() => loadInbox(inboxPage + 1)));
-    run(async () => { await loadList(); await loadInbox(); });
+    run(async () => {
+        await loadList();
+        await loadInbox();
+        const params = new URLSearchParams(location.search);
+        const board = params.get('board');
+        const thread = params.get('thread');
+        if (board && boardUidPattern.test(board)) {
+            await show(board);
+            if (thread && boardUidPattern.test(thread) && !discussions.hidden) {
+                ignoreDiscussionToggle = true;
+                discussions.open = true;
+                await readDiscussions(1,thread,1);
+                if (!threadDetail.hidden) threadDetail.scrollIntoView({block:'nearest'});
+            }
+        }
+    });
 });

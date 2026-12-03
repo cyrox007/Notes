@@ -513,7 +513,7 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
-    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1') {
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const guest = await browser.newPage({viewport:{width:1280,height:800}});
@@ -545,6 +545,7 @@ try {
             'Выдача доступа должна оставаться защищённой CSRF');
         const testFiles = process.env.E2E_VISUAL_BOARDS_FILES === '1';
         const testCollab = process.env.E2E_VISUAL_BOARDS_COLLAB === '1';
+        const testDiscussions = process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1';
         if (testCollab) assert.equal((await guest.request.post(url+'/sync/',{data:{cursor:null,selection:[]}})).status(),403,
             'Синхронизация не должна обходить CSRF');
         let privateHref, sharedHref, textHref;
@@ -608,9 +609,17 @@ try {
             await waitFeedback(page,'Объект сохранён.');
             assert.equal(await world.locator('.board-file-card__link').count(),4);
         }
+        if (testDiscussions) {
+            const form = boards.locator('[data-board-object-form]');
+            await form.locator('[name="kind"]').selectOption('area');
+            await form.locator('[name="region_name"]').fill('Область ревью');
+            await form.locator('[data-board-object-save]').click();
+            await waitFeedback(page,'Объект сохранён.');
+            assert.equal((await guest.request.get(url+'/discussions/')).status(),404);
+        }
         const invite = boards.locator('[data-board-invite]');
         await invite.locator('[name="subject"]').fill(accountId);
-        await invite.locator('[name="role"]').selectOption('editor');
+        await invite.locator('[name="role"]').selectOption(testDiscussions ? 'commenter' : 'editor');
         await invite.getByRole('button',{name:'Пригласить'}).click();
         await waitFeedback(page,'Приглашение создано.');
         await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
@@ -682,6 +691,76 @@ try {
             await page.locator('[data-board-title]').click();
             await ownerWorld.getByText('Решённый вручную вариант',{exact:true}).waitFor();
         }
+        if (testDiscussions) {
+            const opened = guestBoards.locator('[data-board-discussions]');
+            await opened.locator('summary').click();
+            const creation = opened.locator('[data-board-thread-create]');
+            const objects = (await (await page.request.get(url)).json()).objects;
+            assert.equal(objects[0].type,'area');
+            await creation.locator('[name="anchor"]').selectOption(objects[0].uid);
+            const literal = 'Согласовать <img src=x> как текст';
+            await creation.locator('[name="body"]').fill(literal);
+            await creation.getByRole('button',{name:'Начать обсуждение'}).click();
+            await waitFeedback(guest,'Обсуждение создано.');
+            const panel = opened.locator('[data-board-thread-detail]');
+            assert.equal(await panel.locator('[data-board-thread-body]').textContent(),literal);
+            assert.equal(await panel.locator('img').count(),0,'Комментарий не должен разбираться как разметка');
+            const inbox = await (await page.request.get(base+'/api/notifications/?category=boards.discussions')).json();
+            assert.equal(inbox.items.length,1);
+            const info = inbox.items[0];
+            assert.equal(info.delivery.state,'none');
+            assert.ok(!info.body.includes(literal));
+            assert.match(info.target_path,/\/boards\/\?board=[a-f0-9]{32}&thread=[a-f0-9]{32}$/);
+            await page.getByRole('button',{name:'Центр уведомлений',exact:true}).click();
+            const item = page.locator('[data-notification-list] article').filter({hasText:'Новое обсуждение на доске'});
+            await item.getByRole('button',{name:'Открыть связанный объект'}).click();
+            const ownerPanel = boards.locator('[data-board-thread-detail]');
+            await ownerPanel.getByText(literal,{exact:true}).waitFor();
+            assert.match(await ownerPanel.locator('[data-board-thread-anchor]').textContent(),/Область ревью/);
+            const answer = ownerPanel.locator('[data-board-thread-reply]');
+            const sent = [];
+            const isBoardWrite = candidate => candidate.pathname.replace(/\/$/,'')===new URL(url).pathname.replace(/\/$/,'');
+            await page.route(isBoardWrite, async route=>{
+                if (route.request().method()!=='POST' || route.request().postDataJSON().action!=='thread_reply') return route.continue();
+                sent.push(route.request().postDataJSON().command_id);
+                const stored = await route.fetch();
+                assert.equal(stored.status(),200);
+                if (sent.length===1) await route.abort('failed');
+                else await route.fulfill({response:stored});
+            });
+            await answer.locator('[name="body"]').fill('Проверено владельцем.');
+            await answer.getByRole('button',{name:'Отправить ответ'}).click();
+            await ownerPanel.locator('..').getByText(/Нет связи\. Текст сохранён/).waitFor();
+            await panel.getByText('Проверено владельцем.',{exact:true}).waitFor();
+            const updated = (await (await page.request.get(url)).json()).version;
+            await page.locator('[data-board-title]').click();
+            await page.waitForFunction(version=>document.querySelector('[data-board-state]').textContent.includes('версия '+version+' ·'),updated);
+            await answer.getByRole('button',{name:'Отправить ответ'}).click();
+            await waitFeedback(page,'Ответ отправлен.');
+            await page.unroute(isBoardWrite);
+            assert.equal(sent.length,2);
+            assert.equal(sent[0],sent[1],'Потеря подтверждения не должна создавать новый ответ');
+            assert.equal((await (await page.request.get(url)).json()).version,updated);
+            const prefs = await (await page.request.get(base+'/api/notifications/preferences/')).json();
+            assert.ok(prefs.subscriptions.find(s=>s.category==='boards.discussions')?.in_app_only);
+            assert.equal(await panel.getByText('Проверено владельцем.',{exact:true}).count(),1);
+            await ownerPanel.getByRole('button',{name:'Закрыть обсуждение',exact:true}).click();
+            await waitFeedback(page,'Обсуждение закрыто.');
+            await panel.getByText('Обсуждение закрыто',{exact:true}).waitFor();
+            assert.equal(await panel.locator('[data-board-thread-reply]').isVisible(),false);
+            await ownerPanel.getByRole('button',{name:'Открыть обсуждение снова',exact:true}).click();
+            await waitFeedback(page,'Обсуждение снова открыто.');
+            await panel.locator('[data-board-thread-reply]').waitFor();
+            await boards.getByRole('button',{name:'Отозвать доступ'}).click();
+            await waitFeedback(page,'Доступ отозван.');
+            await guestBoards.locator('[data-board-detail]').waitFor({state:'hidden'});
+            assert.equal((await guest.request.get(url+'/discussions/')).status(),404);
+            assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker,'Переход из уведомления перезагрузил документ');
+            assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
+            assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+            assert.deepEqual(errors,[]);
+            console.log('Visual Boards discussions: two sessions, area, literal text, in-app link, replies, resolve/reopen and revoke; Chromium '+browser.version());
+        } else {
         assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
         assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
         await guestBoards.locator('[data-board-edit] [name="title"]').fill(title + ' обновлена');
@@ -704,6 +783,7 @@ try {
         assert.deepEqual(errors,[]);
         console.log((testCollab ? 'Visual Boards collaboration: two sessions, presence, cursor, selection, stale command and revocation; Chromium '
             : 'Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; Chromium ') + browser.version());
+        }
     } else if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
         const noteUid = process.env.E2E_LINK_NOTE_UID;
         const fileUid = process.env.E2E_LINK_FILE_UID;

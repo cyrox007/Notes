@@ -6,6 +6,7 @@ require_once $root . '/core/RuntimeAutoloader.php';
 \Core\RuntimeAutoloader::register($root);
 require_once $root . '/modules/boards/services/BoardAccessService.php';
 require_once $root . '/modules/boards/services/BoardObjectService.php';
+require_once $root . '/modules/boards/services/BoardDiscussionService.php';
 require_once $root . '/modules/boards/services/BoardMetadataService.php';
 
 use Core\DatabaseManager;
@@ -38,12 +39,13 @@ $migration = file_get_contents($root . '/database/migrations/20261203_boards_met
 $accessMigration = file_get_contents($root . '/database/migrations/20261203_boards_sharing.sql');
 $objectsMigration = file_get_contents($root . '/database/migrations/20261203_boards_objects.sql');
 $presenceMigration = file_get_contents($root . '/database/migrations/20261204_boards_presence.sql');
-checkBoard($fresh === $migration . "\n" . $accessMigration . "\n" . $objectsMigration . "\n" . $presenceMigration, 'Расхождение новой установки и миграции');
+$discussionMigration = file_get_contents($root . '/database/migrations/20261204_boards_discussions.sql');
+checkBoard($fresh === $migration . "\n" . $accessMigration . "\n" . $objectsMigration . "\n" . $presenceMigration . "\n" . $discussionMigration, 'Расхождение новой установки и миграции');
 foreach (['', 'boards_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
         [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
-    $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active');
+    $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',deletion_requested_at DATETIME DEFAULT NULL,anonymized_at DATETIME DEFAULT NULL);
         CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32));
         CREATE TABLE permissions(id INT AUTO_INCREMENT PRIMARY KEY,code VARCHAR(96) UNIQUE,module_id VARCHAR(64),description TEXT);
         CREATE TABLE user_roles(user_id INT,role_id INT);
@@ -51,7 +53,8 @@ foreach (['', 'boards_'] as $prefix) {
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,2),(4,1)");
     try {
-        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration . $objectsMigration . $presenceMigration);
+        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration . $objectsMigration . $presenceMigration . $discussionMigration);
+        $pdo->exec(file_get_contents($root . '/database/notifications_schema.sql'));
         $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
         $db = DatabaseManager::forConnection($pdo);
         $service = new BoardMetadataService($db);
@@ -292,12 +295,45 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'duplicate','object-clone-board',$boardVersion(),copyUid:$objectCopy);
         checkBoard($service->show(1,$objectCopy)['objects'] == [$a,$b,$wire], 'Копия потеряла объекты или связь');
         rejectBoard(404, fn () => $guest->show(2,$objectCopy));
+        $thread = str_repeat('4',32);
+        $rev = $boardVersion();
+        $opened = fn () => $guest->change(2,$uid,'thread_open','boards-thread-open',$rev,thread:$thread,
+            anchor:$a['uid'],comment:'Тест <img src=x>');
+        checkBoard($opened()['version'] === $rev+1 && $opened()['replayed'],'Создание обсуждения не идемпотентно');
+        rejectBoard(404, fn () => $guest->discussions(4,$uid,$thread,1));
+        rejectBoard(404, fn () => $guest->discussions(2,$other,$thread,1));
+        rejectBoard(422, fn () => $guest->change(2,$uid,'thread_reply','boards-empty-reply',$boardVersion(),
+            thread:$thread,comment:'  '));
+        $reply = fn () => $service->change(1,$uid,'thread_reply','boards-owner-reply',$rev+1,
+            thread:$thread,comment:"Первый\nответ");
+        checkBoard($reply()['version'] === $rev+2 && $reply()['replayed'],'Повторил ответ или потерял версию');
+        $discussion = $guest->discussions(2,$uid,$thread,1);
+        checkBoard($discussion['thread']['body'] === 'Тест <img src=x>' && count($discussion['replies']) === 1,
+            'Содержимое или повтор обсуждения потерян');
+        $guest->change(2,$uid,'thread_resolve','boards-thread-close',$boardVersion(),thread:$thread);
+        checkBoard($service->discussions(1,$uid,$thread,1)['thread']['resolved_at'] !== null,'Обсуждение не закрыто');
+        rejectBoard(409, fn () => $service->change(1,$uid,'thread_reply','boards-closed-reply',$boardVersion(),thread:$thread,comment:'Нет'));
+        $service->change(1,$uid,'thread_reopen','boards-thread-reopen',$boardVersion(),thread:$thread);
+        $db->execute("INSERT INTO notification_subscriptions(user_id,category,enabled,email_enabled) VALUES(2,'boards.discussions',1,1)");
+        $db->execute("INSERT INTO notification_channel_configs(channel,label,config_json,enabled) VALUES('email','Test','{}',1)");
+        $service->change(1,$uid,'thread_reply','boards-notify-private',$boardVersion(),thread:$thread,comment:'Текст не выносить');
+        checkBoard((int) $db->fetchValue("SELECT COUNT(*) FROM notifications WHERE target_path LIKE '/boards/%'") === 5
+            && (int) $db->fetchValue("SELECT COUNT(*) FROM notifications WHERE body LIKE '%Текст не выносить%'") === 0
+            && (int) $db->fetchValue('SELECT COUNT(*) FROM notification_delivery_jobs') === 0,
+            'Неверные адресаты, повтор либо внешняя очередь обсуждения');
+        $pdo->exec($discussionMigration);
         $service->change(1,$uid,'revoke_member','object-revoke-editor',$boardVersion(),subject:2);
         rejectBoard(404, $put);
+        rejectBoard(404, fn () => $guest->discussions(2,$uid,$thread,1));
+        $service->change(1,$uid,'thread_reply','boards-notify-revoked',$boardVersion(),thread:$thread,comment:'После отзыва');
+        checkBoard((int) $db->fetchValue("SELECT COUNT(*) FROM notifications WHERE target_path LIKE '/boards/%'") === 5,
+            'Отозванный участник получил уведомление');
         $invite($boardVersion(),'object-share-viewer');
         $ticket = $guest->invitations(2,1)['items'][0]['invite_uid'];
         $guest->change(2,$uid,'accept','object-accept-viewer',$boardVersion(),invitation:$ticket);
         checkBoard(count($guest->show(2,$uid)['objects']) === 3,'Просмотр не показал объекты');
+        rejectBoard(403, fn () => $guest->change(2,$uid,'thread_reply','boards-viewer-reply',$boardVersion(),
+            thread:$thread,comment:'Нельзя'));
         rejectBoard(403, fn () => $guest->change(2,$uid,'object_batch','editor-viewer-batch',$boardVersion(),objectBatch:[$a]));
         rejectBoard(403, fn () => $guest->change(2,$uid,'object_remove','object-viewer-remove',$boardVersion(),objectUid:$a['uid']));
         $service->change(1,$uid,'archive','object-archive-board',$boardVersion());
@@ -309,18 +345,30 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'object_remove','object-remove-shape',$boardVersion(),objectUid:$a['uid']);
         checkBoard($service->show(1,$uid)['objects'] == [$b] && count($service->show(1,$objectCopy)['objects']) === 3,
             'Удаление потеряло независимую копию или оставило висячий соединитель');
+        checkBoard(count($service->discussions(1,$uid,$thread,1)['replies']) === 3,'Удаление объекта уничтожило обсуждение');
+        $service->change(1,$uid,'invite','discussion-commenter-invite',$boardVersion(),subject:4,role:'commenter');
+        $inviteCommenter = $guest->invitations(4,1)['items'][0]['invite_uid'];
+        $guest->change(4,$uid,'accept','discussion-commenter-accept',$boardVersion(),invitation:$inviteCommenter);
+        rejectBoard(403,fn () => $guest->change(4,$uid,'thread_resolve','discussion-alien-close',$boardVersion(),thread:$thread));
+        $own = str_repeat('5',32);
+        $guest->change(4,$uid,'thread_open','discussion-own-open',$boardVersion(),thread:$own,anchor:$b['uid'],comment:'Моя ветка');
+        $guest->change(4,$uid,'thread_resolve','discussion-own-close',$boardVersion(),thread:$own);
+        checkBoard($guest->discussions(4,$uid,$own,1)['thread']['resolved_at'] !== null,'Комментатор не закрыл собственную ветку');
+        rejectBoard(404,fn () => $guest->change(4,$uid,'thread_open','discussion-missing-anchor',$boardVersion(),
+            thread:str_repeat('6',32),anchor:$a['uid'],comment:'Больше нет'));
         $service->change(1,$uid,'delete','object-trash-board',$boardVersion());
         checkBoard(!isset($service->show(1,$uid)['objects']), 'Корзина раскрыла холст');
         rejectBoard(404, fn () => $guest->show(2,$uid));
         $pdo->exec("UPDATE users SET is_active=0,account_status='deactivated' WHERE id=1");
         rejectBoard(403, $add);
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 4, 'Деактивация уничтожила доску');
+        $pdo->exec('DELETE FROM notifications WHERE recipient_user_id=2');
         $pdo->exec('DELETE FROM users WHERE id=2');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_board_presence WHERE user_id=2') === 0, 'Каскад не удалил присутствие');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=2') === 0, 'Каскад физического purge не сработал');
         echo '[OK] Личные/общие визуальные доски, приглашения, отзыв, изоляция, версии и политика аккаунта; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['notification_sms_quota','notification_action_tokens','notification_receipt_attestations','notification_push_subscriptions','notification_runtime_state','notification_delivery_attempts','notification_delivery_jobs','notification_channel_configs','notification_subscriptions','notifications','notification_events','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

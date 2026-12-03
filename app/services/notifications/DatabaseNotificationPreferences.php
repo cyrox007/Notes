@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Notifications;
 
 require_once dirname(__DIR__, 3) . '/core/DatabaseManager.php';
+require_once __DIR__ . '/NotificationEvent.php';
 require_once __DIR__ . '/NotificationEmailRecipientResolver.php';
 require_once __DIR__ . '/DatabaseNotificationEmailRecipientResolver.php';
 
@@ -87,6 +88,9 @@ final class DatabaseNotificationPreferences
         $this->assertEligibleUser($userId);
         $this->assertPayloadKeys($payload);
         $category = $this->category($payload['category'] ?? null);
+        if (NotificationEvent::isInAppOnly($category)) {
+            throw new InvalidArgumentException('Эта категория доступна только в центре уведомлений Workspace');
+        }
 
         $hasExternalChange = array_key_exists('external_enabled', $payload);
         $hasChannelChange = array_key_exists('channels', $payload);
@@ -310,6 +314,8 @@ final class DatabaseNotificationPreferences
      */
     private function subscriptionState(string $category, ?array $row, array $availability): array
     {
+        $inAppOnly = NotificationEvent::isInAppOnly($category);
+        if ($inAppOnly) $row = null;
         $externalEnabled = (int) ($row['enabled'] ?? 0) === 1;
         $channels = [];
         $effective = [];
@@ -329,6 +335,7 @@ final class DatabaseNotificationPreferences
             'category' => $category,
             'in_app_enabled' => true,
             'external_enabled' => $externalEnabled,
+            ...($inAppOnly ? ['in_app_only'=>true] : []),
             'channels' => $channels,
             'effective_channels' => $effective,
         ];
