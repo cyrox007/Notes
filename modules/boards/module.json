@@ -14,5 +14,9 @@
     "tables": ["visual_boards"],
     "schemas": ["database/boards_schema.sql"],
     "migrations": ["database/migrations/20261203_boards_metadata.sql"]
+  },
+  "background": {
+    "account_purge_guard": "none",
+    "retention_cleanup": "none"
   }
 }
