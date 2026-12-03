@@ -208,11 +208,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const palette = {yellow:'#fef08a',blue:'#93c5fd',green:'#86efac',pink:'#f9a8d4',white:'#ffffff',ink:'#302c35'};
         const strokes = {yellow:'#785716',blue:'#1e40af',green:'#166534',pink:'#9d174d',white:'#64748b',ink:'#302c35'};
         const labels = {sticky:'Стикер',text:'Текст',rectangle:'Прямоугольник',ellipse:'Овал',diamond:'Ромб',
-            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель',frame:'Фрейм',area:'Область'};
+            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель',image:'Изображение',file:'Вложение',link:'Ссылка на файл',frame:'Фрейм',area:'Область'};
         const regionType = type => type === 'frame' || type === 'area';
         const isRegion = o => regionType(o.type);
+        const fileType = type => ['image','file','link'].includes(type);
         const hasBox = o => 'width' in o;
-        const isBlock = o => hasBox(o) && !isRegion(o);
+        const isBlock = o => hasBox(o) && !isRegion(o) && !fileType(o.type);
         const boxRotation = o => o.rotation ? `rotate(${o.rotation} ${o.x+o.width/2} ${o.y+o.height/2})` : '';
         const spanType = (type) => type === 'line' || type === 'arrow';
         const svg = (tag, values = {}, text = null) => {
@@ -250,6 +251,52 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const ordered = (objects) => [...objects].sort((a,b) => layer(a)-layer(b));
         const polyline = (points) => points.map(p=>p.join(',')).join(' ');
 
+        function fileUrl(href) {
+            if (typeof href !== 'string' || !/^\/files\/(?:get\/[1-9][0-9]*\/|spaces\/global\/download\/[1-9][0-9]*\/(?:\?preview=1)?)$/.test(href)) {
+                return null;
+            }
+            const [path,query] = href.split('?');
+            return window.wspace.path(path) + (query ? '?' + query : '');
+        }
+        function renderFile(group,o,stroke) {
+            const {x,y,width,height} = o;
+            const href = fileUrl(o.file?.href);
+            const preview = fileUrl(o.file?.preview_href);
+            group.append(svg('rect',{x,y,width,height,rx:4,fill:'#f8fafc',stroke,
+                'stroke-width':1.5,class:'board-object__outline'}));
+            const inner = svg('foreignObject',{x,y,width,height,'pointer-events':'none'});
+            const card = document.createElement('div');
+            card.className = 'board-file-card';
+            if (o.type === 'image' && href && preview) {
+                const img = document.createElement('img');
+                img.className = 'board-file-card__preview';
+                img.alt = o.file.title;
+                img.loading = 'lazy';
+                img.referrerPolicy = 'no-referrer';
+                img.src = preview;
+                card.append(img);
+            }
+            if (href) {
+                const link = document.createElement('a');
+                link.className = 'board-file-card__link';
+                link.style.pointerEvents = 'auto';
+                link.href = href;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.textContent = o.file.title;
+                card.append(link);
+                if (o.type === 'file' && o.file.subtitle) {
+                    const detail = document.createElement('small');
+                    detail.textContent = o.file.subtitle;
+                    card.append(detail);
+                }
+            } else {
+                card.textContent = 'Файл недоступен';
+            }
+            group.append(inner);
+            inner.append(card);
+        }
+
         function renderObjects(objects = items) {
             const indexed = new Map(objects.map(o => [o.uid,o]));
             const nodes = [];
@@ -258,7 +305,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 const group = svg('g',{'data-board-object-uid':o.uid});
                 group.toggleAttribute('data-board-object-selected',!presentation && selection.has(o.uid));
                 group.toggleAttribute('data-board-object-locked',o.locked === true);
-                group.append(svg('title',{},labels[o.type] + (o.text ? ': ' + o.text : '')));
+                const title = o.text || o.file?.title;
+                group.append(svg('title',{},labels[o.type] + (title ? ': ' + title : '')));
                 const stroke = strokes[o.color];
                 if (hasBox(o) && o.rotation) group.setAttribute('transform',boxRotation(o));
                 if (isRegion(o)) {
@@ -268,6 +316,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                         'stroke-width':o.type==='frame' ? 3 : 2,'stroke-dasharray':o.type==='area' ? '8 6' : 'none',
                         'pointer-events':'stroke',class:'board-object__outline'}));
                     group.append(svg('text',{x:x+6,y:y-8,fill:'currentColor',class:'board-region__label'},o.text));
+                } else if (fileType(o.type)) {
+                    renderFile(group,o,stroke);
                 } else if (isBlock(o)) {
                     const {x,y,width:w,height:h} = o;
                     const props = {class:'board-object__outline',fill:o.type === 'text' ? 'transparent' : palette[o.color],
@@ -339,7 +389,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 ?? items.find(o => selection.has(o.uid));
             activeObject = selectedObject?.uid ?? null;
             cancelPlacement();
-            const indexes = items.map((o,i) => [o,labels[o.type] + ' ' + (i+1) + (o.text ? ': ' + o.text.slice(0,40) : '')]);
+            const indexes = items.map((o,i) => [o,labels[o.type] + ' ' + (i+1) + ((o.text || o.file?.title) ? ': ' + (o.text || o.file.title).slice(0,40) : '')]);
             fields.existing.replaceChildren(option('Новый объект',''),...indexes.map(([o,name])=>option(name,o.uid)));
             fields.existing.value = activeObject ?? '';
             fields.additional.replaceChildren(option('Выберите объект',''),...indexes.filter(([o])=>!selection.has(o.uid)).map(([o,name])=>option(name,o.uid)));
@@ -357,6 +407,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             fields.bold.checked = selectedObject?.bold ?? false;
             fields.italic.checked = selectedObject?.italic ?? false;
             fields.region_name.value = selectedObject && isRegion(selectedObject) ? selectedObject.text : '';
+            fields.file_reference.value = selectedObject?.file_ref ?? '';
+            fields.file_query.value = '';
+            fields.file_choice.replaceChildren(option('Выберите файл',''));
             form.hidden = !editable;
             surface.toggleAttribute('data-editable',editable);
             updateEditorType();
@@ -368,7 +421,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             const kind = fields.kind.value;
             const object = items.find(o=>o.uid===activeObject);
             const region = regionType(kind);
-            find('object-style').hidden = region || kind === 'connector' || kind === 'stroke' || spanType(kind);
+            const attachment = fileType(kind);
+            find('object-files').hidden = !attachment;
+            find('object-style').hidden = attachment || region || kind === 'connector' || kind === 'stroke' || spanType(kind);
             find('object-region-name').hidden = !region;
             fields.region_name.required = region;
             find('object-geometry').hidden = !object || !hasBox(object);
@@ -388,6 +443,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             const type = fields.kind.value;
             if (prev?.locked || (type === 'stroke' && !prev)) return;
             const o = prev ? {...prev} : {uid:id(),type};
+            delete o.file;
             o.color = fields.color.value;
             if (type === 'connector') {
                 if (!fields.from.value || !fields.to.value || fields.from.value === fields.to.value) {
@@ -410,11 +466,16 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     Object.assign(o,{width:Number(fields.width.value),height:Number(fields.height.value),rotation:Number(fields.rotation.value)});
                 }
                 if (!prev) {
-                    const [width,height] = regionType(type) ? [480,300] : [160,96];
+                    const [width,height] = regionType(type) ? [480,300] :
+                        type === 'image' ? [320,200] : type === 'file' ? [240,76] : type === 'link' ? [220,52] : [160,96];
                     const [x,y] = point ?? [Math.round(camera.x)-width/2,Math.round(camera.y)-height/2];
                     Object.assign(o,{x,y,width,height});
                 }
-                if (regionType(type)) {
+                if (fileType(type)) {
+                    const ref = attachmentRef(fields.file_reference.value.trim());
+                    if (!ref) { hint('Выберите файл или вставьте ссылку на скачивание из Notes Files.'); return; }
+                    o.file_ref = ref;
+                } else if (regionType(type)) {
                     o.text = fields.region_name.value.trim();
                     if (!o.text) { hint('Укажите название фрейма или области.'); return; }
                 } else Object.assign(o,{text:fields.label.value.replace(/\r\n?/g,'\n'),bold:fields.bold.checked,italic:fields.italic.checked});
@@ -462,7 +523,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const hint = (text) => { find('object-hint').textContent = text; };
         function submitBatch(objects, retained = null) {
             if (!objects.length || !editable || !selected || busy) return;
-            mutate('object_batch',selected,null,{objects},retained);
+            if (objects.some(o=>fileType(o.type) && !o.file_ref)) return hint('В выделении есть недоступный файл.');
+            mutate('object_batch',selected,null,{objects:objects.map(({file,...o})=>o)},retained);
         }
         function selectObject(uid, additive = false) {
             if (!additive) { showEditor(uid); return; }
@@ -623,6 +685,34 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             event.preventDefault();
         });
 
+        function attachmentRef(value) {
+            if (/^(?:[a-zA-Z0-9._-]{1,64}|global:[1-9][0-9]{0,17})$/.test(value)) return value;
+            if (!value.startsWith('/') && !/^https?:\/\//i.test(value)) return null;
+            try {
+                const url = new URL(value,location.origin);
+                if (url.origin !== location.origin || url.username || url.password || url.search || url.hash) return null;
+                const prefix = window.wspace.path('/files/spaces/global/download/');
+                if (!url.pathname.startsWith(prefix)) return null;
+                const uid = /^([1-9][0-9]{0,17})\/?$/.exec(url.pathname.slice(prefix.length))?.[1];
+                return uid ? 'global:' + uid : null;
+            } catch { return null; }
+        }
+        scope.listen(find('file-search'),'click',()=>run(async ()=>{
+            const url = new URL(root.dataset.fileTargetsUrl,location.href);
+            url.searchParams.set('q',fields.file_query.value.trim());
+            const {items} = await request(url.href);
+            fields.file_choice.replaceChildren(option('Выберите файл',''),...items.map(file=>option(file.title,file.uid)));
+            hint(items.length ? 'Выберите найденный файл.' : 'Подходящих личных файлов не найдено.');
+        }));
+        scope.listen(fields.file_choice,'change',()=>{
+            if (fields.file_choice.value) fields.file_reference.value = fields.file_choice.value;
+        });
+        scope.listen(fields.file_query,'keydown',(event)=>{
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            find('file-search').click();
+        });
+
         scope.listen(fields.existing,'change',() => showEditor(fields.existing.value));
         scope.listen(fields.kind,'change',() => { cancelPlacement(); updateEditorType(); });
         scope.listen(find('object-select-add'),'click',() => {
@@ -645,7 +735,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         });
         scope.listen(surface,'click',(event) => {
             if (skipClick) { skipClick = false; return; }
-            if (presentation || !editable || busy) return;
+            if (event.target.closest('.board-file-card__link') || presentation || !editable || busy) return;
             if (!placing) {
                 const hit = event.target.closest('[data-board-object-uid]');
                 if (hit) selectObject(hit.dataset.boardObjectUid,event.shiftKey);
@@ -662,7 +752,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         });
 
         scope.listen(surface,'pointerdown',(event) => {
-            if (presentation || event.button !== 0 || gesture) return;
+            if (event.target.closest('.board-file-card__link') || presentation || event.button !== 0 || gesture) return;
             skipClick = false;
             const hit = event.target.closest('[data-board-object-uid]');
             const drawing = placing && fields.kind.value === 'stroke';

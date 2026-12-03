@@ -5,6 +5,7 @@ ob_start();
 ?>
 <section class="ui-form" data-visual-boards data-viewer-id="<?= (int) $viewer_id ?>"
          data-invitations-url="<?= $view->e($view->route('boards_invitations')) ?>"
+         data-file-targets-url="<?= $view->e($view->route('boards_file_targets')) ?>"
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('boards_command', ['uid'=>'BOARD_UID'])) ?>">
@@ -73,7 +74,8 @@ ob_start();
                             <option value="sticky">Стикер</option><option value="text">Текст</option>
                             <option value="rectangle">Прямоугольник</option><option value="ellipse">Овал</option>
                             <option value="diamond">Ромб</option><option value="line">Линия</option>
-                            <option value="arrow">Стрелка</option><option value="frame">Фрейм</option><option value="area">Область</option><option value="stroke">Карандаш</option><option value="connector">Соединитель</option>
+                            <option value="arrow">Стрелка</option><option value="image">Изображение из Files</option><option value="file">Вложение из Files</option><option value="link">Ссылка на файл</option>
+                            <option value="frame">Фрейм</option><option value="area">Область</option><option value="stroke">Карандаш</option><option value="connector">Соединитель</option>
                         </select>
                     </label>
                     <label>Цвет
@@ -88,6 +90,15 @@ ob_start();
                         <label><input type="checkbox" name="bold"> Полужирный</label>
                         <label><input type="checkbox" name="italic"> Курсив</label>
                     </span>
+                    <div data-board-object-files hidden>
+                        <label>Найти в личных файлах <input name="file_query" type="search" maxlength="190"></label>
+                        <button type="button" class="ui-button ui-button--secondary" data-board-file-search>Найти файлы</button>
+                        <label>Результаты <select name="file_choice"><option value="">Выберите файл</option></select></label>
+                        <label>Или ссылка на скачивание в общих Files
+                            <input name="file_reference" type="text" maxlength="240" autocomplete="off">
+                        </label>
+                        <p>Права файлов сохраняются. Доступ к доске сам по себе не открывает вложения.</p>
+                    </div>
                     <label data-board-object-region-name hidden>Название <input name="region_name" maxlength="160" type="text"></label>
                     <span data-board-object-anchors hidden>
                         <label>Из <select name="from"></select></label>

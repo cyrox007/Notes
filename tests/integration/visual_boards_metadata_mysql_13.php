@@ -195,6 +195,37 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'object_remove','region-remove-frame',$boardVersion(),objectUid:$frame['uid']);
         checkBoard($boardObjects() == [$a,$b,$wire],'Удаление пространственной области изменило её содержимое');
 
+        $registry = new Core\ModuleCapabilityRegistry();
+        $registry->register('files','workspace.files.board-links',new class implements Core\WorkspaceCalendarLinkTargetProvider {
+            public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array
+            { return array_values($this->resolveCalendarLinkTargets($userId,['privateImage','global:17'])); }
+            public function resolveCalendarLinkTarget(int $userId, string $uid): array
+            { return $this->resolveCalendarLinkTargets($userId,[$uid])[$uid] ?? throw new DomainException('Недоступен',404); }
+            public function resolveCalendarLinkTargets(int $userId, array $uids): array
+            {
+                $all = ['global:17'=>['uid'=>'global:17','title'=>'Общий файл','subtitle'=>'4 Б','href'=>'/files/spaces/global/download/17/']];
+                if ($userId === 1) $all['privateImage'] = ['uid'=>'privateImage','title'=>'Личное изображение','subtitle'=>'16 Б',
+                    'href'=>'/files/get/6/','preview_href'=>'/files/get/6/'];
+                return array_intersect_key($all,array_fill_keys($uids,true));
+            }
+        });
+        $files = new BoardMetadataService($db,$registry);
+        $image = ['uid'=>str_repeat('9',32),'type'=>'image','color'=>'blue','x'=>10,'y'=>12,
+            'width'=>300,'height'=>200,'file_ref'=>'privateImage'];
+        $link = array_replace($image,['uid'=>str_repeat('0',32),'type'=>'link','file_ref'=>'global:17']);
+        rejectBoard(422, fn () => $service->change(1,$uid,'object_save','file-module-disabled',$boardVersion(),object:$image));
+        rejectBoard(422, fn () => $files->change(2,$uid,'object_save','file-other-owner',$boardVersion(),object:$image));
+        rejectBoard(422, fn () => $files->change(1,$uid,'object_save','file-url-denied',$boardVersion(),
+            object:array_replace($image,['file_ref'=>'https://example.test/image.png'])));
+        rejectBoard(422, fn () => $files->change(1,$uid,'object_save','file-image-type-denied',$boardVersion(),
+            object:array_replace($image,['file_ref'=>'global:17'])));
+        $files->change(1,$uid,'object_batch','file-attach-allowed',$boardVersion(),objectBatch:[$image,$link]);
+        $owned = array_slice($files->show(1,$uid)['objects'],3);
+        $editor = array_slice($files->show(2,$uid)['objects'],3);
+        checkBoard($owned[0]['file']['title'] === 'Личное изображение' && !isset($editor[0]['file_ref']) && !isset($editor[0]['file'])
+            && $editor[1]['file']['title'] === 'Общий файл','Доска раскрыла недоступный файл или потеряла общий');
+        $files->change(1,$uid,'object_remove','file-detach-image',$boardVersion(),objectUid:$image['uid']);
+        $files->change(1,$uid,'object_remove','file-detach-link',$boardVersion(),objectUid:$link['uid']);
         $objectCopy = str_repeat('f',32);
         $service->change(1,$uid,'duplicate','object-clone-board',$boardVersion(),copyUid:$objectCopy);
         checkBoard($service->show(1,$objectCopy)['objects'] == [$a,$b,$wire], 'Копия потеряла объекты или связь');

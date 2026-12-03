@@ -30,6 +30,15 @@ final class BoardApiController
         });
     }
 
+    public function fileTargets(Request $request): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request): array {
+            $query = $request->get('q','');
+            if (!is_string($query)) throw new InvalidArgumentException('Некорректный поиск файла');
+            return $service->fileTargets($actor,$query);
+        });
+    }
+
     public function show(Request $request, string $uid): void
     {
         $this->respond($request, static fn (BoardMetadataService $service, int $actor): array => $service->show($actor, $uid));

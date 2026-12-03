@@ -103,3 +103,30 @@
     touch-action: auto;
 }
 .board-viewport__world .board-region__label { font: 600 18px system-ui, sans-serif; pointer-events: none; }
+
+
+.board-viewport__objects [data-board-object-files]:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .5rem;
+    min-inline-size: 0;
+}
+.board-viewport__objects [data-board-object-files] label { max-inline-size: 100%; }
+.board-file-card {
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: .25rem;
+    inline-size: 100%;
+    block-size: 100%;
+    min-block-size: 0;
+    padding: .4rem;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font: 14px/1.25 system-ui, sans-serif;
+    color: #172033;
+}
+.board-file-card__preview { flex: 1; min-block-size: 0; min-inline-size: 0; object-fit: contain; }
+.board-file-card__link { color: inherit; text-decoration: underline; cursor: pointer; }

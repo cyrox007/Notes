@@ -24,12 +24,19 @@ final class BoardObjectService
     }
 
     /** Normalize fields before hashing/comparing a command. No markup is accepted as formatting. */
+    public static function isFileType(mixed $type): bool
+    {
+        return in_array($type,['image','file','link'],true);
+    }
+
     public static function normalize(array $data): array
     {
         $type = $data['type'] ?? null;
         $block = in_array($type,self::BLOCKS,true);
         $region = $type === 'frame' || $type === 'area';
+        $attachment = self::isFileType($type);
         $fields = match (true) {
+            $attachment => ['uid','type','color','x','y','width','height','file_ref'],
             $region => ['uid','type','color','x','y','width','height','text'],
             $block => ['uid','type','color','x','y','width','height','text','bold','italic'],
             $type === 'line', $type === 'arrow' => ['uid','type','color','x','y','x2','y2'],
@@ -38,7 +45,7 @@ final class BoardObjectService
             default => throw new InvalidArgumentException('Неизвестный тип объекта'),
         };
         $optional = ['layer','group','locked'];
-        if ($block || $region) $optional[] = 'rotation';
+        if ($block || $region || $attachment) $optional[] = 'rotation';
         if (array_diff(array_keys($data),[...$fields,...$optional]) || array_diff($fields,array_keys($data))
             || !in_array($data['color'],self::COLORS,true)) throw new InvalidArgumentException('Некорректные поля объекта');
         $out = [];
@@ -51,6 +58,8 @@ final class BoardObjectService
                 'text' => $region ? self::regionName($v) : (is_string($v) && mb_check_encoding($v,'UTF-8') && mb_strlen($v) <= 500
                     && preg_match('/[\x00-\x09\x0B-\x1F\x7F]/',$v) === 0
                     ? $v : throw new InvalidArgumentException('Текст: до 500 символов')),
+                'file_ref' => is_string($v) && preg_match('/^(?:[A-Za-z0-9._-]{1,64}|global:[1-9][0-9]{0,17})$/D',$v) === 1
+                    ? $v : throw new InvalidArgumentException('Некорректная ссылка на Notes Files'),
                 'points' => self::points($v),
                 'bold','italic' => is_bool($v) ? $v : throw new InvalidArgumentException('Некорректное оформление текста'),
                 default => $v,

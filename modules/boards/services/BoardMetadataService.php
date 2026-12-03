@@ -7,6 +7,9 @@ use App\Services\AccountStateTransaction;
 use App\Services\PermissionService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
+use Core\ModuleCapabilityRegistry;
+use Core\ModuleRuntimeLoader;
+use Core\WorkspaceCalendarLinkTargetProvider;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
@@ -15,7 +18,7 @@ use Throwable;
 final class BoardMetadataService
 {
     private const PAGE_SIZE = 50;
-    public function __construct(private ?DatabaseManager $db = null) {}
+    public function __construct(private ?DatabaseManager $db = null, private ?ModuleCapabilityRegistry $capabilities = null) {}
 
     private function db(): DatabaseManager
     {
@@ -61,8 +64,64 @@ final class BoardMetadataService
         if ($board['access_role'] === 'owner' && $board['state'] !== 'deleted') {
             $board += (new BoardAccessService($this->db()))->roster($uid);
         }
-        if ($board['state'] !== 'deleted') $board['objects'] = (new BoardObjectService($this->db()))->visible($uid,$actor);
+        if ($board['state'] !== 'deleted') {
+            $objects = (new BoardObjectService($this->db()))->visible($uid,$actor);
+            $targets = $this->resolveFiles($actor,$objects);
+            foreach ($objects as &$object) {
+                if (!BoardObjectService::isFileType($object['type'])) continue;
+                if (isset($targets[$object['file_ref']])) {
+                    $target = $targets[$object['file_ref']];
+                    if ($object['type'] === 'image' && !isset($target['preview_href'])) $target = null;
+                    if ($target !== null) { $object['file'] = $target; continue; }
+                }
+                unset($object['file_ref']);
+            }
+            unset($object);
+            $board['objects'] = $objects;
+        }
         return $board;
+    }
+
+    public function fileTargets(int $actor, string $query): array
+    {
+        $this->authorize($actor);
+        $provider = $this->fileProvider();
+        if ($provider === null) throw new DomainException('Notes Files недоступен',404);
+        return ['items'=>$provider->listCalendarLinkTargets($actor,$query)];
+    }
+
+    private function fileProvider(): ?WorkspaceCalendarLinkTargetProvider
+    {
+        $registry = $this->capabilities;
+        if ($registry === null && ModuleRuntimeLoader::isBooted()) $registry = ModuleRuntimeLoader::getInstance()->capabilities();
+        $name = 'workspace.files.board-links';
+        return $registry !== null && $registry->has($name) ? $registry->require($name,WorkspaceCalendarLinkTargetProvider::class) : null;
+    }
+
+    private function resolveFiles(int $actor, array $objects): array
+    {
+        $refs = array_column($objects,'file_ref');
+        if ($refs === []) return [];
+        $provider = $this->fileProvider();
+        if ($provider === null) return [];
+        try { return $provider->resolveCalendarLinkTargets($actor,$refs); }
+        catch (DomainException $error) {
+            if (!in_array((int) $error->getCode(),[401,403,404],true)) throw $error;
+            return [];
+        }
+    }
+
+    private function requireFiles(int $actor, array $objects): void
+    {
+        $targets = $this->resolveFiles($actor,$objects);
+        foreach ($objects as $object) {
+            $ref = $object['file_ref'] ?? null;
+            if ($ref === null) continue;
+            if (!isset($targets[$ref])) throw new InvalidArgumentException('Файл недоступен в Notes Files');
+            if ($object['type'] === 'image' && !isset($targets[$ref]['preview_href'])) {
+                throw new InvalidArgumentException('Для вставки изображения нужен поддерживаемый растровый файл до 20 МБ');
+            }
+        }
     }
 
     public function invitations(int $actor, int $page): array
@@ -174,6 +233,7 @@ final class BoardMetadataService
                     $version = 1;
                     $state = 'active';
                 } elseif ($objectAction) {
+                    $this->requireFiles($actor,$objectBatch ?? ($object === null ? [] : [$object]));
                     if ($object !== null) $objects->put($uid,$object);
                     elseif ($objectBatch !== null) $objects->putBatch($uid,$objectBatch);
                     else $objects->remove($uid,$objectUid);
