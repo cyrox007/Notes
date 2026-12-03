@@ -12,6 +12,7 @@
     "workspace.tasks",
     "workspace.tasks.calendar-links",
     "workspace.tasks.shared-task-links",
+    "workspace.tasks.shared-board-links",
     "workspace.tasks.shared-task-roles"
   ],
   "package": {

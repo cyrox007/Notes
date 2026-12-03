@@ -25,6 +25,8 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
         $router->group('/api/workspaces')
             ->add('POST', '/', [WorkspaceApiController::class, 'create'], $mutation, 'workspace_create')
             ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'show'], $session, 'workspace_show')
+            ->add('GET', '/{str:uid}/links', [WorkspaceApiController::class, 'resourceLinks'], $session, 'workspace_resource_links')
+            ->add('PATCH', '/{str:uid}/links', [WorkspaceApiController::class, 'changeResourceLink'], $mutation, 'workspace_resource_link_change')
             ->add('GET', '/{str:uid}/shared-tasks/{str:taskUid}/roles', [WorkspaceApiController::class, 'sharedTaskRoles'], $session, 'workspace_shared_task_roles')
             ->add('PATCH', '/{str:uid}/shared-tasks/{str:taskUid}/watcher', [WorkspaceApiController::class, 'changeSharedTaskWatcher'], $mutation, 'workspace_shared_task_watcher')
             ->add('PATCH', '/{str:uid}/members/{str:userId}', [WorkspaceApiController::class, 'changeMember'], $mutation, 'workspace_member_change')

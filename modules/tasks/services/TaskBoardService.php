@@ -88,7 +88,7 @@ final class TaskBoardService
     }
 
     /** @return array<string,mixed> */
-    public function boardForUser(int $userId, string $boardUid): array
+    public function boardForUser(int $userId, string $boardUid, bool $sharedAudienceOnly = false): array
     {
         $this->ensureSchema();
         $this->assertActiveUser($userId);
@@ -123,6 +123,13 @@ final class TaskBoardService
         );
         if (!$row || empty($row['access_role'])) {
             throw new DomainException('Доска не найдена или недоступна', 404);
+        }
+
+        if ($sharedAudienceOnly && ORM::fromTable($this->db, 'task_boards', 'b', 'b.id')
+            ->where('b.id', '=', (int) $row['id'])
+            ->whereGroup(self::sharedAudience(...))
+            ->firstRow() === null) {
+            throw new DomainException('Общая доска не найдена или недоступна', 404);
         }
 
         $row['can_write'] = in_array((string) $row['access_role'], ['owner', 'manager', 'member'], true);
@@ -613,16 +620,7 @@ final class TaskBoardService
 
         if ($sharedAudienceOnly) {
             // Отдельное ограничение Workspace: доска не должна остаться только у владельца.
-            $query->whereGroup(static fn (ORM $audience) => $audience
-                ->where('b.audience', '=', 'all_active')
-                ->whereGroup(static fn (ORM $members) => $members
-                    ->where('b.audience', '=', 'members')
-                    ->whereExists('task_board_members', 'shared_member', static fn (ORM $shared) => $shared
-                        ->joinTable('users', 'participant', 'participant.id', 'shared_member.user_id')
-                        ->whereColumn('shared_member.board_id', '=', 'b.id')
-                        ->whereColumn('shared_member.user_id', '<>', 'b.owner_user_id')
-                        ->where('participant.is_active', '=', 1)
-                        ->where('participant.account_status', '=', 'active')), or: true));
+            $query->whereGroup(self::sharedAudience(...));
         }
 
         $row = $query->firstRow();
@@ -630,6 +628,21 @@ final class TaskBoardService
             throw new DomainException('Задача общей доски не найдена или недоступна', 404);
         }
         return $row;
+    }
+
+    /** Предметное правило общего источника для задачи и самой доски. */
+    private static function sharedAudience(ORM $audience): ORM
+    {
+        return $audience
+            ->where('b.audience', '=', 'all_active')
+            ->whereGroup(static fn (ORM $members) => $members
+                ->where('b.audience', '=', 'members')
+                ->whereExists('task_board_members', 'shared_member', static fn (ORM $shared) => $shared
+                    ->joinTable('users', 'participant', 'participant.id', 'shared_member.user_id')
+                    ->whereColumn('shared_member.board_id', '=', 'b.id')
+                    ->whereColumn('shared_member.user_id', '<>', 'b.owner_user_id')
+                    ->where('participant.is_active', '=', 1)
+                    ->where('participant.account_status', '=', 'active')), or: true);
     }
 
     /** @param array<string,mixed> $task already authorized by taskForUser() */

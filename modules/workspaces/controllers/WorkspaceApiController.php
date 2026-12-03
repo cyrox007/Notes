@@ -28,6 +28,29 @@ final class WorkspaceApiController
             $service->showWorkspace((int) $request->session('user_id'), $uid));
     }
 
+    public function resourceLinks(Request $request, string $uid): void
+    {
+        $this->run(static function (WorkspaceService $service) use ($request, $uid): array {
+            $page = filter_var($request->get('page', '1'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if ($page === false) throw new InvalidArgumentException('Некорректная страница');
+            return $service->resourceLinkPage((int) $request->session('user_id'), $uid, $page);
+        });
+    }
+
+    public function changeResourceLink(Request $request, string $uid): void
+    {
+        $this->run(function (WorkspaceService $service) use ($request, $uid): array {
+            $input = $this->command($request, ['type', 'resource_uid', 'attach', 'expected_version', 'command_id']);
+            if (!is_string($input['type']) || !is_string($input['resource_uid'])
+                || preg_match('/^[A-Za-z0-9._-]{1,64}$/D', $input['resource_uid']) !== 1
+                || !is_bool($input['attach']) || !is_int($input['expected_version'])) {
+                throw new InvalidArgumentException('Некорректная команда связи');
+            }
+            return $service->changeResourceLink((int) $request->session('user_id'), $uid, $input['type'],
+                $input['resource_uid'], $input['attach'], $input['expected_version'], $input['command_id']);
+        });
+    }
+
     public function sharedTaskRoles(Request $request, string $uid, string $taskUid): void
     {
         $this->run(static fn (WorkspaceService $service): array =>

@@ -14,7 +14,7 @@ use DomainException;
 /** Только точные ссылки на общие задачи Tasks, отдельно от поиска личных задач Calendar. */
 final class SharedTaskLinkProvider implements WorkspaceCalendarLinkTargetProvider
 {
-    public function __construct(private ?DatabaseManager $db = null, private readonly bool $includeWorkRoles = false) {}
+    public function __construct(private ?DatabaseManager $db = null, private readonly bool $includeWorkRoles = false, private readonly bool $boardTarget = false) {}
 
     public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array
     {
@@ -31,6 +31,11 @@ final class SharedTaskLinkProvider implements WorkspaceCalendarLinkTargetProvide
         }
 
         $tasks = new TaskBoardService($db);
+        if ($this->boardTarget) {
+            $board = $tasks->boardForUser($userId, $uid, sharedAudienceOnly: true);
+            return ['uid' => $uid, 'title' => (string) $board['name'], 'subtitle' => '',
+                'href' => RouteTemplate::normalize('/tasks/boards') . '?board=' . rawurlencode($uid)];
+        }
         $item = $tasks->taskForUser($userId, $uid, sharedAudienceOnly: true);
         $boardUid = (string) $item['board_uid'];
         if (preg_match('/^[a-f0-9]{32}$/D', $boardUid) !== 1) {
