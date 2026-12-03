@@ -513,7 +513,7 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
-    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1') {
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const guest = await browser.newPage({viewport:{width:1280,height:800}});
@@ -544,6 +544,9 @@ try {
         assert.equal((await guest.request.post(url,{data:{action:'rename'}})).status(),403,
             'Выдача доступа должна оставаться защищённой CSRF');
         const testFiles = process.env.E2E_VISUAL_BOARDS_FILES === '1';
+        const testCollab = process.env.E2E_VISUAL_BOARDS_COLLAB === '1';
+        if (testCollab) assert.equal((await guest.request.post(url+'/sync/',{data:{cursor:null,selection:[]}})).status(),403,
+            'Синхронизация не должна обходить CSRF');
         let privateHref, sharedHref, textHref;
         if (testFiles) {
             const editor = boards.locator('[data-board-object-form]');
@@ -626,6 +629,59 @@ try {
             assert.match(shared.headers()['cache-control'],/no-store/);
             assert.equal((await guest.request.get(textHref)).status(),200);
         }
+        if (testCollab) {
+            const ownerForm = boards.locator('[data-board-object-form]');
+            const guestForm = guestBoards.locator('[data-board-object-form]');
+            const guestWorld = guestBoards.locator('[data-board-world]');
+            const ownerWorld = boards.locator('[data-board-world]');
+            const label = text => guestWorld.getByText(text,{exact:true});
+            const read = async () => (await page.request.get(url)).json();
+            const before = await read();
+            await page.locator('[data-board-title]').click();
+            await page.waitForFunction(version=>document.querySelector('[data-board-state]').textContent.includes('версия '+version+' ·'),before.version);
+            await ownerForm.locator('[name="label"]').fill('Общий стикер');
+            await ownerForm.locator('[data-board-object-save]').click();
+            await waitFeedback(page,'Объект сохранён.');
+            await label('Общий стикер').waitFor();
+            const visible = await read();
+            assert.equal(visible.version,before.version+1,'Присутствие не должно менять версию');
+            const object = visible.objects[0].uid;
+            await guestForm.locator('[name="existing"]').selectOption(object);
+            await guestBoards.locator('[data-board-surface]').hover({position:{x:140,y:85}});
+            await boards.locator('[data-board-presence]').getByText('На доске сейчас: ID ' + accountId,{exact:true}).waitFor();
+            await boards.locator('[data-board-peer-id="'+accountId+'"]').waitFor({state:'attached'});
+            await ownerWorld.locator('[data-board-object-uid="'+object+'"][data-board-peer-selected]').waitFor({state:'attached'});
+            // Keep the editor's stale command in flight while another real user commits a new revision.
+            let started, permit;
+            const held = new Promise(resolve => {started=resolve;});
+            const gate = new Promise(resolve => {permit=resolve;});
+            const isCommand = candidate => candidate.pathname.replace(/\/$/,'')===new URL(url).pathname.replace(/\/$/,'');
+            await guest.route(isCommand, async route=>{
+                if (route.request().method()!=='POST') return route.continue();
+                started();
+                await gate;
+                return route.continue();
+            });
+            await guestForm.locator('[name="label"]').fill('Частный несохранённый вариант');
+            await held;
+            try {
+                await ownerForm.locator('[name="label"]').fill('Подтверждённое изменение');
+                await ownerWorld.getByText('Подтверждённое изменение',{exact:true}).waitFor();
+                assert.equal((await read()).version,visible.version+1);
+            } finally { permit(); }
+            await guestBoards.locator('[data-board-conflict]').waitFor();
+            assert.equal(await guestBoards.locator('[data-board-conflict-copy]').inputValue(),'Частный несохранённый вариант');
+            await label('Подтверждённое изменение').waitFor();
+            assert.equal((await read()).version,visible.version+1,'Конфликт не должен записать вторую ревизию');
+            await guest.unroute(isCommand);
+            await guestBoards.locator('[data-board-conflict-dismiss]').click();
+            await guestBoards.locator('[data-board-conflict]').waitFor({state:'hidden'});
+            await guestForm.locator('[name="label"]').fill('Решённый вручную вариант');
+            await waitFeedback(guest,'Объект сохранён.');
+            // Focus outside the editor so the next authoritative projection can be used.
+            await page.locator('[data-board-title]').click();
+            await ownerWorld.getByText('Решённый вручную вариант',{exact:true}).waitFor();
+        }
         assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
         assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
         await guestBoards.locator('[data-board-edit] [name="title"]').fill(title + ' обновлена');
@@ -636,12 +692,18 @@ try {
         await boards.getByRole('button',{name:'Отозвать доступ'}).click();
         await waitFeedback(page,'Доступ отозван.');
         assert.equal((await guest.request.get(url)).status(),404,'Старая живая сессия сохранила доступ');
+        if (testCollab) {
+            await guestBoards.locator('[data-board-detail]').waitFor({state:'hidden'});
+            await boards.locator('[data-board-peer-id="'+accountId+'"]').waitFor({state:'detached'});
+            assert.equal(await guestBoards.locator('[data-board-conflict-copy]').inputValue(),'');
+        }
         assert.equal((await guest.request.get(base + '/api/boards/')).status(),200);
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker);
         assert.equal(await guest.evaluate(() => window.ajaxDocumentMarker),guestMarker);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; Chromium ' + browser.version());
+        console.log((testCollab ? 'Visual Boards collaboration: two sessions, presence, cursor, selection, stale command and revocation; Chromium '
+            : 'Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; Chromium ') + browser.version());
     } else if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
         const noteUid = process.env.E2E_LINK_NOTE_UID;
         const fileUid = process.env.E2E_LINK_FILE_UID;

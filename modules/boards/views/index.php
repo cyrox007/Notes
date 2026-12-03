@@ -8,6 +8,7 @@ ob_start();
          data-file-targets-url="<?= $view->e($view->route('boards_file_targets')) ?>"
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
+         data-sync-url="<?= $view->e($view->route('boards_sync', ['uid'=>'BOARD_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('boards_command', ['uid'=>'BOARD_UID'])) ?>">
     <header class="module-page-header"><h1>Визуальные доски</h1></header>
     <?= $view->csrfInput() ?>
@@ -64,6 +65,12 @@ ob_start();
                 <button class="ui-button ui-button--secondary" type="button" data-board-save-retry hidden>Повторить сохранение</button>
                 <output data-board-save-state role="status" aria-live="polite"></output>
             </div>
+            <p data-board-presence hidden></p>
+            <details data-board-conflict hidden>
+                <summary>Несохранённый вариант конфликтующего изменения</summary>
+                <label>Копия для ручного восстановления <textarea readonly rows="3" data-board-conflict-copy></textarea></label>
+                <button class="ui-button ui-button--secondary" type="button" data-board-conflict-dismiss>Убрать копию</button>
+            </details>
             <div class="board-viewport__toolbar board-viewport__regions" data-board-region-nav hidden>
                 <label>Фрейм или область <select data-board-region-choice></select></label>
                 <button type="button" class="ui-button ui-button--secondary" data-board-region-jump>Перейти</button>
@@ -166,6 +173,7 @@ ob_start();
                         <g data-board-guide-lines><line data-board-axis-x/><line data-board-axis-y/></g>
                         <defs><clipPath id="visualBoardPresentationClip"><rect data-board-presentation-clip/></clipPath></defs>
                         <g data-board-world></g>
+                        <g data-board-presence-layer pointer-events="none"></g>
                     </svg>
                 </div>
             </div>

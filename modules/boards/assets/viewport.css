@@ -51,6 +51,19 @@
 .board-viewport__objects fieldset p { flex-basis: 100%; margin: 0; }
 .board-viewport__surface[data-placing] { cursor: crosshair; }
 .board-viewport__world [data-board-object-uid] { pointer-events: visiblePainted; }
+.board-viewport__world [data-board-peer-selected]:not([data-board-object-selected]) .board-object__outline {
+    stroke: var(--board-peer-color);
+    stroke-width: 3;
+    stroke-dasharray: 5 3;
+    vector-effect: non-scaling-stroke;
+}
+.board-peer__label {
+    fill: #172033;
+    stroke: white;
+    stroke-width: 3px;
+    paint-order: stroke;
+    font: 600 11px system-ui, sans-serif;
+}
 .board-viewport__world [data-board-object-selected] .board-object__outline { stroke: #1d4ed8; stroke-width: 3; }
 .board-object__label {
     inline-size: 100%;

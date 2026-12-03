@@ -25,18 +25,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     let canvasDraft = null;
     const history = {board:null,version:null,undo:[],redo:[]};
     let busy = false;
+    let conflict = null;
     const viewBoard = setupViewport();
 
     const id = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
         (byte) => byte.toString(16).padStart(2, '0')).join('');
 
-    async function request(url, payload = null) {
+    async function request(url, payload = null, workspaceReadOnly = false) {
         const headers = {Accept:'application/json'};
         if (payload) {
             headers['Content-Type'] = 'application/json';
             headers['X-CSRF-Token'] = csrf;
         }
-        const response = await scope.fetch(url, {method:payload ? 'POST' : 'GET',headers,credentials:'same-origin',
+        const response = await scope.fetch(url, {method:payload ? 'POST' : 'GET',headers,credentials:'same-origin',workspaceReadOnly,
             body:payload ? JSON.stringify(payload) : undefined});
         const data = await response.json().catch(() => null);
         if (!response.ok || !data) {
@@ -45,6 +46,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 409:'Доска изменилась. Проверьте текущее состояние.',
             })[response.status] || 'Сервер не подтвердил операцию.');
             error.status = response.status;
+            error.code = data?.error;
             throw error;
         }
         return data;
@@ -71,6 +73,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const panel = find('viewport');
         const surface = find('surface');
         const world = find('world');
+        const presenceLayer = find('presence-layer');
+        let cursor = null;
+        let peers = [];
+        const peerColors = ['#9d174d','#0e7490','#4f46e5','#a16207','#047857','#9333ea'];
         const grid = find('grid');
         const guides = find('guides');
         const minimap = find('minimap');
@@ -137,7 +143,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             surface.style.setProperty('--board-grid-size',gridSize + 'px');
             surface.style.setProperty('--board-grid-x',pixelRemainder(tx));
             surface.style.setProperty('--board-grid-y',pixelRemainder(ty));
-            world.setAttribute('transform','translate(' + tx + ' ' + ty + ') scale(' + zoom + ')');
+            const transform = 'translate(' + tx + ' ' + ty + ') scale(' + zoom + ')';
+            world.setAttribute('transform',transform);
+            presenceLayer.setAttribute('transform',transform);
+            drawCursors();
             find('guide-lines').setAttribute('visibility',camera.guides ? 'visible' : 'hidden');
             attrs(find('axis-x'),{x1:0,y1:ty,x2:w,y2:ty});
             attrs(find('axis-y'),{x1:tx,y1:0,x2:tx,y2:h});
@@ -336,6 +345,39 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             inner.append(card);
         }
 
+        function drawCursors() {
+            presenceLayer.replaceChildren(...(presentation ? [] : peers.flatMap(peer => {
+                if (!peer.cursor) return [];
+                const [x,y] = peer.cursor;
+                const mark = svg('g',{'data-board-peer-id':peer.user_id,transform:'translate('+x+' '+y+') scale('+(1/camera.zoom)+')'});
+                mark.append(svg('path',{d:'M0 0 L6 18 L9 10 L18 9 Z',fill:peerColors[peer.user_id%peerColors.length],
+                    stroke:'white','stroke-width':1.2}),svg('text',{x:11,y:24,class:'board-peer__label'},'ID '+peer.user_id));
+                return [mark];
+            })));
+        }
+
+        function markPeers() {
+            const colors = new Map();
+            if (!presentation) for (const peer of peers) for (const key of peer.selection) {
+                if (!colors.has(key)) colors.set(key,peerColors[peer.user_id%peerColors.length]);
+            }
+            for (const node of world.children) {
+                const color = colors.get(node.dataset.boardObjectUid);
+                node.toggleAttribute('data-board-peer-selected',Boolean(color));
+                if (color) node.style.setProperty('--board-peer-color',color);
+                else node.style.removeProperty('--board-peer-color');
+            }
+        }
+
+        function showPeers(value) {
+            peers = value;
+            const state = find('presence');
+            state.hidden = !uid || !peers.length;
+            state.textContent = peers.length ? 'На доске сейчас: ' + peers.map(peer => 'ID '+peer.user_id).join(', ') : '';
+            markPeers();
+            drawCursors();
+        }
+
         function renderObjects(objects = items) {
             const indexed = new Map(objects.map(o => [o.uid,o]));
             const nodes = [];
@@ -407,6 +449,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 nodes.push(group);
             }
             world.replaceChildren(...nodes);
+            markPeers();
             if (presentation) world.setAttribute('clip-path','url(#visualBoardPresentationClip)');
             else world.removeAttribute('clip-path');
             refresh();
@@ -913,7 +956,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             surface.toggleAttribute('data-panning',true);
             if (event.pointerType === 'mouse') surface.focus({preventScroll:true});
         });
+        scope.listen(surface,'pointerleave',()=>{ cursor = null; });
         scope.listen(surface,'pointermove',(event) => {
+            if (!presentation) {
+                const point = pointAt(event);
+                cursor = point.every(value=>Math.abs(value)<=1000000) ? point : null;
+            }
             if (gesture?.id === event.pointerId) {
                 const point = pointAt(event);
                 if (gesture.points) {
@@ -1038,7 +1086,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             cancelAnimationFrame(frame);
         });
 
-        return (board = null, objectUid = null) => {
+        const view = (board = null, objectUid = null) => {
             const next = board?.state !== 'deleted' ? board?.uid ?? null : null;
             if (next !== uid) {
                 if (presentation) { dialog.close(); restorePresentation(false); }
@@ -1049,6 +1097,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 selection.clear();
                 surface.removeAttribute('data-panning');
                 uid = next;
+                cursor = null;
+                showPeers([]);
                 camera = next ? read() : fresh();
                 mapBox = null;
             }
@@ -1059,6 +1109,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             editable = Boolean(next && board.state === 'active' && ['owner','editor'].includes(board.access_role));
             showEditor(Array.isArray(objectUid) ? null : objectUid,Array.isArray(objectUid) ? objectUid : null);
         };
+        view.presence = () => ({cursor:presentation ? null : cursor,selection:presentation ? [] : [...selection].slice(0,20)});
+        view.selection = () => [...selection];
+        view.safeToRefresh = () => !presentation && !gesture && !placing && !pointers.size
+            && !form.contains(document.activeElement) && !edit.contains(document.activeElement);
+        view.showPeers = showPeers;
+        return view;
     }
 
     async function loadList(nextPage = 1) {
@@ -1087,12 +1143,21 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
 
     async function show(uid, objectUid = null, keepCurrent = false) {
         if (!keepCurrent) {
+            if (selected?.uid !== uid) {
+                clearConflict();
+                syncAt = 0;
+            }
             detail.hidden = true;
             viewBoard();
             selected = null;
         }
         const board = await request(root.dataset.showUrl.replace('BOARD_UID', uid));
+        return applyBoard(board,objectUid,keepCurrent);
+    }
+
+    function applyBoard(board, objectUid = null, keepCurrent = false) {
         selected = board;
+        projectionAt = Date.now();
         find('title').textContent = board.title;
         find('state').textContent = (labels[board.state] || '') + ' · версия ' + board.version;
         find('state').append(document.createTextNode(' · ' + roles[board.access_role]));
@@ -1118,6 +1183,76 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         updateCanvasControls();
         return board;
     }
+
+    function clearConflict() {
+        conflict = null;
+        find('conflict-copy').value = '';
+        find('conflict').hidden = true;
+        find('conflict').open = false;
+        updateCanvasControls();
+    }
+
+    function rememberConflict(payload) {
+        const {action,object,objects,object_uid,remove_uids} = payload;
+        conflict = {action,object,objects,object_uid,remove_uids};
+        const copy = [object,...(objects ?? [])].filter(Boolean).map(({text,caption})=>text || caption).filter(Boolean).join('\n');
+        find('conflict-copy').value = copy || JSON.stringify(conflict,null,2);
+        find('conflict').hidden = false;
+        find('conflict').open = true;
+    }
+
+    function removeBoardAccess(error) {
+        selected = null;
+        canvasPending = null;
+        canvasDraft = null;
+        clearConflict();
+        resetHistory(null);
+        detail.hidden = true;
+        viewBoard();
+        feedback.textContent = error.message;
+    }
+
+    let syncRunning = false, syncAt = 0, projectionAt = 0, syncErrors = 0;
+    async function syncBoard() {
+        const board = selected;
+        const now = Date.now();
+        if (document.hidden || scope.disposed || syncRunning || board?.state !== 'active' || now < syncAt) return;
+        if (board.access_role === 'owner' && !board.members?.length && !board.invitations?.length) return;
+        syncRunning = true;
+        try {
+            const status = await request(root.dataset.syncUrl.replace('BOARD_UID',board.uid),viewBoard.presence(),true);
+            if (document.hidden || scope.disposed || selected !== board) return;
+            syncErrors = 0;
+            syncAt = Date.now() + (status.peers.length ? 1100 : 2800);
+            viewBoard.showPeers(status.peers);
+            const changed = status.version !== board.version || status.state !== board.state;
+            if (!(changed || now - projectionAt >= 30000) || busy || canvasPending || canvasDraft || !viewBoard.safeToRefresh()) return;
+            const newer = await request(root.dataset.showUrl.replace('BOARD_UID',board.uid));
+            if (document.hidden || scope.disposed || selected !== board || busy || canvasPending || canvasDraft || !viewBoard.safeToRefresh()) return;
+            projectionAt = Date.now();
+            if (changed || JSON.stringify(board) !== JSON.stringify(newer)) {
+                applyBoard(newer,viewBoard.selection(),true);
+                if (newer.version !== board.version) {
+                    resetHistory(newer);
+                    setCanvasStatus('Показана новая сохранённая версия доски','saved');
+                }
+            }
+        } catch (error) {
+            if (document.hidden || scope.disposed || selected !== board) return;
+            if ([401,404].includes(error.status) || error.code === 'forbidden') removeBoardAccess(error);
+            else {
+                syncAt = Date.now() + Math.min(12000,1800 * 2 ** Math.min(++syncErrors,3));
+                viewBoard.showPeers([]);
+            }
+        } finally { syncRunning = false; }
+    }
+
+    scope.setInterval(syncBoard,500);
+    scope.listen(find('conflict-dismiss'),'click',clearConflict);
+    scope.listen(document,'visibilitychange',()=>{
+        if (document.hidden) viewBoard.showPeers([]);
+        else { syncAt = 0; syncBoard(); }
+    });
 
     function actionButton(caption, operation) {
         const button = document.createElement('button');
@@ -1167,8 +1302,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     function updateCanvasControls() {
         const editable = canEditCanvas();
         find('saving').hidden = !editable;
-        const stalled = Boolean(canvasPending);
-        find('save-retry').hidden = !stalled;
+        const stalled = Boolean(canvasPending || conflict);
+        find('save-retry').hidden = !canvasPending;
         find('save-retry').disabled = busy || !editable;
         find('undo').disabled = busy || !editable || stalled || !history.undo.length;
         find('redo').disabled = busy || !editable || stalled || !history.redo.length;
@@ -1252,15 +1387,21 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 if ([401,403,404,409,422].includes(error.status)) {
                     canvasPending = null;
                     if (error.status !== 422) resetHistory(null);
-                    if (error.status !== 422) {
-                        selected = null;
-                        detail.hidden = true;
-                        viewBoard();
-                        if (error.status === 409) {
-                            await show(operation.previous.uid);
-                            setCanvasStatus('На сервере есть новая версия. Изменения не применены.','error');
+                    if (error.status === 409) {
+                        try {
+                            await show(operation.previous.uid,viewBoard.selection(),true);
+                            if (selected?.state === 'active' && canEditCanvas()) rememberConflict(operation.payload);
+                            setCanvasStatus('На сервере есть новая версия. Ваше изменение не применено.','error');
+                        } catch (refreshError) {
+                            if ([401,403,404].includes(refreshError.status)) removeBoardAccess(refreshError);
+                            else {
+                                canvasPending = operation;
+                                setCanvasStatus('Конфликт сохранения. Повторите, чтобы получить текущую версию.','unsaved');
+                            }
+                            throw refreshError;
                         }
-                    } else setCanvasStatus('Изменения не сохранены','error');
+                    } else if (error.status !== 422) removeBoardAccess(error);
+                    else setCanvasStatus('Изменения не сохранены','error');
                     return error.message;
                 }
                 canvasPending = operation;
@@ -1271,7 +1412,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     }
 
     function queueCanvas(action, board, fields, retained, mode = null) {
-        if (!canEditCanvas(board) || busy || canvasPending) return;
+        if (!canEditCanvas(board) || busy || canvasPending || conflict) return;
         canvasPending = {previous:board,payload:{action,command_id:id(),expected_version:board.version,...fields},retained,mode};
         retryCanvas();
     }
@@ -1294,7 +1435,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     scope.listen(find('save-retry'),'click',retryCanvas);
     scope.listen(window,'online',retryCanvas);
     scope.listen(window,'beforeunload',event=>{
-        if (!canvasPending && !canvasDraft) return;
+        if (!canvasPending && !canvasDraft && !conflict) return;
         event.preventDefault();
         event.returnValue = '';
     });
@@ -1302,6 +1443,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     function mutate(action, board, title = null, fields = {}, retained = null) {
         if (action.startsWith('object_')) { queueCanvas(action,board,fields,retained); return; }
         if (!canLeaveCanvas()) return;
+        if (conflict && (['create','duplicate','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
+            setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения','unsaved');
+            return;
+        }
         run(async () => {
             const key = JSON.stringify([action,board?.uid,board?.version,title,fields]);
             if (pending?.key !== key) {
@@ -1357,7 +1502,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     });
     scope.listen(list,'click',(event) => {
         const button = event.target.closest('button[data-uid]');
-        if (button && canLeaveCanvas()) run(() => show(button.dataset.uid));
+        if (!button || !canLeaveCanvas()) return;
+        if (conflict && selected?.uid !== button.dataset.uid) {
+            setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения перед сменой доски','unsaved');
+            return;
+        }
+        run(() => show(button.dataset.uid));
     });
     scope.listen(edit,'submit',(event) => {
         event.preventDefault();
