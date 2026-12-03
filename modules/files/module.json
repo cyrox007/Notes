@@ -10,7 +10,8 @@
   "dependencies": [],
   "capabilities": [
     "workspace.files",
-    "workspace.files.calendar-links"
+    "workspace.files.calendar-links",
+    "workspace.files.resource-links"
   ],
   "package": {
     "bundled": true,

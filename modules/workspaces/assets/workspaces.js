@@ -10,6 +10,14 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
     const archive = root.querySelector('[data-workspace-archive]');
     const leave = root.querySelector('[data-workspace-leave]');
     const detail = root.querySelector('[data-workspace-detail]');
+    const linksPanel = root.querySelector('[data-workspace-links]');
+    const linkItems = root.querySelector('[data-workspace-link-items]');
+    const linkStatus = root.querySelector('[data-workspace-links-status]');
+    const linkForm = root.querySelector('[data-workspace-link-form]');
+    const linksPrev = root.querySelector('[data-workspace-links-prev]');
+    const linksNext = root.querySelector('[data-workspace-links-next]');
+    const linkLabels = Object.fromEntries(Array.from(linkForm.elements.type.options, (option) => [option.value, option.textContent]));
+    const targetUid = /^[A-Za-z0-9._-]{1,64}$/;
     const inviteCreate = root.querySelector('[data-invitation-create]');
     const inviteOpen = root.querySelector('[data-invitation-open]');
     const inviteDetail = root.querySelector('[data-invitation-detail]');
@@ -24,6 +32,8 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
     let current = null;
     let openedInvite = null;
     let pending = null;
+    let linksPage = 1;
+    let linksVersion = null;
 
     function randomId() {
         return Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -61,12 +71,15 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
         const previousUid = current?.uid;
         current = null;
         detail.hidden = true;
+        resetResourceLinks();
+        linksPanel.hidden = true;
         const result = await request(root.dataset.showUrl.replace('WORKSPACE_UID', uid));
         if (previousUid !== result.uid) {
             inviteCreate.reset();
             ownership.reset();
             archive.reset();
             leave.reset();
+            linkForm.reset();
         }
         current = result;
         const deleted = current.state === 'deleted';
@@ -108,6 +121,10 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
         }
         inviteCreate.elements.role.querySelector('option[value="manager"]').disabled = current.role !== 'owner';
         detail.hidden = false;
+        if (!deleted) {
+            linksPanel.hidden = false;
+            await loadResourceLinks(uid, 1);
+        }
     }
 
     async function run(operation) {
@@ -133,6 +150,138 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
         }
         return pending.fields;
     }
+
+    function resetResourceLinks(text = '') {
+        linksVersion = null;
+        linkItems.replaceChildren();
+        linkStatus.textContent = text;
+        linksPrev.hidden = true;
+        linksNext.hidden = true;
+        linkForm.hidden = true;
+    }
+
+    function safeResourceUrl(href) {
+        if (typeof href !== 'string' || !href.startsWith('/') || href.startsWith('//')
+            || /[\\\u0000-\u0020\u007f]/.test(href)) return null;
+        const url = new URL(window.wspace.path(href), window.location.origin);
+        return url.origin === window.location.origin && url.pathname.startsWith(window.wspace.path('/'))
+            ? url.pathname + url.search + url.hash : null;
+    }
+
+    async function loadResourceLinks(uid, page) {
+        resetResourceLinks('Загрузка связей…');
+        const url = new URL(root.dataset.linksUrl.replace('WORKSPACE_UID', uid), window.location.origin);
+        url.searchParams.set('page', String(page));
+        try {
+            const result = await request(url.pathname + url.search);
+            if (current?.uid !== uid) return;
+            linksPage = result.page;
+            linksVersion = result.version;
+            linkForm.hidden = !result.can_change;
+            linksPrev.hidden = linksPage <= 1;
+            linksNext.hidden = !result.has_more;
+            linkStatus.textContent = result.items.length ? '' : 'На этой странице нет доступных связей.';
+            for (const item of result.items) {
+                const href = safeResourceUrl(item.href);
+                if (!href || !linkLabels[item.type] || !targetUid.test(item.uid)) continue;
+                const row = document.createElement('li');
+                const link = document.createElement('a');
+                link.href = href;
+                if (item.type === 'file') link.setAttribute('download', '');
+                link.textContent = linkLabels[item.type] + ': ' + item.title;
+                row.append(link);
+                if (result.can_change) {
+                    const remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.className = 'ui-button ui-button--secondary';
+                    remove.dataset.linkType = item.type;
+                    remove.dataset.linkUid = item.uid;
+                    remove.textContent = 'Снять связь';
+                    remove.setAttribute('aria-label', 'Снять связь: ' + item.title);
+                    row.append(' ', remove);
+                }
+                linkItems.append(row);
+            }
+        } catch (error) {
+            if (error.name === 'AbortError') throw error;
+            if (current?.uid !== uid) return;
+            if (error.status === 401 || error.status === 403 || error.status === 404) {
+                current = null;
+                detail.hidden = true;
+            }
+            resetResourceLinks('Не удалось показать связи. Откройте пространство снова.');
+            throw error;
+        }
+    }
+
+    function resourceUidFromInput(type, input) {
+        if (targetUid.test(input)) return input;
+        if (!input.startsWith('/') && !/^https?:\/\//i.test(input)) return null;
+        try {
+            const url = new URL(input, window.location.origin);
+            if (url.origin !== window.location.origin || url.username || url.password) return null;
+            const path = url.pathname.replace(/\/$/, '');
+            const notes = window.wspace.path('/notes/');
+            let uid = null;
+            if (type === 'note' && path.startsWith(notes)) {
+                const match = /^([A-Za-z0-9._-]{1,64})\/edit$/.exec(path.slice(notes.length));
+                uid = match?.[1];
+            } else if (type === 'event' && path === window.wspace.path('/calendar')) {
+                uid = url.searchParams.get('event');
+            } else if (type === 'task' && path === window.wspace.path('/tasks')) {
+                uid = url.searchParams.get('task');
+            } else if (path === window.wspace.path('/tasks/boards')) {
+                if (type === 'shared_task') uid = url.searchParams.get('task');
+                if (type === 'task_board' && !url.searchParams.has('task')) uid = url.searchParams.get('board');
+            }
+            return typeof uid === 'string' && targetUid.test(uid) ? uid : null;
+        } catch { return null; }
+    }
+
+    function changeResourceLink(type, resourceUid, attach) {
+        if (!current || linksVersion === null) return;
+        const {uid} = current;
+        const expectedVersion = linksVersion;
+        run(async () => {
+            const payload = command(JSON.stringify(['resource-link', uid, type, resourceUid, attach, expectedVersion]),
+                () => ({type, resource_uid: resourceUid, attach, expected_version: expectedVersion}));
+            try {
+                await request(root.dataset.linkChangeUrl.replace('WORKSPACE_UID', uid), 'PATCH', payload);
+            } catch (error) {
+                if (![403, 404, 409].includes(error.status)) throw error;
+                pending = null;
+                await show(uid);
+                return error.status === 409
+                    ? 'Связи или права изменились. Проверьте обновлённые данные и подтвердите действие снова.'
+                    : 'Ресурс не найден или недоступен. Проверьте тип, UID и права на исходный объект.';
+            }
+            pending = null;
+            linkForm.reset();
+            await show(uid);
+            return attach ? 'Связь добавлена.' : 'Связь снята. Исходный ресурс не изменён.';
+        });
+    }
+
+    scope.listen(linkForm, 'submit', (event) => {
+        event.preventDefault();
+        const type = linkForm.elements.type.value;
+        const uid = resourceUidFromInput(type, linkForm.elements.target.value.trim());
+        if (!uid) {
+            feedback.textContent = 'Введите UID или внутреннюю ссылку, подходящую к выбранному типу ресурса.';
+            return;
+        }
+        changeResourceLink(type, uid, event.submitter?.value !== 'detach');
+    });
+    scope.listen(linkItems, 'click', (event) => {
+        const button = event.target.closest('button[data-link-uid]');
+        if (button) changeResourceLink(button.dataset.linkType, button.dataset.linkUid, false);
+    });
+    scope.listen(linksPrev, 'click', () => {
+        if (current && linksPage > 1) run(async () => { await loadResourceLinks(current.uid, linksPage - 1); return ''; });
+    });
+    scope.listen(linksNext, 'click', () => {
+        if (current) run(async () => { await loadResourceLinks(current.uid, linksPage + 1); return ''; });
+    });
 
     scope.listen(open, 'submit', (event) => {
         event.preventDefault();

@@ -45,6 +45,62 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
+    if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
+        const noteUid = process.env.E2E_LINK_NOTE_UID;
+        const fileUid = process.env.E2E_LINK_FILE_UID;
+        const expectedFile = process.env.E2E_LINK_FILE_CONTENT;
+        assert.ok(noteUid && fileUid && expectedFile, 'Нет локальных фикстур заметки и файла');
+        await visit('workspaces');
+        const workspace = page.locator('[data-workspaces]');
+        const feedback = workspace.locator('[data-workspace-feedback]');
+        const create = workspace.locator('[data-workspace-create]');
+        await create.locator('[name="name"]').fill('Связи AJAX ' + stamp);
+        await create.getByRole('button', {name:'Создать'}).click();
+        await page.waitForFunction(() => document.querySelector('[data-workspace-feedback]').textContent === 'Пространство создано.');
+        const workspaceUid = await workspace.locator('[data-workspace-uid]').textContent();
+        const form = workspace.locator('[data-workspace-link-form]');
+        const list = workspace.locator('[data-workspace-link-items]');
+        let writes = 0;
+        page.on('request', request => {
+            if (request.method() === 'PATCH' && /\/links\/?$/.test(new URL(request.url()).pathname)) ++writes;
+        });
+        await form.locator('[name="type"]').selectOption('note');
+        await form.locator('[name="target"]').fill('https://unrelated.invalid/notes/' + noteUid + '/edit');
+        await form.getByRole('button', {name:'Связать'}).click();
+        assert.match(await feedback.textContent(), /Введите UID/);
+        assert.equal(writes, 0, 'Чужой URL не должен отправляться в команду');
+        await form.locator('[name="target"]').fill(base + '/notes/' + noteUid + '/edit');
+        await form.locator('[name="target"]').press('Enter');
+        await list.getByRole('link', {name:/Заметка:/}).waitFor();
+        assert.equal(await list.getByRole('link', {name:/Заметка:/}).getAttribute('href'),
+            new URL(base).pathname + '/notes/' + noteUid + '/edit');
+        await form.locator('[name="type"]').selectOption('file');
+        await form.locator('[name="target"]').fill(fileUid);
+        await form.getByRole('button', {name:'Связать'}).click();
+        const file = list.getByRole('link', {name:/Файл:/});
+        await file.waitFor();
+        const href = await file.getAttribute('href');
+        assert.match(href, /^\/[^/]+\/files\/get\/\d+\/$/);
+        const downloaded = await page.evaluate(async url => {
+            const response = await fetch(url);
+            return {status: response.status, text: await response.text(),
+                noStore: /\bno-store\b/i.test(response.headers.get('Cache-Control') || '')};
+        }, href);
+        assert.deepEqual(downloaded, {status:200,text:expectedFile,noStore:true}, 'Связь открывает точный защищённый файл');
+        await visit('notes');
+        await visit('workspaces');
+        await workspace.locator('[data-workspace-open] [name="uid"]').fill(workspaceUid);
+        await workspace.getByRole('button', {name:'Открыть',exact:true}).click();
+        await list.getByRole('link', {name:/Заметка:/}).waitFor();
+        await list.locator('li').filter({has: page.getByRole('link', {name:/Файл:/})})
+            .getByRole('button', {name:/Снять связь:/}).click();
+        await file.waitFor({state:'hidden'});
+        await page.waitForFunction(() => document.querySelector('[data-workspace-feedback]').textContent.includes('Связь снята'));
+        assert.equal(writes, 3, 'Повторное открытие раздела не дублирует обработчики');
+        assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker, 'Работа со связями не должна перезагружать документ');
+        assert.deepEqual(errors, []);
+        console.log('Workspaces resource links AJAX OK; Chromium ' + browser.version());
+    } else {
     await visit('tasks');
     await page.locator('#open-create-task').click();
     await page.locator('#title').fill(`AJAX task ${stamp}`);
@@ -141,6 +197,7 @@ try {
     assert.deepEqual(errors, []);
     console.log('PWA storage/logout: ' + (channel || executablePath || 'chromium') + ' — OK');
     console.log('AJAX lifecycle OK: ' + (channel || executablePath || 'chromium') + ' ' + browser.version() + '; ' + process.platform);
+    }
 } finally {
     await browser.close();
 }

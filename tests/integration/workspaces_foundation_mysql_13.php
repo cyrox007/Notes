@@ -16,7 +16,7 @@ if (PHP_SAPI === 'cli-server') {
     $router = \Core\Router::getInstance();
     if (!defined('SITEPATH')) define('SITEPATH', $root);
     $registry = \Core\ModuleRegistry::discover($root . '/modules', \Core\Version::VERSION);
-    \Core\ModuleRuntimeLoader::boot($registry, getenv('WORKSPACE_HTTP_WORK_ROLES') === '1' ? ['tasks'] : ['profile'])->registerRoutes($router);
+    \Core\ModuleRuntimeLoader::boot($registry, getenv('WORKSPACE_HTTP_WORK_ROLES') === '1' ? ['tasks', 'files', 'notes', 'calendar'] : ['profile'])->registerRoutes($router);
     $router->add('GET', '/auth/login', [\App\Controllers\ProfileController::class, 'index'], [], 'authpage');
     $router->add('GET', '/module-assets', [\Core\ModuleAssetController::class, 'serve'], [], 'module_asset');
     (require $root . '/modules/workspaces/runtime.php')->registerRoutes($router);
@@ -120,6 +120,71 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 array_replace($watch, ['watch'=>false,'expected_version'=>4,'command_id'=>'http-roles-unwatch']));
             wsAssert($call(200, 'GET', $roleTask . '/roles', 4)['watcher_ids'] === [], 'HTTP удаляет назначение наблюдателя');
             echo "[OK] HTTP: роли и назначение наблюдателя, CSRF, отказ и повтор; DBPREFIX=$prefix\n";
+            $links = $roleWorkspace . '/links';
+            $fileUid = 'ea' . str_repeat('1', 30);
+            $noteUid = 'ea' . str_repeat('2', 30);
+            $eventUid = 'a1111111-1111-4111-8111-111111111111';
+            $boardUid = str_repeat('8', 32);
+            $call(401, 'GET', $links);
+            $call(404, 'GET', $links, 5);
+            $call(422, 'GET', $links . '?page=-1', 1);
+            $linksBody = $call(200, 'GET', $links, 1);
+            $version = $linksBody['version'];
+            wsAssert(count($linksBody['items']) === 1 && !$linksBody['has_more'], 'Только уже связанная задача');
+            $file = ['type'=>'file','resource_uid'=>$fileUid,'attach'=>true,
+                'expected_version'=>$version,'command_id'=>'http-links-file'];
+            $call(403, 'PATCH', $links, 1, $file, false);
+            $call(403, 'PATCH', $links, 4, $file);
+            $call(422, 'PATCH', $links, 1, array_replace($file, ['resource_uid'=>'https://example.test/']));
+            $call(422, 'PATCH', $links, 1, array_replace($file, ['resource_uid'=>strtoupper($fileUid)]));
+            $call(404, 'PATCH', $links, 1, array_replace($file, ['type'=>'task_board','resource_uid'=>str_repeat('7',32),
+                'command_id'=>'http-links-private-board']));
+            wsAssert($call(200, 'PATCH', $links, 1, $file)['version'] === ++$version
+                && $call(200, 'PATCH', $links, 1, $file)['replayed'] === true, 'Повтор привязки файла безопасен');
+            $call(409, 'PATCH', $links, 1, array_replace($file, ['expected_version'=>1,'command_id'=>'http-links-stale']));
+            foreach (['note'=>$noteUid,'event'=>$eventUid,'task'=>str_repeat('b',32),'task_board'=>$boardUid] as $type => $target) {
+                $call(200, 'PATCH', $links, 1, ['type'=>$type,'resource_uid'=>$target,'attach'=>true,
+                    'expected_version'=>$version++,'command_id'=>'http-links-' . $type]);
+            }
+            $addFixtureLink = $pdo->prepare("INSERT INTO project_workspace_links(workspace_uid,resource_type,resource_uid)
+                VALUES (?,?,?)");
+            for ($n=1; $n<=1055; ++$n) $addFixtureLink->execute([substr($roleWorkspace,1),'file','missing-resource-' . $n]);
+            $ownerPage = $call(200, 'GET', $links, 1);
+            wsAssert(count($ownerPage['items']) === 6 && !$ownerPage['has_more'],
+                'Более 1000 скрытых записей не обрывают страницу и не дают ложного продолжения');
+            $ownerLinks = array_column($ownerPage['items'], 'href', 'type');
+            wsAssert($ownerLinks['file'] === '/files/get/2/' && $ownerLinks['note'] === '/notes/' . $noteUid . '/edit'
+                && $ownerLinks['event'] === '/calendar/?event=' . $eventUid
+                && $ownerLinks['task'] === '/tasks/?task=' . str_repeat('b', 32)
+                && $ownerLinks['task_board'] === '/tasks/boards/?board=' . $boardUid,
+                'Точные внутренние пути не включают BASE_PATH или идентификаторы вне href');
+            $visible = array_column($call(200, 'GET', $links, 4)['items'], 'type');
+            wsAssert($visible === ['shared_task','task_board'], 'Привязка не выдаёт права на чужие личные ресурсы');
+            $addFixtureNote = $pdo->prepare("INSERT INTO notes VALUES (?, ?, 1, 'Заметка страницы', NOW(), 0)");
+            for ($n=2; $n<=52; ++$n) {
+                $fixtureUid = 'extra-notes-' . $n;
+                $addFixtureNote->execute([$n,$fixtureUid]);
+                $addFixtureLink->execute([substr($roleWorkspace,1),'note',$fixtureUid]);
+            }
+            $pageOne = $call(200, 'GET', $links, 1);
+            $pageTwo = $call(200, 'GET', $links . '?page=2', 1);
+            wsAssert(count($pageOne['items']) === 50 && $pageOne['has_more']
+                && count($pageTwo['items']) === 7 && !$pageTwo['has_more']
+                && !array_intersect(array_column($pageOne['items'],'uid'),array_column($pageTwo['items'],'uid')),
+                'Вторая страница содержит только оставшиеся видимые ссылки');
+            $pdo->exec("DELETE FROM project_workspace_links WHERE resource_uid LIKE 'extra-notes-%'");
+            $pdo->exec('UPDATE user_files SET is_deleted=1 WHERE id=1; UPDATE task_boards SET is_archived=1 WHERE id=3;');
+            $hidden = array_column($call(200, 'GET', $links, 1)['items'], 'type');
+            wsAssert(!in_array('file', $hidden, true) && !in_array('task_board', $hidden, true)
+                && !in_array('shared_task', $hidden, true), 'Архив доски и удаление родителя скрывают источники');
+            $call(404, 'PATCH', $links, 1, $file);
+            $call(200, 'PATCH', $links, 1, array_replace($file, ['attach'=>false,'expected_version'=>$version++,
+                'command_id'=>'http-links-revoked-file']));
+            $pdo->exec('UPDATE user_files SET is_deleted=0 WHERE id=1; UPDATE task_boards SET is_archived=0 WHERE id=3;');
+            wsAssert(!in_array('file', array_column($call(200, 'GET', $links, 1)['items'], 'type'), true)
+                && (int) $pdo->query('SELECT COUNT(*) FROM user_files WHERE id=2')->fetchColumn() === 1,
+                'Снятие связи не удалило исходный файл и не восстановило связь');
+            echo "[OK] HTTP: реальные связи Files/Tasks/Notes/Calendar, доска Tasks, права, отзыв, CSRF и повтор; DBPREFIX=$prefix\n";
             return;
         }
 
@@ -1103,11 +1168,27 @@ foreach (['', 'test_'] as $prefix) {
         ), 'При конкуренции архив/удаление проходит ровно один переход');
         echo '[OK] Конкурентный архив/удаление одной версии; DBPREFIX=' . $prefix . PHP_EOL;
         echo '[OK] Учётные записи, владение и два порядка конкурентных операций; DBPREFIX=' . $prefix . PHP_EOL;
+        $pdo->exec("CREATE TABLE user_files (id INT PRIMARY KEY, uid VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci,
+            user_id INT, name VARCHAR(100), extension VARCHAR(12), size INT, is_deleted TINYINT, type VARCHAR(20), parent_id INT, path VARCHAR(255));
+            CREATE TABLE notes (id INT PRIMARY KEY, uid VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci,
+                user_id INT, notename VARCHAR(100), updated_note DATETIME, is_deleted TINYINT);
+            CREATE TABLE calendar_events (id INT PRIMARY KEY, uid CHAR(36), owner_user_id INT, title VARCHAR(100),
+                description TEXT, location VARCHAR(100), is_all_day TINYINT, timezone VARCHAR(30), starts_at_utc DATETIME,
+                ends_at_utc DATETIME, recurrence_rule TEXT, status VARCHAR(16));
+            CREATE TABLE calendar_event_reminder_offsets (event_id INT, offset_seconds INT);
+            INSERT INTO user_files VALUES (1,'folder-fixture',1,'Родитель','',0,0,'folder',NULL,NULL),
+                (2,CONCAT('ea',REPEAT('1',30)),1,'Личный файл','txt',13,0,'text',1,'fixture.txt');
+            INSERT INTO notes VALUES (1,CONCAT('ea',REPEAT('2',30)),1,'Личная заметка',NOW(),0);
+            INSERT INTO calendar_events VALUES (1,'a1111111-1111-4111-8111-111111111111',1,'Личное событие',
+                '', '',0,'UTC','2026-07-14 08:00:00',NULL,NULL,'active');
+            INSERT INTO permissions(code,module_id,description) VALUES
+                ('files.use','files','Проверка'),('notes.use','notes','Проверка'),('calendar.use','calendar','Проверка');
+            INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code IN ('files.use','notes.use','calendar.use')");
         wsHttp($name, $user, $pass, $prefix, $pdo, true);
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['calendar_event_reminder_offsets','calendar_events','notes','user_files','project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

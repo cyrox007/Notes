@@ -8,6 +8,8 @@ ob_start();
 <section class="ui-form" data-workspaces
          data-create-url="<?= $view->e($view->route('workspace_create')) ?>"
          data-show-url="<?= $view->e($view->route('workspace_show', ['uid' => 'WORKSPACE_UID'])) ?>"
+         data-links-url="<?= $view->e($view->route('workspace_resource_links', ['uid' => 'WORKSPACE_UID'])) ?>"
+         data-link-change-url="<?= $view->e($view->route('workspace_resource_link_change', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-current-user-id="<?= $view->e($user['id'] ?? '') ?>"
          data-archive-url="<?= $view->e($view->route('workspace_archive', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-restore-archive-url="<?= $view->e($view->route('workspace_restore_archive', ['uid' => 'WORKSPACE_UID'])) ?>"
@@ -80,6 +82,36 @@ ob_start();
             <dt>Ваша роль</dt><dd data-workspace-role></dd>
             <dt>Состояние</dt><dd data-workspace-state></dd>
         </dl>
+        <section data-workspace-links hidden aria-labelledby="workspaceLinksTitle">
+            <h3 id="workspaceLinksTitle">Связанные ресурсы</h3>
+            <p data-workspace-links-status role="status" aria-live="polite"></p>
+            <ul data-workspace-link-items></ul>
+            <button type="button" class="ui-button ui-button--secondary" data-workspace-links-prev hidden>Предыдущие</button>
+            <button type="button" class="ui-button ui-button--secondary" data-workspace-links-next hidden>Следующие</button>
+            <form data-workspace-link-form hidden>
+                <fieldset disabled>
+                    <legend>Изменить связи</legend>
+                    <label>Тип ресурса
+                        <select name="type" required>
+                            <option value="">Выберите тип</option>
+                            <option value="file">Файл</option>
+                            <option value="task">Личная задача</option>
+                            <option value="shared_task">Задача общей доски</option>
+                            <option value="task_board">Общая доска Tasks</option>
+                            <option value="note">Заметка</option>
+                            <option value="event">Событие календаря</option>
+                        </select>
+                    </label>
+                    <label>UID или внутренняя ссылка
+                        <input name="target" required maxlength="512" autocomplete="off" spellcheck="false"
+                               aria-describedby="workspaceLinkHint">
+                    </label>
+                    <p id="workspaceLinkHint">Выберите тип и вставьте UID ресурса. Для заметки, задачи, доски или события подойдёт и ссылка на этот объект в данной установке Notes. Ссылка не выдаёт доступ другим участникам. Снять недоступную связь можно по известному UID.</p>
+                    <button type="submit" name="action" value="attach" class="ui-button ui-button--primary">Связать</button>
+                    <button type="submit" name="action" value="detach" class="ui-button ui-button--secondary">Снять связь</button>
+                </fieldset>
+            </form>
+        </section>
         <form data-invitation-create hidden>
             <fieldset disabled>
                 <legend>Пригласить участника</legend>

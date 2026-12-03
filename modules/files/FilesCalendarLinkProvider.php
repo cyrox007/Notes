@@ -6,13 +6,15 @@ namespace Modules\Files;
 
 use App\Services\PermissionService;
 use Core\DatabaseManager;
+use Core\RouteTemplate;
+use App\Services\FileShareService;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use DomainException;
 use InvalidArgumentException;
 
 final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider
 {
-    public function __construct(private ?DatabaseManager $db = null)
+    public function __construct(private ?DatabaseManager $db = null, private readonly bool $exactFileHref = false)
     {
     }
 
@@ -55,12 +57,14 @@ final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         $this->requireAccess($userId);
         $uids = array_values(array_unique(array_map($this->normalizeUid(...), $uids)));
         $targets = [];
+        $detail = $this->exactFileHref ? ',target.id,target.user_id,target.parent_id,target.path' : '';
+        $ancestors = $this->exactFileHref ? new FileShareService($this->database()) : null;
         foreach (array_chunk($uids, 100) as $batch) {
             // Сохраняем запрошенный UID и сравнение по collation таблицы:
             // возвращённый канонический UID может отличаться регистром.
             $requested = implode(' UNION ALL ', array_fill(0, count($batch), 'SELECT ? AS requested_uid'));
             $rows = $this->database()->fetchAll(
-                "SELECT requested.requested_uid,target.uid,target.name,target.extension,target.size
+                "SELECT requested.requested_uid,target.uid,target.name,target.extension,target.size{$detail}
                  FROM user_files target
                  JOIN (" . $requested . ") requested
                    ON target.uid = CONVERT(requested.requested_uid USING utf8mb4) COLLATE utf8mb4_unicode_ci
@@ -68,7 +72,14 @@ final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
                 [...$batch, $userId]
             );
             foreach ($rows as $row) {
-                $targets[(string) $row['requested_uid']] = $this->target($row);
+                if ($ancestors !== null) {
+                    if (empty($row['path'])) continue;
+                    try { $ancestors->assertActiveAncestors($row); }
+                    catch (DomainException) { continue; }
+                }
+                $target = $this->target($row);
+                if ($ancestors !== null) $target['href'] = RouteTemplate::normalize('/files/get/' . (int) $row['id']);
+                $targets[(string) $row['requested_uid']] = $target;
             }
         }
         return $targets;

@@ -184,7 +184,7 @@
       "source": "modules/tasks/services/TaskBoardService.php",
       "method": "taskRows",
       "source_methods": {
-        "taskRows": "8691fee6"
+        "taskRows": "8634e84f"
       },
       "expressions": [
         "\"SELECT i.*,creator.username AS creator_username\n             FROM task_board_items i\n             INNER JOIN users creator ON creator.id = i.creator_user_id\n             WHERE i.board_id = :board_id AND i.is_deleted = 0\" . $filter .\n            \" ORDER BY FIELD(i.status,'pending','studying','in_progress','review','completed'),i.updated_at DESC,i.id DESC\" . $pagination"
@@ -370,10 +370,10 @@
       "source": "modules/messenger/services/MessengerService.php",
       "method": "listDialogs",
       "source_methods": {
-        "listDialogs": "f4ef4c13"
+        "listDialogs": "dcab4230"
       },
       "expressions": [
-        "'SELECT\n                d.id AS dialog_id,\n                d.uid,\n                d.type,\n                d.name,\n                d.avatar,\n                d.updated_at,\n                utd.role,\n                utd.pinned_at,\n                utd.archived_at,\n                utd.muted_until,\n                utd.last_read_message_id,\n                (\n                    SELECT COUNT(*)\n                    FROM messages unread\n                    WHERE unread.dialog_id = d.id\n                      AND unread.is_deleted = 0\n                      AND unread.from_user_id <> :unread_user_id\n                      AND unread.id > COALESCE(utd.last_read_message_id, 0)\n                      AND NOT EXISTS (\n                          SELECT 1 FROM message_user_deletions mud_u\n                          WHERE mud_u.message_id = unread.id AND mud_u.user_id = :unread_hidden_user_id\n                      )\n                ) AS unread_count,\n                lm.id AS last_message_id,\n                lm.uid AS last_message_uid,\n                lm.from_user_id AS last_message_from_user_id,\n                lm.message AS last_message,\n                lm.message_type AS last_message_type,\n                lm.media_url AS last_message_media_url,\n                lm.created_at AS last_message_at,\n                lu.uid AS last_sender_uid,\n                lu.firstname AS last_sender_firstname,\n                lu.lastname AS last_sender_lastname\n             FROM user_to_dialogs utd\n             INNER JOIN dialogs d ON d.id = utd.dialog_id\n             LEFT JOIN messages lm ON lm.id = (\n                 SELECT m2.id\n                 FROM messages m2\n                 WHERE m2.dialog_id = d.id\n                   AND m2.is_deleted = 0\n                   AND NOT EXISTS (\n                       SELECT 1 FROM message_user_deletions mud_l\n                       WHERE mud_l.message_id = m2.id AND mud_l.user_id = :last_hidden_user_id\n                   )\n                 ORDER BY m2.id DESC\n                 LIMIT 1\n             )\n             LEFT JOIN users lu ON lu.id = lm.from_user_id\n             WHERE utd.user_id = :member_user_id\n               AND utd.is_deleted = 0' . $where . $having . '\n             ORDER BY COALESCE(utd.pinned_at, \"1000-01-01 00:00:00\") DESC,\n                      COALESCE(lm.created_at, d.updated_at) DESC,d.id DESC' . $pageSql"
+        "'SELECT\n                d.id AS dialog_id,\n                d.uid,\n                d.type,\n                d.encryption_mode,\n                d.name,\n                d.avatar,\n                d.updated_at,\n                utd.role,\n                utd.pinned_at,\n                utd.archived_at,\n                utd.muted_until,\n                utd.last_read_message_id,\n                (\n                    SELECT COUNT(*)\n                    FROM messages unread\n                    WHERE unread.dialog_id = d.id\n                      AND unread.is_deleted = 0\n                      AND unread.from_user_id <> :unread_user_id\n                      AND unread.id > COALESCE(utd.last_read_message_id, 0)\n                      AND NOT EXISTS (\n                          SELECT 1 FROM message_user_deletions mud_u\n                          WHERE mud_u.message_id = unread.id AND mud_u.user_id = :unread_hidden_user_id\n                      )\n                ) AS unread_count,\n                lm.id AS last_message_id,\n                lm.uid AS last_message_uid,\n                lm.from_user_id AS last_message_from_user_id,\n                lm.message AS last_message,\n                lm.message_type AS last_message_type,\n                lm.media_url AS last_message_media_url,\n                lm.created_at AS last_message_at,\n                lu.uid AS last_sender_uid,\n                lu.firstname AS last_sender_firstname,\n                lu.lastname AS last_sender_lastname\n             FROM user_to_dialogs utd\n             INNER JOIN dialogs d ON d.id = utd.dialog_id\n             LEFT JOIN messages lm ON lm.id = (\n                 SELECT m2.id\n                 FROM messages m2\n                 WHERE m2.dialog_id = d.id\n                   AND m2.is_deleted = 0\n                   AND NOT EXISTS (\n                       SELECT 1 FROM message_user_deletions mud_l\n                       WHERE mud_l.message_id = m2.id AND mud_l.user_id = :last_hidden_user_id\n                   )\n                 ORDER BY m2.id DESC\n                 LIMIT 1\n             )\n             LEFT JOIN users lu ON lu.id = lm.from_user_id\n             WHERE utd.user_id = :member_user_id\n               AND utd.is_deleted = 0' . $where . $having . '\n             ORDER BY COALESCE(utd.pinned_at, \"1000-01-01 00:00:00\") DESC,\n                      COALESCE(lm.created_at, d.updated_at) DESC,d.id DESC' . $pageSql"
       ],
       "substitutions": {
         "$where": " AND utd.archived_at IS NULL",
@@ -401,7 +401,7 @@
       "source": "modules/messenger/services/MessengerService.php",
       "method": "getMessages",
       "source_methods": {
-        "getMessages": "6b464cd2"
+        "getMessages": "41fa5a7f"
       },
       "expressions": [
         "'SELECT\n                m.id,\n                m.uid,\n                m.dialog_id,\n                m.from_user_id,\n                m.reply_to_message_id,\n                m.message,\n                m.message_type,\n                m.media_url,\n                m.meta_data,\n                m.message_status,\n                m.edited_at,\n                m.created_at,\n                u.uid AS user_uid,\n                u.username,\n                u.firstname,\n                u.lastname,\n                u.avatar,\n                reply.uid AS reply_uid,\n                reply.message AS reply_message,\n                reply.message_type AS reply_message_type,\n                reply_user.uid AS reply_user_uid,\n                reply_user.firstname AS reply_user_firstname,\n                reply_user.lastname AS reply_user_lastname\n             FROM messages m\n             INNER JOIN users u ON u.id = m.from_user_id\n             LEFT JOIN messages reply ON reply.id = m.reply_to_message_id AND reply.is_deleted = 0\n             LEFT JOIN users reply_user ON reply_user.id = reply.from_user_id\n             WHERE m.dialog_id = :dialog_id\n               AND m.is_deleted = 0\n               AND NOT EXISTS (\n                   SELECT 1 FROM message_user_deletions mud\n                   WHERE mud.message_id = m.id AND mud.user_id = :viewer_id\n               )' . $whereBefore . '\n             ORDER BY m.id DESC\n             LIMIT ' . $limit"
@@ -427,7 +427,7 @@
       "source": "modules/messenger/services/MessengerService.php",
       "method": "getMessages",
       "source_methods": {
-        "getMessages": "6b464cd2"
+        "getMessages": "41fa5a7f"
       },
       "expressions": [
         "'SELECT\n                m.id,\n                m.uid,\n                m.dialog_id,\n                m.from_user_id,\n                m.reply_to_message_id,\n                m.message,\n                m.message_type,\n                m.media_url,\n                m.meta_data,\n                m.message_status,\n                m.edited_at,\n                m.created_at,\n                u.uid AS user_uid,\n                u.username,\n                u.firstname,\n                u.lastname,\n                u.avatar,\n                reply.uid AS reply_uid,\n                reply.message AS reply_message,\n                reply.message_type AS reply_message_type,\n                reply_user.uid AS reply_user_uid,\n                reply_user.firstname AS reply_user_firstname,\n                reply_user.lastname AS reply_user_lastname\n             FROM messages m\n             INNER JOIN users u ON u.id = m.from_user_id\n             LEFT JOIN messages reply ON reply.id = m.reply_to_message_id AND reply.is_deleted = 0\n             LEFT JOIN users reply_user ON reply_user.id = reply.from_user_id\n             WHERE m.dialog_id = :dialog_id\n               AND m.is_deleted = 0\n               AND NOT EXISTS (\n                   SELECT 1 FROM message_user_deletions mud\n                   WHERE mud.message_id = m.id AND mud.user_id = :viewer_id\n               )' . $whereBefore . '\n             ORDER BY m.id DESC\n             LIMIT ' . $limit"
@@ -807,6 +807,26 @@
         "file_space_nodes"
       ],
       "scope": "Корзина общего пространства до пакетной проверки прав родителей"
+    },
+    {
+      "id": "workspaces.owner.guard",
+      "module": "workspaces",
+      "source": "modules/workspaces/background/account-purge.php",
+      "method": "blockingReason",
+      "source_methods": {
+        "blockingReason": "ab5c2a9e"
+      },
+      "expressions": [
+        "'SELECT uid FROM project_workspaces WHERE owner_user_id=:id LIMIT 1'"
+      ],
+      "substitutions": {},
+      "params": {
+        "id": "owner"
+      },
+      "tables": [
+        "project_workspaces"
+      ],
+      "scope": "Проверка владения пространством перед деактивацией или очисткой аккаунта"
     }
   ]
 }

@@ -309,22 +309,69 @@ final class WorkspaceService implements WorkspaceAccessProvider
         }
     }
 
-    /** Ограниченная страница: недоступные цели не возвращают даже UID или счётчик. */
+    /** @return list<array<string,mixed>> */
     public function resourceLinks(int $actorId, string $uid, int $page = 1): array
+    {
+        return $this->resourceLinkPage($actorId, $uid, $page)['items'];
+    }
+
+    /** Страница только из видимых целей: скрытые ссылки не влияют на наличие продолжения. */
+    public function resourceLinkPage(int $actorId, string $uid, int $page = 1): array
     {
         $this->requireWorkspaceAccess($actorId, $uid);
         if ($page < 1 || $page > 10000) throw new InvalidArgumentException('Некорректная страница');
-        $rows = $this->db()->fetchAll('SELECT resource_type,resource_uid FROM project_workspace_links
-            WHERE workspace_uid=:uid ORDER BY resource_type,resource_uid LIMIT 50 OFFSET ' . (($page - 1) * 50), [':uid' => $uid]);
-        $result = [];
-        foreach ($rows as $row) {
-            try {
-                $target = $this->resourceProvider($row['resource_type'])->resolveCalendarLinkTarget($actorId, $row['resource_uid']);
-                $result[] = ['type' => $row['resource_type'], ...$target];
-            } catch (DomainException) { /* Отозванная цель не раскрывается. */ }
+        $size = 50;
+        $skip = ($page - 1) * $size;
+        $items = [];
+        $last = null;
+        while (true) {
+            $params = [':uid' => $uid];
+            $after = '';
+            if ($last !== null) {
+                $after = ' AND (resource_type>:type_after OR (resource_type=:same_type AND resource_uid>:uid_after))';
+                $params += [':type_after' => $last['resource_type'], ':same_type' => $last['resource_type'],
+                    ':uid_after' => $last['resource_uid']];
+            }
+            $rows = $this->db()->fetchAll('SELECT resource_type,resource_uid FROM project_workspace_links
+                WHERE workspace_uid=:uid' . $after . ' ORDER BY resource_type,resource_uid LIMIT 50', $params);
+            $groups = [];
+            foreach ($rows as $row) {
+                $groups[$row['resource_type']][] = $row['resource_uid'];
+            }
+            $resolved = [];
+            foreach ($groups as $type => $uids) {
+                try {
+                    $resolved[$type] = $this->resourceProvider($type)->resolveCalendarLinkTargets($actorId, $uids);
+                } catch (DomainException) { /* Недоступный модуль и цели не раскрываются. */ }
+            }
+            foreach ($rows as $row) {
+                $type = $row['resource_type'];
+                $target = $resolved[$type][$row['resource_uid']] ?? null;
+                if ($target === null || !$this->isSafeResourceHref($target['href'])) continue;
+                if ($skip > 0) { --$skip; continue; }
+                // Сохраняем ключ уже записанной связи для снятия старых ссылок
+                // и строим ссылки фокусировки только из разрешённой цели источника.
+                $target['href'] = match ($type) {
+                    'task' => $target['href'] . '?task=' . rawurlencode($target['uid']),
+                    'event' => $target['href'] . '?event=' . rawurlencode($target['uid']),
+                    default => $target['href'],
+                };
+                $target['uid'] = $row['resource_uid'];
+                $items[] = ['type' => $type, ...$target];
+                if (count($items) > $size) break 2;
+            }
+            if (count($rows) < $size) break;
+            $last = $rows[array_key_last($rows)];
         }
-        $this->requireWorkspaceAccess($actorId, $uid);
-        return $result;
+        $access = $this->requireWorkspaceAccess($actorId, $uid);
+        return ['items' => array_slice($items, 0, $size), 'page' => $page, 'has_more' => count($items) > $size,
+            'can_change' => $access['state'] === 'active' && $access['role'] !== 'viewer', 'version' => $access['version']];
+    }
+
+    private function isSafeResourceHref(string $href): bool
+    {
+        return str_starts_with($href, '/') && !str_starts_with($href, '//')
+            && !str_contains($href, '\\') && !preg_match('/[\x00-\x20\x7F]/', $href);
     }
 
     public function changeResourceLink(int $actorId, string $uid, string $type, string $resourceUid, bool $attach, int $expectedVersion, string $commandId): array
@@ -332,9 +379,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
         $this->validateUid($uid);
         if ($resourceUid === '' || strlen($resourceUid) > 64 || preg_match('/[\x00-\x1F\x7F]/', $resourceUid)
             || $expectedVersion < 1) throw new InvalidArgumentException('Некорректная связь');
-        // Тип общей задачи сохраняет ссылку даже при временно выключенном Tasks:
-        // владелец рабочего пространства всё равно может снять её по известному UID.
-        $provider = $type === 'shared_task' ? null : $this->resourceProvider($type);
+        $capability = $this->resourceCapabilityName($type);
         $db = $this->db();
         $commands = new MutationCommandStore();
         $hash = $commands->requestHash(['type' => $type, 'uid' => $resourceUid, 'attach' => $attach, 'version' => $expectedVersion]);
@@ -343,7 +388,13 @@ final class WorkspaceService implements WorkspaceAccessProvider
             $db->fetchOne('SELECT uid FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
             $access = $this->requireWorkspaceAccess($actorId, $uid, true);
             // Снятие недоступной ссылки допустимо, чтобы отозванный ресурс не застревал в проекте.
-            if ($attach) ($provider ?? $this->resourceProvider($type))->resolveCalendarLinkTarget($actorId, $resourceUid);
+            if ($attach) {
+                $target = $this->requireResourceCapability($capability)->resolveCalendarLinkTarget($actorId, $resourceUid);
+                if ($target['uid'] !== $resourceUid || ($type === 'event' && $resourceUid !== strtolower($resourceUid))
+                    || !$this->isSafeResourceHref($target['href'])) {
+                    throw new InvalidArgumentException('Требуется точный UID доступного ресурса');
+                }
+            }
             $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces', 'workspace.link', 'workspace', $uid, $hash);
             if (!$receipt['owner']) {
                 $result = $commands->storedResponse($receipt['record']);
@@ -478,13 +529,18 @@ final class WorkspaceService implements WorkspaceAccessProvider
 
     private function resourceProvider(string $type): \Core\WorkspaceCalendarLinkTargetProvider
     {
-        $name = match ($type) {
+        return $this->requireResourceCapability($this->resourceCapabilityName($type));
+    }
+
+    private function resourceCapabilityName(string $type): string
+    {
+        return match ($type) {
             'task' => 'workspace.tasks.calendar-links', 'note' => 'workspace.notes.calendar-links',
             'shared_task' => 'workspace.tasks.shared-task-links',
-            'file' => 'workspace.files.calendar-links', 'event' => 'workspace.calendar.calendar-links',
+            'task_board' => 'workspace.tasks.shared-board-links',
+            'file' => 'workspace.files.resource-links', 'event' => 'workspace.calendar.calendar-links',
             default => throw new InvalidArgumentException('Тип ресурса пока не поддерживается'),
         };
-        return $this->requireResourceCapability($name);
     }
 
     private function requireResourceCapability(string $name): \Core\WorkspaceCalendarLinkTargetProvider
