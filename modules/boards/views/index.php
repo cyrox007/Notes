@@ -57,6 +57,42 @@ ob_start();
                 <label><input type="checkbox" data-board-grid checked> Сетка</label>
                 <label><input type="checkbox" data-board-guides checked> Направляющие</label>
             </div>
+            <form class="board-viewport__objects" data-board-object-form hidden>
+                <fieldset disabled>
+                    <legend>Объекты холста</legend>
+                    <label>Объект
+                        <select name="existing"><option value="">Новый объект</option></select>
+                    </label>
+                    <label>Тип
+                        <select name="kind">
+                            <option value="sticky">Стикер</option><option value="text">Текст</option>
+                            <option value="rectangle">Прямоугольник</option><option value="ellipse">Овал</option>
+                            <option value="diamond">Ромб</option><option value="line">Линия</option>
+                            <option value="arrow">Стрелка</option><option value="connector">Соединитель</option>
+                        </select>
+                    </label>
+                    <label>Цвет
+                        <select name="color">
+                            <option value="yellow">Жёлтый</option><option value="blue">Синий</option>
+                            <option value="green">Зелёный</option><option value="pink">Розовый</option>
+                            <option value="white">Белый</option><option value="ink">Чёрный</option>
+                        </select>
+                    </label>
+                    <span data-board-object-style>
+                        <label>Текст <textarea name="label" maxlength="500" rows="2"></textarea></label>
+                        <label><input type="checkbox" name="bold"> Полужирный</label>
+                        <label><input type="checkbox" name="italic"> Курсив</label>
+                    </span>
+                    <span data-board-object-anchors hidden>
+                        <label>Из <select name="from"></select></label>
+                        <label>В <select name="to"></select></label>
+                    </span>
+                    <button class="ui-button ui-button--primary" type="submit" data-board-object-save>Добавить в центр</button>
+                    <button class="ui-button ui-button--secondary" type="button" data-board-object-place>Поставить на холсте</button>
+                    <button class="ui-button ui-button--danger" type="button" data-board-object-remove hidden>Удалить объект</button>
+                    <p role="status" data-board-object-hint></p>
+                </fieldset>
+            </form>
             <p id="visualBoardViewportHelp">Перетащите холст или используйте стрелки. Прокрутка перемещает холст. Для масштаба используйте Ctrl и колесо, щипок на тачпаде или экране либо кнопки. Нажмите Esc, чтобы выйти к кнопкам.</p>
             <div class="board-viewport__surface" data-board-surface tabindex="0" role="region"
                  aria-label="Бесконечный холст" aria-describedby="visualBoardViewportHelp">

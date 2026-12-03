@@ -61,6 +61,7 @@ final class BoardMetadataService
         if ($board['access_role'] === 'owner' && $board['state'] !== 'deleted') {
             $board += (new BoardAccessService($this->db()))->roster($uid);
         }
+        if ($board['state'] !== 'deleted') $board['objects'] = (new BoardObjectService($this->db()))->visible($uid,$actor);
         return $board;
     }
 
@@ -74,11 +75,16 @@ final class BoardMetadataService
 
     public function change(int $actor, string $uid, string $action, string $commandId,
         ?int $expectedVersion = null, ?string $title = null, ?string $copyUid = null,
-        ?int $subject = null, ?string $role = null, ?string $invitation = null): array
+        ?int $subject = null, ?string $role = null, ?string $invitation = null,
+        ?array $object = null, ?string $objectUid = null): array
     {
         $this->validUid($uid);
         $accessActions = ['invite','accept','revoke_invitation','revoke_member'];
-        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete',...$accessActions], true)
+        $objectAction = in_array($action, ['object_save','object_remove'], true);
+        $editorAction = $action === 'rename' || $objectAction;
+        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete','object_save','object_remove',...$accessActions], true)
+            || (($action === 'object_save') !== ($object !== null))
+            || (($action === 'object_remove') !== ($objectUid !== null))
             || (in_array($action, ['invite','revoke_invitation','revoke_member'], true) !== ($subject !== null))
             || ($subject !== null && ($subject < 1 || $subject === $actor))
             || (($action === 'invite') !== ($role !== null))
@@ -96,9 +102,13 @@ final class BoardMetadataService
         }
         if ($invitation !== null) $this->validUid($invitation);
         $access = new BoardAccessService($this->db());
+        $objects = new BoardObjectService($this->db());
+        if ($object !== null) $object = $objects::normalize($object);
+        if ($objectUid !== null) $objects::uid($objectUid);
         $commands = new MutationCommandStore();
         $hash = $commands->requestHash(['uid'=>$uid,'title'=>$title,'copy_uid'=>$copyUid,'version'=>$expectedVersion]
-            + (in_array($action, $accessActions, true) ? ['subject'=>$subject,'role'=>$role,'invitation'=>$invitation] : []));
+            + (in_array($action, $accessActions, true) ? ['subject'=>$subject,'role'=>$role,'invitation'=>$invitation] : [])
+            + ($objectAction ? ['object'=>$object,'object_uid'=>$objectUid] : []));
         $this->db()->beginTransaction();
         try {
             (new AccountStateTransaction($this->db()))->lockAccounts($subject === null ? [$actor] : [$actor,$subject], false);
@@ -106,7 +116,7 @@ final class BoardMetadataService
             $uids = $copyUid === null ? [$uid] : [$uid, $copyUid];
             sort($uids, SORT_STRING);
             $locked = [];
-            foreach ($uids as $targetUid) $locked[$targetUid] = $this->lockedBoard($actor, $targetUid, $targetUid === $uid && in_array($action, ['rename','accept'], true));
+            foreach ($uids as $targetUid) $locked[$targetUid] = $this->lockedBoard($actor, $targetUid, $targetUid === $uid && ($editorAction || $action === 'accept'));
             $row = $locked[$uid];
             if ($action !== 'create' && $row === null) throw new DomainException('Доска не найдена или недоступна', 404);
             $copy = $copyUid === null ? null : $locked[$copyUid];
@@ -114,8 +124,8 @@ final class BoardMetadataService
             if ($row !== null && (int) $row['owner_user_id'] !== $actor) {
                 if ($row['lifecycle_state'] === 'deleted') throw new DomainException('Доска не найдена или недоступна', 404);
                 $member = $access->member($uid, $actor, true);
-                if ($action === 'rename' && $member === null) throw new DomainException('Доска не найдена или недоступна', 404);
-                if ($action === 'rename' && $member !== 'editor') throw new DomainException('Недостаточно прав для операции', 403);
+                if ($editorAction && $member === null) throw new DomainException('Доска не найдена или недоступна', 404);
+                if ($editorAction && $member !== 'editor') throw new DomainException('Недостаточно прав для операции', 403);
                 if ($row['lifecycle_state'] !== 'active') throw new DomainException('Доска не найдена или недоступна', 404);
             }
             $inviteRole = null;
@@ -132,6 +142,9 @@ final class BoardMetadataService
             if (in_array($action, $accessActions, true) &&
                 ($row['lifecycle_state'] === 'deleted' || ($action === 'invite' && $row['lifecycle_state'] !== 'active'))) {
                 throw new DomainException('Действие недоступно для текущего состояния доски', 409);
+            }
+            if ($objectAction && $row['lifecycle_state'] !== 'active') {
+                throw new DomainException('Архив и корзина недоступны для редактирования холста',409);
             }
             $receipt = $commands->acquire($this->db(), 'user:' . $actor, $commandId, 'boards', 'board.' . $action,
                 'visual_board', $uid, $hash);
@@ -154,8 +167,16 @@ final class BoardMetadataService
                     $target = $copyUid ?? $uid;
                     $this->db()->execute('INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(:uid,:owner,:title)',
                         [':uid'=>$target, ':owner'=>$actor, ':title'=>$title ?? $row['title']]);
+                    if ($action === 'duplicate') $objects->copy($uid,$target);
                     $version = 1;
                     $state = 'active';
+                } elseif ($objectAction) {
+                    if ($object !== null) $objects->put($uid,$object);
+                    else $objects->remove($uid,$objectUid);
+                    $this->db()->execute('UPDATE visual_boards SET version=version+1 WHERE uid=:uid', [':uid'=>$uid]);
+                    $target = $uid;
+                    $state = 'active';
+                    $version = (int) $row['version'] + 1;
                 } elseif (in_array($action, $accessActions, true)) {
                     $affectedUser = $subject ?? $actor;
                     $affectedRole = $inviteRole ?? $role
@@ -178,6 +199,7 @@ final class BoardMetadataService
                     $version = (int) $row['version'] + 1;
                 }
                 $out = ['success'=>true,'uid'=>$target,'state'=>$state,'version'=>$version];
+                if ($objectAction) $out['object_uid'] = $object['uid'] ?? $objectUid;
                 if (isset($affectedUser)) {
                     $out += ['access_subject'=>$affectedUser,'access_role'=>$affectedRole];
                 }

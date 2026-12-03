@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/services/BoardAccessService.php';
+require_once __DIR__ . '/services/BoardObjectService.php';
 require_once __DIR__ . '/services/BoardMetadataService.php';
 require_once __DIR__ . '/controllers/BoardApiController.php';
 require_once __DIR__ . '/controllers/BoardPageController.php';
