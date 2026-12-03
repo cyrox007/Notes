@@ -77,3 +77,29 @@
 .board-viewport__surface[data-editable] [data-board-object-locked] { cursor: not-allowed; }
 
 .board-viewport__surface[data-placing] [data-board-object-uid] { cursor: crosshair; }
+
+
+.board-viewport__regions:not([hidden]) { margin-block: .5rem; }
+.board-viewport__regions[hidden], .board-viewport__regions [hidden] { display: none; }
+.board-viewport__regions label, .board-viewport__regions select { max-inline-size: 100%; }
+.board-viewport__presentation {
+    box-sizing: border-box;
+    inline-size: min(96vw, 90rem);
+    max-inline-size: none;
+    max-block-size: 96dvh;
+    padding: clamp(.5rem, 2vw, 1rem);
+    border: 1px solid currentColor;
+    border-radius: .5rem;
+    color: var(--ui-text, CanvasText);
+    background: var(--ui-surface, Canvas);
+}
+.board-viewport__presentation::backdrop { background: rgb(0 0 0 / .65); }
+.board-viewport__presentation .board-viewport__toolbar { margin-block-end: .5rem; }
+.board-viewport__presentation .board-viewport__toolbar h3 { margin: 0; }
+.board-viewport__presentation output { max-inline-size: 100%; overflow-wrap: anywhere; }
+.board-viewport__presentation .board-viewport__surface {
+    block-size: clamp(12rem, 72dvh, 60rem);
+    cursor: default;
+    touch-action: auto;
+}
+.board-viewport__world .board-region__label { font: 600 18px system-ui, sans-serif; pointer-events: none; }

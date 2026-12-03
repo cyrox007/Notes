@@ -70,6 +70,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const grid = find('grid');
         const guides = find('guides');
         const minimap = find('minimap');
+        const regionNav = find('region-nav');
+        const regionChoice = find('region-choice');
+        const dialog = find('presentation');
+        const stage = find('presentation-stage');
+        const clip = find('presentation-clip');
+        let presentation = null;
         const pointers = new Map();
         const minZoom = .1;
         const maxZoom = 8;
@@ -85,7 +91,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         function save() {
             clearTimeout(saveTimer);
             saveTimer = 0;
-            if (uid) {
+            if (uid && !presentation) {
                 try { localStorage.setItem(key(), JSON.stringify(camera)); } catch (_) { /* Optional preference. */ }
             }
         }
@@ -158,11 +164,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         function changed() {
             refresh();
             clearTimeout(saveTimer);
-            saveTimer = setTimeout(save,180);
+            if (!presentation) saveTimer = setTimeout(save,180);
         }
 
-        function fit() {
-            const box = contentBounds();
+        function focusBox(box) {
             if (box) {
                 camera.x = box.x + box.width / 2;
                 camera.y = box.y + box.height / 2;
@@ -175,6 +180,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             }
             changed();
         }
+
+        function fit() { focusBox(contentBounds()); }
 
         function zoomTo(zoom, fromX = 0, fromY = 0, toX = fromX, toY = fromY) {
             zoom = clamp(zoom,Math.min(camera.zoom,minZoom),maxZoom);
@@ -201,8 +208,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const palette = {yellow:'#fef08a',blue:'#93c5fd',green:'#86efac',pink:'#f9a8d4',white:'#ffffff',ink:'#302c35'};
         const strokes = {yellow:'#785716',blue:'#1e40af',green:'#166534',pink:'#9d174d',white:'#64748b',ink:'#302c35'};
         const labels = {sticky:'Стикер',text:'Текст',rectangle:'Прямоугольник',ellipse:'Овал',diamond:'Ромб',
-            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель'};
-        const isBlock = (o) => 'width' in o;
+            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель',frame:'Фрейм',area:'Область'};
+        const regionType = type => type === 'frame' || type === 'area';
+        const isRegion = o => regionType(o.type);
+        const hasBox = o => 'width' in o;
+        const isBlock = o => hasBox(o) && !isRegion(o);
+        const boxRotation = o => o.rotation ? `rotate(${o.rotation} ${o.x+o.width/2} ${o.y+o.height/2})` : '';
         const spanType = (type) => type === 'line' || type === 'arrow';
         const svg = (tag, values = {}, text = null) => {
             const node = document.createElementNS('http://www.w3.org/2000/svg',tag);
@@ -235,24 +246,32 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             return rotated([center[0] + dx * (o.width/2) / extent,center[1] + dy * (o.height/2) / extent],center,o.rotation ?? 0);
         }
 
-        const layer = (o) => o.layer ?? (isBlock(o) ? 0 : -1);
+        const layer = (o) => o.layer ?? (hasBox(o) ? 0 : -1);
         const ordered = (objects) => [...objects].sort((a,b) => layer(a)-layer(b));
         const polyline = (points) => points.map(p=>p.join(',')).join(' ');
 
         function renderObjects(objects = items) {
             const indexed = new Map(objects.map(o => [o.uid,o]));
             const nodes = [];
-            for (const o of ordered(objects)) {
+            for (const o of ordered(objects).sort((a,b)=>Number(isRegion(b))-Number(isRegion(a)))) {
+                if (presentation && isRegion(o)) continue;
                 const group = svg('g',{'data-board-object-uid':o.uid});
-                group.toggleAttribute('data-board-object-selected',selection.has(o.uid));
+                group.toggleAttribute('data-board-object-selected',!presentation && selection.has(o.uid));
                 group.toggleAttribute('data-board-object-locked',o.locked === true);
                 group.append(svg('title',{},labels[o.type] + (o.text ? ': ' + o.text : '')));
                 const stroke = strokes[o.color];
-                if (isBlock(o)) {
+                if (hasBox(o) && o.rotation) group.setAttribute('transform',boxRotation(o));
+                if (isRegion(o)) {
+                    const {x,y,width,height} = o;
+                    group.setAttribute('data-board-region-kind',o.type);
+                    group.append(svg('rect',{x,y,width,height,rx:4,fill:'none',stroke,
+                        'stroke-width':o.type==='frame' ? 3 : 2,'stroke-dasharray':o.type==='area' ? '8 6' : 'none',
+                        'pointer-events':'stroke',class:'board-object__outline'}));
+                    group.append(svg('text',{x:x+6,y:y-8,fill:'currentColor',class:'board-region__label'},o.text));
+                } else if (isBlock(o)) {
                     const {x,y,width:w,height:h} = o;
-                    if (o.rotation) group.setAttribute('transform',`rotate(${o.rotation} ${x+w/2} ${y+h/2})`);
                     const props = {class:'board-object__outline',fill:o.type === 'text' ? 'transparent' : palette[o.color],
-                        stroke:o.type === 'text' && !selection.has(o.uid) ? 'transparent' : stroke,'stroke-width':1.5};
+                        stroke:o.type === 'text' && (presentation || !selection.has(o.uid)) ? 'transparent' : stroke,'stroke-width':1.5};
                     if (o.type === 'ellipse') group.append(svg('ellipse',{...props,cx:x+w/2,cy:y+h/2,rx:w/2,ry:h/2}));
                     else if (o.type === 'diamond') group.append(svg('polygon',{...props,points:[[x+w/2,y],[x+w,y+h/2],[x+w/2,y+h],[x,y+h/2]].map(p=>p.join(',')).join(' ')}));
                     else group.append(svg('rect',{...props,x,y,width:w,height:h,rx:o.type === 'sticky' ? 5 : 2}));
@@ -294,6 +313,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 nodes.push(group);
             }
             world.replaceChildren(...nodes);
+            if (presentation) world.setAttribute('clip-path','url(#visualBoardPresentationClip)');
+            else world.removeAttribute('clip-path');
             refresh();
         }
 
@@ -335,17 +356,23 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             fields.label.value = selectedObject?.text ?? '';
             fields.bold.checked = selectedObject?.bold ?? false;
             fields.italic.checked = selectedObject?.italic ?? false;
+            fields.region_name.value = selectedObject && isRegion(selectedObject) ? selectedObject.text : '';
             form.hidden = !editable;
             surface.toggleAttribute('data-editable',editable);
             updateEditorType();
+            renderRegionNav(selectedObject?.uid);
             renderObjects();
         }
 
         function updateEditorType() {
             const kind = fields.kind.value;
             const object = items.find(o=>o.uid===activeObject);
-            find('object-style').hidden = kind === 'connector' || kind === 'stroke' || spanType(kind);
-            find('object-geometry').hidden = !object || !isBlock(object);
+            const region = regionType(kind);
+            find('object-style').hidden = region || kind === 'connector' || kind === 'stroke' || spanType(kind);
+            find('object-region-name').hidden = !region;
+            fields.region_name.required = region;
+            find('object-geometry').hidden = !object || !hasBox(object);
+            fields.width.max = fields.height.max = region ? '10000' : '1600';
             find('object-remove').disabled = Boolean(object?.locked);
             find('object-save').disabled = Boolean(object?.locked) || (kind === 'stroke' && !object);
             find('object-anchors').hidden = kind !== 'connector';
@@ -383,10 +410,14 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     Object.assign(o,{width:Number(fields.width.value),height:Number(fields.height.value),rotation:Number(fields.rotation.value)});
                 }
                 if (!prev) {
-                    const [x,y] = point ?? [Math.round(camera.x)-80,Math.round(camera.y)-48];
-                    Object.assign(o,{x,y,width:160,height:96});
+                    const [width,height] = regionType(type) ? [480,300] : [160,96];
+                    const [x,y] = point ?? [Math.round(camera.x)-width/2,Math.round(camera.y)-height/2];
+                    Object.assign(o,{x,y,width,height});
                 }
-                Object.assign(o,{text:fields.label.value.replace(/\r\n?/g,'\n'),bold:fields.bold.checked,italic:fields.italic.checked});
+                if (regionType(type)) {
+                    o.text = fields.region_name.value.trim();
+                    if (!o.text) { hint('Укажите название фрейма или области.'); return; }
+                } else Object.assign(o,{text:fields.label.value.replace(/\r\n?/g,'\n'),bold:fields.bold.checked,italic:fields.italic.checked});
             }
             cancelPlacement();
             mutate('object_save',selected,null,{object:o});
@@ -401,7 +432,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const coordinate = (n) => Math.round(n);
         const roundPoint = (point) => point.map(coordinate);
         function geometry(o) {
-            if (isBlock(o)) {
+            if (hasBox(o)) {
                 const {x,y,width:w,height:h} = o, c = [x+w/2,y+h/2];
                 return [[x,y],[x+w,y],[x+w,y+h],[x,y+h]].map(p=>rotated(p,c,o.rotation??0));
             }
@@ -416,7 +447,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             return {left,right,top,bottom,centerX:(left+right)/2,centerY:(top+bottom)/2};
         }
         function transform(o, fn, factor=1, angle=0) {
-            if (isBlock(o)) {
+            if (hasBox(o)) {
                 const [cx,cy] = fn([o.x+o.width/2,o.y+o.height/2]);
                 const width = Math.round(o.width*factor), height = Math.round(o.height*factor);
                 const rotation = ((o.rotation??0)+angle+540)%360-180;
@@ -517,6 +548,81 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             }),ids);
         }
 
+        const regions = () => ordered(items.filter(isRegion));
+        const frames = () => regions().filter(o=>o.type==='frame');
+        function renderRegionNav(prefer) {
+            const list = regions();
+            const wanted = list.some(o=>o.uid===prefer) ? prefer : regionChoice.value;
+            regionNav.hidden = !list.length;
+            find('presentation-open').hidden = !list.some(o=>o.type==='frame');
+            regionChoice.replaceChildren(...list.map(o=>option(labels[o.type]+': '+o.text,o.uid)));
+            if (list.some(o=>o.uid===wanted)) regionChoice.value = wanted;
+        }
+        function focusRegion(region) {
+            if (!region) return;
+            const rect = bounds([region]);
+            focusBox({x:rect.left,y:rect.top,width:rect.right-rect.left,height:rect.bottom-rect.top});
+        }
+        function presentFrame(index) {
+            if (!presentation || index<0 || index>=presentation.frames.length) return;
+            presentation.index = index;
+            const region = presentation.frames[index];
+            attrs(clip,{x:region.x,y:region.y,width:region.width,height:region.height,transform:boxRotation(region)});
+            find('presentation-position').textContent = `${index+1} / ${presentation.frames.length}: ${region.text}`;
+            const prev = find('presentation-prev'), next = find('presentation-next');
+            const focused = document.activeElement;
+            prev.disabled = index===0;
+            next.disabled = index===presentation.frames.length-1;
+            if ((focused===prev && prev.disabled) || (focused===next && next.disabled)) {
+                surface.focus({preventScroll:true});
+            }
+            renderObjects();
+            focusRegion(region);
+        }
+        function restorePresentation(focus = true) {
+            if (!presentation) return;
+            const {before,previousDescription,trigger} = presentation;
+            presentation = null;
+            find('surface-home').append(surface);
+            surface.setAttribute('aria-describedby',previousDescription);
+            camera = before;
+            renderObjects();
+            changed();
+            if (focus && root.isConnected && !panel.hidden) trigger.focus({preventScroll:true});
+        }
+        function openPresentation() {
+            if (presentation || busy || gesture || pointers.size) return;
+            const list = frames();
+            if (!list.length) return;
+            cancelPlacement();
+            save();
+            const trigger = find('presentation-open');
+            presentation = {frames:list,index:0,before:{...camera},trigger,previousDescription:surface.getAttribute('aria-describedby')};
+            camera.grid = camera.guides = false;
+            surface.setAttribute('aria-describedby','visualBoardPresentationTitle');
+            stage.append(surface);
+            window.wspace.modalMotion.openDialog(dialog);
+            presentFrame(Math.max(0,list.findIndex(o=>o.uid===regionChoice.value)));
+            surface.focus({preventScroll:true});
+        }
+        scope.listen(find('region-jump'),'click',() => {
+            if (busy) return;
+            focusRegion(regions().find(o=>o.uid===regionChoice.value));
+            surface.focus({preventScroll:true});
+        });
+        scope.listen(find('presentation-open'),'click',openPresentation);
+        scope.listen(find('presentation-close'),'click',()=>window.wspace.modalMotion.closeDialog(dialog));
+        scope.listen(find('presentation-prev'),'click',()=>presentFrame(presentation?.index-1));
+        scope.listen(find('presentation-next'),'click',()=>presentFrame(presentation?.index+1));
+        scope.listen(dialog,'close',()=>restorePresentation());
+        scope.listen(dialog,'keydown',(event)=>{
+            if (!presentation || event.ctrlKey || event.metaKey || event.altKey) return;
+            if (['ArrowLeft','PageUp'].includes(event.key)) presentFrame(presentation.index-1);
+            else if (['ArrowRight','PageDown'].includes(event.key)) presentFrame(presentation.index+1);
+            else return;
+            event.preventDefault();
+        });
+
         scope.listen(fields.existing,'change',() => showEditor(fields.existing.value));
         scope.listen(fields.kind,'change',() => { cancelPlacement(); updateEditorType(); });
         scope.listen(find('object-select-add'),'click',() => {
@@ -539,7 +645,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         });
         scope.listen(surface,'click',(event) => {
             if (skipClick) { skipClick = false; return; }
-            if (!editable || busy) return;
+            if (presentation || !editable || busy) return;
             if (!placing) {
                 const hit = event.target.closest('[data-board-object-uid]');
                 if (hit) selectObject(hit.dataset.boardObjectUid,event.shiftKey);
@@ -556,7 +662,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         });
 
         scope.listen(surface,'pointerdown',(event) => {
-            if (event.button !== 0 || gesture) return;
+            if (presentation || event.button !== 0 || gesture) return;
             skipClick = false;
             const hit = event.target.closest('[data-board-object-uid]');
             const drawing = placing && fields.kind.value === 'stroke';
@@ -641,7 +747,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         for (const name of ['pointerup','pointercancel','lostpointercapture']) scope.listen(surface,name,endPointer);
         scope.listen(surface,'wheel',(event) => {
             event.preventDefault();
-            if (gesture) return;
+            if (gesture || presentation) return;
             const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? surface.clientHeight : 1;
             if (event.ctrlKey || event.metaKey) {
                 zoomTo(camera.zoom * Math.exp(-clamp(event.deltaY * unit,-200,200) * .003),...offset(event.clientX,event.clientY));
@@ -654,7 +760,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         scope.listen(surface,'keydown',(event) => {
             if (event.ctrlKey || event.metaKey || event.altKey || event.target !== surface) return;
             const arrows = {ArrowLeft:[-64,0],ArrowRight:[64,0],ArrowUp:[0,-64],ArrowDown:[0,64]};
-            if (gesture) return;
+            if (gesture || presentation) return;
             if (arrows[event.key]) pan(...arrows[event.key]);
             else if (event.key === '+' || event.key === '=') zoomTo(camera.zoom * 1.25);
             else if (event.key === '-') zoomTo(camera.zoom / 1.25);
@@ -676,14 +782,25 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             camera.y = ((event.clientY - rect.top) * 80 / rect.height - mapBox.oy) / mapBox.scale;
             changed();
         });
-        const resize = scope.observer(ResizeObserver,refresh);
+        const resize = scope.observer(ResizeObserver,()=>{
+            if (presentation) focusRegion(presentation.frames[presentation.index]);
+            else refresh();
+        });
         resize.observe(surface);
         scope.listen(window,'pagehide',save);
-        scope.onDispose(() => cancelAnimationFrame(frame));
+        scope.onDispose(() => {
+            if (presentation) {
+                dialog.close();
+                restorePresentation(false);
+                save();
+            }
+            cancelAnimationFrame(frame);
+        });
 
         return (board = null, objectUid = null) => {
             const next = board?.state !== 'deleted' ? board?.uid ?? null : null;
             if (next !== uid) {
+                if (presentation) { dialog.close(); restorePresentation(false); }
                 save();
                 for (const id of pointers.keys()) if (surface.hasPointerCapture(id)) surface.releasePointerCapture(id);
                 pointers.clear();

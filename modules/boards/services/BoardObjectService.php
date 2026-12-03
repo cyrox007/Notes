@@ -28,7 +28,9 @@ final class BoardObjectService
     {
         $type = $data['type'] ?? null;
         $block = in_array($type,self::BLOCKS,true);
+        $region = $type === 'frame' || $type === 'area';
         $fields = match (true) {
+            $region => ['uid','type','color','x','y','width','height','text'],
             $block => ['uid','type','color','x','y','width','height','text','bold','italic'],
             $type === 'line', $type === 'arrow' => ['uid','type','color','x','y','x2','y2'],
             $type === 'stroke' => ['uid','type','color','points'],
@@ -36,7 +38,7 @@ final class BoardObjectService
             default => throw new InvalidArgumentException('Неизвестный тип объекта'),
         };
         $optional = ['layer','group','locked'];
-        if ($block) $optional[] = 'rotation';
+        if ($block || $region) $optional[] = 'rotation';
         if (array_diff(array_keys($data),[...$fields,...$optional]) || array_diff($fields,array_keys($data))
             || !in_array($data['color'],self::COLORS,true)) throw new InvalidArgumentException('Некорректные поля объекта');
         $out = [];
@@ -45,10 +47,10 @@ final class BoardObjectService
             $out[$field] = match ($field) {
                 'uid','from','to' => is_string($v) ? self::uid($v) : throw new InvalidArgumentException('Некорректная ссылка объекта'),
                 'x','y','x2','y2' => self::integer($v,-10000000,10000000),
-                'width','height' => self::integer($v,24,1600),
-                'text' => is_string($v) && mb_check_encoding($v,'UTF-8') && mb_strlen($v) <= 500
+                'width','height' => self::integer($v,24,$region ? 10000 : 1600),
+                'text' => $region ? self::regionName($v) : (is_string($v) && mb_check_encoding($v,'UTF-8') && mb_strlen($v) <= 500
                     && preg_match('/[\x00-\x09\x0B-\x1F\x7F]/',$v) === 0
-                    ? $v : throw new InvalidArgumentException('Текст: до 500 символов'),
+                    ? $v : throw new InvalidArgumentException('Текст: до 500 символов')),
                 'points' => self::points($v),
                 'bold','italic' => is_bool($v) ? $v : throw new InvalidArgumentException('Некорректное оформление текста'),
                 default => $v,
@@ -69,6 +71,15 @@ final class BoardObjectService
             throw new InvalidArgumentException('У линии должны быть две разные точки');
         }
         return $out;
+    }
+
+    private static function regionName(mixed $value): string
+    {
+        if (!is_string($value) || !mb_check_encoding($value,'UTF-8') || preg_match('/[\x00-\x1F\x7F]/',$value)
+            || ($value = trim($value)) === '' || mb_strlen($value) > 160) {
+            throw new InvalidArgumentException('Название области: от 1 до 160 символов');
+        }
+        return $value;
     }
 
     private static function points(mixed $value): array
