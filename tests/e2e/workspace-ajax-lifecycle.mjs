@@ -45,7 +45,76 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
-    if (process.env.E2E_VISUAL_BOARDS_OBJECTS === '1') {
+    if (process.env.E2E_VISUAL_BOARDS_DIAGRAMS === '1') {
+        await visit('boards');
+        await page.setViewportSize({width:390,height:844});
+        const boards = page.locator('[data-visual-boards]');
+        const title = 'Диаграммы ' + stamp;
+        const feedback = message => page.waitForFunction(
+            message => document.querySelector('[data-board-feedback]').textContent===message,message);
+        const create = boards.locator('[data-board-create] [name="title"]');
+        await create.fill(title);
+        await create.press('Enter');
+        await feedback('Доска создана.');
+        const form = boards.locator('[data-board-object-form]');
+        const world = boards.locator('[data-board-world]');
+        const objects = world.locator('[data-board-object-uid]');
+        const template = form.locator('[name="diagram_template"]');
+        const choices = form.locator('[name="existing"]');
+        const save = form.locator('[data-board-object-save]');
+        const batch = async (control) => {
+            const response = page.waitForResponse(resp=>resp.request().method()==='POST'
+                && /\/api\/boards\/[0-9a-f]{32}\/?$/.test(new URL(resp.url()).pathname)
+                && resp.request().postDataJSON()?.action==='object_batch');
+            await control.click();
+            assert.ok((await response).ok());
+            await feedback('Изменения холста сохранены.');
+        };
+        assert.equal(await template.locator('option').count(),4);
+        await template.selectOption('decision');
+        await batch(form.locator('[data-board-template-insert]'));
+        assert.equal(await objects.count(),10);
+        assert.deepEqual(await world.locator('.board-connector__caption').allTextContents(),['Да','Нет']);
+        assert.equal(await world.locator('polygon').count(),1);
+        assert.equal(await world.locator('rect[rx="35"]').count(),2);
+        const labeledBranch = (await choices.locator('option').allTextContents()).find(text=>text.endsWith(': Да'));
+        assert.ok(labeledBranch);
+        await choices.selectOption({label:labeledBranch});
+        await form.locator('[name="connector_caption"]').fill('Да <1>');
+        await save.click();
+        await feedback('Объект сохранён.');
+        assert.deepEqual(await world.locator('.board-connector__caption').allTextContents(),['Да <1>','Нет']);
+        await form.locator('[name="shape_set"]').selectOption('data');
+        assert.equal(await form.locator('[name="kind"]').inputValue(),'data');
+        assert.equal(await form.locator('[name="label"]').inputValue(),'Ввод / вывод');
+        await save.click();
+        await feedback('Объект сохранён.');
+        assert.equal(await world.locator('polygon').count(),2);
+        await template.selectOption('mind');
+        await batch(form.locator('[data-board-template-insert]'));
+        assert.equal(await objects.count(),20);
+        const root = (await choices.locator('option').allTextContents()).find(text=>text.endsWith(': Главная тема'));
+        assert.ok(root);
+        await choices.selectOption({label:root});
+        await form.locator('[name="child_topic"]').fill('Деталь <2>');
+        await batch(form.locator('[data-board-topic-add]'));
+        assert.equal(await objects.count(),22);
+        assert.equal(await world.locator('.board-object__label').getByText('Деталь <2>',{exact:true}).count(),1);
+        await template.selectOption('decision');
+        await batch(form.locator('[data-board-template-insert]'));
+        assert.equal(await objects.count(),32);
+        const keys = await objects.evaluateAll(nodes=>nodes.map(node=>node.dataset.boardObjectUid));
+        assert.equal(new Set(keys).size,keys.length,'Шаблон повторно использовал UID');
+        await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true}).click();
+        await page.waitForFunction(()=>document.querySelector('[data-board-world]').childElementCount===32);
+        assert.equal(await world.locator('.board-connector__caption').getByText('Да <1>',{exact:true}).count(),1);
+        const board = boards.locator('[data-board-fit]');
+        await board.click();
+        assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+        assert.deepEqual(errors,[]);
+        console.log('Visual Boards diagram library and mind map AJAX OK; Chromium '+browser.version());
+    } else if (process.env.E2E_VISUAL_BOARDS_OBJECTS === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const boards = page.locator('[data-visual-boards]');

@@ -130,3 +130,22 @@
 }
 .board-file-card__preview { flex: 1; min-block-size: 0; min-inline-size: 0; object-fit: contain; }
 .board-file-card__link { color: inherit; text-decoration: underline; cursor: pointer; }
+
+
+.board-viewport__diagram-tools:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .5rem;
+    min-inline-size: 0;
+}
+.board-viewport__diagram-tools label { max-inline-size: 100%; }
+.board-connector__caption {
+    font: 600 14px system-ui, sans-serif;
+    fill: var(--ui-text, CanvasText);
+    stroke: var(--ui-surface, Canvas);
+    stroke-width: 4px;
+    paint-order: stroke;
+    stroke-linejoin: round;
+    pointer-events: none;
+}

@@ -208,8 +208,38 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const palette = {yellow:'#fef08a',blue:'#93c5fd',green:'#86efac',pink:'#f9a8d4',white:'#ffffff',ink:'#302c35'};
         const strokes = {yellow:'#785716',blue:'#1e40af',green:'#166534',pink:'#9d174d',white:'#64748b',ink:'#302c35'};
         const labels = {sticky:'Стикер',text:'Текст',rectangle:'Прямоугольник',ellipse:'Овал',diamond:'Ромб',
-            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель',image:'Изображение',file:'Вложение',link:'Ссылка на файл',frame:'Фрейм',area:'Область'};
+            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель',image:'Изображение',file:'Вложение',link:'Ссылка на файл',frame:'Фрейм',area:'Область',terminator:'Начало / конец',data:'Ввод / вывод',topic:'Тема карты'};
         const regionType = type => type === 'frame' || type === 'area';
+        const diagramShapes = {
+            terminator:['Начало','green',152,70],rectangle:['Процесс','blue',160,88],
+            diamond:['Решение?','yellow',160,104],data:['Ввод / вывод','white',176,84],
+            topic:['Новая тема','blue',176,76]
+        };
+        // Предустановки описывают только обычные редактируемые объекты доски.
+        const templates = {
+            flow: {
+                title:'Блок-схема: процесс',description:'Начало, входные данные, шаг и конец.',
+                nodes:[['terminator',0,0,'Начало'],['data',0,132,'Входные данные'],['rectangle',0,264,'Обработка'],['terminator',0,396,'Конец']],
+                edges:[[0,1],[1,2],[2,3]]
+            },
+            decision: {
+                title:'Блок-схема: развилка',description:'Решение с подписанными ветвями «Да» и «Нет».',
+                nodes:[['terminator',0,0,'Начало'],['diamond',0,138,'Условие?'],['rectangle',-154,296,'Выполнить'],['rectangle',154,296,'Уточнить'],
+                    ['terminator',0,441,'Конец']],
+                edges:[[0,1],[1,2,'Да'],[1,3,'Нет'],[2,4],[3,4]]
+            },
+            mind: {
+                title:'Интеллект-карта',description:'Центральная тема, четыре ветви и место для деталей.',
+                nodes:[['topic',0,0,'Главная тема','yellow'],['topic',-240,-90,'Цели'],['topic',-240,90,'Ресурсы','green'],
+                    ['topic',240,-90,'Вопросы','pink'],['topic',240,90,'Дальше']],
+                edges:[[0,1],[0,2],[0,3],[0,4]]
+            },
+            brainstorm: {
+                title:'Мозговой штурм',description:'Три стикера: идеи, вопросы, следующие шаги.',
+                nodes:[['sticky',-216,0,'Идеи','yellow'],['sticky',0,0,'Вопросы','pink'],['sticky',216,0,'Следующие шаги','green']],
+                edges:[]
+            },
+        };
         const isRegion = o => regionType(o.type);
         const fileType = type => ['image','file','link'].includes(type);
         const hasBox = o => 'width' in o;
@@ -241,8 +271,13 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             point = rotated(point,center,-(o.rotation ?? 0));
             const dx = (point[0] - center[0]) / (o.width / 2);
             const dy = (point[1] - center[1]) / (o.height / 2);
-            const extent = o.type === 'ellipse' ? Math.hypot(dx,dy)
-                : o.type === 'diamond' ? Math.abs(dx) + Math.abs(dy) : Math.max(Math.abs(dx),Math.abs(dy));
+            let dataFactor = null;
+            if (o.type === 'data') {
+                // In normalized local coordinates the slanted sides are x + .2y = ±.8.
+                dataFactor = Math.max(Math.abs(dy),Math.abs(dx+.2*dy)/.8);
+            }
+            const extent = dataFactor ?? (o.type === 'ellipse' ? Math.hypot(dx,dy)
+                : o.type === 'diamond' ? Math.abs(dx) + Math.abs(dy) : Math.max(Math.abs(dx),Math.abs(dy)));
             if (!extent) return center;
             return rotated([center[0] + dx * (o.width/2) / extent,center[1] + dy * (o.height/2) / extent],center,o.rotation ?? 0);
         }
@@ -305,7 +340,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 const group = svg('g',{'data-board-object-uid':o.uid});
                 group.toggleAttribute('data-board-object-selected',!presentation && selection.has(o.uid));
                 group.toggleAttribute('data-board-object-locked',o.locked === true);
-                const title = o.text || o.file?.title;
+                const title = o.text || o.caption || o.file?.title;
                 group.append(svg('title',{},labels[o.type] + (title ? ': ' + title : '')));
                 const stroke = strokes[o.color];
                 if (hasBox(o) && o.rotation) group.setAttribute('transform',boxRotation(o));
@@ -324,9 +359,11 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                         stroke:o.type === 'text' && (presentation || !selection.has(o.uid)) ? 'transparent' : stroke,'stroke-width':1.5};
                     if (o.type === 'ellipse') group.append(svg('ellipse',{...props,cx:x+w/2,cy:y+h/2,rx:w/2,ry:h/2}));
                     else if (o.type === 'diamond') group.append(svg('polygon',{...props,points:[[x+w/2,y],[x+w,y+h/2],[x+w/2,y+h],[x,y+h/2]].map(p=>p.join(',')).join(' ')}));
-                    else group.append(svg('rect',{...props,x,y,width:w,height:h,rx:o.type === 'sticky' ? 5 : 2}));
+                    else if (o.type === 'data') group.append(svg('polygon',{...props,points:polyline([[x+w*.2,y],[x+w,y],[x+w*.8,y+h],[x,y+h]])}));
+                    else group.append(svg('rect',{...props,x,y,width:w,height:h,
+                        rx:o.type === 'terminator' || o.type === 'topic' ? Math.min(h/2,w/2) : o.type === 'sticky' ? 5 : 2}));
                     if (o.text) {
-                        const narrow = o.type === 'diamond' || o.type === 'ellipse';
+                        const narrow = ['diamond','ellipse','data','terminator','topic'].includes(o.type);
                         const text = svg('foreignObject',{x:x+(narrow?w/5:0),y:y+(narrow?h/5:0),
                             width:narrow?w*.6:w,height:narrow?h*.6:h,'pointer-events':'none'});
                         const label = document.createElement('div');
@@ -359,6 +396,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                             d:'M '+(x2-13*Math.cos(angle-.45))+' '+(y2-13*Math.sin(angle-.45))+' L '+x2+' '+y2+
                             ' L '+(x2-13*Math.cos(angle+.45))+' '+(y2-13*Math.sin(angle+.45))}));
                     }
+                    if (o.type === 'connector' && o.caption) {
+                        group.append(svg('text',{x:(x+x2)/2,y:(y+y2)/2-8,'text-anchor':'middle',class:'board-connector__caption'},o.caption));
+                    }
                 }
                 nodes.push(group);
             }
@@ -389,7 +429,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 ?? items.find(o => selection.has(o.uid));
             activeObject = selectedObject?.uid ?? null;
             cancelPlacement();
-            const indexes = items.map((o,i) => [o,labels[o.type] + ' ' + (i+1) + ((o.text || o.file?.title) ? ': ' + (o.text || o.file.title).slice(0,40) : '')]);
+            const indexes = items.map((o,i) => {
+                const title = o.text || o.caption || o.file?.title;
+                return [o,labels[o.type] + ' ' + (i+1) + (title ? ': ' + title.slice(0,40) : '')];
+            });
             fields.existing.replaceChildren(option('Новый объект',''),...indexes.map(([o,name])=>option(name,o.uid)));
             fields.existing.value = activeObject ?? '';
             fields.additional.replaceChildren(option('Выберите объект',''),...indexes.filter(([o])=>!selection.has(o.uid)).map(([o,name])=>option(name,o.uid)));
@@ -409,6 +452,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             fields.region_name.value = selectedObject && isRegion(selectedObject) ? selectedObject.text : '';
             fields.file_reference.value = selectedObject?.file_ref ?? '';
             fields.file_query.value = '';
+            fields.connector_caption.value = selectedObject?.caption ?? '';
+            fields.child_topic.value = '';
+            fields.shape_set.value = '';
             fields.file_choice.replaceChildren(option('Выберите файл',''));
             form.hidden = !editable;
             surface.toggleAttribute('data-editable',editable);
@@ -431,6 +477,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             find('object-remove').disabled = Boolean(object?.locked);
             find('object-save').disabled = Boolean(object?.locked) || (kind === 'stroke' && !object);
             find('object-anchors').hidden = kind !== 'connector';
+            find('topic-tools').hidden = object?.type !== 'topic' || Boolean(object.locked);
             find('object-remove').hidden = !activeObject;
             find('object-place').hidden = Boolean(activeObject) || kind === 'connector';
             find('object-place').textContent = kind === 'stroke' ? 'Рисовать на холсте' : 'Поставить на холсте';
@@ -451,6 +498,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     return;
                 }
                 Object.assign(o,{from:fields.from.value,to:fields.to.value});
+                const caption = fields.connector_caption.value.trim();
+                if (caption) o.caption = caption;
+                else delete o.caption;
             } else if (spanType(type)) {
                 if (!prev) {
                     const [x,y] = point ?? [Math.round(camera.x)-75,Math.round(camera.y)];
@@ -467,7 +517,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 }
                 if (!prev) {
                     const [width,height] = regionType(type) ? [480,300] :
-                        type === 'image' ? [320,200] : type === 'file' ? [240,76] : type === 'link' ? [220,52] : [160,96];
+                        type === 'image' ? [320,200] : type === 'file' ? [240,76] : type === 'link' ? [220,52] :
+                        (['terminator','data','topic'].includes(type) || fields.shape_set.value===type ? diagramShapes[type]?.slice(2) : null) ?? [160,96];
                     const [x,y] = point ?? [Math.round(camera.x)-width/2,Math.round(camera.y)-height/2];
                     Object.assign(o,{x,y,width,height});
                 }
@@ -685,6 +736,65 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             event.preventDefault();
         });
 
+        function diagramObject(type,cx,cy,text,choice) {
+            const [,color,width,height] = diagramShapes[type] ?? ['', 'yellow',160,96];
+            return {uid:id(),type,color:choice??color,x:Math.round(cx-width/2),y:Math.round(cy-height/2),width,height,
+                text,bold:type==='topic',italic:false};
+        }
+        const wireBetween = (from,to,caption='') => ({uid:id(),type:'connector',color:'ink',from,to,...(caption?{caption}:{})});
+        function chooseTemplate() {
+            const preset = templates[fields.diagram_template.value];
+            find('template-description').textContent = preset?.description ?? '';
+        }
+        function insertTemplate() {
+            const preset = templates[fields.diagram_template.value];
+            if (!preset || !editable || busy) return;
+            const objects = preset.nodes.map(([type,x,y,text,color])=>diagramObject(type,x,y,text,color));
+            const box = bounds(objects);
+            const centered = objects.map(o=>translate(o,camera.x-box.centerX,camera.y-box.centerY));
+            const wires = preset.edges.map(([from,to,caption])=>wireBetween(centered[from].uid,centered[to].uid,caption));
+            cancelPlacement();
+            submitBatch([...centered,...wires],centered.map(o=>o.uid));
+        }
+        function addTopic() {
+            const parent = items.find(o=>o.uid===activeObject);
+            const text = fields.child_topic.value.trim();
+            if (!editable || busy || parent?.type!=='topic' || parent.locked) return;
+            if (!text) { hint('Введите название дочерней темы.'); return; }
+            const nearby = items.filter(o=>hasBox(o) && !isRegion(o)).map(o=>bounds([o]));
+            const anchor = bounds([parent]);
+            const child = diagramObject('topic',anchor.right+152,anchor.centerY,text,parent.color);
+            for (let step=0; step<48; step++) {
+                const offset = step === 0 ? 0 : (step%2 ? 1 : -1)*Math.ceil(step/2)*108;
+                const candidate = translate(child,0,offset);
+                const box = bounds([candidate]);
+                if (nearby.every(p=>box.right+16<=p.left || p.right+16<=box.left || box.bottom+16<=p.top || p.bottom+16<=box.top)) {
+                    submitBatch([candidate,wireBetween(parent.uid,candidate.uid)],[candidate.uid]);
+                    return;
+                }
+            }
+            hint('Справа нет свободного места для новой темы.');
+        }
+        fields.diagram_template.replaceChildren(...Object.entries(templates).map(([key,preset])=>option(preset.title,key)));
+        chooseTemplate();
+        scope.listen(fields.diagram_template,'change',chooseTemplate);
+        scope.listen(find('template-insert'),'click',insertTemplate);
+        scope.listen(fields.shape_set,'change',()=>{
+            const type = fields.shape_set.value, preset = diagramShapes[type];
+            if (!preset || !editable || busy) return;
+            showEditor();
+            fields.shape_set.value = type;
+            fields.kind.value = type;
+            [fields.label.value,fields.color.value] = preset;
+            updateEditorType();
+        });
+        scope.listen(find('topic-add'),'click',addTopic);
+        scope.listen(fields.child_topic,'keydown',(event)=>{
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            addTopic();
+        });
+
         function attachmentRef(value) {
             if (/^(?:[a-zA-Z0-9._-]{1,64}|global:[1-9][0-9]{0,17})$/.test(value)) return value;
             if (!value.startsWith('/') && !/^https?:\/\//i.test(value)) return null;
@@ -714,7 +824,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         });
 
         scope.listen(fields.existing,'change',() => showEditor(fields.existing.value));
-        scope.listen(fields.kind,'change',() => { cancelPlacement(); updateEditorType(); });
+        scope.listen(fields.kind,'change',() => { fields.shape_set.value = ''; cancelPlacement(); updateEditorType(); });
         scope.listen(find('object-select-add'),'click',() => {
             if (fields.additional.value) selectObject(fields.additional.value,true);
         });

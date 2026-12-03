@@ -12,7 +12,7 @@ use InvalidArgumentException;
 final class BoardObjectService
 {
     private const LIMIT = 400;
-    private const BLOCKS = ['sticky','text','rectangle','ellipse','diamond'];
+    private const BLOCKS = ['sticky','text','rectangle','ellipse','diamond','terminator','data','topic'];
     private const COLORS = ['yellow','blue','green','pink','white','ink'];
 
     public function __construct(private DatabaseManager $db) {}
@@ -46,6 +46,7 @@ final class BoardObjectService
         };
         $optional = ['layer','group','locked'];
         if ($block || $region || $attachment) $optional[] = 'rotation';
+        if ($type === 'connector') $optional[] = 'caption';
         if (array_diff(array_keys($data),[...$fields,...$optional]) || array_diff($fields,array_keys($data))
             || !in_array($data['color'],self::COLORS,true)) throw new InvalidArgumentException('Некорректные поля объекта');
         $out = [];
@@ -71,6 +72,7 @@ final class BoardObjectService
             $out[$key] = match ($key) {
                 'layer' => self::integer($value,-1000000,1000000),
                 'rotation' => self::integer($value,-180,180),
+                'caption' => self::connectorCaption($value),
                 'group' => $value === null ? null : (is_string($value) ? self::uid($value) : throw new InvalidArgumentException('Некорректная группа')),
                 'locked' => is_bool($value) ? $value : throw new InvalidArgumentException('Некорректная блокировка'),
             };
@@ -80,6 +82,15 @@ final class BoardObjectService
             throw new InvalidArgumentException('У линии должны быть две разные точки');
         }
         return $out;
+    }
+
+    private static function connectorCaption(mixed $value): string
+    {
+        if (!is_string($value) || !mb_check_encoding($value,'UTF-8') || mb_strlen($value) > 80
+            || preg_match('/[\x00-\x1F\x7F]/',$value)) {
+            throw new InvalidArgumentException('Подпись соединителя: до 80 символов');
+        }
+        return trim($value);
     }
 
     private static function regionName(mixed $value): string
