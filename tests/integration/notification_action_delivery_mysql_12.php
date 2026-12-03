@@ -69,6 +69,7 @@ putenv('DBPASS=' . $pass);
 
 require_once $root . '/core/Config.php';
 require_once $root . '/core/DatabaseManager.php';
+require_once $root . '/core/ORM.php';
 require_once $root . '/core/MutationCommandStore.php';
 require_once $root . '/app/services/PermissionService.php';
 require_once $root . '/app/services/RolePolicyService.php';

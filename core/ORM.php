@@ -11,6 +11,8 @@ use PDOException;
 use Exception;
 use ReflectionClass;
 use ReflectionProperty;
+use InvalidArgumentException;
+use LogicException;
 
 /**
  * Уровни логирования для ORM (алиас на DatabaseManager\LogLevel)
@@ -48,6 +50,8 @@ abstract class ORM {
     private ?string $orderBy = null;
     private ?string $groupBy = null;
     private array $joins = [];
+    private ?DatabaseManager $selectDatabase = null;
+    private ?string $tableAlias = null;
     
     // Кэш для избежания повторных подключений
     private static ?PDO $connectionCache = null;
@@ -87,9 +91,143 @@ abstract class ORM {
     }
 
     /**
+     * Строгая выборка из таблицы без отдельной модели. Имена, алиасы и
+     * операции ограничены грамматикой ORM; значения передаются отдельно.
+     */
+    public static function fromTable(DatabaseManager $db, string $table, string $alias, string ...$columns): self {
+        self::quoteIdentifier($table);
+        self::quoteIdentifier($alias);
+        $query = new class extends ORM {};
+        $query->_tablename = $table;
+        $query->tableAlias = $alias;
+        $query->selectDatabase = $db;
+        foreach ($columns as $column) {
+            $parts = preg_split('/\s+AS\s+/i', $column);
+            if ($parts === false || count($parts) > 2) {
+                throw new InvalidArgumentException('Invalid ORM selection');
+            }
+            $selection = self::quoteColumn($parts[0], count($parts) === 1);
+            if (isset($parts[1])) {
+                $selection .= ' AS ' . self::quoteIdentifier($parts[1]);
+            }
+            $query->columns[] = $selection;
+        }
+        return $query;
+    }
+
+    /** Добавляет внутреннюю связь двух колонок. */
+    public function joinTable(string $table, string $alias, string $left, string $right): static {
+        $this->structuredDatabase();
+        $this->joins[] = 'INNER JOIN ' . self::quoteIdentifier($table) . ' AS ' . self::quoteIdentifier($alias)
+            . ' ON ' . self::quoteColumn($left) . ' = ' . self::quoteColumn($right);
+        return $this;
+    }
+
+    public function whereColumn(string $left, string $operator, string $right): static {
+        $this->structuredDatabase();
+        return $this->appendPredicate(self::quoteColumn($left) . ' ' . self::comparisonOperator($operator)
+            . ' ' . self::quoteColumn($right), false);
+    }
+
+    /** @param callable(self):void $conditions */
+    public function whereGroup(callable $conditions, bool $or = false): static {
+        $db = $this->structuredDatabase();
+        $group = self::fromTable($db, $this->_tablename, $this->tableAlias);
+        $group->params = $this->params;
+        $conditions($group);
+        if ($group->whereConditions === []) {
+            throw new InvalidArgumentException('Empty ORM condition group');
+        }
+        $this->params = $group->params;
+        $expression = substr(implode(' ', $group->whereConditions), strlen('WHERE '));
+        return $this->appendPredicate('(' . $expression . ')', $or);
+    }
+
+    /** @param callable(self):void $conditions */
+    public function whereExists(string $table, string $alias, callable $conditions, bool $or = false): static {
+        $subquery = self::fromTable($this->structuredDatabase(), $table, $alias);
+        $subquery->columns = ['1'];
+        // Общий счётчик параметров для вложенных выражений и внешней выборки.
+        $subquery->params = $this->params;
+        $conditions($subquery);
+        $this->params = $subquery->params;
+        return $this->appendPredicate('EXISTS (' . $subquery->buildQuery() . ')', $or);
+    }
+
+    /** Строка без гидратации, с исходными именами выбранных колонок и алиасов. @return array<string,mixed>|null */
+    public function firstRow(): ?array {
+        $db = $this->structuredDatabase();
+        $query = clone $this;
+        $query->limit = 1;
+        self::$queryCounter++;
+        return $db->fetchOne($query->buildQuery(), $query->params);
+    }
+
+    private function rejectStructuredWrite(): void {
+        if ($this->selectDatabase !== null) {
+            throw new LogicException('ORM::fromTable supports SELECT only');
+        }
+    }
+
+    private function structuredDatabase(): DatabaseManager {
+        return $this->selectDatabase ?? throw new LogicException('Use ORM::fromTable for a structured SELECT');
+    }
+
+    private static function quoteIdentifier(string $name): string {
+        if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $name) !== 1) {
+            throw new InvalidArgumentException('Invalid ORM identifier');
+        }
+        return chr(96) . $name . chr(96);
+    }
+
+    private static function quoteColumn(string $column, bool $allowWildcard = false): string {
+        $parts = explode('.', $column);
+        if (count($parts) > 2) {
+            throw new InvalidArgumentException('Invalid ORM column');
+        }
+        $last = array_pop($parts);
+        if ($last === '*' && $allowWildcard) {
+            return $parts === [] ? '*' : self::quoteIdentifier($parts[0]) . '.*';
+        }
+        $parts[] = $last;
+        return implode('.', array_map(self::quoteIdentifier(...), $parts));
+    }
+
+    private static function comparisonOperator(string $operator): string {
+        if (!in_array($operator, ['=', '<>', '!=', '<', '<=', '>', '>='], true)) {
+            throw new InvalidArgumentException('Invalid ORM comparison operator');
+        }
+        return $operator;
+    }
+
+    private function appendPredicate(string $predicate, bool $or): static {
+        $prefix = $this->whereConditions === [] ? 'WHERE' : ($or ? 'OR' : 'AND');
+        $this->whereConditions[] = $prefix . ' ' . $predicate;
+        return $this;
+    }
+
+    private function boundPredicate(string $column, string $operator, mixed $value, bool $or): static {
+        $quoted = self::quoteColumn($column);
+        if ($value === null && strtoupper($operator) === 'IS') {
+            return $this->appendPredicate($quoted . ' IS NULL', $or);
+        }
+        if ($value === null && strtoupper($operator) === 'IS NOT') {
+            return $this->appendPredicate($quoted . ' IS NOT NULL', $or);
+        }
+        $operator = self::comparisonOperator($operator);
+        if (!is_scalar($value) && $value !== null) {
+            throw new InvalidArgumentException('Invalid ORM bound value');
+        }
+        $placeholder = ':orm_' . count($this->params);
+        $this->params[$placeholder] = $value;
+        return $this->appendPredicate($quoted . ' ' . $operator . ' ' . $placeholder, $or);
+    }
+
+    /**
      * Добавляет WHERE условие
      */
     public function where(string $col, string $operator, mixed $value): static {
+        if ($this->selectDatabase !== null) return $this->boundPredicate($col, $operator, $value, false);
         $prefix = empty($this->whereConditions) ? 'WHERE' : 'AND';
         // Специальная обработка для оператора IS с NULL
         if (strtoupper($operator) === 'IS') {
@@ -114,6 +252,7 @@ abstract class ORM {
      * Добавляет AND условие
      */
     public function whereAND(string $col, string $operator, mixed $value): static {
+        if ($this->selectDatabase !== null) return $this->boundPredicate($col, $operator, $value, false);
         $placeholder = $this->createPlaceholder($col);
         $this->whereConditions[] = "AND {$col} {$operator} {$placeholder}";
         $this->params[$placeholder] = $value;
@@ -125,6 +264,7 @@ abstract class ORM {
      * Добавляет OR условие
      */
     public function whereOR(string $col, string $operator, mixed $value): static {
+        if ($this->selectDatabase !== null) return $this->boundPredicate($col, $operator, $value, true);
         $placeholder = $this->createPlaceholder($col);
         $this->whereConditions[] = "OR {$col} {$operator} {$placeholder}";
         $this->params[$placeholder] = $value;
@@ -145,6 +285,7 @@ abstract class ORM {
      * @param JoinDefinition $model
      */
     public function innerJoin(array $model, string $on, string $operator, string $equals): static {
+        if ($this->selectDatabase !== null) throw new LogicException('Use joinTable for a structured SELECT');
         [$modelClass, $modelName] = $model;
         $tableName = (new $modelClass())->_tablename;
         $this->joins[$modelName] = "INNER JOIN {$tableName} AS {$modelName} ON {$on} {$operator} {$equals}";
@@ -157,6 +298,7 @@ abstract class ORM {
      * @param JoinDefinition $model
      */
     public function leftJoin(array $model, string $on, string $operator, string $equals): static {
+        if ($this->selectDatabase !== null) throw new LogicException('Use joinTable for a structured SELECT');
         [$modelClass, $modelName] = $model;
         $tableName = (new $modelClass())->_tablename;
         $this->joins[] = "LEFT JOIN {$tableName} AS {$modelName} ON {$on} {$operator} {$equals}";
@@ -187,6 +329,7 @@ abstract class ORM {
      */
     public function orderBy(string $col, string $direction = 'ASC'): static {
         $direction = strtoupper($direction) === 'DESC' ? 'DESC' : 'ASC';
+        if ($this->selectDatabase !== null) $col = self::quoteColumn($col);
         $this->orderBy = "{$col} {$direction}";
         $this->log("[orderBy] Установлен ORDER BY: {$col} {$direction}", ORMLogLevel::DEBUG);
         return $this;
@@ -196,7 +339,7 @@ abstract class ORM {
      * Устанавливает GROUP BY
      */
     public function groupBy(string $col): static {
-        $this->groupBy = $col;
+        $this->groupBy = $this->selectDatabase === null ? $col : self::quoteColumn($col);
         $this->log("[groupBy] Установлен GROUP BY: {$col}", ORMLogLevel::DEBUG);
         return $this;
     }
@@ -273,6 +416,12 @@ abstract class ORM {
         self::$queryCounter++;
         $queryId = self::$queryCounter;
         
+        if ($this->selectDatabase !== null) {
+            $query = clone $this;
+            $query->columns = ['COUNT(*)'];
+            $query->orderBy = $query->groupBy = $query->limit = $query->offset = null;
+            return (int) $this->selectDatabase->fetchValue($query->buildQuery(), $query->params);
+        }
         $countSql = "SELECT COUNT(*) FROM {$this->_tablename}";
         
         if (!empty($this->whereConditions)) {
@@ -304,7 +453,7 @@ abstract class ORM {
     private function buildQuery(): string {
         // Формируем список колонок
         $columns = $this->columns;
-        if (!empty($columns) && !empty($this->joins)) {
+        if ($this->selectDatabase === null && !empty($columns) && !empty($this->joins)) {
             $columns = array_map(function ($col) {
                 // Если колонка уже содержит AS, пропускаем её
                 if (stripos($col, ' AS ') !== false) {
@@ -320,7 +469,9 @@ abstract class ORM {
         }
         
         $columnStr = empty($columns) ? '*' : implode(', ', $columns);
-        $sql = "SELECT {$columnStr} FROM {$this->_tablename}";
+        $from = $this->selectDatabase === null ? $this->_tablename
+            : self::quoteIdentifier($this->_tablename) . ' AS ' . self::quoteIdentifier($this->tableAlias);
+        $sql = "SELECT {$columnStr} FROM {$from}";
 
         // Добавляем JOIN'ы
         if (!empty($this->joins)) {
@@ -399,6 +550,7 @@ abstract class ORM {
      * Подготавливает данные для INSERT
      */
     public function insert(): array {
+        $this->rejectStructuredWrite();
         if (!$this->_tablename) {
             throw new Exception("Table name is not defined in the model.");
         }
@@ -442,6 +594,7 @@ abstract class ORM {
      * Подготавливает данные для UPDATE
      */
     public function update(): array {
+        $this->rejectStructuredWrite();
         if (!$this->_tablename) {
             throw new Exception("Table name is not defined in the model.");
         }
@@ -484,6 +637,7 @@ abstract class ORM {
      * Подготавливает данные для DELETE
      */
     public function delete(): array {
+        $this->rejectStructuredWrite();
         if (!$this->_tablename) {
             throw new Exception("Table name is not defined in the model.");
         }
@@ -500,6 +654,7 @@ abstract class ORM {
      * Получает соединение с БД (с кэшированием)
      */
     private function getConnection(): PDO {
+        if ($this->selectDatabase !== null) return $this->selectDatabase->getPdo();
         if (self::$connectionCache === null) {
             $this->log("[getConnection] Создание нового соединения с БД");
             self::$connectionCache = DatabaseManager::getInstance()->getPdo();
@@ -525,6 +680,7 @@ abstract class ORM {
      * Сохраняет объект (INSERT или UPDATE)
      */
     public function save(): bool {
+        $this->rejectStructuredWrite();
         $operation = $this->id > 0 ? 'UPDATE' : 'INSERT';
         $this->log("[save] Сохранение объекта " . static::class . " ({$operation})");
         
@@ -553,6 +709,7 @@ abstract class ORM {
      * Удаляет объект
      */
     public function remove(): bool {
+        $this->rejectStructuredWrite();
         if ($this->id <= 0) {
             $this->log("[remove] Нельзя удалить объект с id <= 0", 'WARNING');
             return false;

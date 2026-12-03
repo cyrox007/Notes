@@ -522,6 +522,72 @@ function wsSharedTaskLinks(PrefixPDO $pdo, DatabaseManager $db, string $root): v
         ('$publicTask',3,1,'Задача открытой доски','Скрытое описание')");
 
     $runtime = (static fn (string $file) => require $file)($root . '/modules/tasks/runtime.php');
+
+    $source = new \App\Services\TaskBoardService($db);
+    $queries = $db->getQueryStats()['total_queries'];
+    $row = $source->taskForUser(2, $task, sharedAudienceOnly: true);
+    wsAssert($row['uid'] === $task && $row['title'] === 'Общая задача'
+        && $row['description'] === 'Скрытое описание' && $row['board_uid'] === $board && !isset($row['b__uid']),
+        'Вложенный ORM не изменил ассоциативный результат');
+    wsAssert($db->getQueryStats()['total_queries'] === $queries + 1, 'Нужен один SELECT на переданном DatabaseManager');
+
+    $queries = $db->getQueryStats()['total_queries'];
+    try {
+        $source->taskForUser(4, $task);
+        throw new RuntimeException('Группа OR обошла исходный ACL');
+    } catch (DomainException $error) {
+        wsAssert($error->getCode() === 404 && $db->getQueryStats()['total_queries'] === $queries + 1,
+            'Отказ исходного ACL тоже делает ровно один SELECT');
+    }
+    try {
+        $source->taskForUser(1, "' OR 1=1 --");
+        throw new RuntimeException('Значение UID стало частью текста SQL');
+    } catch (DomainException $error) { wsAssert($error->getCode() === 404, 'UID остаётся связанным параметром'); }
+
+    $queries = $db->getQueryStats()['total_queries'];
+    foreach ([
+        fn () => \Core\ORM::fromTable($db, 'task_board_items; SELECT 1', 'i'),
+        fn () => \Core\ORM::fromTable($db, 'task_board_items', 'i WHERE 1=1', 'i.*'),
+        fn () => \Core\ORM::fromTable($db, 'task_board_items', 'i', 'i.uid AS uid --'),
+        fn () => \Core\ORM::fromTable($db, 'task_board_items', 'i')->where('i.uid OR 1=1', '=', 'x'),
+        fn () => \Core\ORM::fromTable($db, 'task_board_items', 'i')->where('i.uid', '= 1 OR', 'x'),
+        fn () => \Core\ORM::fromTable($db, 'task_board_items', 'i')->joinTable('users', 'u', 'u.id', 'i.creator_user_id OR 1=1'),
+        fn () => \Core\ORM::fromTable($db, 'task_board_items', 'i')->whereExists('users', 'u', fn (\Core\ORM $q) =>
+            $q->whereColumn('u.id', '=', 'i.creator_user_id --')),
+    ] as $invalid) {
+        try {
+            $invalid();
+            throw new RuntimeException('ORM принял некорректный SQL-идентификатор');
+        } catch (InvalidArgumentException) {}
+    }
+    wsAssert($db->getQueryStats()['total_queries'] === $queries, 'Некорректные идентификаторы отклонены до БД');
+
+    $selectOnly = \Core\ORM::fromTable($db, 'task_board_items', 'i', 'i.*')->where('i.uid', '=', $task);
+    foreach (['insert', 'update', 'delete', 'save', 'remove'] as $method) {
+        try {
+            $selectOnly->$method();
+            throw new RuntimeException('SELECT-конструктор разрешил изменение: ' . $method);
+        } catch (LogicException $error) {
+            wsAssert(str_contains($error->getMessage(), 'SELECT only'), 'Структурированная выборка закрывает запись');
+        }
+    }
+    wsAssert($db->getQueryStats()['total_queries'] === $queries, 'Отклонённая запись не обращается к БД');
+    wsAssert($selectOnly->firstRow()['title'] === 'Общая задача', 'Неизменённая выборка по-прежнему читается');
+
+    $db->beginTransaction();
+    try {
+        $db->execute('UPDATE task_board_items SET title=:title WHERE uid=:uid', [':title' => 'Незафиксированное имя', ':uid' => $task]);
+        wsAssert($source->taskForUser(1, $task)['title'] === 'Незафиксированное имя',
+            'ORM не вышел из переданной транзакции или префикса');
+        $db->execute('UPDATE users SET is_active=0 WHERE id=2');
+        try {
+            $source->taskForUser(2, $task, sharedAudienceOnly: true);
+            throw new RuntimeException('Вложенный ACL пропустил неактивного участника');
+        } catch (DomainException $error) { wsAssert($error->getCode() === 404, 'Неактивный участник закрыт'); }
+    } finally { $db->endTransaction(false); }
+    wsAssert($source->taskForUser(2, $task)['title'] === 'Общая задача',
+        'После отката ORM видит прежнее имя и активное членство');
+
     $sourceCaps = $runtime->capabilities();
     wsAssert($sourceCaps['workspace.tasks.shared-task-links'] instanceof \Core\WorkspaceCalendarLinkTargetProvider
         && $sourceCaps['workspace.tasks.calendar-links'] instanceof \Modules\Tasks\TasksCalendarLinkProvider,
