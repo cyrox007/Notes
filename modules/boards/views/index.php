@@ -4,6 +4,7 @@ declare(strict_types=1);
 ob_start();
 ?>
 <section class="ui-form" data-visual-boards
+         data-invitations-url="<?= $view->e($view->route('boards_invitations')) ?>"
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('boards_command', ['uid'=>'BOARD_UID'])) ?>">
@@ -20,7 +21,7 @@ ob_start();
     </form>
     <form data-board-filter>
         <fieldset disabled>
-            <legend>Мои доски</legend>
+            <legend>Личные и общие доски</legend>
             <label>Состояние
                 <select name="state">
                     <option value="active">Активные</option>
@@ -36,6 +37,13 @@ ob_start();
     <ul data-board-list></ul>
     <button type="button" class="ui-button ui-button--secondary" data-board-previous hidden>Предыдущие</button>
     <button type="button" class="ui-button ui-button--secondary" data-board-next hidden>Следующие</button>
+    <section aria-label="Приглашения на доски">
+        <h2>Входящие приглашения</h2>
+        <p>Ваш ID для приглашений: <?= (int) $viewer_id ?></p>
+        <ul data-board-inbox></ul>
+        <button type="button" class="ui-button ui-button--secondary" data-board-inbox-prev hidden>Предыдущие приглашения</button>
+        <button type="button" class="ui-button ui-button--secondary" data-board-inbox-next hidden>Ещё приглашения</button>
+    </section>
     <section data-board-detail hidden aria-labelledby="visualBoardTitle">
         <h2 id="visualBoardTitle" data-board-title></h2>
         <p data-board-state></p>
@@ -50,6 +58,27 @@ ob_start();
                 <button type="submit" name="action" value="delete" class="ui-button ui-button--danger">Переместить в корзину</button>
             </fieldset>
         </form>
+        <section data-board-access hidden aria-label="Доступ к доске">
+            <h3>Доступ к доске</h3>
+            <form data-board-invite>
+                <fieldset disabled>
+                    <legend>Пригласить участника</legend>
+                    <label>ID аккаунта <input type="number" name="subject" min="1" max="2147483647" required></label>
+                    <label>Права
+                        <select name="role">
+                            <option value="viewer">Просмотр</option>
+                            <option value="commenter">Просмотр и комментарии</option>
+                            <option value="editor">Просмотр, комментарии и редактирование</option>
+                        </select>
+                    </label>
+                    <button type="submit" class="ui-button ui-button--primary">Пригласить</button>
+                </fieldset>
+            </form>
+            <h4>Участники</h4>
+            <ul data-board-members></ul>
+            <h4>Ожидают ответа</h4>
+            <ul data-board-outgoing></ul>
+        </section>
     </section>
 </section>
 <?php

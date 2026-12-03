@@ -21,6 +21,15 @@ final class BoardApiController
         });
     }
 
+    public function invitations(Request $request): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request): array {
+            $page = filter_var($request->get('page', '1'), FILTER_VALIDATE_INT);
+            if ($page === false) throw new InvalidArgumentException('Некорректная страница');
+            return $service->invitations($actor, $page);
+        });
+    }
+
     public function show(Request $request, string $uid): void
     {
         $this->respond($request, static fn (BoardMetadataService $service, int $actor): array => $service->show($actor, $uid));
@@ -39,17 +48,24 @@ final class BoardApiController
                 'rename' => ['expected_version','title'],
                 'duplicate' => ['expected_version','copy_uid'],
                 'archive','restore','delete' => ['expected_version'],
+                'invite' => ['expected_version','subject','role'],
+                'accept' => ['expected_version','invitation'],
+                'revoke_invitation','revoke_member' => ['expected_version','subject'],
                 default => throw new InvalidArgumentException('Неизвестная команда'),
             };
             $keys = ['action','command_id',...$expected];
             if (count($body) !== count($keys) || array_diff($keys, array_keys($body))
                 || (in_array('expected_version', $expected, true) && !is_int($body['expected_version']))
                 || (in_array('title', $expected, true) && !is_string($body['title']))
-                || (in_array('copy_uid', $expected, true) && !is_string($body['copy_uid']))) {
+                || (in_array('copy_uid', $expected, true) && !is_string($body['copy_uid']))
+                || (in_array('subject', $expected, true) && !is_int($body['subject']))
+                || (in_array('role', $expected, true) && !is_string($body['role']))
+                || (in_array('invitation', $expected, true) && !is_string($body['invitation']))) {
                 throw new InvalidArgumentException('Некорректные поля команды');
             }
             return $service->change($actor, $uid, $action, $body['command_id'],
-                $body['expected_version'] ?? null, $body['title'] ?? null, $body['copy_uid'] ?? null);
+                $body['expected_version'] ?? null, $body['title'] ?? null, $body['copy_uid'] ?? null,
+                $body['subject'] ?? null, $body['role'] ?? null, $body['invitation'] ?? null);
         });
     }
 
