@@ -4,6 +4,7 @@ namespace Modules\Workspaces;
 
 use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
+use App\Middlewares\LoginRequared;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
 
@@ -16,6 +17,10 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
     {
         $session = [ApiLoginRequired::class];
         $mutation = [ApiLoginRequired::class, CSRFMiddleware::class];
+
+        $router->group('/workspaces')
+            ->add('GET', '/', [WorkspacePageController::class, 'index'], [LoginRequared::class], 'workspaces')
+            ->endGroup();
 
         $router->group('/api/workspaces')
             ->add('POST', '/', [WorkspaceApiController::class, 'create'], $mutation, 'workspace_create')
