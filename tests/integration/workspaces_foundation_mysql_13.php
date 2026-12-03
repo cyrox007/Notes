@@ -4,6 +4,21 @@ declare(strict_types=1);
 $root = dirname(__DIR__, 2);
 require_once $root . '/core/RuntimeAutoloader.php';
 \Core\RuntimeAutoloader::register($root);
+
+// Тестовый HTTP-вход поднимается только на loopback процессом этого сценария.
+if (PHP_SAPI === 'cli-server') {
+    if (getenv('WORKSPACE_HTTP_TEST') !== '1' || !str_contains((string) getenv('DBNAME'), 'test')
+        || ($_SERVER['REMOTE_ADDR'] ?? '') !== '127.0.0.1') {
+        http_response_code(404);
+        exit;
+    }
+    require_once $root . '/core/Config.php';
+    $router = \Core\Router::getInstance();
+    (require $root . '/modules/workspaces/runtime.php')->registerRoutes($router);
+    $router->dispatch();
+    return;
+}
+
 require_once $root . '/core/PrefixPDO.php';
 require_once $root . '/core/WorkspaceAccessProvider.php';
 require_once $root . '/modules/workspaces/WorkspaceService.php';
@@ -22,6 +37,110 @@ function wsDenied(callable $operation): void {
         wsAssert(in_array($e->getCode(), [403,404], true), 'Неверный отказ'); return;
     }
     throw new RuntimeException('Ожидался отказ доступа');
+}
+
+function wsHttp(string $name, string $user, string $pass, string $prefix): void
+{
+    $listener = stream_socket_server('tcp://127.0.0.1:0');
+    wsAssert(is_resource($listener), 'Не удалось зарезервировать HTTP-порт');
+    $address = stream_socket_get_name($listener, false);
+    fclose($listener);
+    $dir = sys_get_temp_dir() . '/notes-ws-http-' . bin2hex(random_bytes(8));
+    wsAssert(mkdir($dir, 0700), 'Не удалось создать каталог тестовой сессии');
+    $process = null;
+    $sessions = [];
+    $token = bin2hex(random_bytes(32));
+    try {
+        foreach ([1, 2, 4] as $actor) {
+            $sessions[$actor] = bin2hex(random_bytes(16));
+            file_put_contents($dir . '/sess_' . $sessions[$actor],
+                'auth|b:1;user_id|' . serialize($actor) . '_csrf_token|' . serialize($token));
+        }
+        $log = $dir . '/server.log';
+        $process = proc_open([PHP_BINARY, '-d', 'session.save_path=' . $dir, '-d', 'session.name=PHPSESSID',
+            '-d', 'session.serialize_handler=php', '-S', $address, __FILE__],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
+            $pipes, dirname(__DIR__, 2), array_replace(getenv(), [
+                'WORKSPACE_HTTP_TEST' => '1', 'BASE_PATH' => '/notes-test/', 'DBDRIVER' => 'mysql',
+                'DBNAME' => $name, 'DBUSER' => $user, 'DBPASS' => $pass, 'DBPREFIX' => $prefix,
+                'DBHOST' => getenv('TEST_DB_HOST') ?: '127.0.0.1', 'DBPORT' => getenv('TEST_DB_PORT') ?: '3306',
+            ]));
+        wsAssert(is_resource($process), 'Не удалось запустить HTTP-сервер');
+        $socket = false;
+        for ($i = 0; $i < 100; ++$i) {
+            $socket = @stream_socket_client('tcp://' . $address, $errno, $errstr, 0.1);
+            if ($socket !== false) break;
+            usleep(20000);
+        }
+        wsAssert(is_resource($socket), 'Тестовый HTTP-сервер не отвечает');
+        fclose($socket);
+
+        $call = static function (int $status, string $method, string $path, ?int $actor = null,
+            ?array $payload = null, bool $csrf = true) use ($address, $sessions, $token): array {
+            $headers = ['Accept: application/json'];
+            if ($actor !== null) $headers[] = 'Cookie: PHPSESSID=' . $sessions[$actor];
+            if ($payload !== null) $headers[] = 'Content-Type: application/json';
+            if ($csrf) $headers[] = 'X-CSRF-Token: ' . $token;
+            $context = stream_context_create(['http' => [
+                'method' => $method, 'header' => $headers, 'timeout' => 5, 'ignore_errors' => true,
+                'follow_location' => 0, 'content' => $payload === null ? '' : json_encode($payload, JSON_THROW_ON_ERROR),
+            ]]);
+            $body = file_get_contents('http://' . $address . '/notes-test/api/workspaces' . $path, false, $context);
+            $responseHeaders = http_get_last_response_headers() ?? [];
+            wsAssert(is_string($body) && preg_match('~^HTTP/\S+ ' . $status . '\b~', $responseHeaders[0] ?? '') === 1,
+                "$method $path: ожидался $status, получен " . ($responseHeaders[0] ?? 'нет ответа'));
+            wsAssert(in_array('Content-Type: application/json; charset=utf-8', $responseHeaders, true), 'Ожидался JSON');
+            return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+        };
+
+        $uid = str_repeat('c', 32);
+        $path = '/' . $uid;
+        $create = ['uid' => $uid, 'name' => 'Рабочее пространство HTTP', 'command_id' => 'http-create-001'];
+        $member = ['role' => 'manager', 'expected_version' => 1, 'command_id' => 'http-member-002'];
+        $call(401, 'POST', '/', null, $create);
+        $call(403, 'POST', '/', 1, $create, false);
+        $call(422, 'POST', '/', 1, $create + ['owner_user_id' => 4]);
+        $call(422, 'POST', '/', 1, ['uid' => $uid, 'name' => ['x'], 'command_id' => 'http-create-001']);
+        wsAssert($call(201, 'POST', '/', 1, $create)['version'] === 1, 'Создание через HTTP');
+        wsAssert($call(200, 'POST', '/', 1, $create)['replayed'] === true, 'Повтор создания через HTTP');
+        $call(409, 'POST', '/', 1, array_replace($create, ['command_id' => 'http-create-002']));
+        $call(404, 'POST', '/', 4, $create);
+        $call(401, 'GET', $path);
+        $call(404, 'GET', $path, 4);
+        $call(422, 'GET', '/bad-uid', 1);
+        wsAssert($call(200, 'GET', $path, 1)['role'] === 'owner', 'Чтение владельцем через HTTP');
+        $call(403, 'PATCH', $path . '/members/2', 1, $member, false);
+        $call(422, 'PATCH', $path . '/members/2', 1, array_replace($member, ['expected_version' => '1']));
+        $call(422, 'PATCH', $path . '/members/2', 1, array_diff_key($member, ['role' => true]));
+        $call(422, 'PATCH', $path . '/members/999999999999999999999', 1, $member);
+        wsAssert($call(200, 'PATCH', $path . '/members/2', 1, $member)['version'] === 2, 'Назначение через HTTP');
+        wsAssert($call(200, 'PATCH', $path . '/members/2', 1, $member)['replayed'] === true, 'Повтор состава через HTTP');
+        wsAssert($call(200, 'GET', $path, 2)['role'] === 'manager', 'Чтение участником через HTTP');
+        $call(403, 'PATCH', $path . '/members/1', 2,
+            ['role' => null, 'expected_version' => 2, 'command_id' => 'http-owner-denied']);
+        $call(422, 'PATCH', $path . '/members/2', 1, array_replace($member, ['role' => 'viewer']));
+        $stale = ['role' => 'viewer', 'expected_version' => 1, 'command_id' => 'http-stale-004'];
+        wsAssert($call(409, 'PATCH', $path . '/members/4', 1, $stale)['current_version'] === 2, 'Версионный конфликт');
+        wsAssert($call(409, 'PATCH', $path . '/members/4', 1, $stale)['replayed'] === true, 'Повтор версионного конфликта');
+        $grant = ['role' => 'viewer', 'expected_version' => 2, 'command_id' => 'http-grant-004'];
+        $call(200, 'PATCH', $path . '/members/4', 2, $grant);
+        $call(200, 'PATCH', $path . '/members/2', 1,
+            ['role' => null, 'expected_version' => 3, 'command_id' => 'http-revoke-002']);
+        $call(404, 'GET', $path, 2);
+        $call(404, 'PATCH', $path . '/members/4', 2, $grant);
+        wsAssert($call(200, 'GET', $path, 1)['version'] === 4, 'Отказы и повторы не меняют версию');
+        echo '[OK] 28 HTTP-запросов: сессия, CSRF, состав, повторы, права и версия; DBPREFIX=' . $prefix . PHP_EOL;
+    } catch (Throwable $e) {
+        if (is_file($dir . '/server.log')) fwrite(STDERR, (string) file_get_contents($dir . '/server.log'));
+        throw $e;
+    } finally {
+        if (is_resource($process)) {
+            proc_terminate($process);
+            proc_close($process);
+        }
+        foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
+        rmdir($dir);
+    }
 }
 
 $name = getenv('TEST_DB_NAME') ?: '';
@@ -113,6 +232,7 @@ foreach (['', 'test_'] as $prefix) {
         $linked->changeResourceLink(1,$uid,'task',$taskUid,false,8,'detach-task-001');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Снятие связи удалило исходную задачу');
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
+        wsHttp($name, $user, $pass, $prefix);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
         foreach (['project_workspace_links','project_workspace_members','project_workspaces','tasks','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {

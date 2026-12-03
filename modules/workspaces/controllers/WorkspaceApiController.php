@@ -1,0 +1,90 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Modules\Workspaces;
+
+use Core\Request;
+use DomainException;
+use InvalidArgumentException;
+
+final class WorkspaceApiController
+{
+    public function create(Request $request): void
+    {
+        $this->run(function (WorkspaceService $service) use ($request): array {
+            $input = $this->command($request, ['uid', 'name', 'command_id']);
+            if (!is_string($input['uid']) || !is_string($input['name'])) {
+                throw new InvalidArgumentException('Некорректные данные пространства');
+            }
+
+            return $service->create((int) $request->session('user_id'), $input['uid'], $input['name'], $input['command_id']);
+        }, 201);
+    }
+
+    public function show(Request $request, string $uid): void
+    {
+        $this->run(static fn (WorkspaceService $service): array =>
+            $service->requireWorkspaceAccess((int) $request->session('user_id'), $uid));
+    }
+
+    public function changeMember(Request $request, string $uid, string $userId): void
+    {
+        $this->run(function (WorkspaceService $service) use ($request, $uid, $userId): array {
+            $input = $this->command($request, ['role', 'expected_version', 'command_id']);
+            $targetId = filter_var($userId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if (preg_match('/^[1-9][0-9]*$/D', $userId) !== 1 || $targetId === false
+                || !is_int($input['expected_version']) || $input['expected_version'] < 1
+                || !in_array($input['role'], [null, 'manager', 'member', 'viewer'], true)) {
+                throw new InvalidArgumentException('Некорректные данные участника');
+            }
+
+            return $service->changeMember(
+                (int) $request->session('user_id'), $uid, $targetId, $input['role'],
+                $input['expected_version'], $input['command_id']
+            );
+        });
+    }
+
+    private function command(Request $request, array $fields): array
+    {
+        $input = $request->rawJson();
+        if (!is_array($input) || array_is_list($input)
+            || count($input) !== count($fields) || array_diff($fields, array_keys($input)) !== []
+            || !is_string($input['command_id'])
+            || preg_match('/^[A-Za-z0-9][A-Za-z0-9._:-]{7,95}$/D', $input['command_id']) !== 1) {
+            throw new InvalidArgumentException('Некорректный состав JSON-команды или command_id');
+        }
+
+        return $input;
+    }
+
+    private function run(callable $operation, int $successStatus = 200): void
+    {
+        try {
+            $result = $operation(new WorkspaceService());
+            $status = match (true) {
+                ($result['error'] ?? null) === 'version_conflict' => 409,
+                ($result['replayed'] ?? false) === true => 200,
+                default => $successStatus,
+            };
+        } catch (InvalidArgumentException $error) {
+            $status = 422;
+            $result = ['error' => 'invalid_command', 'message' => $error->getMessage()];
+        } catch (DomainException $error) {
+            $status = (int) $error->getCode();
+            $result = ['error' => match ($status) {
+                401 => 'authentication_required',
+                403 => 'forbidden',
+                404 => 'not_found',
+                409 => 'workspace_conflict',
+                default => throw $error,
+            }];
+        }
+
+        http_response_code($status);
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    }
+}

@@ -2,6 +2,8 @@
 declare(strict_types=1);
 namespace Modules\Workspaces;
 
+use App\Middlewares\ApiLoginRequired;
+use App\Middlewares\CSRFMiddleware;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
 
@@ -10,5 +12,15 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
     public function moduleId(): string { return 'workspaces'; }
     public function boot(): void {}
     public function capabilities(): array { return ['workspace.workspaces' => new WorkspaceService()]; }
-    public function registerRoutes(Router $router): void {}
+    public function registerRoutes(Router $router): void
+    {
+        $session = [ApiLoginRequired::class];
+        $mutation = [ApiLoginRequired::class, CSRFMiddleware::class];
+
+        $router->group('/api/workspaces')
+            ->add('POST', '/', [WorkspaceApiController::class, 'create'], $mutation, 'workspace_create')
+            ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'show'], $session, 'workspace_show')
+            ->add('PATCH', '/{str:uid}/members/{str:userId}', [WorkspaceApiController::class, 'changeMember'], $mutation, 'workspace_member_change')
+            ->endGroup();
+    }
 }
