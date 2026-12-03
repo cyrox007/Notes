@@ -155,6 +155,11 @@ ob_start();
                                 <input type="hidden" name="expected_parent_version" value="<?= $folderVersion ?>">
                                 <input type="hidden" name="command_id" value="<?= $view->e($command()) ?>">
                                 <label>Заменить содержимое <input type="file" name="file" required></label>
+                                <div class="upload-progress-item filespace-upload-progress" data-filespace-upload-progress hidden>
+                                    <progress class="progress-bar" data-upload-bar max="100" value="0" aria-label="Прогресс передачи файла"></progress>
+                                    <span class="progress-percent" data-upload-percent>0%</span>
+                                    <span class="upload-progress-status" role="status" data-upload-status></span>
+                                </div>
                                 <button type="submit" class="file-manager__btn file-manager__btn--secondary ui-button ui-button--primary">Заменить</button>
                             </form>
                         <?php endif; ?>
@@ -200,6 +205,11 @@ ob_start();
                 <input type="hidden" name="expected_version" value="<?= $folderVersion ?>">
                 <input type="hidden" name="command_id" value="<?= $view->e($command()) ?>">
                 <label>Файл <input type="file" name="file" required></label>
+                <div class="upload-progress-item filespace-upload-progress" data-filespace-upload-progress hidden>
+                    <progress class="progress-bar" data-upload-bar max="100" value="0" aria-label="Прогресс передачи файла"></progress>
+                    <span class="progress-percent" data-upload-percent>0%</span>
+                    <span class="upload-progress-status" role="status" data-upload-status></span>
+                </div>
                 <button type="submit" class="file-manager__btn file-manager__btn--primary ui-button ui-button--primary">Загрузить</button>
             </form>
         </section>
@@ -354,5 +364,8 @@ echo $view->layout('core/base', [
         $view->moduleAsset('files', 'polish.css'),
         $view->moduleAsset('files', 'spaces-usability.css'),
     ],
-    'module_scripts' => [$view->moduleAsset('files', 'spaces.js')],
+    'module_scripts' => [
+        $view->moduleAsset('files', 'upload-progress.js'),
+        $view->moduleAsset('files', 'spaces.js'),
+    ],
 ], $content);
