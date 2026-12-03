@@ -11,6 +11,10 @@ on:
       - 'tests/integration/performance_sql_profile.py'
       - 'tests/integration/defects_http_sql_profile_12.py'
       - 'tests/integration/filespaces_http_sql_profile_12.py'
+      - 'tests/integration/filespaces_http_load_12.py'
+      - 'tests/integration/filespaces_http_seed_12.php'
+      - 'tests/integration/files_upload_progress_contract.cjs'
+      - 'modules/files/**'
       - 'tests/integration/performance_runner_smoke_12.mjs'
       - '.github/workflows/performance-runner-contract.yml'
   push:
@@ -49,7 +53,7 @@ jobs:
         with:
           php-version: '8.4'
           coverage: none
-          extensions: pdo_mysql, mysqli, mbstring, sodium, openssl
+          extensions: pdo_mysql, mysqli, mbstring, sodium, openssl, fileinfo
 
       - name: Проверить PHP-синтаксис
         run: |
@@ -70,6 +74,9 @@ jobs:
           node --check tools/performance/load-runner.mjs
           node --check tests/integration/performance_runner_smoke_12.mjs
           bash -n tools/performance/run-reference.sh
+          if [[ -f tests/integration/files_upload_progress_contract.cjs ]]; then
+            node tests/integration/files_upload_progress_contract.cjs
+          fi
 
       - name: Проверить общие Python-адаптеры SQL
         run: python3 -m py_compile tests/integration/performance_sql_profile.py tests/integration/defects_http_sql_profile_12.py tests/integration/filespaces_http_sql_profile_12.py
@@ -110,6 +117,70 @@ jobs:
           set -euo pipefail
           export PERF_COMMIT_SHA="$(git rev-parse HEAD)"
           timeout 420s php tests/integration/performance_query_plans_mysql.php
+
+      - name: Проверить побайтовую передачу файлов больше лимита памяти PHP
+        if: github.base_ref == '1.3' || github.ref_name == '1.3'
+        env:
+          DBHOST: 127.0.0.1
+          DBPORT: 3306
+          DBNAME: fsp_http_load_stream
+          DBUSER: root
+          DBPASS: root
+        run: |
+          set -euo pipefail
+          test ! -e .env
+          tmp="$(mktemp -d)"
+          app=''
+          cleanup() {
+            if [[ -n "$app" ]]; then kill "$app" 2>/dev/null || true; fi
+            rm -f .env
+            rm -rf "$tmp"
+            git restore config/license_trusted_keys.php
+          }
+          trap cleanup EXIT
+          origin=http://127.0.0.1:18097
+          export PRIVATE_STORAGE_PATH="$tmp/private"
+          export FSP_HTTP_PASSWORD="$(php -r 'echo bin2hex(random_bytes(24));')"
+          mkdir -p "$PRIVATE_STORAGE_PATH" "$tmp/session" compile cache
+          chmod 700 "$tmp"
+          mysql -h "$DBHOST" -P "$DBPORT" -uroot -proot -e 'CREATE DATABASE fsp_http_load_stream'
+          (
+            umask 077
+            cat > .env <<ENV
+          DBDRIVER=mysql
+          DBHOST=$DBHOST
+          DBPORT=$DBPORT
+          DBUSER=$DBUSER
+          DBPASS=$DBPASS
+          DBNAME=$DBNAME
+          DBPREFIX=
+          BASE_PATH=/
+          SITEURL=$origin
+          UNIQUE_KEY=$(openssl rand -hex 32)
+          MSG_SECRET_KEY=$(openssl rand -hex 32)
+          WS_TICKET_SECRET=$(openssl rand -hex 32)
+          PRIVATE_STORAGE_PATH=$PRIVATE_STORAGE_PATH
+          RATE_LIMIT_STORAGE_PATH=$PRIVATE_STORAGE_PATH/rate-limit
+          CSRF_ENABLED=true
+          ENV
+          )
+          FILES_HTTP_PAGINATION_FIXTURE=1 php tests/integration/filespaces_http_seed_12.php > "$tmp/fixture.json"
+          mysql -h "$DBHOST" -P "$DBPORT" -uroot -proot "$DBNAME" -e \
+            "UPDATE system_settings SET setting_value=67108864 WHERE setting_key='file_manager_max_upload_bytes'"
+          php tests/support/ci_license_fixture.php
+          php -d memory_limit=32M -d max_execution_time=60 -d upload_max_filesize=64M -d post_max_size=65M \
+            -d output_buffering=4096 -d session.save_path="$tmp/session" \
+            -S 127.0.0.1:18097 tests/e2e/router.php > "$tmp/http.log" 2>&1 &
+          app=$!
+          ready=0
+          for i in {1..60}; do
+            if curl -fsS "$origin/auth/login/" >/dev/null 2>&1; then ready=1; break; fi
+            sleep .25
+          done
+          if [[ "$ready" != '1' ]]; then cat "$tmp/http.log" >&2; exit 1; fi
+          export PERF_COMMIT_SHA="$(git rev-parse HEAD)"
+          python3 tests/integration/filespaces_http_load_12.py --origin "$origin" --fixture "$tmp/fixture.json" \
+            --out "$tmp/streaming.json" --check-personal-pages --check-streaming
 
       - name: Убедиться, что CI не подменяет эталонный нагрузочный стенд
         run: |

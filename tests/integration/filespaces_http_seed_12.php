@@ -107,9 +107,36 @@ for ($index = 0; $index < 30; $index++) {
         ':editor' => $actor,
     ]);
 }
+$personalPages = null;
+if (getenv('FILES_HTTP_PAGINATION_FIXTURE') === '1') {
+    $installer->createAdminUser($pdo, 'files-pagination-other', 'files-pagination-other@example.test',
+        $testPassword, 'Другой', 'Владелец');
+    $other = (int) $pdo->query("SELECT id FROM users WHERE username='files-pagination-other'")->fetchColumn();
+    $insert = $pdo->prepare(
+        'INSERT INTO user_files (uid,user_id,parent_id,name,type,mime_type,size,path,extension,is_deleted)
+         VALUES (?,?,?,?,?,?,?,?,?,?)'
+    );
+    $insert->execute([bin2hex(random_bytes(32)), $actor, null, 'Pagination folder', 'folder', null, 0, null, null, 0]);
+    $personalFolder = (int) $pdo->lastInsertId();
+    $personalPages = ['folder_id' => $personalFolder, 'root' => [$personalFolder], 'folder' => []];
+    foreach (['root' => null, 'folder' => $personalFolder] as $location => $parent) {
+        for ($i = 0; $i < 55; ++$i) {
+            // Одинаковое имя проверяет неизменяемый порядок по id на границе страницы.
+            $insert->execute([bin2hex(random_bytes(32)), $actor, $parent, 'same name', 'file',
+                'text/plain', 1024, 'private-fixture-path', 'txt', 0]);
+            $personalPages[$location][] = (int) $pdo->lastInsertId();
+        }
+        foreach ([[$actor, 'deleted-hidden', 1], [$other, 'foreign-hidden', 0]] as [$ownerId, $name, $deletedFlag]) {
+            $insert->execute([bin2hex(random_bytes(32)), $ownerId, $parent, $name, 'file',
+                'text/plain', 1024, 'private-fixture-path', 'txt', $deletedFlag]);
+        }
+    }
+}
+
 echo json_encode([
     'folder_id' => $folderId,
     'file_id' => $fileId,
     'expected_text' => $bytes,
     'username' => 'files-http-load-admin',
+    'personal_pages' => $personalPages,
 ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . PHP_EOL;

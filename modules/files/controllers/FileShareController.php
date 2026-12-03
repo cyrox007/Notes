@@ -7,6 +7,7 @@ namespace App\Controllers;
 use App\Models\UserModel;
 use App\Services\FileShareService;
 use App\Services\ListQuery;
+use App\Services\Files\FileDownloadStream;
 use Core\Controller;
 use Core\Request;
 use Core\Router;
@@ -185,6 +186,7 @@ final class FileShareController extends Controller
         $downloadName = $safeBase . ($extension !== '' ? '.' . $extension : '');
         $inline = in_array((string) ($file['type'] ?? 'file'), ['image', 'audio', 'video'], true);
 
+        $stream = FileDownloadStream::open($path);
         header('X-Content-Type-Options: nosniff');
         header('Referrer-Policy: no-referrer');
         header('Cache-Control: private, no-store, max-age=0');
@@ -195,10 +197,7 @@ final class FileShareController extends Controller
             . '; filename="' . $downloadName . '"'
             . "; filename*=UTF-8''" . rawurlencode($downloadName)
         );
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            session_write_close();
-        }
-        readfile($path);
+        FileDownloadStream::send($stream);
         exit;
     }
 

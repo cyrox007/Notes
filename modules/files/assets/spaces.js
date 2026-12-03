@@ -88,24 +88,35 @@ window.wspace.page.register('modules/files/assets/spaces.js', (pageScope) => {
             const button = form.querySelector('[type="submit"]');
             if (button) button.disabled = true;
 
+            const progress = form.querySelector('[data-filespace-upload-progress]');
             try {
-                const response = await pageScope.fetch(form.action, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                    headers: {
-                        'Accept': 'application/json',
-                        'X-Requested-With': 'XMLHttpRequest',
-                    },
-                    body: new FormData(form),
-                });
-                const result = await response.json().catch(() => ({}));
-                if (!response.ok || result.success !== true) {
-                    if (response.status === 409 && result.error === 'version_conflict') {
+                const body = new FormData(form);
+                let uploadResult;
+                if (progress) {
+                    const upload = window.wspace.fileUpload;
+                    progress.hidden = false;
+                    uploadResult = await upload.send(pageScope, form.action, body,
+                        (stage, percent) => upload.render(progress, stage, percent));
+                } else {
+                    const response = await pageScope.fetch(form.action, {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: {
+                            'Accept': 'application/json',
+                            'X-Requested-With': 'XMLHttpRequest',
+                        },
+                        body,
+                    });
+                    uploadResult = { status: response.status, ok: response.ok, result: await response.json().catch(() => ({})) };
+                }
+                const { status, ok, result } = uploadResult;
+                if (!ok || result.success !== true) {
+                    if (status === 409 && result.error === 'version_conflict') {
                         pageScope.refresh();
                     }
-                    throw new Error(result.message || ('Ошибка HTTP ' + response.status));
+                    throw new Error(result.message || ('Ошибка HTTP ' + status));
                 }
-                if (response.status === 202 && result.job_id) {
+                if (status === 202 && result.job_id) {
                     const path = form.action.replace(/\/bulk\/?$/, '/bulk-jobs/') + encodeURIComponent(result.job_id);
                     const deadline = Date.now() + 90000;
                     let done = false;
@@ -125,12 +136,15 @@ window.wspace.page.register('modules/files/assets/spaces.js', (pageScope) => {
                     if (!done) throw new Error('Изменение прав ещё в очереди');
                 }
                 form.querySelector('[name="command_id"]').value = newCommandId();
-                pageScope.refresh();
+                if (progress) progress.querySelector('[data-upload-status]').textContent = 'Файл сохранён';
+                await pageScope.refresh();
             } catch (error) {
+                if (error?.name === 'AbortError') return;
                 const message = error?.message || 'Не удалось сохранить изменения';
                 if (window.wspace?.feedback?.toast) window.wspace.feedback.toast(message, 'error');
                 else window.alert(message);
             } finally {
+                if (progress) progress.hidden = true;
                 delete form.dataset.submitting;
                 if (button) button.disabled = false;
             }

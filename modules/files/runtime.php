@@ -9,6 +9,7 @@ foreach ([
     '/services/FileLifecycleService.php',
     '/services/FileShareService.php',
     '/services/FileUploadTypes.php',
+    '/services/FileDownloadStream.php',
     '/services/FileSpaceAccessService.php',
     '/services/FileSpaceAdminService.php',
     '/services/FileSpaceStorageGuard.php',

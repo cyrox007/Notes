@@ -11,6 +11,7 @@ use App\Services\ListQuery;
 use App\Services\Files\FileUploadTypes;
 use App\Services\RolePolicyService;
 use App\Services\FileShareService;
+use App\Services\Files\FileDownloadStream;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
@@ -33,20 +34,7 @@ class FileController extends Controller
         }
 
         $page = ListQuery::pageNumber($request->get('page', 1));
-        $files = FileModel::select()
-            ->where('user_id', '=', $user->id)
-            ->where('parent_id', 'IS', null)
-            ->where('is_deleted', '=', 0)
-            ->orderBy('type', 'DESC')
-            ->orderBy('name', 'ASC')
-            ->orderBy('id', 'ASC')
-            ->limit(ListQuery::PAGE_SIZE + 1)
-            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
-            ->get();
-        $hasNext = count($files) > ListQuery::PAGE_SIZE;
-        if ($hasNext) {
-            array_pop($files);
-        }
+        [$files, $hasNext] = $this->listingPage((int) $user->id, null, $page);
 
         $uploadLimits = $this->uploadLimitContext();
         $this->render_template('@files/index', [
@@ -91,20 +79,7 @@ class FileController extends Controller
         }
 
         $page = ListQuery::pageNumber($request->get('page', 1));
-        $files = FileModel::select()
-            ->where('user_id', '=', $user->id)
-            ->where('parent_id', '=', $folderId)
-            ->where('is_deleted', '=', 0)
-            ->orderBy('type', 'DESC')
-            ->orderBy('name', 'ASC')
-            ->orderBy('id', 'ASC')
-            ->limit(ListQuery::PAGE_SIZE + 1)
-            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
-            ->get();
-        $hasNext = count($files) > ListQuery::PAGE_SIZE;
-        if ($hasNext) {
-            array_pop($files);
-        }
+        [$files, $hasNext] = $this->listingPage((int) $user->id, $folderId, $page);
 
         $uploadLimits = $this->uploadLimitContext();
         $this->render_template('@files/index', [
@@ -119,6 +94,28 @@ class FileController extends Controller
             'max_upload_bytes' => $uploadLimits['configured_bytes'],
             'effective_upload_bytes' => $uploadLimits['effective_known_file_bytes'],
         ]);
+    }
+
+    /** @return array{0:array,1:bool} */
+    private function listingPage(int $userId, ?int $parentId, int $page): array
+    {
+        $files = FileModel::select('id', 'uid', 'name', 'type', 'mime_type', 'size', 'extension')
+            ->where('user_id', '=', $userId)
+            ->where('parent_id', $parentId === null ? 'IS' : '=', $parentId)
+            ->where('is_deleted', '=', 0)
+            ->orderBy('type', 'DESC')
+            ->orderBy('name', 'ASC')
+            ->orderBy('id', 'ASC')
+            ->limit(ListQuery::PAGE_SIZE + 1)
+            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
+            ->get();
+
+        $hasNext = count($files) > ListQuery::PAGE_SIZE;
+        if ($hasNext) {
+            array_pop($files);
+        }
+
+        return [$files, $hasNext];
     }
 
     public function createFolder(Request $request): void
@@ -417,15 +414,19 @@ class FileController extends Controller
         $downloadName = $safeName . ($extension !== '' ? '.' . $extension : '');
         $disposition = in_array((string) $file->type, ['image', 'audio', 'video'], true) ? 'inline' : 'attachment';
 
+        try {
+            $stream = FileDownloadStream::open($fullPath);
+        } catch (\DomainException) {
+            http_response_code(404);
+            echo 'File not found on disk';
+            return;
+        }
         header('X-Content-Type-Options: nosniff');
         header('Content-Type: ' . (string) $file->mime_type);
         header('Content-Length: ' . (string) filesize($fullPath));
         header('Content-Disposition: ' . $disposition . '; filename="' . $downloadName . '"');
         header('Cache-Control: private, no-store, max-age=0');
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            session_write_close();
-        }
-        readfile($fullPath);
+        FileDownloadStream::send($stream);
         exit;
     }
 

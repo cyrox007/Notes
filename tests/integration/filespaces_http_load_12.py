@@ -4,6 +4,7 @@
 import argparse
 import collections
 import concurrent.futures
+import hashlib
 import http.cookiejar
 import html.parser
 import json
@@ -12,12 +13,14 @@ import pathlib
 import re
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 
 
 class Fields(html.parser.HTMLParser):
@@ -100,6 +103,116 @@ def multipart(fields, content):
         f"--{boundary}--\r\n".encode(),
     ]
     return b"".join(parts), "multipart/form-data; boundary=" + boundary
+
+
+def check_streaming(origin, fixture, password):
+    """Файл больше лимита памяти; проверяем полный ответ без накопления байтов."""
+    target = urllib.parse.urlsplit(origin)
+    if (target.scheme, target.hostname) != ("http", "127.0.0.1") or not re.fullmatch(
+            r"fsp_http_load(?:_[a-z0-9]+)?", os.environ.get("DBNAME", "")):
+        raise RuntimeError("Проверка записи разрешена только на одноразовом локальном стенде")
+    opener = connect(origin, fixture["username"], password, fixture["folder_id"])
+    code, html, _ = request(opener, origin + f"/files/spaces/global/?folder={fixture['folder_id']}")
+    parser = Fields("/files/spaces/global/upload/")
+    parser.feed(html.decode("utf-8"))
+    csrf = parser.values.get("csrf_token")
+    version = parser.values.get("expected_version")
+    if code != 200 or not csrf or not version:
+        raise RuntimeError("На тестовом стенде недоступны токен или версия общего каталога")
+
+    mib = 1024 * 1024
+    with tempfile.TemporaryDirectory(prefix="notes-files-stream-") as directory:
+        binary = pathlib.Path(directory) / "fixture.zip"
+        with zipfile.ZipFile(binary, "w", compression=zipfile.ZIP_STORED) as archive:
+            with archive.open("payload.bin", "w") as entry:
+                for _ in range(40):
+                    entry.write(os.urandom(mib))
+        length = binary.stat().st_size
+        with binary.open("rb") as source:
+            expected = hashlib.file_digest(source, "sha256").hexdigest()
+        results = {}
+
+        def verify_download(client, url, profile):
+            with client.open(url, timeout=30) as response:
+                if response.status != 200 or response.headers.get("Content-Length") != str(length):
+                    raise RuntimeError(f"{profile}: неверный HTTP-статус или Content-Length")
+                digest = hashlib.sha256()
+                received = 0
+                for chunk in iter(lambda: response.read(mib), b""):
+                    received += len(chunk)
+                    digest.update(chunk)
+                if received != length or digest.hexdigest() != expected:
+                    raise RuntimeError(f"{profile}: размер или SHA-256 не совпадает")
+            results[profile] = {"bytes": received, "sha256_matches": True}
+
+        for profile in ("personal", "shared"):
+            shared = profile == "shared"
+            fields = {"csrf_token": csrf, "parent_id": fixture["folder_id"] if shared else 0}
+            if shared:
+                fields.update(expected_version=version, command_id="stream:" + uuid.uuid4().hex)
+            folder = "/files/spaces/global" if shared else "/files"
+            boundary = "files-stream-" + uuid.uuid4().hex
+            head = "".join(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
+                for key, value in fields.items()
+            )
+            head += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                     f'filename="stream-{uuid.uuid4().hex}.zip"\r\nContent-Type: application/zip\r\n\r\n')
+            prefix = head.encode()
+            suffix = f"\r\n--{boundary}--\r\n".encode()
+
+            def body():
+                yield prefix
+                with binary.open("rb") as source:
+                    yield from iter(lambda: source.read(mib), b"")
+                yield suffix
+
+            code, reply, _ = request(opener, origin + folder + "/upload/", "POST", body(), {
+                "Accept": "application/json",
+                "X-Requested-With": "XMLHttpRequest",
+                "Content-Type": "multipart/form-data; boundary=" + boundary,
+                "Content-Length": str(len(prefix) + length + len(suffix)),
+            })
+            if code != 200:
+                raise RuntimeError(f"{profile}: загрузка вернула HTTP {code}")
+            data = json.loads(reply)
+            file_id = data.get("file_id") if shared else data.get("file", {}).get("id")
+            if data.get("success") is not True or type(file_id) is not int or file_id < 1:
+                raise RuntimeError(f"{profile}: сервер не подтвердил загрузку")
+            endpoint = "download" if shared else "get"
+            verify_download(opener, f"{origin}{folder}/{endpoint}/{file_id}/", profile)
+            if not shared:
+                uid = data["file"]["uid"]
+                if not re.fullmatch(r"[a-f0-9]{64}", uid):
+                    raise RuntimeError("Некорректный UID тестового файла")
+                code, payload, _ = request(opener, f"{origin}/files/share/{uid}/", "POST",
+                    urllib.parse.urlencode({"csrf_token": csrf, "expires_hours": 1}).encode(),
+                    {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+                if code != 200 or json.loads(payload).get("success") is not True:
+                    raise RuntimeError("Не удалось создать временную ссылку на тестовый файл")
+                path = urllib.parse.urlsplit(json.loads(payload)["share_url"]).path
+                if not re.fullmatch(r"/files/shared/[a-f0-9]{64}/?", path):
+                    raise RuntimeError("Сервер вернул неожиданный маршрут публичной ссылки")
+                verify_download(urllib.request.build_opener(), origin + path, "public_link")
+    return results
+
+
+def check_personal_pages(origin, fixture, password):
+    opener = connect(origin, fixture["username"], password, fixture["folder_id"])
+    personal = fixture["personal_pages"]
+    counts = {}
+    for location, path in (("root", "/files/"), ("folder", f"/files/folder/{personal['folder_id']}/")):
+        expected = personal[location]
+        counts[location] = []
+        for page in (1, 2, 3):
+            status, body, _ = request(opener, f"{origin}{path}?page={page}")
+            actual = [int(value) for value in re.findall(rb'class="file-manager__item"\s+data-id="(\d+)"', body)]
+            if status != 200 or actual != expected[50 * (page - 1):50 * page]:
+                raise RuntimeError(f"{location}: нарушены границы или порядок страницы {page}: HTTP {status}, строк {len(actual)}")
+            if b"private-fixture-path" in body or b"foreign-hidden" in body or b"deleted-hidden" in body:
+                raise RuntimeError(f"{location}: выдача содержит закрытые метаданные")
+            counts[location].append(len(actual))
+    return counts
 
 
 def quantile(values, rank):
@@ -225,11 +338,22 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--seconds", type=int, default=12)
+    parser.add_argument("--check-streaming", action="store_true")
+    parser.add_argument("--check-personal-pages", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.concurrency <= 16 or not 3 <= args.seconds <= 60:
         raise SystemExit("Допустимо 1–16 клиентов и 3–60 секунд нагрузки")
     fixture = json.loads(pathlib.Path(args.fixture).read_text())
     password = os.environ["FSP_HTTP_PASSWORD"]
+    if args.check_personal_pages or args.check_streaming:
+        report = {"commit": os.environ.get("PERF_COMMIT_SHA")}
+        if args.check_personal_pages:
+            report["personal_pages"] = check_personal_pages(args.origin, fixture, password)
+        if args.check_streaming:
+            report["streams"] = check_streaming(args.origin, fixture, password)
+        pathlib.Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report))
+        return
     storage = pathlib.Path(os.environ["PRIVATE_STORAGE_PATH"])
     stop = threading.Event()
     samples = []

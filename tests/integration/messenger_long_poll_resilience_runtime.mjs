@@ -52,7 +52,8 @@ const context = {
     clearTimeout,
     requestAnimationFrame: (callback) => callback(),
     window: {
-        location: { search: '', protocol: 'https:', host: 'workspace.example.test' },
+        location: { href: 'https://workspace.example.test/messenger/', search: '', protocol: 'https:', host: 'workspace.example.test' },
+        history: { state: null, replaceState() {} },
         wspace: {
             path: (value) => value,
             page: {
@@ -255,6 +256,19 @@ assert(
     suspendedStates.some(([state, text]) => state === 'fallback' && text.includes('Синхронизация временно приостановлена')),
     'suspended Long Poll не показывает рабочее состояние ожидания'
 );
+
+const retryTimers = [];
+const originalSetTimeout = context.window.setTimeout;
+context.window.setTimeout = (_callback, delay) => { retryTimers.push(delay); return retryTimers.length; };
+for (let index = 0; index < 1000; index += 1) {
+    const client = new MessengerApp(rootElement);
+    client.scheduleReconnect();
+    client.scheduleReconnect();
+}
+context.window.setTimeout = originalSetTimeout;
+assert(retryTimers.length === 1000, 'одному клиенту поставлено несколько таймеров переподключения');
+assert(retryTimers.every(delay => delay >= 1000 && delay < 2000), 'нарушено окно первого переподключения');
+assert(new Set(retryTimers).size > 400, 'переподключения клиентов не распределены во времени');
 
 const expiredApp = new MessengerApp(rootElement);
 const expiredStates = [];
