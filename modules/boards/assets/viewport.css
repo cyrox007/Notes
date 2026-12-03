@@ -1,0 +1,39 @@
+.board-viewport { margin-block: 1rem; }
+.board-viewport__toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem;
+}
+.board-viewport__toolbar output { min-inline-size: 4ch; text-align: center; }
+.board-viewport__surface {
+    position: relative;
+    block-size: clamp(16rem, 55dvh, 40rem);
+    overflow: hidden;
+    border: 1px solid currentColor;
+    border-radius: .5rem;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+}
+.board-viewport__surface[data-panning] { cursor: grabbing; }
+.board-viewport__surface[data-grid] {
+    background-image:
+        linear-gradient(to right, color-mix(in srgb, currentColor 14%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, currentColor 14%, transparent) 1px, transparent 1px);
+    background-size: var(--board-grid-size) var(--board-grid-size);
+    background-position: var(--board-grid-x) var(--board-grid-y);
+}
+.board-viewport__world { display: block; inline-size: 100%; block-size: 100%; }
+[data-board-guide-lines] { stroke: currentColor; stroke-opacity: .38; stroke-dasharray: 4 3; pointer-events: none; }
+.board-viewport__map {
+    display: block;
+    margin-block-start: .5rem;
+    padding: .25rem;
+    inline-size: min(100%, 8.5rem);
+    background-color: transparent;
+}
+.board-viewport__map svg { display: block; inline-size: 100%; }
+[data-board-map-window] { fill: currentColor; fill-opacity: .12; stroke: currentColor; }
+[data-board-map-content] { fill: currentColor; fill-opacity: .35; }
+[data-board-map-origin] { stroke: currentColor; stroke-opacity: .65; }

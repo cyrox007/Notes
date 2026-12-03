@@ -22,6 +22,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     let page = 1;
     let pending = null;
     let busy = false;
+    const viewBoard = setupViewport();
 
     const id = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
         (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -62,6 +63,223 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         }
     }
 
+    function setupViewport() {
+        const panel = find('viewport');
+        const surface = find('surface');
+        const world = find('world');
+        const grid = find('grid');
+        const guides = find('guides');
+        const minimap = find('minimap');
+        const pointers = new Map();
+        const minZoom = .1;
+        const maxZoom = 8;
+        const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+        const fresh = () => ({x:0,y:0,zoom:1,grid:true,guides:true});
+        let camera = fresh();
+        let uid = null;
+        let mapBox = null;
+        let frame = 0;
+        let saveTimer = 0;
+        const key = () => 'notes.boards.viewport.v1:' + root.dataset.viewerId + ':' + uid;
+
+        function save() {
+            clearTimeout(saveTimer);
+            saveTimer = 0;
+            if (uid) {
+                try { localStorage.setItem(key(), JSON.stringify(camera)); } catch (_) { /* Optional preference. */ }
+            }
+        }
+
+        function read() {
+            try {
+                const state = JSON.parse(localStorage.getItem(key()));
+                if (state && [state.x,state.y,state.zoom].every(Number.isFinite) && state.zoom > 0) {
+                    return {x:state.x,y:state.y,zoom:Math.min(state.zoom,maxZoom),
+                        grid:state.grid !== false,guides:state.guides !== false};
+                }
+            } catch (_) { /* Invalid or unavailable local storage. */ }
+            return fresh();
+        }
+
+        function contentBounds() {
+            if (!world.childElementCount) return null;
+            const box = world.getBBox();
+            return box.width || box.height ? box : null;
+        }
+
+        function attrs(node, values) {
+            for (const [name,value] of Object.entries(values)) node.setAttribute(name, value);
+        }
+
+        function render() {
+            frame = 0;
+            const w = surface.clientWidth;
+            const h = surface.clientHeight;
+            if (panel.hidden || !w || !h) return;
+            const {x,y,zoom} = camera;
+            const rw = w / zoom;
+            const rh = h / zoom;
+            const tx = w / 2 - x * zoom;
+            const ty = h / 2 - y * zoom;
+            const gridSize = 32 * zoom * 2 ** Math.max(0, Math.ceil(Math.log2(16 / (32 * zoom))));
+            const pixelRemainder = (v) => ((v % gridSize) + gridSize) % gridSize + 'px';
+            surface.toggleAttribute('data-grid',camera.grid);
+            surface.style.setProperty('--board-grid-size',gridSize + 'px');
+            surface.style.setProperty('--board-grid-x',pixelRemainder(tx));
+            surface.style.setProperty('--board-grid-y',pixelRemainder(ty));
+            world.setAttribute('transform','translate(' + tx + ' ' + ty + ') scale(' + zoom + ')');
+            find('guide-lines').setAttribute('visibility',camera.guides ? 'visible' : 'hidden');
+            attrs(find('axis-x'),{x1:0,y1:ty,x2:w,y2:ty});
+            attrs(find('axis-y'),{x1:tx,y1:0,x2:tx,y2:h});
+            find('zoom-level').value = (zoom < .01 ? '<1' : Math.round(zoom * 100)) + '%';
+            find('zoom-in').disabled = zoom === maxZoom;
+            find('zoom-out').disabled = zoom <= minZoom;
+
+            const content = contentBounds();
+            const mx0 = Math.min(0,x - rw,content?.x ?? 0);
+            const my0 = Math.min(0,y - rh,content?.y ?? 0);
+            const mx1 = Math.max(0,x + rw,content ? content.x + content.width : 0);
+            const my1 = Math.max(0,y + rh,content ? content.y + content.height : 0);
+            const scale = Math.min(116 / (mx1 - mx0),68 / (my1 - my0));
+            const ox = (128 - (mx1 - mx0) * scale) / 2 - mx0 * scale;
+            const oy = (80 - (my1 - my0) * scale) / 2 - my0 * scale;
+            mapBox = {scale,ox,oy};
+            attrs(find('map-window'),{x:ox + (x - rw / 2) * scale,y:oy + (y - rh / 2) * scale,
+                width:rw * scale,height:rh * scale});
+            attrs(find('map-content'),{x:ox + (content?.x ?? 0) * scale,y:oy + (content?.y ?? 0) * scale,
+                width:(content?.width ?? 0) * scale,height:(content?.height ?? 0) * scale});
+            find('map-origin').setAttribute('d','M ' + (ox - 3) + ' ' + oy + ' h 6 M ' + ox + ' ' + (oy - 3) + ' v 6');
+        }
+
+        function refresh() {
+            if (!frame) frame = requestAnimationFrame(render);
+        }
+
+        function changed() {
+            refresh();
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(save,180);
+        }
+
+        function fit() {
+            const box = contentBounds();
+            if (box) {
+                camera.x = box.x + box.width / 2;
+                camera.y = box.y + box.height / 2;
+                camera.zoom = Math.min(maxZoom,
+                    Math.max(1,surface.clientWidth - 48) / Math.max(1,box.width),
+                    Math.max(1,surface.clientHeight - 48) / Math.max(1,box.height)
+                );
+            } else {
+                Object.assign(camera,{x:0,y:0,zoom:1});
+            }
+            changed();
+        }
+
+        function zoomTo(zoom, fromX = 0, fromY = 0, toX = fromX, toY = fromY) {
+            zoom = clamp(zoom,Math.min(camera.zoom,minZoom),maxZoom);
+            camera.x += fromX / camera.zoom - toX / zoom;
+            camera.y += fromY / camera.zoom - toY / zoom;
+            camera.zoom = zoom;
+            changed();
+        }
+
+        function pan(dx,dy) {
+            camera.x += dx / camera.zoom;
+            camera.y += dy / camera.zoom;
+            changed();
+        }
+
+        function offset(x,y) {
+            const rect = surface.getBoundingClientRect();
+            return [x - rect.left - surface.clientLeft - surface.clientWidth / 2,
+                y - rect.top - surface.clientTop - surface.clientHeight / 2];
+        }
+
+        scope.listen(surface,'pointerdown',(event) => {
+            if (event.button !== 0 || pointers.size >= 2 || event.target.closest('[data-board-world]')) return;
+            pointers.set(event.pointerId,[event.clientX,event.clientY]);
+            surface.setPointerCapture(event.pointerId);
+            surface.toggleAttribute('data-panning',true);
+            if (event.pointerType === 'mouse') surface.focus({preventScroll:true});
+        });
+        scope.listen(surface,'pointermove',(event) => {
+            const last = pointers.get(event.pointerId);
+            if (!last) return;
+            const next = [event.clientX,event.clientY];
+            const other = [...pointers.entries()].find(([id]) => id !== event.pointerId)?.[1];
+            pointers.set(event.pointerId,next);
+            if (!other) {
+                pan(last[0] - next[0],last[1] - next[1]);
+                return;
+            }
+            const mid = ([x,y]) => offset((x + other[0]) / 2,(y + other[1]) / 2);
+            const distance = ([x,y]) => Math.max(1,Math.hypot(x - other[0],y - other[1]));
+            zoomTo(camera.zoom * distance(next) / distance(last),...mid(last),...mid(next));
+        });
+        const endPointer = (event) => {
+            pointers.delete(event.pointerId);
+            surface.toggleAttribute('data-panning',pointers.size > 0);
+        };
+        for (const name of ['pointerup','pointercancel','lostpointercapture']) scope.listen(surface,name,endPointer);
+        scope.listen(surface,'wheel',(event) => {
+            event.preventDefault();
+            const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? surface.clientHeight : 1;
+            if (event.ctrlKey || event.metaKey) {
+                zoomTo(camera.zoom * Math.exp(-clamp(event.deltaY * unit,-200,200) * .003),...offset(event.clientX,event.clientY));
+            } else {
+                pan((event.shiftKey && !event.deltaX ? event.deltaY : event.deltaX) * unit,
+                    event.shiftKey && !event.deltaX ? 0 : event.deltaY * unit);
+            }
+        },{passive:false});
+
+        scope.listen(surface,'keydown',(event) => {
+            if (event.ctrlKey || event.metaKey || event.altKey || event.target !== surface) return;
+            const arrows = {ArrowLeft:[-64,0],ArrowRight:[64,0],ArrowUp:[0,-64],ArrowDown:[0,64]};
+            if (arrows[event.key]) pan(...arrows[event.key]);
+            else if (event.key === '+' || event.key === '=') zoomTo(camera.zoom * 1.25);
+            else if (event.key === '-') zoomTo(camera.zoom / 1.25);
+            else if (event.key === '0' || event.key === 'Home') fit();
+            else if (event.key === 'Escape') find('fit').focus();
+            else return;
+            event.preventDefault();
+        });
+        scope.listen(find('zoom-out'),'click',() => zoomTo(camera.zoom / 1.25));
+        scope.listen(find('zoom-in'),'click',() => zoomTo(camera.zoom * 1.25));
+        scope.listen(find('fit'),'click',fit);
+        scope.listen(grid,'change',() => { camera.grid = grid.checked; changed(); });
+        scope.listen(guides,'change',() => { camera.guides = guides.checked; changed(); });
+        scope.listen(minimap,'click',(event) => {
+            if (!event.detail) { fit(); return; }
+            const rect = minimap.querySelector('svg').getBoundingClientRect();
+            if (!mapBox || !rect.width || !rect.height) return;
+            camera.x = ((event.clientX - rect.left) * 128 / rect.width - mapBox.ox) / mapBox.scale;
+            camera.y = ((event.clientY - rect.top) * 80 / rect.height - mapBox.oy) / mapBox.scale;
+            changed();
+        });
+        const resize = scope.observer(ResizeObserver,refresh);
+        resize.observe(surface);
+        scope.listen(window,'pagehide',save);
+        scope.onDispose(() => cancelAnimationFrame(frame));
+
+        return (board = null) => {
+            const next = board?.state !== 'deleted' ? board?.uid ?? null : null;
+            if (next !== uid) {
+                save();
+                for (const id of pointers.keys()) if (surface.hasPointerCapture(id)) surface.releasePointerCapture(id);
+                pointers.clear();
+                surface.removeAttribute('data-panning');
+                uid = next;
+                camera = next ? read() : fresh();
+                mapBox = null;
+            }
+            grid.checked = camera.grid;
+            guides.checked = camera.guides;
+            panel.hidden = !uid;
+            refresh();
+        };
+    }
+
     async function loadList(nextPage = 1) {
         list.replaceChildren();
         find('list-status').textContent = 'Загрузка списка…';
@@ -88,6 +306,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
 
     async function show(uid) {
         detail.hidden = true;
+        viewBoard();
         selected = null;
         const board = await request(root.dataset.showUrl.replace('BOARD_UID', uid));
         selected = board;
@@ -108,6 +327,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             renderRoster(find('outgoing'), board.invitations, 'revoke_invitation', 'Отозвать приглашение');
         }
         detail.hidden = false;
+        viewBoard(board);
     }
 
     function actionButton(caption, operation) {
@@ -164,6 +384,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 if (error.status !== 422) {
                     selected = null;
                     detail.hidden = true;
+                    viewBoard();
                     await loadList();
                     await loadInbox();
                     if (board && action !== 'accept' && error.status === 409) await show(board.uid);
@@ -193,6 +414,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         event.preventDefault();
         selected = null;
         detail.hidden = true;
+        viewBoard();
         query = {state:filter.elements.state.value,q:filter.elements.q.value.trim()};
         run(async () => { await loadList(); await loadInbox(); });
     });
