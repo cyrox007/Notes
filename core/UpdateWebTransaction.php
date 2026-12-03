@@ -90,6 +90,7 @@ final class UpdateWebTransaction
             'target_version' => $verified['target_version'],
             'target_version_code' => $verified['target_version_code'],
             'package_sha256' => $verified['package_sha256'],
+            'base_code_sha256' => $verified['manifest']['base_code_sha256'] ?? null,
             'stage_dir' => $verified['stage_dir'],
         ]);
 
@@ -559,11 +560,15 @@ final class UpdateWebTransaction
     /** @param array<string,mixed> $state @return array<string,mixed> */
     private function verifyJournalStage(array $state): array
     {
-        return (new UpdateVerifiedStage($this->appRoot, $this->verifier))->inspect(
+        $verified = (new UpdateVerifiedStage($this->appRoot, $this->verifier))->inspect(
             (string) ($state['stage_dir'] ?? ''),
             (int) ($state['target_version_code'] ?? 0),
             (string) ($state['package_sha256'] ?? '')
         );
+        if (($state['base_code_sha256'] ?? null) !== ($verified['manifest']['base_code_sha256'] ?? null)) {
+            throw new RuntimeException('Подписанная исходная сборка патча изменилась');
+        }
+        return $verified;
     }
 
     private function cleanupPreMutationFailure(

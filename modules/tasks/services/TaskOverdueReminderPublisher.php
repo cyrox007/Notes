@@ -7,14 +7,16 @@ namespace Modules\Tasks;
 require_once __DIR__ . '/TaskReminderRepeatPolicy.php';
 
 use App\Services\Notifications\NotificationEvent;
+use App\Services\PermissionService;
 use App\Services\Notifications\NotificationService;
 use Core\DatabaseManager;
 use DateTimeImmutable;
 use DateTimeZone;
 use InvalidArgumentException;
+use Throwable;
 
 /**
- * Повторяет напоминание о незавершённой просроченной личной задаче
+ * Публикует запланированные напоминания и повторяет напоминание о незавершённой просроченной личной задаче
  * не чаще одного раза за календарный день пользователя.
  * Внешний канал выбирает единая платформа уведомлений.
  */
@@ -36,7 +38,7 @@ final class TaskOverdueReminderPublisher
         $instant = ($instant ?? new DateTimeImmutable('now'))->setTimezone(new DateTimeZone('UTC'));
         $cursor = 0;
         $users = 0;
-        $published = 0;
+        $published = $this->publishScheduled($instant, $pageSize);
         while (true) {
             $recipients = $this->db->fetchAll(
                 "SELECT p.user_id,p.timezone,
@@ -74,6 +76,79 @@ final class TaskOverdueReminderPublisher
             }
         }
         return ['users' => $users, 'published' => $published];
+    }
+
+    /** Запланированные напоминания не зависят от окна повторов просрочки. */
+    private function publishScheduled(DateTimeImmutable $instant, int $pageSize): int
+    {
+        // Старые DATETIME Tasks хранят календарное время установки, не UTC.
+        $now = $instant->setTimezone(new DateTimeZone(date_default_timezone_get()))->format('Y-m-d H:i:s');
+        $cursor = 0;
+        $published = 0;
+        $eligible = " FROM task_reminders r JOIN tasks t ON t.id=r.task_id
+            JOIN users u ON u.id=t.user_id
+            WHERE r.is_sent=0 AND r.reminder_time<=:now
+              AND t.is_deleted=0 AND t.archived_at IS NULL
+              AND t.status NOT IN ('completed','cancelled')
+              AND u.is_active=1 AND u.account_status='active'
+              AND u.deletion_requested_at IS NULL AND u.anonymized_at IS NULL";
+        while (true) {
+            $rows = $this->db->fetchAll('SELECT r.id' . $eligible . ' AND r.id>:cursor ORDER BY r.id LIMIT ' . $pageSize,
+                [':now' => $now, ':cursor' => $cursor]);
+            if ($rows === []) {
+                return $published;
+            }
+            foreach ($rows as $row) {
+                $cursor = (int) $row['id'];
+                if ($this->publishScheduledRow($cursor, $eligible, $now, $instant)) {
+                    ++$published;
+                }
+            }
+        }
+    }
+
+    private function publishScheduledRow(int $id, string $eligible, string $now, DateTimeImmutable $instant): bool
+    {
+        require_once dirname(__DIR__, 3) . '/app/services/PermissionService.php';
+        $this->db->beginTransaction();
+        try {
+            // Повторная выборка под блокировкой исключает конкурирующую публикацию
+            // или уведомление по уже изменённому напоминанию.
+            $row = $this->db->fetchOne(
+                'SELECT r.reminder_time,t.uid,t.user_id' . $eligible . ' AND r.id=:id FOR UPDATE',
+                [':now' => $now, ':id' => $id]);
+            if ($row === null || !(new PermissionService($this->db))->hasPermission((int) $row['user_id'], 'tasks.use')) {
+                $this->db->endTransaction(true);
+                return false;
+            }
+            $uid = (string) $row['uid'];
+            $scheduled = (string) $row['reminder_time'];
+            $result = $this->notifications->publish(new NotificationEvent(
+                name: 'tasks.reminder_due',
+                version: 1,
+                idempotencyKey: 'tasks:reminder:' . $uid . ':' . $id . ':' . $scheduled,
+                source: 'tasks',
+                category: 'tasks.reminders',
+                importance: NotificationEvent::IMPORTANCE_NORMAL,
+                title: 'Напоминание о задаче',
+                body: 'Наступило запланированное время напоминания. Откройте задачу в Notes.',
+                recipientUserIds: [(int) $row['user_id']],
+                payload: ['task_uid' => $uid, 'reminder_id' => $id, 'reminder_time' => $scheduled],
+                targetPath: '/tasks?task=' . rawurlencode($uid),
+                occurredAt: $instant
+            ));
+            $published = $result['notification_ids'] !== [];
+            if ($published) {
+                // is_sent означает публикацию в центре, а не подтверждение внешнего шлюза.
+                $this->db->execute('UPDATE task_reminders SET is_sent=1,sent_at=:now WHERE id=:id AND is_sent=0',
+                    [':now' => $now, ':id' => $id]);
+            }
+            $this->db->endTransaction(true);
+            return $published;
+        } catch (Throwable $error) {
+            $this->db->endTransaction(false);
+            throw $error;
+        }
     }
 
     private function publishForUser(

@@ -247,18 +247,38 @@ try {
     }
     $plan = sourceRuntimeAssertTarget($source, $candidate, $pins, $bridge);
     $files = [];
-    // Список платформенных миграций заморожен в опубликованной r2.
-    // Дополняем только подтверждённый исходный файл и только известным SQL
-    // из manifest кандидата. Для самой r2 состав миграций не меняется.
-    $directoryMigration = '20261201_users_active_directory_index.sql';
-    if (in_array($directoryMigration, (new Core\MigrationManifest($candidate))->names(), true)) {
+    // Исходный список r2 заморожен. Дополняем только подтверждённый
+    // файл владения и только известными миграциями из manifest кандидата.
+    // Сам опубликованный пакет не объявляет эти миграции и ничего не получает.
+    $knownCoreAdditions = [
+        '20261201_users_active_directory_index.sql',
+        '20261201_notification_sms_quota.sql',
+        '20261108_auth_session_epoch.sql',
+    ];
+    $pendingCore = array_intersect($knownCoreAdditions, (new Core\MigrationManifest($candidate))->names());
+    if ($pendingCore !== []) {
         $ownership = sourceRuntimePinnedBytes($source, 'core/DatabaseOwnership.php', 'bc086185347d1d075e16ac878592aee6c8fc80d6');
         $anchor = "        '20261017_mutation_commands.sql',";
         if (substr_count($ownership, $anchor) !== 1) {
             throw new RuntimeException('Исходный список платформенных миграций r2 не подтверждён.');
         }
-        $files['DatabaseOwnership.php'] = str_replace($anchor,
-            $anchor . "\n        '" . $directoryMigration . "',", $ownership);
+        foreach ($pendingCore as $name) {
+            $anchor .= "\n        '" . $name . "',";
+        }
+        $ownership = str_replace("        '20261017_mutation_commands.sql',", $anchor, $ownership);
+
+        if (in_array('20261201_notification_sms_quota.sql', $pendingCore, true)) {
+            $tableAnchor = "                'notification_runtime_state',";
+            if (substr_count($ownership, $tableAnchor) !== 1) {
+                throw new RuntimeException('Исходный список таблиц уведомлений r2 не подтверждён.');
+            }
+            $quotaOwnership = <<<'PHP'
+                ... (in_array('database/migrations/20261201_notification_sms_quota.sql', $this->packageCoreMigrations, true)
+                    ? ['notification_sms_quota'] : []),
+PHP;
+            $ownership = str_replace($tableAnchor, $tableAnchor . "\n" . $quotaOwnership, $ownership);
+        }
+        $files['DatabaseOwnership.php'] = $ownership;
     }
     if ($bridge) {
         $oldPreflight = sourceRuntimePinnedBytes($source, 'core/UpdateMigrationPreflight.php', '673c2776decdfbc40942e00a8809d3cfdb8aa869');

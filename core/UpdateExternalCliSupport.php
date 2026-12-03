@@ -31,6 +31,12 @@ final class UpdateExternalCliSupport
             exit(2);
         }
 
+        // PHP использует UTF-8 для исходников и машинного JSON. Не меняем
+        // кодировку перенаправленных потоков и не запускаем shell.
+        if (PHP_OS_FAMILY === 'Windows' && function_exists('sapi_windows_cp_set')) {
+            @sapi_windows_cp_set(65001);
+        }
+
         if (version_compare(PHP_VERSION, self::MINIMUM_PHP_VERSION, '>=')) {
             return;
         }

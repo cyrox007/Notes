@@ -78,6 +78,18 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
         $payload = is_array($payload) ? $payload : [];
         $uid = $payload['task_uid'] ?? null;
         switch ($event) {
+            case 'tasks.reminder_due':
+                $reminderId = $payload['reminder_id'] ?? null;
+                $scheduled = $payload['reminder_time'] ?? null;
+                if ($source !== 'tasks' || !is_string($uid) || $uid === ''
+                    || !is_int($reminderId) || $reminderId < 1 || !is_string($scheduled)) return false;
+                return $this->db->fetchValue(
+                    "SELECT 1 FROM task_reminders r JOIN tasks t ON t.id=r.task_id
+                     WHERE r.id=:reminder AND r.reminder_time=:scheduled AND r.is_sent=1
+                       AND t.uid=:uid AND t.user_id=:user AND t.is_deleted=0
+                       AND t.archived_at IS NULL AND t.status NOT IN ('completed','cancelled') LIMIT 1",
+                    [':reminder' => $reminderId, ':scheduled' => $scheduled, ':uid' => $uid, ':user' => $userId]
+                ) !== null;
             case 'tasks.overdue_repeat':
                 if ($source !== 'tasks' || !is_string($uid) || $uid === '') return false;
                 return $this->db->fetchValue(
@@ -85,6 +97,7 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                      AND is_deleted=0 AND archived_at IS NULL LIMIT 1',
                     [':uid' => $uid, ':user' => $userId]
                 ) !== null;
+            case 'tasks.board_assigned':
             case 'tasks.board_overdue_repeat':
                 if ($source !== 'tasks' || !is_string($uid) || $uid === '') return false;
                 return $this->db->fetchValue(
@@ -99,13 +112,7 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                     [':uid' => $uid, ':assignee' => $userId, ':member' => $userId, ':owner' => $userId]
                 ) !== null;
             case 'calendar.reminder_due':
-                $uid = $payload['event_uid'] ?? null;
-                if ($source !== 'calendar' || !is_string($uid) || $uid === '') return false;
-                return $this->db->fetchValue(
-                    "SELECT 1 FROM calendar_events WHERE uid=:uid AND owner_user_id=:user
-                     AND status='active' LIMIT 1",
-                    [':uid' => $uid, ':user' => $userId]
-                ) !== null;
+                return $source === 'calendar' && $this->calendarReminderIsCurrent($userId, $payload, (int) ($job['event_version'] ?? 1));
             case 'messenger.message_received':
                 $dialog = $payload['dialog_uid'] ?? null;
                 $message = $payload['message_uid'] ?? null;
@@ -115,13 +122,65 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                     'SELECT 1 FROM dialogs d
                      JOIN user_to_dialogs m ON m.dialog_id=d.id AND m.user_id=:member AND m.is_deleted=0
                      JOIN messages msg ON msg.dialog_id=d.id AND msg.uid=:message AND msg.is_deleted=0
-                     WHERE d.uid=:dialog AND NOT EXISTS (
+                     WHERE d.uid=:dialog
+                       AND (m.muted_until IS NULL OR m.muted_until<=UTC_TIMESTAMP())
+                       AND NOT EXISTS (
                          SELECT 1 FROM message_user_deletions x WHERE x.message_id=msg.id AND x.user_id=:viewer
                      ) LIMIT 1',
                     [':dialog' => $dialog, ':message' => $message, ':member' => $userId, ':viewer' => $userId]
                 ) !== null;
             default:
                 return true;
+        }
+    }
+
+    /** Проверяет конкретный экземпляр и действующий набор смещений, в том числе старые события v1. */
+    private function calendarReminderIsCurrent(int $userId, array $payload, int $version): bool
+    {
+        $uid = $payload['event_uid'] ?? null;
+        $occurrence = $payload['occurrence_start_utc'] ?? null;
+        $offset = $payload['offset_seconds'] ?? null;
+        $reminderId = $payload['reminder_id'] ?? null;
+        if (!is_string($uid) || $uid === '' || !is_string($occurrence)
+            || !is_int($offset) || $offset < 0 || $offset > 2592000
+            || !in_array($version, [1, 2], true)
+            || ($version === 2 && (!is_int($reminderId) || $reminderId < 1))) {
+            return false;
+        }
+        $utc = new \DateTimeZone('UTC');
+        $start = \DateTimeImmutable::createFromFormat('!Y-m-d\\TH:i:s\\Z', $occurrence, $utc);
+        if ($start === false || $start->format('Y-m-d\\TH:i:s\\Z') !== $occurrence) {
+            return false;
+        }
+        $params = [':uid' => $uid, ':user' => $userId, ':occurrence' => $start->format('Y-m-d H:i:s'), ':offset' => $offset,
+            ':remind_at' => $start->modify('-' . $offset . ' seconds')->format('Y-m-d H:i:s')];
+        $sql = "SELECT e.starts_at_utc,e.timezone,e.recurrence_rule FROM calendar_events e
+                JOIN calendar_reminders r ON r.event_id=e.id
+                JOIN calendar_event_reminder_offsets o ON o.event_id=e.id AND o.offset_seconds=r.offset_seconds
+                WHERE e.uid=:uid AND e.owner_user_id=:user AND e.status='active'
+                  AND r.state='published' AND r.occurrence_start_utc=:occurrence
+                  AND r.offset_seconds=:offset AND r.remind_at_utc=:remind_at";
+        if ($version === 2) {
+            $sql .= ' AND r.id=:reminder';
+            $params[':reminder'] = $reminderId;
+        } else {
+            // Старое задание не должно ожить после удаления и повторного добавления той же записи.
+            $sql .= " AND NOT EXISTS (SELECT 1 FROM notification_events n
+                WHERE n.event_name='calendar.reminder_due' AND n.idempotency_key=CONCAT(:legacy_key, ':r', r.id))";
+            $params[':legacy_key'] = 'calendar.reminder:' . $uid . ':' . $start->format('Ymd\\THis\\Z') . ':' . $offset;
+        }
+        $row = $this->db->fetchOne($sql . ' LIMIT 1', $params);
+        if ($row === null || ($payload['timezone'] ?? null) !== $row['timezone']) {
+            return false;
+        }
+        require_once dirname(__DIR__, 3) . '/modules/calendar/services/CalendarRecurrence.php';
+        try {
+            return (new \Modules\Calendar\Services\CalendarRecurrence())->occurrences(
+                new \DateTimeImmutable((string) $row['starts_at_utc'], $utc),
+                (string) $row['timezone'], $row['recurrence_rule'], $start, $start, 1
+            ) !== [];
+        } catch (\InvalidArgumentException) {
+            return false;
         }
     }
 

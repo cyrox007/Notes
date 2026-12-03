@@ -46,9 +46,20 @@ try {
     bridgeAssert(!$db->physicalTableExists($physical), 'Имя новой таблицы уже занято');
     $initial = $db->query('SELECT migration,checksum FROM schema_migrations ORDER BY id')->fetch_all(MYSQLI_ASSOC);
     $positive = $check();
-    // Кандидат содержит и штатную миграцию Files, и новый стендовый модуль.
-    // Проверяем точный состав и контрольные суммы, а не только количество.
-    $expectedPending = ['20261201_file_shares_owner_created_index.sql', '20261201_users_active_directory_index.sql', '20261201_file_space_nodes_trash_index.sql', $migration];
+    // Проверяем точный состав всех миграций 1.3 и добавленного модуля,
+    // включая платформенные SQL, которые исходный r2 ещё не знает.
+    $expectedPending = [
+        '20261201_file_shares_owner_created_index.sql',
+        '20261201_users_active_directory_index.sql',
+        '20261201_file_space_nodes_trash_index.sql',
+        '20261201_notification_sms_quota.sql',
+        '20261201_messenger_notification_outbox.sql',
+        '20261031_messenger_e2ee_relay.sql',
+        '20261107_messenger_e2ee_dialog_mode.sql',
+        '20261108_messenger_e2ee_membership_epochs.sql',
+        '20261108_auth_session_epoch.sql',
+        $migration,
+    ];
     $actualPending = array_column($positive['pending_migrations'], 'name');
     bridgeAssert($positive['pending'] === count($expectedPending) && $actualPending === $expectedPending,
         'Мост не выделил точный список новых миграций: ' . implode(', ', $actualPending));

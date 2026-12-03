@@ -202,8 +202,12 @@ try {
     $targetVersion = trim((string) ($staged['target_version'] ?? ''));
     $targetVersionCode = (int) ($staged['target_version_code'] ?? 0);
     $packageSha256 = strtolower(trim((string) ($staged['package_sha256'] ?? '')));
+    $baseCodeSha256 = $staged['base_code_sha256'] ?? null;
     if ($targetVersion === ''
-        || $targetVersionCode <= Version::VERSION_CODE
+        || $targetVersionCode < Version::VERSION_CODE
+        || ($targetVersionCode === Version::VERSION_CODE
+            && (!is_string($baseCodeSha256) || preg_match('/^[0-9a-f]{64}$/D', $baseCodeSha256) !== 1
+                || $targetVersion !== Version::VERSION))
         || preg_match('/^[0-9a-f]{64}$/', $packageSha256) !== 1) {
         throw new RuntimeException('Подготовленный пакет не содержит корректную идентичность транзакции');
     }
@@ -219,6 +223,7 @@ try {
         'target_version' => $targetVersion,
         'target_version_code' => $targetVersionCode,
         'package_sha256' => $packageSha256,
+        'base_code_sha256' => $baseCodeSha256,
         'stage_dir' => $stageDir,
     ]);
     if (($journalState['live_mutation_started'] ?? true) !== false) {

@@ -45,6 +45,14 @@ final class UpdateFileMutator
         return $files;
     }
 
+    /** Хеш отсортированной карты содержимого release-owned файлов. */
+    public static function mapSha256(array $map): string
+    {
+        return hash('sha256', json_encode(
+            $map, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+        ));
+    }
+
     public function replaceVerified(
         string $source,
         string $relative,

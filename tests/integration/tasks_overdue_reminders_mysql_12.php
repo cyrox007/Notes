@@ -37,7 +37,8 @@ foreach ([
     "CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',deletion_requested_at DATETIME NULL,anonymized_at DATETIME NULL)",
     "CREATE TABLE task_user_preferences(user_id INT PRIMARY KEY,timezone VARCHAR(64))",
     "CREATE TABLE task_morning_digest_settings(user_id INT PRIMARY KEY,enabled TINYINT DEFAULT 0,repeat_interval_days TINYINT UNSIGNED NULL DEFAULT NULL)",
-    "CREATE TABLE tasks(id INT PRIMARY KEY,uid CHAR(32),user_id INT,title VARCHAR(255),due_date DATETIME,status VARCHAR(24) DEFAULT 'pending',is_deleted TINYINT DEFAULT 0,archived_at DATETIME NULL)"
+    "CREATE TABLE tasks(id INT PRIMARY KEY,uid CHAR(32),user_id INT,title VARCHAR(255),due_date DATETIME,status VARCHAR(24) DEFAULT 'pending',is_deleted TINYINT DEFAULT 0,archived_at DATETIME NULL)",
+    "CREATE TABLE task_reminders(id INT PRIMARY KEY,task_id INT,reminder_time DATETIME,is_sent TINYINT DEFAULT 0,sent_at DATETIME NULL)"
 ] as $sql) $db->execute($sql);
 try {
     $db->execute("INSERT INTO users(id) VALUES(11),(12)");
@@ -77,7 +78,7 @@ try {
         'Независимые повторы должны работать без утренней сводки');
     echo "Напоминания Tasks: календарный день, согласие, завершение и повторобезопасность проверены\n";
 } finally {
-    foreach (['tasks','task_morning_digest_settings','task_user_preferences','users'] as $name) {
+    foreach (['task_reminders','tasks','task_morning_digest_settings','task_user_preferences','users'] as $name) {
         $db->execute('DROP TABLE IF EXISTS ' . $name);
     }
 }

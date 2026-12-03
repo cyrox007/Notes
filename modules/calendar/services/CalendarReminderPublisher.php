@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Modules\Calendar\Services;
 
+use App\Services\Notifications\DatabaseNotificationStore;
 use App\Services\Notifications\NotificationEvent;
 use App\Services\Notifications\NotificationService;
 use Core\DatabaseManager;
@@ -28,7 +29,10 @@ final class CalendarReminderPublisher
         private ?NotificationService $notifications = null
     ) {
         $this->db ??= DatabaseManager::getInstance();
-        $this->notifications ??= new NotificationService();
+        if ($this->notifications === null) {
+            require_once dirname(__DIR__, 3) . '/app/services/notifications/DatabaseNotificationStore.php';
+            $this->notifications = new NotificationService(new DatabaseNotificationStore($this->db));
+        }
     }
 
     /** @return array{locked:bool,throttled:bool,selected:int,published:int,failed:int,expired:int} */
@@ -109,9 +113,9 @@ final class CalendarReminderPublisher
         $failed = 0;
         foreach ($rows as $row) {
             try {
-                $this->publishRow($row);
-                $this->markPublished((int) $row['id'], $nowSql);
-                $published++;
+                if ($this->publishCurrent((int) $row['event_id'], (int) $row['id'], $cutoff, $nowSql)) {
+                    $published++;
+                }
             } catch (Throwable) {
                 $this->markFailedAttempt((int) $row['id'], $nowSql);
                 $failed++;
@@ -126,6 +130,33 @@ final class CalendarReminderPublisher
             'failed' => $failed,
             'expired' => $expired,
         ];
+    }
+
+    private function publishCurrent(int $eventId, int $reminderId, string $cutoff, string $now): bool
+    {
+        $this->db->beginTransaction();
+        try {
+            // Редактор и планировщик используют тот же порядок блокировок: событие, затем напоминание.
+            $event = $this->db->fetchOne(
+                "SELECT uid AS event_uid,owner_user_id,title,timezone FROM calendar_events
+                 WHERE id=:event AND status='active' FOR UPDATE", [':event' => $eventId]);
+            $reminder = $event === null ? null : $this->db->fetchOne(
+                "SELECT id,event_id,occurrence_start_utc,remind_at_utc,offset_seconds FROM calendar_reminders
+                 WHERE id=:id AND event_id=:event AND state='pending'
+                 AND remind_at_utc>=:cutoff AND remind_at_utc<=:now FOR UPDATE",
+                [':id' => $reminderId, ':event' => $eventId, ':cutoff' => $cutoff, ':now' => $now]);
+            if ($reminder === null) {
+                $this->db->endTransaction(true);
+                return false;
+            }
+            $this->publishRow($event + $reminder);
+            $this->markPublished($reminderId, $now);
+            $this->db->endTransaction(true);
+            return true;
+        } catch (Throwable $error) {
+            $this->db->endTransaction(false);
+            throw $error;
+        }
     }
 
     /** @param array<string,mixed> $row */
@@ -143,10 +174,11 @@ final class CalendarReminderPublisher
         }
 
         $idempotencyKey = sprintf(
-            'calendar.reminder:%s:%s:%d',
+            'calendar.reminder:%s:%s:%d:r%d',
             $eventUid,
             $occurrence->format('Ymd\\THis\\Z'),
-            $offset
+            $offset,
+            (int) $row['id']
         );
         $body = sprintf(
             'Начало события: %s (%s).',
@@ -156,7 +188,7 @@ final class CalendarReminderPublisher
 
         $this->notifications->publish(new NotificationEvent(
             'calendar.reminder_due',
-            1,
+            2,
             $idempotencyKey,
             'calendar',
             'calendar.reminders',
@@ -166,6 +198,7 @@ final class CalendarReminderPublisher
             [(int) $row['owner_user_id']],
             [
                 'event_uid' => $eventUid,
+                'reminder_id' => (int) $row['id'],
                 'occurrence_start_utc' => $occurrence->format('Y-m-d\\TH:i:s\\Z'),
                 'timezone' => $timezone->getName(),
                 'offset_seconds' => $offset,

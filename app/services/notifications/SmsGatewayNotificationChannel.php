@@ -42,9 +42,12 @@ final class SmsGatewayNotificationChannel implements NotificationDeliveryChannel
         }
 
         $actionUrl = (string) ($job['action_url'] ?? '');
-        $text = $actionUrl === ''
-            ? 'Notes: новое уведомление. Откройте приложение для подробностей.'
-            : 'Notes: подтвердите выполнение задачи (15 минут): ' . $actionUrl;
+        $openUrl = (string) ($job['open_url'] ?? '');
+        $text = match (true) {
+            $actionUrl !== '' => 'Notes: открыть задачу / выбрать действие (15 минут): ' . $actionUrl,
+            $openUrl !== '' => 'Notes: открыть задачу: ' . $openUrl,
+            default => 'Notes: новое уведомление. Откройте приложение для подробностей.',
+        };
         if ($config['transport'] === 'headwind') {
             return ($this->headwind ?? new HeadwindSmsTransport())->send($config['phone'], $text);
         }

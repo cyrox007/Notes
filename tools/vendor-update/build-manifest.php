@@ -18,12 +18,13 @@ $options = getopt('', [
     'min-source-version-code:',
     'requires-php:',
     'notes:',
+    'patch-base-root:',
     'out:',
     'help',
 ]);
 
 if (isset($options['help'])) {
-    fwrite(STDOUT, "Usage: php tools/vendor-update/build-manifest.php --package=/path/release.zip --version=1.0.0 --version-code=10000 --channel=stable --source-commit=<40hex> --min-source-version-code=1404 --requires-php=8.1.0 --out=/path/update.json [--notes='...']\n");
+    fwrite(STDOUT, "Usage: php tools/vendor-update/build-manifest.php --package=/path/release.zip --version=1.0.0 --version-code=10000 --channel=stable --source-commit=<40hex> --min-source-version-code=1404 --requires-php=8.1.0 --out=/path/update.json [--notes='...'] [--patch-base-root=/path/to/exact-base]\n");
     exit(0);
 }
 
@@ -101,6 +102,24 @@ $manifest = [
         'format' => 'zip',
     ],
 ];
+if (array_key_exists('patch-base-root', $options)) {
+    $baseRoot = $options['patch-base-root'];
+    if (!is_string($baseRoot) || $baseRoot === '' || !is_dir($baseRoot)
+        || (int) $minSourceRaw !== (int) $versionCodeRaw) {
+        vendorUpdateFail('Для патча укажите точный исходный каталог и одинаковые version-code/min-source-version-code.');
+    }
+    require_once dirname(__DIR__, 2) . '/core/UpdateLiveApplier.php';
+    try {
+        $base = \Core\UpdateLiveApplier::releaseIdentity($baseRoot);
+    } catch (Throwable) {
+        vendorUpdateFail('Не удалось проверить исходную сборку патча.');
+    }
+    if ($base['version'] !== $version || $base['version_code'] !== (int) $versionCodeRaw) {
+        vendorUpdateFail('Версия исходной сборки патча не совпадает с целевой.');
+    }
+    $manifest['base_code_sha256'] = $base['code_sha256'];
+}
+
 $notes = trim((string) ($options['notes'] ?? ''));
 if ($notes !== '') {
     if (mb_strlen($notes) > 2000) {

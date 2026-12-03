@@ -47,8 +47,9 @@ final class UpdateCodeSwitcher
      *   entries:list<string>
      * }
      */
-    public function prepare(string $transactionId, string $candidateDir, string $backupDir): array
-    {
+    public function prepare(
+        string $transactionId, string $candidateDir, string $backupDir, ?string $baseCodeSha256 = null
+    ): array {
         $this->validateTransactionId($transactionId);
 
         $candidate = $this->verifier->verifyCandidateTree($candidateDir);
@@ -60,6 +61,10 @@ final class UpdateCodeSwitcher
             $liveMap,
             'Live-tree изменился после создания проверенного rollback backup'
         );
+
+        if ($baseCodeSha256 !== null && !hash_equals($baseCodeSha256, $this->mapSha256($sourceMap))) {
+            throw new RuntimeException('Исходный код резервной точки не соответствует подписанному патчу');
+        }
 
         $targetMap = $this->candidateMap($candidate);
         $operations = $this->buildOperations($liveMap, $targetMap);
@@ -481,7 +486,7 @@ final class UpdateCodeSwitcher
     /** @param array<string,mixed> $map */
     private function mapSha256(array $map): string
     {
-        return hash('sha256', $this->jsonBytes($map));
+        return UpdateFileMutator::mapSha256($map);
     }
 
     /** @param array<mixed> $value */

@@ -65,7 +65,7 @@ function runPreparation(string $root, string $source, string $reference, bool $a
 }
 
 /** Снимок маленькой одноразовой базы: структура и все строки, без вывода содержимого. */
-function snapshotDatabase(mysqli $raw): array
+function snapshotDatabase(mysqli $raw, array $newColumns = [], array $newIndexes = []): array
 {
     $snapshot = [];
     $tables = $raw->query('SHOW TABLES');
@@ -97,10 +97,30 @@ function snapshotDatabase(mysqli $raw): array
             }
             unset($line);
         }
-        $definition = implode("\n", $ddl);
+        // Исключаем только заранее перечисленные новые столбцы и индексы.
+        $ignoredColumns = $newColumns[$name] ?? [];
+        $ignoredIndexes = $newIndexes[$name] ?? [];
+        if ($ignoredColumns !== [] || $ignoredIndexes !== []) {
+            $ddl = array_filter($ddl, static function (string $line) use ($ignoredColumns, $ignoredIndexes): bool {
+                if (preg_match('/^  `([a-zA-Z0-9_]+)` /', $line, $match) === 1) {
+                    return !in_array($match[1], $ignoredColumns, true);
+                }
+                if (preg_match('/^  KEY `([a-zA-Z0-9_]+)` /', $line, $match) === 1) {
+                    return !in_array($match[1], $ignoredIndexes, true);
+                }
+                return true;
+            });
+            $columns = array_values(array_filter($columns, static fn (array $column): bool =>
+                !in_array($column['COLUMN_NAME'], $ignoredColumns, true)));
+            foreach ($columns as $position => &$column) $column['ORDINAL_POSITION'] = $position + 1;
+            unset($column);
+        }
+        // После удаления последнего добавленного индекса может остаться запятая.
+        $definition = preg_replace('/,\n(\) ENGINE=)/', "\n$1", implode("\n", $ddl));
         $result = $raw->query('SELECT * FROM ' . chr(96) . $name . chr(96));
         $rows = [];
         while ($record = $result->fetch_assoc()) {
+            foreach ($ignoredColumns as $column) unset($record[$column]);
             $rows[] = serialize($record);
         }
         sort($rows, SORT_STRING);
@@ -226,10 +246,35 @@ $newMigrations = [
     '20261201_file_shares_owner_created_index.sql',
     '20261201_users_active_directory_index.sql',
     '20261201_file_space_nodes_trash_index.sql',
+    '20261201_notification_sms_quota.sql',
+    '20261201_messenger_notification_outbox.sql',
+    '20261031_messenger_e2ee_relay.sql',
+    '20261107_messenger_e2ee_dialog_mode.sql',
+    '20261108_messenger_e2ee_membership_epochs.sql',
+    '20261108_auth_session_epoch.sql',
 ];
+$newTables = [
+    'notification_sms_quota',
+    'messenger_notification_outbox',
+    'messenger_e2ee_devices',
+    'messenger_e2ee_prekeys',
+    'messenger_e2ee_mailbox',
+    'messenger_e2ee_events',
+    'messenger_e2ee_attachments',
+];
+$newTriggers = [
+    'messenger_reject_plain_e2ee_message',
+    'messenger_reject_plain_e2ee_attachment',
+    'messenger_immutable_encryption_mode',
+];
+$expectedTables = [...$sourceOwnership->tables(), ...$newTables];
+$targetTables = $targetOwnership->tables();
+sort($expectedTables, SORT_STRING);
+sort($targetTables, SORT_STRING);
 checkUpgrade([...$names, ...$newMigrations] === $targetManifest->names(), 'Неизвестные новые SQL-миграции');
 checkUpgrade([...$sourceSelected, ...$newMigrations] === $targetOwnership->migrationNamesInCanonicalOrder($targetManifest->names()), 'Изменился состав миграций модулей');
-checkUpgrade($sourceOwnership->tables() === $targetOwnership->tables(), 'Изменился состав таблиц');
+checkUpgrade($expectedTables === $targetTables, 'Неизвестные изменения состава таблиц');
+checkUpgrade($sourceOwnership->schemaFiles() === $targetOwnership->schemaFiles(), 'Изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
     checkUpgrade(hash_equals(hash('sha256', $sourceManifest->readMigration($name)), hash('sha256', $targetManifest->readMigration($name))), 'Изменена историческая миграция: ' . $name);
@@ -244,6 +289,35 @@ foreach ($sourceOwnership->schemaFiles() as $file) {
     if ($file === 'database/core_identity_schema.sql') {
         $targetSchema = str_replace("    KEY `idx_users_active_directory` (`is_active`, `account_status`, `firstname`, `lastname`, `username`, `id`),\n", '', $targetSchema, $changes);
         checkUpgrade($changes === 1, 'Новый индекс справочника отсутствует в канонической схеме');
+    }
+    if ($file === 'database/core_identity_schema.sql') {
+        $targetSchema = str_replace("    `auth_session_epoch` INT UNSIGNED NOT NULL DEFAULT 1,\n", '', $targetSchema, $changes);
+        checkUpgrade($changes === 1, 'Новый столбец сеанса отсутствует в канонической схеме');
+    }
+    if ($file === 'database/messenger_module_schema.sql' || $file === 'database/notifications_schema.sql') {
+        if ($file === 'database/messenger_module_schema.sql') {
+            foreach ([
+                "    `encryption_mode` ENUM('server_encrypted','e2ee') NOT NULL DEFAULT 'server_encrypted',\n",
+                "    `e2ee_membership_version` BIGINT UNSIGNED NOT NULL DEFAULT 1,\n",
+                "    `e2ee_join_version` BIGINT UNSIGNED NOT NULL DEFAULT 1,\n",
+            ] as $definition) {
+                $targetSchema = str_replace($definition, '', $targetSchema, $changes);
+                checkUpgrade($changes === 1, 'Новый столбец Messenger отсутствует в канонической схеме');
+            }
+        }
+        checkUpgrade(is_string($sourceSchema) && str_starts_with($targetSchema, $sourceSchema),
+            'Историческое определение изменено: ' . $file);
+        $addedSql = substr($targetSchema, strlen($sourceSchema));
+        preg_match_all('/^CREATE TABLE IF NOT EXISTS `([a-z0-9_]+)`/m', $addedSql, $addedTables);
+        preg_match_all('/^CREATE TRIGGER `([a-z0-9_]+)`/m', $addedSql, $addedTriggers);
+        $expectedTailTables = $file === 'database/notifications_schema.sql' ? [$newTables[0]] : array_slice($newTables, 1);
+        $expectedTailTriggers = $file === 'database/notifications_schema.sql' ? [] : $newTriggers;
+        sort($addedTables[1]); sort($expectedTailTables);
+        sort($addedTriggers[1]); sort($expectedTailTriggers);
+        checkUpgrade($addedTables[1] === $expectedTailTables && $addedTriggers[1] === $expectedTailTriggers,
+            'Неизвестные добавленные объекты: ' . $file);
+        // Новые определения сверяются с чистой установкой после миграций.
+        $targetSchema = substr($targetSchema, 0, strlen($sourceSchema));
     }
     if ($file === 'database/file_spaces_schema.sql') {
         $targetSchema = str_replace("    KEY idx_file_space_nodes_trash (space_id,is_deleted,deleted_at,id),\n", '', $targetSchema, $changes);
@@ -306,7 +380,8 @@ $readTriggers = static function (mysqli $db) use ($triggerQuery): array {
     unset($row);
     return $rows;
 };
-checkUpgrade($readTriggers($raw) === $readTriggers($restored), 'Копия не сохранила определения триггеров');
+$initialTriggers = $readTriggers($raw);
+checkUpgrade($initialTriggers === $readTriggers($restored), 'Копия не сохранила определения триггеров');
 $restored->close();
 checkUpgrade(hash_file('sha256', (string) getenv('UPGRADE_BACKUP_STORAGE')) === $fileHash, 'Не сохранена копия файла');
 
@@ -367,29 +442,92 @@ checkUpgrade($checked['ledger_present'] && array_column($checked['pending_migrat
     'Предварительная проверка не выделила точный состав новых миграций');
 if ($phase === 'verify-source') {
     checkUpgrade(snapshotDatabase($raw) === $tracked, 'Проверка миграции изменила исходную БД');
-    echo 'Исходный журнал готов, миграция индекса ожидает обновления.', PHP_EOL;
+    echo 'Исходный журнал готов; ожидаются только ' . count($newMigrations) . ' согласованных миграций.', PHP_EOL;
     exit(0);
 }
 $applied = $runner->run(false, 12000);
-checkUpgrade($applied['applied'] === count($newMigrations) && $applied['pending'] === 0, 'Не применены миграции индексов');
+checkUpgrade($applied['applied'] === count($newMigrations) && $applied['pending'] === 0, 'Не применён точный набор новых миграций');
 $indexes = [
     ['file_shares','idx_file_shares_owner_created',['owner_user_id','created_at','id']],
     ['users','idx_users_active_directory',['is_active','account_status','firstname','lastname','username','id']],
     ['file_space_nodes','idx_file_space_nodes_trash',['space_id','is_deleted','deleted_at','id']],
 ];
-$afterIndex = snapshotDatabase($raw);
-$withoutIndexChanges = $afterIndex;
+$afterMigration = snapshotDatabase($raw);
+$allowedIndexes = [];
+$allowedColumns = [];
 foreach ($indexes as [$logical,$indexName,$columns]) {
     $physical = $db->namespace->name($logical);
     $index = $raw->query("SELECT COLUMN_NAME FROM information_schema.statistics
         WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$physical}'
           AND INDEX_NAME='{$indexName}' ORDER BY SEQ_IN_INDEX")->fetch_all(MYSQLI_NUM);
     checkUpgrade(array_column($index, 0) === $columns, 'Неверный индекс: ' . $indexName);
-    checkUpgrade($afterIndex[$physical]['rows'] === $tracked[$physical]['rows'], 'Индекс изменил данные: ' . $logical);
-    $withoutIndexChanges[$physical] = $tracked[$physical];
+    $allowedIndexes[$physical][] = $indexName;
 }
-$withoutIndexChanges[$ledger] = $tracked[$ledger];
-checkUpgrade($withoutIndexChanges === $tracked, 'Миграции изменили посторонние таблицы');
+$columnDefaults = [
+    'users' => ['auth_session_epoch' => ['int unsigned', '1']],
+    'dialogs' => [
+        'encryption_mode' => ["enum('server_encrypted','e2ee')", 'server_encrypted'],
+        'e2ee_membership_version' => ['bigint unsigned', '1'],
+    ],
+    'user_to_dialogs' => ['e2ee_join_version' => ['bigint unsigned', '1']],
+    'messenger_e2ee_mailbox' => ['membership_version' => ['bigint unsigned', '1']],
+    'messenger_e2ee_events' => ['membership_version' => ['bigint unsigned', '1']],
+];
+foreach ($columnDefaults as $logical => $expectedColumns) {
+    $physical = $db->namespace->name($logical);
+    foreach ($expectedColumns as $column => [$type, $default]) {
+        $stmt = $raw->prepare('SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?');
+        $stmt->bind_param('ss', $physical, $column);
+        $stmt->execute();
+        $actual = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        $actualType = preg_replace('/^(int|bigint)\(\d+\)/', '$1', (string) ($actual['COLUMN_TYPE'] ?? ''));
+        checkUpgrade($actualType === $type && ($actual['IS_NULLABLE'] ?? null) === 'NO'
+            && trim((string) ($actual['COLUMN_DEFAULT'] ?? ''), "'") === $default, 'Неверный новый столбец: ' . $logical . '.' . $column);
+        $stmt = $raw->prepare("SELECT COUNT(*) FROM `{$physical}` WHERE `{$column}` IS NULL OR `{$column}`<>?");
+        $stmt->bind_param('s', $default);
+        $stmt->execute();
+        checkUpgrade((int) $stmt->get_result()->fetch_row()[0] === 0,
+            'Историческая строка получила неверное значение: ' . $logical . '.' . $column);
+        $stmt->close();
+        $allowedColumns[$physical][] = $column;
+    }
+}
+$normalizedHistory = snapshotDatabase($raw, $allowedColumns, $allowedIndexes);
+$normalizedHistory[$ledger] = $tracked[$ledger];
+$keys = array_map($db->namespace->name(...), $newTables);
+foreach ($keys as $physical) unset($normalizedHistory[$physical]);
+checkUpgrade($normalizedHistory === $tracked, 'Миграции изменили исходные данные или незаявленные определения');
+
+// Независимая штатная установка целевого пакета в пустую отдельную БД.
+$targetReference = 'workspace_upgrade_13_ref_target';
+$reference = new mysqli($host, $user, $password, $targetReference, $port);
+$reference->set_charset('utf8mb4');
+checkUpgrade($reference->query('SHOW FULL TABLES')->num_rows === 0, 'Целевой эталон не пуст');
+$targetSchemas = array_map(static fn (string $file): string => $root . '/' . $file, $targetOwnership->schemaFiles());
+(new InstallerDatabaseService())->importSchemas($host, $port, $targetReference, $user, $password, $targetSchemas);
+$referenceSnapshot = snapshotDatabase($reference);
+$emptyRows = hash('sha256', serialize([]));
+foreach ($keys as $physical) {
+    checkUpgrade(isset($afterMigration[$physical], $referenceSnapshot[$physical])
+        && $afterMigration[$physical]['rows'] === $emptyRows
+        && $afterMigration[$physical] === $referenceSnapshot[$physical],
+        'Новая таблица не пуста или отличается от чистой установки: ' . $physical);
+}
+$targetTriggers = $readTriggers($reference);
+$reference->close();
+$triggersByName = static fn (array $rows): array => array_column($rows, null, 'TRIGGER_NAME');
+$verifiedTriggers = $triggersByName($readTriggers($raw));
+$expectedTriggers = $triggersByName($initialTriggers);
+$referenceTriggers = $triggersByName($targetTriggers);
+foreach ($newTriggers as $logical) {
+    $physical = $db->namespace->name($logical);
+    checkUpgrade(isset($referenceTriggers[$physical]), 'Триггер отсутствует в чистой установке: ' . $physical);
+    $expectedTriggers[$physical] = $referenceTriggers[$physical];
+}
+ksort($expectedTriggers);
+checkUpgrade($expectedTriggers === $verifiedTriggers, 'Изменились незаявленные триггеры или новые отличаются от чистой установки');
 for ($i = 0; $i < 2; $i++) {
     $repeated = $runner->run(false, 12000);
     checkUpgrade($repeated['applied'] === 0 && $repeated['pending'] === 0, 'Повторное применение изменило журнал');
@@ -398,7 +536,7 @@ for ($i = 0; $i < 2; $i++) {
     [$statusCode, $statusOutput] = runCli($root, true);
     checkUpgrade($statusCode === 0, 'Статус CLI миграций: ' . $statusOutput);
     UpdateMigrationPostcheck::assertComplete($statusOutput);
-    checkUpgrade(snapshotDatabase($raw) === $afterIndex, 'Повтор изменил структуру или данные');
+    checkUpgrade(snapshotDatabase($raw) === $afterMigration && $triggersByName($readTriggers($raw)) === $verifiedTriggers, 'Повтор изменил структуру или данные');
     checkUpgrade(hash_file('sha256', $filePath) === $fileHash, 'Изменился контрольный файл');
 }
 echo 'Подтверждены неизменность ' . count($names) . ' SQL-файлов, ' . count($sourceOwnership->moduleIds())

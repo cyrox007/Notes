@@ -13,6 +13,7 @@ use Core\Request;
 use Core\Router;
 use Core\SecurityEventLog;
 use DomainException;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -60,14 +61,21 @@ final class AdminBackupController extends Controller
         if ($actor === null) return;
 
         try {
+            $this->releaseOperatorSession();
             $created = (new AdminBackupService())->create();
             $this->audit($actor, 'backup.created', 'info', $created['id']);
-            $this->flash($request, true, 'Резервная копия создана и проверена: ' . $created['id']);
+            $success = true;
+            $message = 'Резервная копия создана и проверена: ' . $created['id'];
         } catch (Throwable $error) {
-            error_log('Не удалось создать операторскую копию: ' . get_debug_type($error));
+            // Источник исключения позволяет различить барьер, БД и файловый снимок
+            // без публикации текста ошибки, путей хранилища и параметров запроса.
+            error_log('Не удалось создать операторскую копию: ' . get_debug_type($error)
+                . ' [' . basename($error->getFile()) . ':' . $error->getLine() . ']');
             $this->audit($actor, 'backup.creation_failed', 'warning');
-            $this->flash($request, false, 'Создание резервной копии не завершено. Проверьте место на диске и журнал сервера.');
+            $success = false;
+            $message = 'Создание резервной копии не завершено. Проверьте место на диске и журнал сервера.';
         }
+        $this->operatorFlash($request, $actor, $success, $message);
     }
 
     public function verify(Request $request): void
@@ -99,18 +107,46 @@ final class AdminBackupController extends Controller
         }
         try {
             $id = (string) $request->post('backup_id', '');
+            $this->releaseOperatorSession();
             $result = (new AdminBackupService())->restore($id);
             $this->audit($actor, 'backup.restored', 'critical', $result['id']);
-            $this->flash($request, true, 'Данные восстановлены. Защитная копия перед операцией: ' . $result['safety_id']);
+            $success = true;
+            $message = 'Данные восстановлены. Защитная копия перед операцией: ' . $result['safety_id'];
         } catch (Throwable $error) {
             $this->audit($actor, 'backup.restore_failed', 'critical');
             error_log('Ошибка восстановления операторской копии: ' . get_debug_type($error));
-            $this->flash(
-                $request,
-                false,
-                'Восстановление не завершено. Не повторяйте операцию до проверки журнала и режима обслуживания.'
-            );
+            $success = false;
+            $message = 'Восстановление не завершено. Не повторяйте операцию до проверки журнала и режима обслуживания.';
         }
+        $this->operatorFlash($request, $actor, $success, $message);
+    }
+
+    // Запрос уже прошёл проверку прав, пароля и CSRF. Нельзя удерживать
+    // сессию во время ожидания исключительного файлового барьера: обычный
+    // запрос мог получить общий барьер и ждать эту же PHP-сессию.
+    private function releaseOperatorSession(): void
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE || !session_write_close()) {
+            throw new RuntimeException('Не удалось освободить сессию перед операторской операцией');
+        }
+    }
+
+    private function operatorFlash(Request $request, int $actor, bool $success, string $message): void
+    {
+        $sessionId = session_id();
+        if (session_status() !== PHP_SESSION_ACTIVE && !session_start()) {
+            http_response_code(500);
+            echo 'Не удалось восстановить сессию. Проверьте журнал операций и войдите повторно.';
+            return;
+        }
+
+        // Не возвращаем старую авторизацию и не записываем результат в
+        // новую или завершённую параллельным запросом сессию.
+        if (!hash_equals($sessionId, session_id()) || (int) ($_SESSION['user_id'] ?? 0) !== $actor) {
+            Router::getInstance()->redirect('admin_backups');
+            return;
+        }
+        $this->flash($request, $success, $message);
     }
 
     private function authorized(int $actor): bool

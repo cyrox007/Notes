@@ -5,10 +5,8 @@
     // Сервисный обработчик не кэширует личные страницы и ответы API.
     const base = String(window.wspaceRuntime?.basePath || '').replace(/\/$/, '');
     const path = (suffix) => base + suffix;
-    const supported = window.isSecureContext
-        && 'serviceWorker' in navigator
-        && 'PushManager' in window
-        && 'Notification' in window;
+    const workerSupported = window.isSecureContext && 'serviceWorker' in navigator;
+    const supported = workerSupported && 'PushManager' in window && 'Notification' in window;
 
     function decodeKey(value) {
         const raw = String(value).replace(/-/g, '+').replace(/_/g, '/');
@@ -82,15 +80,20 @@
         });
 
         async function sync() {
-            if (!supported) {
+            if (!workerSupported) {
                 state('Этот браузер не поддерживает Web Push либо сайт открыт без HTTPS.');
                 return;
             }
             try {
+                // Регистрация PWA не зависит от наличия или разрешения Push.
                 registration = await navigator.serviceWorker.register(path('/service-worker.js'), {
                     scope: path('/') || '/',
                     updateViaCache: 'none',
                 });
+                if (!supported) {
+                    state('Этот браузер не поддерживает Web Push.');
+                    return;
+                }
                 subscription = await registration.pushManager.getSubscription();
                 const server = await request('/status');
                 enabled = Boolean(subscription && server.current);

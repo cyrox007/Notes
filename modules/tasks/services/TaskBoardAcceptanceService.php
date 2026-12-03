@@ -41,45 +41,7 @@ final class TaskBoardAcceptanceService
         $hash = $this->commands->requestHash(['expected_version' => $expectedVersion]);
         $this->db->beginTransaction();
         try {
-            $task = $this->db->prepare(
-                'SELECT i.id,i.uid,i.board_id,i.status,i.version,i.is_deleted,i.archived_at,
-                        i.accepted_by_user_id,i.accepted_at,
-                        b.uid AS board_uid,b.is_archived AS board_archived,b.owner_user_id,b.audience,
-                        bm.role AS member_role
-                 FROM task_board_items i
-                 INNER JOIN task_boards b ON b.id=i.board_id
-                 INNER JOIN users u ON u.id=:actor AND u.is_active=1 AND u.account_status=:active
-                 LEFT JOIN task_board_members bm ON bm.board_id=b.id AND bm.user_id=:member
-                 WHERE i.uid=:uid LIMIT 1 FOR UPDATE'
-            );
-            $task->execute([
-                ':actor' => $actor, ':active' => 'active',
-                ':member' => $actor, ':uid' => $uid,
-            ]);
-            $row = $task->fetch(PDO::FETCH_ASSOC);
-            if (!is_array($row) || (int) $row['is_deleted'] !== 0
-                || (int) $row['board_archived'] !== 0 || $row['archived_at'] !== null) {
-                throw new DomainException('Задача недоступна для принятия', 404);
-            }
-
-            $role = (string) ($row['member_role'] ?? '');
-            $canRead = (int) $row['owner_user_id'] === $actor
-                || in_array($role, ['manager', 'member', 'viewer'], true)
-                || (string) $row['audience'] === 'all_active';
-            if (!$canRead) {
-                throw new DomainException('Задача недоступна', 404);
-            }
-            if ($role === 'viewer') {
-                throw new DomainException('Наблюдатель не может принимать задачи', 403);
-            }
-
-            $assigned = $this->db->fetchValue(
-                'SELECT 1 FROM task_board_assignees WHERE task_id=:task AND user_id=:actor LIMIT 1',
-                [':task' => (int) $row['id'], ':actor' => $actor]
-            );
-            if ($assigned === null) {
-                throw new DomainException('Принять задачу может только назначенный исполнитель', 403);
-            }
+            $row = $this->loadAssigned($actor, $uid, true);
 
             $receipt = $this->commands->acquire(
                 $this->db, 'user:' . $actor, $commandId, 'tasks',
@@ -102,10 +64,7 @@ final class TaskBoardAcceptanceService
                 $this->db->endTransaction();
                 return $response;
             }
-            if (!in_array((string) $row['status'], ['pending', 'studying'], true)
-                || $row['accepted_at'] !== null) {
-                throw new DomainException('Задача уже взята в работу либо недоступна', 409);
-            }
+            self::requireAcceptable($row);
 
             $now = gmdate('Y-m-d H:i:s');
             $changed = $this->db->execute(
@@ -141,6 +100,68 @@ final class TaskBoardAcceptanceService
                 $this->db->endTransaction(false);
             }
             throw $error;
+        }
+    }
+
+    /** Проверка для выдачи ссылки; запись повторно проверяет те же права под блокировкой. */
+    public function availableVersion(int $actor, string $uid): int
+    {
+        $row = $this->loadAssigned($actor, $uid, false);
+        self::requireAcceptable($row);
+        return (int) $row['version'];
+    }
+
+    /** @return array<string,mixed> */
+    private function loadAssigned(int $actor, string $uid, bool $lock): array
+    {
+        $task = $this->db->prepare(
+            'SELECT i.id,i.uid,i.board_id,i.status,i.version,i.is_deleted,i.archived_at,
+                    i.accepted_by_user_id,i.accepted_at,
+                    b.uid AS board_uid,b.is_archived AS board_archived,b.owner_user_id,b.audience,
+                    bm.role AS member_role
+             FROM task_board_items i
+             INNER JOIN task_boards b ON b.id=i.board_id
+             INNER JOIN users u ON u.id=:actor AND u.is_active=1 AND u.account_status=:active
+             LEFT JOIN task_board_members bm ON bm.board_id=b.id AND bm.user_id=:member
+             WHERE i.uid=:uid LIMIT 1' . ($lock ? ' FOR UPDATE' : '')
+        );
+        $task->execute([
+            ':actor' => $actor, ':active' => 'active',
+            ':member' => $actor, ':uid' => $uid,
+        ]);
+        $row = $task->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row) || (int) $row['is_deleted'] !== 0
+            || (int) $row['board_archived'] !== 0 || $row['archived_at'] !== null) {
+            throw new DomainException('Задача недоступна для принятия', 404);
+        }
+
+        $role = (string) ($row['member_role'] ?? '');
+        $canRead = (int) $row['owner_user_id'] === $actor
+            || in_array($role, ['manager', 'member', 'viewer'], true)
+            || (string) $row['audience'] === 'all_active';
+        if (!$canRead) {
+            throw new DomainException('Задача недоступна', 404);
+        }
+        if ($role === 'viewer') {
+            throw new DomainException('Наблюдатель не может принимать задачи', 403);
+        }
+
+        $assigned = $this->db->fetchValue(
+            'SELECT 1 FROM task_board_assignees WHERE task_id=:task AND user_id=:actor LIMIT 1',
+            [':task' => (int) $row['id'], ':actor' => $actor]
+        );
+        if ($assigned === null) {
+            throw new DomainException('Принять задачу может только назначенный исполнитель', 403);
+        }
+        return $row;
+    }
+
+    /** @param array<string,mixed> $row */
+    private static function requireAcceptable(array $row): void
+    {
+        if (!in_array((string) $row['status'], ['pending', 'studying'], true)
+            || $row['accepted_at'] !== null) {
+            throw new DomainException('Задача уже взята в работу либо недоступна', 409);
         }
     }
 

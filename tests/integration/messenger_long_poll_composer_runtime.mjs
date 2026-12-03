@@ -118,7 +118,7 @@ function makeApp(text = 'Неотправленный текст') {
     };
 
     const app = new MessengerApp(rootElement);
-    app.currentDialog = { uid: 'dialog-1' };
+    app.currentDialog = { uid: 'dialog-1', encryption_mode: 'server_encrypted' };
     app.replyTo = { uid: 'reply-1' };
     app.socket = null;
     app.socketAuthorized = false;

@@ -240,6 +240,91 @@ final class DatabaseNotificationDeliveryQueue implements NotificationTargetedQue
         }
     }
 
+    /** Проверяем подписку непосредственно перед вызовом канала, а не при захвате пакета. */
+    public function subscriptionIsCurrent(array $job): bool
+    {
+        $userId = (int) ($job['recipient_user_id'] ?? 0);
+        $category = (string) ($job['category'] ?? '');
+        $column = self::SUBSCRIPTION_FLAGS[(string) ($job['channel'] ?? '')] ?? null;
+        if ($userId < 1 || $category === '' || $column === null) {
+            return false;
+        }
+
+        return $this->db->fetchValue(
+            'SELECT 1 FROM notification_subscriptions
+             WHERE user_id=:user AND category=:category AND enabled=1 AND ' . $column . '=1 LIMIT 1',
+            [':user' => $userId, ':category' => $category]
+        ) !== null;
+    }
+
+    /** Суточная квота всей установки; ноль приостанавливает SMS. */
+    public static function smsDailyLimit(): int
+    {
+        $raw = getenv('NOTIFICATION_SMS_DAILY_LIMIT');
+        if ($raw === false) {
+            return 100;
+        }
+        if (preg_match('/^(0|[1-9][0-9]{0,5})$/D', $raw) !== 1 || (int) $raw > 100000) {
+            throw new InvalidArgumentException('NOTIFICATION_SMS_DAILY_LIMIT: целое число от 0 до 100000');
+        }
+        return (int) $raw;
+    }
+
+    /**
+     * Резервируем попытку перед вызовом адаптера. Одна строка в БД
+     * сериализует CLI, HTTP и точечную отправку независимо от узла.
+     * Резерв не возвращается даже при неопределённом результате отправки.
+     */
+    public function reserveSmsAttempt(int $jobId, string $workerId): bool
+    {
+        $limit = self::smsDailyLimit();
+        $workerId = $this->validatedWorkerId($workerId);
+        $this->db->beginTransaction();
+        try {
+            $job = $this->lockedJob($jobId, $workerId);
+            if ($job['channel'] !== 'sms') {
+                throw new InvalidArgumentException('Квота применима только к SMS');
+            }
+            $this->db->execute(
+                'INSERT INTO notification_sms_quota (id, quota_day, attempts)
+                 VALUES (1, UTC_DATE(), 0) ON DUPLICATE KEY UPDATE id=id'
+            );
+            $quota = $this->db->fetchOne(
+                'SELECT quota_day, attempts, UTC_DATE() AS today
+                 FROM notification_sms_quota WHERE id=1 FOR UPDATE'
+            );
+            if ($quota === null) {
+                throw new RuntimeException('Состояние квоты SMS недоступно');
+            }
+            $day = max((string) $quota['quota_day'], (string) $quota['today']);
+            $used = $day === $quota['quota_day'] ? (int) $quota['attempts'] : 0;
+            if ($used >= $limit) {
+                // Фактической попытки доставки не было: не расходуем бюджет повторов.
+                $next = (new DateTimeImmutable($day, new DateTimeZone('UTC')))
+                    ->modify('+1 day')->format('Y-m-d H:i:s');
+                $this->db->execute(
+                    "UPDATE notification_delivery_jobs
+                     SET state='retry', attempts=attempts-1, next_attempt_at=:next,
+                         last_result_code='sms_quota_exhausted', locked_at=NULL, locked_by=NULL,
+                         updated_at=UTC_TIMESTAMP()
+                     WHERE id=:id",
+                    [':next' => $next, ':id' => $jobId]
+                );
+                $this->db->endTransaction(true);
+                return false;
+            }
+            $this->db->execute(
+                'UPDATE notification_sms_quota SET quota_day=:day, attempts=:attempts WHERE id=1',
+                [':day' => $day, ':attempts' => $used + 1]
+            );
+            $this->db->endTransaction(true);
+            return true;
+        } catch (Throwable $e) {
+            $this->db->endTransaction(false);
+            throw $e;
+        }
+    }
+
     public function markSent(int $jobId, string $workerId, string $resultCode = 'sent'): void
     {
         $workerId = $this->validatedWorkerId($workerId);
@@ -449,7 +534,7 @@ final class DatabaseNotificationDeliveryQueue implements NotificationTargetedQue
         }
 
         $job = $this->db->fetchOne(
-            'SELECT id, attempts, max_attempts
+            'SELECT id, attempts, max_attempts, channel
              FROM notification_delivery_jobs
              WHERE id = :id
                AND state = \'processing\'

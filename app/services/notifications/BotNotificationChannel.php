@@ -55,7 +55,9 @@ final class BotNotificationChannel implements NotificationDeliveryChannel
         // нельзя передавать содержимое будущего E2EE Messenger.
         $text = 'Notes: новое уведомление. Откройте сайт, чтобы посмотреть подробности.';
         if (is_string($job['action_url'] ?? null) && $job['action_url'] !== '') {
-            $text .= "\nПодтвердить выполнение задачи (15 минут): " . $job['action_url'];
+            $text .= "\nОткрыть задачу / выбрать действие (15 минут): " . $job['action_url'];
+        } elseif (is_string($job['open_url'] ?? null) && $job['open_url'] !== '') {
+            $text .= "\nОткрыть задачу: " . $job['open_url'];
         }
         if ($this->channel === 'telegram') {
             if (preg_match('/^[0-9]{4,20}:[A-Za-z0-9_-]{20,}$/', $token) !== 1) {

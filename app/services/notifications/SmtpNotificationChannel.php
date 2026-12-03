@@ -187,7 +187,7 @@ final class SmtpNotificationChannel implements NotificationDeliveryChannel
         $actionUrl = (string) ($job['action_url'] ?? '');
         $text = $body;
         if ($actionUrl !== '') {
-            $text .= ($text === '' ? '' : "\n\n") . 'Подтвердить выполнение задачи (15 минут): ' . $actionUrl;
+            $text .= ($text === '' ? '' : "\n\n") . 'Выбрать действие с задачей (15 минут): ' . $actionUrl;
         }
         if ($targetUrl !== null) {
             $text .= ($text === '' ? '' : "\n\n") . 'Открыть в Workspace Organizer: ' . $targetUrl;
@@ -204,7 +204,7 @@ final class SmtpNotificationChannel implements NotificationDeliveryChannel
         }
         if ($actionUrl !== '') {
             $safeAction = htmlspecialchars($actionUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            $html .= '<p><a href="' . $safeAction . '">Подтвердить выполнение задачи (15 минут)</a></p>';
+            $html .= '<p><a href="' . $safeAction . '">Выбрать действие с задачей (15 минут)</a></p>';
         }
         $html .= '</body></html>';
 

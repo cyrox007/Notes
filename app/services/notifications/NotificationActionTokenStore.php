@@ -15,15 +15,20 @@ use InvalidArgumentException;
 final class NotificationActionTokenStore
 {
     public const TTL_SECONDS = 900;
+    public const TASK_ACTIONS = 'task_actions';
+    public const BOARD_ACCEPT = 'accept_board_task';
 
     public function __construct(private ?DatabaseManager $db = null)
     {
         $this->db ??= DatabaseManager::getInstance();
     }
 
-    public function issue(int $userId, int $notificationId, string $action): string
+    public function issue(int $userId, int $notificationId, string $action, ?int $expectedVersion = null): string
     {
         self::validateIdentity($userId, $notificationId, $action);
+        if (in_array($action, [self::TASK_ACTIONS, self::BOARD_ACCEPT], true) && $expectedVersion === null) {
+            throw new InvalidArgumentException('Для внешних действий требуется версия задачи');
+        }
         $exists = $this->db->fetchValue(
             'SELECT id FROM notifications WHERE id = :notification AND recipient_user_id = :user LIMIT 1',
             [':notification' => $notificationId, ':user' => $userId]
@@ -37,7 +42,7 @@ final class NotificationActionTokenStore
              (token_hash, user_id, notification_id, action_name, expires_at, created_at)
              VALUES (:hash, :user, :notification, :action, :expires, UTC_TIMESTAMP())',
             [
-                ':hash' => hash('sha256', $token),
+                ':hash' => self::tokenHash($token, $expectedVersion),
                 ':user' => $userId,
                 ':notification' => $notificationId,
                 ':action' => $action,
@@ -47,7 +52,39 @@ final class NotificationActionTokenStore
         return $token;
     }
 
-    public function inspect(int $userId, string $token, string $action): ?int
+    /** Выдача внешней ссылки только для актуальной личной задачи. */
+    public function issueForTask(int $userId, int $notificationId, string $uid): ?string
+    {
+        $version = $this->db->fetchValue(
+            "SELECT version FROM tasks
+             WHERE uid = :uid AND user_id = :user AND is_deleted = 0
+               AND archived_at IS NULL AND status NOT IN ('completed', 'cancelled') LIMIT 1",
+            [':uid' => $uid, ':user' => $userId]
+        );
+        if ($version === null || (int) $version < 1) {
+            return null;
+        }
+        return $this->issue($userId, $notificationId, self::TASK_ACTIONS, (int) $version);
+    }
+
+    /** Командная область выдаётся только после проверки штатным сервисом Tasks. */
+    public function issueForBoardTask(int $userId, int $notificationId): ?string
+    {
+        $root = dirname(__DIR__, 3);
+        require_once $root . '/core/MutationCommandStore.php';
+        require_once $root . '/app/services/PermissionService.php';
+        require_once $root . '/modules/tasks/services/TaskBoardAcceptanceService.php';
+        require_once $root . '/modules/tasks/services/TaskNotificationActionService.php';
+        try {
+            $version = (new \App\Services\Tasks\TaskNotificationActionService($this->db))
+                ->boardVersion($userId, $notificationId);
+        } catch (DomainException) {
+            return null;
+        }
+        return $version === null ? null : $this->issue($userId, $notificationId, self::BOARD_ACCEPT, $version);
+    }
+
+    public function inspect(int $userId, string $token, string $action, ?int $expectedVersion = null): ?int
     {
         self::validateToken($userId, $token, $action);
         $row = $this->db->fetchOne(
@@ -55,12 +92,12 @@ final class NotificationActionTokenStore
              WHERE token_hash = :hash AND user_id = :user AND action_name = :action
                AND consumed_at IS NULL AND expires_at > UTC_TIMESTAMP()
              LIMIT 1',
-            [':hash' => hash('sha256', $token), ':user' => $userId, ':action' => $action]
+            [':hash' => self::tokenHash($token, $expectedVersion), ':user' => $userId, ':action' => $action]
         );
         return $row === null ? null : (int) $row['notification_id'];
     }
 
-    public function consume(int $userId, int $notificationId, string $token, string $action): bool
+    public function consume(int $userId, int $notificationId, string $token, string $action, ?int $expectedVersion = null): bool
     {
         self::validateIdentity($userId, $notificationId, $action);
         self::validateToken($userId, $token, $action);
@@ -73,7 +110,7 @@ final class NotificationActionTokenStore
                AND notification_id = :notification AND action_name = :action
                AND consumed_at IS NULL AND expires_at > UTC_TIMESTAMP()',
             [
-                ':hash' => hash('sha256', $token),
+                ':hash' => self::tokenHash($token, $expectedVersion),
                 ':user' => $userId,
                 ':notification' => $notificationId,
                 ':action' => $action,
@@ -100,16 +137,28 @@ final class NotificationActionTokenStore
         );
     }
 
+    /** Версия входит в хеш; старый токен без версии не подходит внешнему маршруту. */
+    private static function tokenHash(string $token, ?int $expectedVersion): string
+    {
+        if ($expectedVersion === null) {
+            return hash('sha256', $token);
+        }
+        if ($expectedVersion < 1) {
+            throw new InvalidArgumentException('Недопустимая версия задачи');
+        }
+        return hash('sha256', 'task-version:' . $expectedVersion . ':' . $token);
+    }
+
     private static function validateIdentity(int $userId, int $notificationId, string $action): void
     {
-        if ($userId < 1 || $notificationId < 1 || $action !== 'complete_task') {
+        if ($userId < 1 || $notificationId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS, self::BOARD_ACCEPT], true)) {
             throw new InvalidArgumentException('Недопустимое действие уведомления');
         }
     }
 
     private static function validateToken(int $userId, string $token, string $action): void
     {
-        if ($userId < 1 || $action !== 'complete_task'
+        if ($userId < 1 || !in_array($action, ['complete_task', self::TASK_ACTIONS, self::BOARD_ACCEPT], true)
             || preg_match('/^[a-f0-9]{64}$/D', $token) !== 1) {
             throw new InvalidArgumentException('Недействительный формат подтверждения');
         }

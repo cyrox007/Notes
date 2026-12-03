@@ -1,8 +1,14 @@
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const base = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18093') + (process.env.E2E_BASE_PATH || '/workspace');
-const browser = await chromium.launch({ headless: true, ...(process.env.E2E_CHROMIUM_PATH ? { executablePath: process.env.E2E_CHROMIUM_PATH } : {}) });
+const channel = process.env.E2E_BROWSER_CHANNEL;
+const executablePath = process.env.E2E_CHROMIUM_PATH;
+if (channel && executablePath) throw new Error('Укажите либо канал, либо исполняемый файл браузера');
+const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
 const stamp = Date.now();
 try {
     const page = await browser.newPage();
@@ -69,12 +75,35 @@ try {
     await page.locator('#folder-name-input').fill(`AJAX folder ${stamp}`);
     await page.locator('#modal-create-folder .modal-ok').click();
     await page.locator('.file-manager__item').filter({ hasText: `AJAX folder ${stamp}` }).waitFor();
+    const fileName = `ajax-${stamp}.txt`;
+    const fileContent = `Проверка содержимого ${stamp}`;
+    // Выбор существующего файла, а не только синтетического объекта из буфера.
+    const fileDir = await mkdtemp(join(tmpdir(), 'notes-ajax-file-'));
+    const fileItem = page.locator('.file-manager__item').filter({ has: page.getByText(fileName, { exact: true }) });
+    try {
+        const path = join(fileDir, fileName);
+        await writeFile(path, fileContent, 'utf8');
+        await page.locator('#file-input').setInputFiles(path);
+        await fileItem.waitFor();
+    } finally {
+        await rm(fileDir, { recursive: true, force: true });
+    }
+    const fileId = await fileItem.getAttribute('data-id');
+    assert.ok(fileId, 'У загруженного файла отсутствует идентификатор');
+    const fileUrl = base + '/files/get/' + encodeURIComponent(fileId) + '/';
+    const downloaded = await page.evaluate(async url => {
+        const response = await fetch(url, { credentials: 'same-origin' });
+        return { status: response.status, text: await response.text(),
+            noStore: /\bno-store\b/i.test(response.headers.get('Cache-Control') || '') };
+    }, fileUrl);
+    assert.deepEqual(downloaded, { status: 200, text: fileContent, noStore: true }, 'Файл не совпадает или допускает кэширование');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
     await visit('profile');
     await page.locator('.profile__edit_user-info').click();
-    await page.locator('#user-name').fill('AjaxUpdated');
+    const profileName = 'AjaxUpdated' + stamp;
+    await page.locator('#user-name').fill(profileName);
     await action(() => page.locator('form[name="changeProfile"] button[type="submit"]').click());
-    await page.getByText('AjaxUpdated', { exact: false }).first().waitFor();
+    await page.getByText(profileName, { exact: false }).first().waitFor();
     await visit('admin');
     await action(() => page.locator('.sidebar__utility[href*="/admin/settings"]').click());
     await page.locator('#max_upload_mb').fill('12');
@@ -84,8 +113,34 @@ try {
     assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(key =>
         key.startsWith('wspace:messenger-dialogs:v1:') || key.startsWith('wspace:messenger-active:v1:'))), false,
         'Приватный кэш Messenger сохранён повторно');
+    // Старые копии могли остаться от предыдущей версии в этом же браузере.
+    // Проверяем очистку именно при штатном выходе, не очищая весь origin.
+    await page.evaluate(path => {
+        localStorage.setItem('workspace.note.draft:' + path, 'Старый приватный черновик');
+        sessionStorage.setItem('wspace:messenger-dialogs:v1:legacy', 'Старый приватный список');
+        sessionStorage.setItem('wspace:messenger-active:v1:legacy', 'Старый приватный диалог');
+    }, legacyDraft);
+    await Promise.all([
+        page.waitForURL(url => url.pathname.includes('/auth/login')),
+        page.locator('.navbar__logout-form button[type="submit"]').click(),
+    ]);
+    await page.locator('#login').waitFor();
+    assert.deepEqual(await page.evaluate(path => [
+        localStorage.getItem('workspace.note.draft:' + path),
+        sessionStorage.getItem('wspace:messenger-dialogs:v1:legacy'),
+        sessionStorage.getItem('wspace:messenger-active:v1:legacy'),
+        localStorage.getItem('unrelated-fixture-preference')
+    ], legacyDraft), [null,null,null,'keep'], 'Выход оставил приватные копии или удалил посторонние настройки');
+    const revoked = await page.evaluate(async ({ url, expected }) => {
+        const response = await fetch(url, { credentials: 'same-origin' });
+        const text = await response.text();
+        return { denied: [401,403,404].includes(response.status) || (response.redirected && new URL(response.url).pathname.includes('/auth/login')),
+            leaked: text.includes(expected), cacheEmpty: (await caches.keys()).length === 0 };
+    }, { url: fileUrl, expected: fileContent });
+    assert.deepEqual(revoked, { denied: true, leaked: false, cacheEmpty: true }, 'Приватный файл доступен после выхода или остался в CacheStorage');
     assert.deepEqual(errors, []);
-    console.log('Real application AJAX lifecycle: every module, task/note/event/folder/profile/settings mutations and repeated messenger transitions passed');
+    console.log('PWA storage/logout: ' + (channel || executablePath || 'chromium') + ' — OK');
+    console.log('AJAX lifecycle OK: ' + (channel || executablePath || 'chromium') + ' ' + browser.version() + '; ' + process.platform);
 } finally {
     await browser.close();
 }

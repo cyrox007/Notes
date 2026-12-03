@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Tasks;
 
 use App\Services\RolePolicyService;
+use App\Services\TaskBoardService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
 use DateTimeImmutable;
@@ -127,7 +128,9 @@ final class TaskBoardVersionMutationService
             }
 
             if ($assignees !== null) {
-                $this->saveAssignees((int) $task['id'], $assignees);
+                require_once __DIR__ . '/TaskBoardService.php';
+                TaskBoardService::replaceTaskAssigneesById($this->db, (int) $task['id'], $uid,
+                    (string) $task['board_uid'], $expectedVersion + 1, $assignees);
             }
             $touch = $this->db->prepare('UPDATE task_boards SET updated_at=CURRENT_TIMESTAMP WHERE id=:id');
             $touch->execute([':id' => (int) $task['board_id']]);
@@ -356,19 +359,6 @@ final class TaskBoardVersionMutationService
         sort($found, SORT_NUMERIC);
         if ($found !== $ids) {
             throw new InvalidArgumentException('Исполнители должны быть активными участниками доски');
-        }
-    }
-
-    /** @param list<int> $ids */
-    private function saveAssignees(int $taskId, array $ids): void
-    {
-        $delete = $this->db->prepare('DELETE FROM task_board_assignees WHERE task_id=:id');
-        $delete->execute([':id' => $taskId]);
-        $insert = $this->db->prepare(
-            'INSERT INTO task_board_assignees (task_id,user_id,assigned_at) VALUES (:task,:user,CURRENT_TIMESTAMP)'
-        );
-        foreach ($ids as $id) {
-            $insert->execute([':task' => $taskId, ':user' => $id]);
         }
     }
 

@@ -14,25 +14,35 @@
         url: socketUrl
     };
 
-    // Старые версии сохраняли открытые черновики и метаданные чатов.
-    // Не читаем их содержимое: удаляем только известные ключи Notes.
-    try {
-        const storage = global.localStorage;
-        const prefix = 'workspace.note.draft:' + appBasePath + '/';
-        for (let index = storage.length - 1; index >= 0; index--) {
-            const key = storage.key(index);
-            if (key?.startsWith(prefix)) storage.removeItem(key);
-        }
-    } catch (_) { /* Хранилище может быть отключено. */ }
-    try {
-        const storage = global.sessionStorage;
-        for (let index = storage.length - 1; index >= 0; index--) {
-            const key = storage.key(index);
-            if (key?.startsWith('wspace:messenger-dialogs:v1:') || key?.startsWith('wspace:messenger-active:v1:')) {
-                storage.removeItem(key);
+    function clearLegacyPrivateStorage() {
+        // Старые версии сохраняли открытые черновики и метаданные чатов.
+        // Не читаем их содержимое: удаляем только известные ключи Notes.
+        try {
+            const storage = global.localStorage;
+            const prefix = 'workspace.note.draft:' + appBasePath + '/';
+            for (let index = storage.length - 1; index >= 0; index--) {
+                const key = storage.key(index);
+                if (key?.startsWith(prefix)) storage.removeItem(key);
             }
+        } catch (_) { /* Хранилище может быть отключено. */ }
+        try {
+            const storage = global.sessionStorage;
+            for (let index = storage.length - 1; index >= 0; index--) {
+                const key = storage.key(index);
+                if (key?.startsWith('wspace:messenger-dialogs:v1:') || key?.startsWith('wspace:messenger-active:v1:')) {
+                    storage.removeItem(key);
+                }
+            }
+        } catch (_) { /* Хранилище может быть отключено. */ }
+    }
+
+    clearLegacyPrivateStorage();
+    // Выход через штатную форму не должен оставлять старые приватные копии.
+    document.addEventListener('submit', (event) => {
+        if (event.target instanceof HTMLFormElement && event.target.matches('.navbar__logout-form')) {
+            clearLegacyPrivateStorage();
         }
-    } catch (_) { /* Хранилище может быть отключено. */ }
+    }, true);
 
     wspace.basePath = appBasePath;
     wspace.path = function appPath(value = '/') {

@@ -81,6 +81,7 @@ foreach ([
     "CREATE TABLE tasks (id INT PRIMARY KEY,uid CHAR(32) NOT NULL,user_id INT NOT NULL,
       title VARCHAR(255) NOT NULL,status VARCHAR(24) NOT NULL DEFAULT 'pending',
       due_date DATETIME NULL,is_deleted TINYINT NOT NULL DEFAULT 0,archived_at DATETIME NULL)",
+    "CREATE TABLE task_reminders(id INT PRIMARY KEY,task_id INT,reminder_time DATETIME,is_sent TINYINT DEFAULT 0,sent_at DATETIME NULL)",
 ] as $sql) $pdo->exec($sql);
 
 try {

@@ -6,6 +6,7 @@ use App\Services\MaintenanceModeService;
 use Core\UpdateApplyCommand;
 use Core\UpdateBackupManager;
 use Core\UpdateLiveApplier;
+use Core\UpdatePath;
 use Core\UpdateTransactionJournal;
 use Core\UpdateTransactionStateMachine;
 
@@ -190,11 +191,15 @@ try {
         'table_metadata' => [['name' => 'placeholder', 'engine' => 'InnoDB', 'rows' => 0]],
         'format' => 'mysql-sql-v1',
     ];
+    // Production records the canonical application root, not a spelling
+    // inherited from the temp directory (which can be an alias or junction).
+    $physicalLive = realpath($live);
+    liveApplyAssert(is_string($physicalLive), 'unable to resolve physical live fixture root');
     $backupJson = [
         'schema' => 1,
         'transaction_id' => 'live-contract-001',
         'created_at' => time(),
-        'application_root' => $live,
+        'application_root' => UpdatePath::normalize($physicalLive),
         'code' => [
             'path' => 'code',
             'manifest' => 'code-manifest.json',
@@ -242,6 +247,20 @@ try {
     liveApplyAssert(file_get_contents($live . '/cache/runtime.txt') === "cache-survives\n", 'cache root was modified by live switch');
     liveApplyAssert(file_get_contents($live . '/uploads/customer.bin') === "user-data-survives\n", 'uploads root was modified by live switch');
 
+    $foreignBackup = $backupJson;
+    $foreignBackup['application_root'] = UpdatePath::normalize((string) realpath($candidateDir));
+    liveApplyWrite($backupDir . '/backup.json', json_encode($foreignBackup, JSON_THROW_ON_ERROR));
+    $foreignRootRejected = false;
+    try {
+        $applier->restoreCode('live-contract-001', $backupDir, $candidateDir);
+    } catch (RuntimeException $error) {
+        $foreignRootRejected = str_contains($error->getMessage(), 'другому live-root');
+    } finally {
+        liveApplyWrite($backupDir . '/backup.json', $backupBytes);
+    }
+    liveApplyAssert($foreignRootRejected, 'rollback accepted a backup bound to another application root');
+    liveApplyAssert(file_get_contents($live . '/index.php') === "<?php echo 'new';\n", 'foreign rollback modified live files');
+
     $restored = $applier->restoreCode('live-contract-001', $backupDir, $candidateDir);
     liveApplyAssert($restored['entries'] !== [], 'rollback restored no release entries');
     liveApplyAssert(file_get_contents($live . '/index.php') === "<?php echo 'old';\n", 'old index was not restored');
@@ -251,6 +270,32 @@ try {
     liveApplyAssert(file_get_contents($live . '/uploads/customer.bin') === "user-data-survives\n", 'user upload changed during rollback');
     $version = $applier->readLiveVersion();
     liveApplyAssert($version['version'] === $oldVersion && $version['version_code'] === $oldCode, 'rollback version verification failed');
+
+    // Патч не меняет номер версии, но обязан изменить проверенные файлы.
+    $patchDir = $temp . '/same-version-candidate';
+    $patchFiles = $oldFiles;
+    $patchFiles['index.php'] = "<?php echo 'patched';\n";
+    liveApplyCandidate($patchDir, $oldVersion, $oldCode, $patchFiles);
+    $baseIdentity = UpdateLiveApplier::releaseIdentity($live);
+    $wrongBaseRejected = false;
+    try {
+        $applier->prepareCodeSwitch('live-contract-001', $patchDir, $backupDir, str_repeat('f', 64));
+    } catch (RuntimeException $error) {
+        $wrongBaseRejected = str_contains($error->getMessage(), 'подписанному патчу');
+    }
+    liveApplyAssert($wrongBaseRejected, 'план переключения принял чужой исходный хеш');
+    $patchPlan = $applier->prepareCodeSwitch('live-contract-001', $patchDir, $backupDir, $baseIdentity['code_sha256']);
+    $applier->switchPrepared($patchPlan);
+    liveApplyAssert($applier->readLiveVersion() === ['version'=>$oldVersion,'version_code'=>$oldCode]
+        && file_get_contents($live . '/index.php') === $patchFiles['index.php']
+        && UpdateLiveApplier::releaseIdentity($live)['code_sha256'] !== $baseIdentity['code_sha256'],
+        'патч не изменил код либо изменил номер версии');
+    liveApplyAssert(file_get_contents($live . '/.env') === "SECRET=must-survive\n"
+        && file_get_contents($live . '/uploads/customer.bin') === "user-data-survives\n",
+        'патч изменил пользовательские данные');
+    $applier->restoreCode('live-contract-001', $backupDir, $patchDir);
+    liveApplyAssert(UpdateLiveApplier::releaseIdentity($live) === $baseIdentity,
+        'откат патча той же версии не восстановил исходный хеш кода');
 
     // State graph: same external journal remains the source of truth.
     $journal = new UpdateTransactionJournal($stateRoot, $live);

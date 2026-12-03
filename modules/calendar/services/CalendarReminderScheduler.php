@@ -68,8 +68,17 @@ final class CalendarReminderScheduler
         }
 
         $ids = [];
-        $this->db->beginTransaction();
+        $ownsTransaction = !$this->db->inTransaction();
+        if ($ownsTransaction) {
+            $this->db->beginTransaction();
+        }
         try {
+            // При прямом вызове тоже блокируем событие до записи расписания.
+            if ($this->db->fetchValue(
+                "SELECT id FROM calendar_events WHERE id=:event_id AND status='active' FOR UPDATE",
+                [':event_id' => $eventId]) === null) {
+                throw new InvalidArgumentException('Активное событие Calendar не найдено');
+            }
             foreach ($occurrenceSql as $occurrence) {
                 $occurrenceTime = new DateTimeImmutable($occurrence, $utc);
                 foreach ($offsets as $offset) {
@@ -90,9 +99,13 @@ final class CalendarReminderScheduler
                     $ids[(int) $this->db->lastInsertId()] = true;
                 }
             }
-            $this->db->endTransaction(true);
+            if ($ownsTransaction) {
+                $this->db->endTransaction(true);
+            }
         } catch (Throwable $e) {
-            $this->db->endTransaction(false);
+            if ($ownsTransaction) {
+                $this->db->endTransaction(false);
+            }
             throw $e;
         }
 

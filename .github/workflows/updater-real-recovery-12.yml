@@ -1,8 +1,8 @@
-name: 1.2 — настоящее восстановление кода и БД
+name: 1.3 — настоящее восстановление кода и БД
 
 on:
   pull_request:
-    branches: ['1.2']
+    branches: ['1.3']
     paths:
       - 'core/UpdateBackupManager.php'
       - 'core/UpdateRollbackCodeRestorer.php'
@@ -10,7 +10,7 @@ on:
       - 'tests/integration/updater_real_backup_restore_mysql_12.php'
       - '.github/workflows/updater-real-recovery-12.yml'
   push:
-    branches: ['1.2']
+    branches: ['1.3']
     paths:
       - 'core/UpdateBackupManager.php'
       - 'core/UpdateRollbackCodeRestorer.php'
@@ -33,7 +33,7 @@ jobs:
         prefix: ['', 'nt12_']
         database:
           - {name: MySQL-8.4, image: 'mysql:8.4', health: 'mysqladmin ping -h 127.0.0.1 -uroot -proot'}
-          - {name: MariaDB-11.4, image: 'mariadb:11.4', health: 'healthcheck.sh --connect --innodb_initialized'}
+          - {name: MariaDB-10.11, image: 'mariadb:10.11', health: 'healthcheck.sh --connect --innodb_initialized'}
     services:
       mysql:
         image: ${{ matrix.database.image }}
@@ -52,10 +52,10 @@ jobs:
     steps:
       - name: Получить исходники
         uses: actions/checkout@v4
-      - name: Подготовить PHP 8.3
+      - name: Подготовить PHP 8.4
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: '8.4'
           extensions: mysqli,pdo_mysql
           coverage: none
       - name: Выполнить восстановление после обрыва процессов

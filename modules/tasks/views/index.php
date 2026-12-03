@@ -203,6 +203,9 @@ ob_start();
             Используйте стрелки на карточке, чтобы изменить порядок задач на <?= $filter === 'today' ? 'сегодня' : 'завтра' ?>.
         </p>
     <?php endif; ?>
+    <?php if (!empty($focusedTask)): ?>
+        <p><a class="btn-secondary" href="<?= $view->e($tasksRoute) ?>">Показать все задачи</a></p>
+    <?php endif; ?>
     <div class="tasks__list">
         <?php if ($taskRows !== []): ?>
             <?php foreach ($taskRows as $taskRow): ?>

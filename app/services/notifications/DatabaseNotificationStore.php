@@ -33,16 +33,24 @@ final class DatabaseNotificationStore implements NotificationStore
 
     public function persist(NotificationEvent $event): array
     {
-        $this->db->beginTransaction();
+        // Событие может быть частью изменяющей команды модуля; не завершаем чужую транзакцию.
+        $ownsTransaction = !$this->db->inTransaction();
+        if ($ownsTransaction) {
+            $this->db->beginTransaction();
+        }
 
         try {
             $eventId = $this->persistEvent($event);
             $eligibleUserIds = $this->recipientResolver->eligibleUserIds($event->recipientUserIds);
             $notificationIdsByUser = $this->persistRecipients($eventId, $event, $eligibleUserIds);
             $this->deliveryQueue->enqueueForEvent($event, $notificationIdsByUser);
-            $this->db->endTransaction(true);
+            if ($ownsTransaction) {
+                $this->db->endTransaction(true);
+            }
         } catch (Throwable $e) {
-            $this->db->endTransaction(false);
+            if ($ownsTransaction) {
+                $this->db->endTransaction(false);
+            }
             throw $e;
         }
 

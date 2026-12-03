@@ -81,8 +81,23 @@ final class UpdatePackageStager
         $minimumSource = (int) ($manifest['min_source_version_code'] ?? 0);
         $requiredPhp = (string) ($manifest['requires_php'] ?? '');
 
-        if ($target <= $currentVersionCode) {
+        $patch = array_key_exists('base_code_sha256', $manifest);
+        if (!$patch && $target <= $currentVersionCode) {
             throw new RuntimeException('Refusing update: target version_code must be newer than the installed version');
+        }
+        if ($patch) {
+            $base = $manifest['base_code_sha256'];
+            if (!is_string($base) || preg_match('/^[0-9a-f]{64}$/D', $base) !== 1
+                || $target !== $currentVersionCode || $minimumSource !== $target) {
+                throw new RuntimeException('Патч допускается только для точно указанной исходной версии');
+            }
+            require_once __DIR__ . '/UpdateLiveApplier.php';
+            $live = UpdateLiveApplier::releaseIdentity($this->appRoot);
+            if ($live['version_code'] !== $target
+                || $live['version'] !== ($manifest['version'] ?? null)
+                || !hash_equals($base, $live['code_sha256'])) {
+                throw new RuntimeException('Исходный код не соответствует подписанному патчу; повтор или другая сборка запрещены');
+            }
         }
         if ($currentVersionCode < $minimumSource) {
             throw new RuntimeException('Refusing update: installed version is older than this package supports');

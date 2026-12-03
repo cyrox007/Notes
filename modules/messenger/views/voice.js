@@ -274,6 +274,11 @@ window.wspace.page.register('modules/messenger/views/voice.js', (pageScope) => {
         });
 
         const uploadVoice = (file, dialogUid) => new Promise((resolve, reject) => {
+            if (app.currentDialog?.uid !== dialogUid
+                || app.currentDialog?.encryption_mode !== 'server_encrypted') {
+                reject(new Error('Обычная голосовая отправка в защищённый диалог запрещена'));
+                return;
+            }
             const form = new FormData();
             form.append('dialog_uid', dialogUid);
             form.append('voice', file, file.name);
@@ -358,7 +363,8 @@ window.wspace.page.register('modules/messenger/views/voice.js', (pageScope) => {
         };
 
         const startRecording = async () => {
-            if (voiceUploading || voiceStarting || isRecording()) return;
+            if (voiceUploading || voiceStarting || isRecording()
+                || app.currentDialog?.encryption_mode !== 'server_encrypted') return;
             if (pendingVoice) { app.showToast('Отправьте или удалите предыдущую неотправленную запись'); return; }
             if (app.root.dataset.videoRecording === 'true' || app.root.dataset.callActive === 'true') {
                 app.showToast('Завершите текущую видеозапись или звонок');

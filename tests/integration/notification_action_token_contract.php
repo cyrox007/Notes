@@ -45,4 +45,28 @@ tokenContract(str_contains($controller, '->consume(')
     && str_contains($controller, "'action_token'")
     && str_contains($controller, 'Подтверждение истекло или уже использовано'),
     'Токен гасится до изменения задачи');
-echo "Одноразовый токен: срок, погашение и защита маршрута проверены\n";
+$taskActions = (string) file_get_contents($root . '/modules/tasks/services/TaskNotificationActionService.php');
+tokenContract(str_contains($service, "hash('sha256', 'task-version:'")
+    && str_contains($controller, '->currentVersion($userId, $notificationId)')
+    && str_contains($controller, "->inspect(\$userId, \$token, 'complete_task', \$version)")
+    && str_contains($controller, "->consume(\$userId, \$notificationId, \$token, 'complete_task', \$version)")
+    && str_contains($controller, '->complete($userId, $notificationId, $version)')
+    && str_contains($taskActions, '$version !== $expectedVersion')
+    && str_contains($taskActions, '$expectedVersion ?? $version'),
+    'Внешняя ссылка должна связывать выдачу, проверку и версионную команду');
+tokenContract(str_contains($service, "public const TASK_ACTIONS = 'task_actions'")
+    && str_contains($controller, 'NotificationActionTokenStore::TASK_ACTIONS, $version')
+    && str_contains($controller, "if (!\$consumed && \$action === 'complete_task')")
+    && str_contains($controller, 'TaskNotificationActionService::validatePostponeDate(')
+    && str_contains($controller, '->postpone($userId, $notificationId, $version, $dueDate)')
+    && str_contains($taskActions, "['due_date' => \$dueDate]"),
+    'Новый токен разрешает один выбор, старый токен не разрешает перенос');
+tokenContract(str_contains($service, "public const BOARD_ACCEPT = 'accept_board_task'")
+    && str_contains($controller, 'NotificationActionTokenStore::BOARD_ACCEPT, $boardVersion')
+    && str_contains($controller, 'NotificationActionTokenStore::BOARD_ACCEPT, $version')
+    && str_contains($controller, '->acceptBoardTask($userId, $notificationId, $version)')
+    && str_contains($taskActions, 'TaskBoardAcceptanceService($this->db)')
+    && str_contains($taskActions, 'self::isBoardEvent(')
+    && str_contains($taskActions, "'tasks.board_assigned'"),
+    'Командное принятие имеет отдельную область, версию и штатную команду');
+echo "Одноразовый токен: срок, погашение, версия задачи и защита маршрута проверены\n";

@@ -73,9 +73,9 @@ hostingCompatibilityAssert(
     'Загрузчик окружения не проверяет getenv/putenv'
 );
 hostingCompatibilityAssert(
-    str_contains($installer, 'PHP_VERSION_ID < 80200')
-        && strpos($installer, 'PHP_VERSION_ID < 80200') < strpos($installer, "require_once __DIR__ . '/core/SecurityHeaders.php'"),
-    'Установщик не показывает совместимый с PHP 7.4 preflight до подключения ядра'
+    str_contains($installer, 'PHP_VERSION_ID < 80400')
+        && strpos($installer, 'PHP_VERSION_ID < 80400') < strpos($installer, "require_once __DIR__ . '/core/SecurityHeaders.php'"),
+    'Установщик не проверяет минимум PHP 8.4 до подключения ядра'
 );
 
 hostingCompatibilityAssert(

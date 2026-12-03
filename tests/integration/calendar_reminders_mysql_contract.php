@@ -89,7 +89,11 @@ function calendarMysqlInsertEvent(
 
 calendarMysqlApplySql($mysqli, $root . '/database/core_identity_schema.sql');
 calendarMysqlApplySql($mysqli, $root . '/database/notifications_schema.sql');
-calendarMysqlApplySql($mysqli, $root . '/database/migrations/20261011_calendar_reminders.sql');
+$admin = new mysqli($dbHost, 'root', getenv('TEST_DB_ROOT_PASS') ?: 'root', $dbName, $dbPort);
+$admin->set_charset('utf8mb4');
+calendarMysqlApplySql($admin, $root . '/database/access_control_schema.sql');
+$admin->close();
+calendarMysqlApplySql($mysqli, $root . '/database/calendar_schema.sql');
 
 $mysqli->query('SET FOREIGN_KEY_CHECKS=0');
 foreach ([
@@ -100,6 +104,7 @@ foreach ([
     'notification_subscriptions',
     'notification_channel_configs',
     'calendar_reminders',
+    'calendar_event_reminder_offsets',
     'calendar_events',
 ] as $table) {
     $mysqli->query('DELETE FROM `' . $table . '`');
@@ -150,6 +155,11 @@ require_once $root . '/core/DatabaseManager.php';
 require_once $root . '/app/services/notifications/NotificationService.php';
 require_once $root . '/modules/calendar/services/CalendarReminderScheduler.php';
 require_once $root . '/modules/calendar/services/CalendarReminderPublisher.php';
+require_once $root . '/core/Uuid.php';
+require_once $root . '/modules/calendar/services/CalendarRecurrence.php';
+require_once $root . '/modules/calendar/services/CalendarReminderPlanner.php';
+require_once $root . '/modules/calendar/services/CalendarEventService.php';
+require_once $root . '/app/services/notifications/NotificationDeliveryWorker.php';
 
 DatabaseManager::resetInstance();
 $db = DatabaseManager::getInstance();
@@ -201,7 +211,7 @@ calendarMysqlAssert(
 $payload = json_decode((string) $eventRow['payload_json'], true, 16, JSON_THROW_ON_ERROR);
 $payloadKeys = array_keys($payload);
 sort($payloadKeys, SORT_STRING);
-$expectedPayloadKeys = ['event_uid', 'occurrence_start_utc', 'offset_seconds', 'timezone'];
+$expectedPayloadKeys = ['event_uid', 'reminder_id', 'occurrence_start_utc', 'offset_seconds', 'timezone'];
 sort($expectedPayloadKeys, SORT_STRING);
 calendarMysqlAssert($payloadKeys === $expectedPayloadKeys, 'Payload Calendar должен оставаться минимальным независимо от порядка ключей MySQL JSON');
 
@@ -353,6 +363,135 @@ $httpFirst = $publisher->runHttpFallback(new DateTimeImmutable('2026-10-20T12:10
 $httpSecond = $publisher->runHttpFallback(new DateTimeImmutable('2026-10-20T12:10:00Z'));
 calendarMysqlAssert($httpFirst['throttled'] === false, 'Первый HTTP fallback должен выполнить bounded-проход');
 calendarMysqlAssert($httpSecond['throttled'] === true, 'Повторный HTTP fallback в ту же минуту должен быть подавлен');
+
+// Редактирование и внешняя очередь: проверяем через реальные сервисы, а не только SQL.
+$service = new \Modules\Calendar\Services\CalendarEventService($db);
+$resolver = new \App\Services\Notifications\DatabaseNotificationRecipientResolver($db);
+$start = new DateTimeImmutable(gmdate('Y-m-d H:i:00', time() + 2 * 86400), new DateTimeZone('UTC'));
+$input = ['title' => 'Проверка отзыва напоминания', 'timezone' => 'UTC',
+    'starts_at' => $start->format('Y-m-d\\TH:i'), 'reminder_offsets' => [0, 600]];
+$event = $service->createForUser($activeUser, $input);
+$uid = $event['uid'];
+$eventId = (int) $db->fetchValue('SELECT id FROM calendar_events WHERE uid=:uid', [':uid' => $uid]);
+$jobs = static function () use ($db, $uid): array {
+    $rows = $db->fetchAll("SELECT j.id, j.state, n.recipient_user_id, e.event_name,e.event_version,e.source_name,e.payload_json
+        FROM notification_delivery_jobs j JOIN notifications n ON n.id=j.notification_id
+        JOIN notification_events e ON e.id=n.event_id WHERE e.idempotency_key LIKE :key ORDER BY j.id",
+        [':key' => 'calendar.reminder:' . $uid . ':%']);
+    return $rows;
+};
+$byOffset = static function (array $rows, int $offset): array {
+    foreach (array_reverse($rows) as $row) {
+        if ((json_decode($row['payload_json'], true)['offset_seconds'] ?? null) === $offset) return $row;
+    }
+    throw new RuntimeException('Не найдено задание напоминания');
+};
+$publisher->run(20, 604800, $start);
+$initialJobs = $jobs();
+calendarMysqlAssert(count($initialJobs) === 2, 'Оба напоминания должны иметь задания');
+$oldZero = $byOffset($initialJobs, 0);
+$oldTen = $byOffset($initialJobs, 600);
+calendarMysqlAssert($resolver->canDeliver($oldZero) && $resolver->canDeliver($oldTen), 'Действующие экземпляры должны доставляться');
+calendarMysqlAssert(!$resolver->canDeliver(array_replace($oldZero, ['recipient_user_id' => $inactiveUser])), 'Чужой получатель не должен получить событие');
+$input['description'] = 'Редактирование без изменения расписания';
+$service->updateForUser($activeUser, $uid, $input);
+$publisher->run(20, 604800, $start);
+calendarMysqlAssert(count($jobs()) === 2 && $resolver->canDeliver($oldZero) && $resolver->canDeliver($oldTen),
+    'Редактирование описания не должно размножать или отзывать напоминания');
+$input['reminder_offsets'] = [0];
+$service->updateForUser($activeUser, $uid, $input);
+calendarMysqlAssert($resolver->canDeliver($oldZero) && !$resolver->canDeliver($oldTen),
+    'Удаление одного смещения отзывает только соответствующее задание');
+$input['reminder_offsets'] = [0, 600];
+$service->updateForUser($activeUser, $uid, $input);
+$publisher->run(20, 604800, $start);
+$newTen = $byOffset($jobs(), 600);
+calendarMysqlAssert(count($jobs()) === 3 && $newTen['id'] !== $oldTen['id']
+    && !$resolver->canDeliver($oldTen) && $resolver->canDeliver($newTen),
+    'Повторное добавление того же смещения создаёт новую запись, не оживляя старую');
+$input['starts_at'] = $start->modify('+1 day')->format('Y-m-d\\TH:i');
+$service->updateForUser($activeUser, $uid, $input);
+calendarMysqlAssert(!$resolver->canDeliver($oldZero) && !$resolver->canDeliver($newTen),
+    'Перенос события отзывает все задания старого расписания');
+$publisher->run(20, 604800, $start->modify('+1 day'));
+$newZero = $byOffset($jobs(), 0);
+calendarMysqlAssert($newZero['id'] !== $oldZero['id'] && $resolver->canDeliver($newZero),
+    'Новое расписание должно публиковаться и доставляться');
+$transport = new class implements \App\Services\Notifications\NotificationDeliveryChannel {
+    public int $calls = 0;
+    public function name(): string { return 'email'; }
+    public function deliver(array $job): \App\Services\Notifications\NotificationDeliveryResult {
+        ++$this->calls;
+        return \App\Services\Notifications\NotificationDeliveryResult::sent('test_transport');
+    }
+};
+$worker = new \App\Services\Notifications\NotificationDeliveryWorker(
+    new \App\Services\Notifications\DatabaseNotificationDeliveryQueue($db),
+    [$transport], null, $resolver->canDeliver(...)
+);
+$refused = $worker->runJob('calendar-stale', (int) $oldZero['id']);
+calendarMysqlAssert($refused['failed'] === 1 && $transport->calls === 0, 'Устаревшее задание не должно вызывать транспорт');
+$delivered = $worker->runJob('calendar-current', (int) $newZero['id']);
+calendarMysqlAssert($delivered['sent'] === 1 && $transport->calls === 1, 'Актуальное задание должно доходить до транспорта');
+$service->cancelForUser($activeUser, $uid);
+calendarMysqlAssert(!$resolver->canDeliver($newZero) && !$resolver->canDeliver($byOffset($jobs(), 600)),
+    'Отмена события отзывает в том числе опубликованные напоминания');
+
+// Старое событие v1 проверяется по точному экземпляру и текущему смещению.
+$legacyInput = ['title' => 'Совместимость v1', 'timezone' => 'UTC',
+    'starts_at' => $start->modify('+3 days')->format('Y-m-d\\TH:i'), 'reminder_offsets' => [0]];
+$legacyEvent = $service->createForUser($activeUser, $legacyInput);
+$legacyUid = $legacyEvent['uid'];
+$legacyId = (int) $db->fetchValue('SELECT r.id FROM calendar_reminders r JOIN calendar_events e ON e.id=r.event_id WHERE e.uid=:uid',
+    [':uid' => $legacyUid]);
+$legacyStart = $start->modify('+3 days');
+$db->execute("UPDATE calendar_reminders SET state='published' WHERE id=:id", [':id' => $legacyId]);
+$legacyJob = ['recipient_user_id' => $activeUser, 'event_name' => 'calendar.reminder_due',
+    'event_version' => 1, 'source_name' => 'calendar', 'payload_json' => json_encode([
+        'event_uid' => $legacyUid, 'occurrence_start_utc' => $legacyStart->format('Y-m-d\\TH:i:s\\Z'),
+        'offset_seconds' => 0, 'timezone' => 'UTC'], JSON_THROW_ON_ERROR)];
+calendarMysqlAssert($resolver->canDeliver($legacyJob), 'Актуальное ранее созданное событие v1 не должно теряться');
+$legacyInput['reminder_offsets'] = [];
+$service->updateForUser($activeUser, $legacyUid, $legacyInput);
+calendarMysqlAssert(!$resolver->canDeliver($legacyJob), 'Удаление смещения блокирует старое событие v1');
+$legacyInput['reminder_offsets'] = [0];
+$service->updateForUser($activeUser, $legacyUid, $legacyInput);
+$publisher->run(20, 604800, $legacyStart);
+calendarMysqlAssert(!$resolver->canDeliver($legacyJob), 'Новая публикация того же времени не оживляет старую v1');
+
+// Два экземпляра серии проходят объектную проверку.
+$db->execute('INSERT INTO calendar_event_reminder_offsets(event_id,offset_seconds) VALUES(:event,0)', [':event' => $recurringEvent]);
+$seriesJobs = $db->fetchAll("SELECT n.recipient_user_id,e.event_name,e.event_version,e.source_name,e.payload_json
+    FROM notifications n JOIN notification_events e ON e.id=n.event_id WHERE e.idempotency_key LIKE :key",
+    [':key' => 'calendar.reminder:' . $recurringUid . ':%']);
+calendarMysqlAssert(count($seriesJobs) === 2 && $resolver->canDeliver($seriesJobs[0]) && $resolver->canDeliver($seriesJobs[1]),
+    'Оба конкретных экземпляра действующей серии должны оставаться доступными');
+$db->execute("UPDATE calendar_events SET recurrence_rule='FREQ=WEEKLY;UNTIL=20261013T000000Z' WHERE id=:event", [':event' => $recurringEvent]);
+calendarMysqlAssert(count(array_filter($seriesJobs, $resolver->canDeliver(...))) === 1,
+    'Старый экземпляр за новой границей серии блокируется даже при наличии опубликованной строки');
+
+// Редактирование границы будущей серии сохраняет уже опубликованный общий экземпляр.
+$seriesStart = $start->modify('+5 days');
+$seriesInput = ['title' => 'Серия с изменяемой границей', 'timezone' => 'UTC',
+    'starts_at' => $seriesStart->format('Y-m-d\\TH:i'), 'reminder_offsets' => [0],
+    'recurrence' => ['frequency' => 'daily', 'interval' => 1, 'until' => $seriesStart->modify('+3 days')->format('Y-m-d')]];
+$series = $service->createForUser($activeUser, $seriesInput);
+$seriesUid = $series['uid'];
+$seriesId = (int) $db->fetchValue('SELECT id FROM calendar_events WHERE uid=:uid', [':uid' => $seriesUid]);
+$publisher->run(20, 604800, $seriesStart);
+$firstSeriesReminder = (int) $db->fetchValue('SELECT id FROM calendar_reminders WHERE event_id=:event AND occurrence_start_utc=:time',
+    [':event' => $seriesId, ':time' => $seriesStart->format('Y-m-d H:i:s')]);
+$seriesInput['recurrence']['until'] = $seriesStart->modify('+1 day')->format('Y-m-d');
+$service->updateForUser($activeUser, $seriesUid, $seriesInput);
+calendarMysqlAssert((int) $db->fetchValue('SELECT id FROM calendar_reminders WHERE event_id=:event AND occurrence_start_utc=:time AND state=\'published\'',
+    [':event' => $seriesId, ':time' => $seriesStart->format('Y-m-d H:i:s')]) === $firstSeriesReminder,
+    'Общий экземпляр изменённой серии сохраняет исходный ID и состояние');
+calendarMysqlAssert((int) $db->fetchValue('SELECT COUNT(*) FROM calendar_reminders WHERE event_id=:event',
+    [':event' => $seriesId]) === 2, 'Отозванные экземпляры серии удаляются');
+$publisher->run(20, 604800, $seriesStart);
+calendarMysqlAssert((int) $db->fetchValue('SELECT COUNT(*) FROM notification_events WHERE idempotency_key LIKE :key',
+    [':key' => 'calendar.reminder:' . $seriesUid . ':%']) === 1,
+    'Изменение серии не повторяет публикацию сохранившегося экземпляра');
 
 $mysqli->close();
 DatabaseManager::resetInstance();

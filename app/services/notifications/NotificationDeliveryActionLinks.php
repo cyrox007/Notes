@@ -5,8 +5,9 @@ declare(strict_types=1);
 namespace App\Services\Notifications;
 
 require_once __DIR__ . '/NotificationActionTokenStore.php';
+require_once dirname(__DIR__, 3) . '/modules/tasks/services/TaskNotificationActionService.php';
 
-use Core\DatabaseManager;
+use App\Services\Tasks\TaskNotificationActionService;
 
 /**
  * Выдаёт ссылку только персональному получателю при фактической отправке.
@@ -42,7 +43,17 @@ final class NotificationDeliveryActionLinks
             return $job;
         }
 
-        $token = $this->tokens->issue($userId, $notificationId, 'complete_task');
+        // Ссылка просмотра не является разрешением на запись. Права проверяются при переходе.
+        $path = '/tasks/notification/' . $notificationId . '/preview';
+        $job['target_path'] = $path . '?open=1';
+        $job['open_url'] = $base . $job['target_path'];
+
+        $token = TaskNotificationActionService::isBoardEvent((string) ($job['event_name'] ?? ''))
+            ? $this->tokens->issueForBoardTask($userId, $notificationId)
+            : $this->tokens->issueForTask($userId, $notificationId, $uid);
+        if ($token === null) {
+            return $job;
+        }
         $job['action_url'] = $base . '/tasks/notification/' . $notificationId
             . '/preview#token=' . $token;
         return $job;

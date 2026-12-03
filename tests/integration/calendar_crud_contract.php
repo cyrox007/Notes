@@ -66,7 +66,10 @@ calendarCrudAssert(str_contains($provider, 'RequireCalendarUse::class'), 'UI Cal
 
 $service = (string) file_get_contents($root . '/modules/calendar/services/CalendarEventService.php');
 calendarCrudAssert(str_contains($service, 'owner_user_id = :user_id'), 'CRUD должен всегда ограничивать события текущим владельцем');
-calendarCrudAssert(str_contains($service, "state = 'pending'"), 'Изменение события должно пересобирать только ожидающие напоминания');
+calendarCrudAssert(str_contains($service, 'pruneReminderSchedule')
+    && str_contains($service, 'offset_seconds NOT IN')
+    && str_contains($service, "state IN ('pending','published')"),
+    'Изменение расписания и отмена должны отзывать также опубликованные напоминания, сохраняя неизменные смещения');
 calendarCrudAssert(!str_contains($service, 'notification_channel_configs'), 'Calendar не должен управлять конфигурацией внешних каналов');
 calendarCrudAssert(!str_contains($service, 'secret_ref'), 'Calendar не должен читать секреты уведомлений');
 

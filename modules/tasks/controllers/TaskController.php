@@ -67,7 +67,13 @@ final class TaskController extends Controller
         $user = $this->currentUser($request);
         $db = DatabaseManager::getInstance();
 
-        $filter = strtolower((string) $request->get('filter', 'all'));
+        $focusedTask = $request->get('task', '');
+        if (!is_string($focusedTask) || ($focusedTask !== '' && preg_match('/^[a-f0-9]{32}$/D', $focusedTask) !== 1)) {
+            http_response_code(404);
+            echo 'Задача не найдена';
+            return;
+        }
+        $filter = $focusedTask !== '' ? 'all' : strtolower((string) $request->get('filter', 'all'));
         if (!in_array($filter, self::FILTERS, true)) {
             $filter = 'all';
         }
@@ -88,7 +94,17 @@ final class TaskController extends Controller
             $query['direction_sql'] = 'ASC';
         }
         $params = [':user_id' => (int) $user->id];
-        $where = ['t.user_id = :user_id', 't.is_deleted = 0', $filter === 'archive' ? 't.archived_at IS NOT NULL' : 't.archived_at IS NULL'];
+        $where = ['t.user_id = :user_id', 't.is_deleted = 0'];
+        if ($focusedTask !== '') {
+            $where[] = 't.uid = :focused_uid';
+            $params[':focused_uid'] = $focusedTask;
+            // Точный переход не зависит от пагинации, поиска и состояния архива.
+            $query['q'] = '';
+            $query['page'] = 1;
+            $query['offset'] = 0;
+        } else {
+            $where[] = $filter === 'archive' ? 't.archived_at IS NOT NULL' : 't.archived_at IS NULL';
+        }
         $nowDate = (new TaskUserTimezoneService($db))->nowFor((int) $user->id);
         $now = $nowDate->format('Y-m-d H:i:s');
         $dayBounds = TaskPersonalQueue::boundaries($nowDate);
@@ -132,6 +148,14 @@ final class TaskController extends Controller
             . ' LIMIT ' . (int) $query['limit'] . ' OFFSET ' . (int) $query['offset'],
             $listParams
         );
+        if ($focusedTask !== '') {
+            if ($tasks === []) {
+                http_response_code(404);
+                echo 'Задача не найдена';
+                return;
+            }
+            $filter = empty($tasks[0]['archived_at']) ? 'all' : 'archive';
+        }
         $this->hydrateTaskRelations($tasks, (int) $user->id);
 
         $categories = $db->fetchAll(
@@ -178,6 +202,7 @@ final class TaskController extends Controller
             'categories' => $categories,
             'user' => $user,
             'currentFilter' => $filter,
+            'focusedTask' => $focusedTask,
             'currentSort' => $query['sort'],
             'currentDirection' => $query['direction'],
             'stats' => [

@@ -43,6 +43,13 @@ final class TaskBoardController extends Controller
             'options' => ['min_range' => 1, 'max_range' => intdiv(PHP_INT_MAX, TaskBoardService::BOARD_PAGE_SIZE)],
         ]) ?: 1;
         $boardUid = trim((string) $request->get('board', ''));
+        $focusedTask = $request->get('task', '');
+        if (!is_string($focusedTask) || ($focusedTask !== '' && ($boardUid === ''
+            || preg_match('/^[a-f0-9]{32}$/D', $focusedTask) !== 1))) {
+            http_response_code(404);
+            echo 'Задача не найдена';
+            return;
+        }
         $flash = $request->session('task_boards_flash');
         $request->unsetSession('task_boards_flash');
 
@@ -56,10 +63,22 @@ final class TaskBoardController extends Controller
             $canEditMembers = false;
             if ($boardUid !== '') {
                 $selected = $service->boardForUser($userId, $boardUid);
-                $taskPageData = $service->listTaskPages($userId, $boardUid, $taskPages);
-                $tasks = $taskPageData['items'];
-                $stats = $taskPageData['counts'];
-                $taskMore = $taskPageData['has_more'];
+                if ($focusedTask !== '') {
+                    $tasks = $service->listTasks($userId, $boardUid, $focusedTask);
+                    if ($tasks === []) {
+                        throw new DomainException('Задача не найдена или недоступна', 404);
+                    }
+                    $taskPages = [];
+                    $status = (string) ($tasks[0]['status'] ?? '');
+                    if (empty($tasks[0]['archived_at']) && array_key_exists($status, $stats)) {
+                        $stats[$status]++;
+                    }
+                } else {
+                    $taskPageData = $service->listTaskPages($userId, $boardUid, $taskPages);
+                    $tasks = $taskPageData['items'];
+                    $stats = $taskPageData['counts'];
+                    $taskMore = $taskPageData['has_more'];
+                }
                 $canEditMembers = !empty($selected['can_manage']) && ($selected['audience'] ?? null) === 'members';
                 if ($canEditMembers) {
                     $candidates = $this->pickerPage($service->memberCandidates($userId, $boardUid, 1), $pickerMore['members']);
@@ -77,6 +96,11 @@ final class TaskBoardController extends Controller
                 $activeUsers = $this->pickerPage($service->activeUsers(1, $userId), $pickerMore['create']);
             }
         } catch (DomainException $e) {
+            if ($focusedTask !== '' && (int) $e->getCode() === 404) {
+                http_response_code(404);
+                echo 'Задача не найдена или недоступна';
+                return;
+            }
             if ((int) $e->getCode() === 404 && $boardUid !== '') {
                 $request->setSession('task_boards_flash', ['type' => 'error', 'message' => $e->getMessage()]);
                 Router::getInstance()->redirect('task_boards', 'name');
@@ -99,6 +123,7 @@ final class TaskBoardController extends Controller
             'boardsHasNextPage' => $hasNextPage,
             'selectedBoard' => $selected,
             'boardTasks' => $tasks,
+            'focusedTask' => $focusedTask,
             'boardMembers' => $members,
             'activeUsers' => $activeUsers,
             'boardCandidates' => $candidates,

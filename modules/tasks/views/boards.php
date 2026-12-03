@@ -28,6 +28,10 @@ $canCreateBoards = !empty($policies['can_create_shared_boards']);
 $canAssignTasks = !empty($policies['can_assign_tasks']);
 $maxBoardMembers = max(0, (int) ($policies['max_board_members'] ?? 0));
 $statusLabels = ['pending' => 'Запланировано', 'studying' => 'Изучение', 'in_progress' => 'В работе', 'review' => 'Проверка', 'completed' => 'Завершено'];
+$focused = isset($focusedTask) && $focusedTask !== '';
+if ($focused && ($taskRows[0]['status'] ?? '') === 'cancelled') {
+    $statusLabels['cancelled'] = 'Отменено';
+}
 $page = max(1, (int) ($boardsPage ?? 1));
 $hasNextPage = !empty($boardsHasNextPage);
 $boardHref = static function (string $uid, int $page = 1, array $columns = []) use ($view): string {
@@ -199,11 +203,14 @@ ob_start();
 
         <section class="task-board-panel">
             <div class="task-board-section-title"><div><h2>Задачи доски</h2><div class="task-board-hint">Перетаскивайте карточки между колонками — статус сохранится на сервере. Счётчики сверху учитывают всю доску; в колонке показаны карточки текущей страницы.</div></div></div>
+            <?php if ($focused): ?>
+                <p><a class="task-board-button" href="<?= $view->e($boardHref($selectedUid)) ?>">Показать все задачи доски</a></p>
+            <?php endif; ?>
             <div class="task-board-columns" id="shared-task-board">
                 <?php foreach ($statusLabels + ['archive' => 'Архив'] as $statusCode => $statusLabel): ?>
                     <?php $tasksForStatus = array_values(array_filter($taskRows, static fn ($row): bool => is_array($row) && ($statusCode === 'archive' ? !empty($row['archived_at']) : (empty($row['archived_at']) && (string) ($row['status'] ?? '') === $statusCode)))); ?>
                     <?php $columnPage = max(1, (int) ($taskPages[$statusCode] ?? 1)); ?>
-                    <?php if ($statusCode === 'archive'): ?><details class="task-board-archive"<?= $columnPage > 1 ? ' open' : '' ?>><summary>Архив · <?= (int) ($statsData['archive'] ?? count($tasksForStatus)) ?></summary><?php endif; ?>
+                    <?php if ($statusCode === 'archive'): ?><details class="task-board-archive"<?= $columnPage > 1 || ($focused && $tasksForStatus !== []) ? ' open' : '' ?>><summary>Архив · <?= (int) ($statsData['archive'] ?? count($tasksForStatus)) ?></summary><?php endif; ?>
                     <div class="<?= $statusCode === 'archive' ? 'task-board-archive-content' : 'task-board-column' ?>" data-status="<?= $view->e($statusCode === 'archive' ? '' : $statusCode) ?>">
                         <div class="task-board-column__head"><h3><?= $view->e($statusLabel) ?></h3><span class="task-board-pill"><?= count($tasksForStatus) ?></span></div>
                         <div class="task-board-column__items">

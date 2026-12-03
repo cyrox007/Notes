@@ -25,7 +25,28 @@ $manifest = json_decode(calendarReminderRead($manifestPath), true, 32, JSON_THRO
 calendarReminderAssert(($manifest['id'] ?? null) === 'calendar', 'Manifest должен объявлять модуль calendar');
 calendarReminderAssert(($manifest['runtime']['mode'] ?? null) === 'isolated', 'Calendar должен быть изолированным модулем');
 calendarReminderAssert(($manifest['runtime']['entrypoint'] ?? null) === 'runtime.php', 'Calendar должен иметь собственный runtime');
-calendarReminderAssert(($manifest['capabilities'] ?? []) === ['workspace.calendar'], 'Calendar должен экспортировать только workspace.calendar');
+$expectedCapabilities = ['workspace.calendar', 'workspace.calendar.calendar-links'];
+calendarReminderAssert(
+    ($manifest['capabilities'] ?? []) === $expectedCapabilities,
+    'Calendar должен объявлять только напоминания и цели для связей'
+);
+require_once $root . '/core/RuntimeAutoloader.php';
+\Core\RuntimeAutoloader::register($root);
+$runtime = require $root . '/modules/calendar/runtime.php';
+calendarReminderAssert(
+    $runtime instanceof \Core\ModuleRuntimeProvider && $runtime->moduleId() === 'calendar',
+    'Entrypoint должен возвращать runtime модуля Calendar'
+);
+$runtimeCapabilities = $runtime->capabilities();
+calendarReminderAssert(array_keys($runtimeCapabilities) === $expectedCapabilities, 'Список capability runtime должен совпадать с manifest');
+calendarReminderAssert(
+    $runtimeCapabilities['workspace.calendar'] instanceof \Modules\Calendar\CalendarCapability,
+    'Runtime должен предоставлять capability напоминаний'
+);
+calendarReminderAssert(
+    $runtimeCapabilities['workspace.calendar.calendar-links'] instanceof \Core\WorkspaceCalendarLinkTargetProvider,
+    'Runtime должен предоставлять типизированный контракт целей для связей'
+);
 calendarReminderAssert(($manifest['license']['feature'] ?? null) === 'workspace.calendar', 'Calendar должен иметь отдельное лицензионное разрешение');
 calendarReminderAssert(
     ($manifest['database']['tables'] ?? []) === [
@@ -88,7 +109,7 @@ $calendarSources = implode("\n", [$scheduler, $publisher, $capability, $provider
 calendarReminderAssert(str_contains($publisher, 'NotificationService'), 'Calendar должен публиковать через общий NotificationService');
 calendarReminderAssert(str_contains($publisher, "'calendar.reminder_due'"), 'Publisher должен использовать событие calendar.reminder_due');
 calendarReminderAssert(str_contains($publisher, "'calendar.reminders'"), 'Publisher должен использовать категорию UI calendar.reminders');
-calendarReminderAssert(str_contains($publisher, "'calendar.reminder:%s:%s:%d'"), 'Ключ идемпотентности должен различать экземпляр серии и смещение');
+calendarReminderAssert(str_contains($publisher, "'calendar.reminder:%s:%s:%d:r%d'"), 'Ключ идемпотентности должен различать экземпляр, смещение и запись расписания');
 calendarReminderAssert(str_contains($publisher, "'event_uid'"), 'Безопасный payload должен содержать только идентификатор события и метаданные времени');
 calendarReminderAssert(!str_contains($publisher, "'description'"), 'Publisher не должен отправлять описание события во внешний слой');
 calendarReminderAssert(!str_contains($publisher, 'secret_ref'), 'Calendar не должен читать ссылки на секреты каналов');

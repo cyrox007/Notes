@@ -2,7 +2,7 @@ name: 1.3 — браузерная регрессия всех модулей
 
 on:
   push:
-    branches: ['1.3']
+    branches: ['1.3', 'diagnostic/backup/**']
   pull_request:
     branches: ['1.3']
 
@@ -11,13 +11,18 @@ permissions:
 
 jobs:
   workspace-ajax-lifecycle:
+    # Safari не входит в матрицу поддержки 1.3; резервирование можно проверить отдельно.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3' || startsWith(github.ref, 'refs/heads/diagnostic/backup/')
     strategy:
       fail-fast: false
       matrix:
-        prefix: ['', 'test_']
+        prefix: ${{ fromJSON(startsWith(github.ref, 'refs/heads/diagnostic/backup/') && '["test_"]' || '["","test_"]') }}
     env:
       DBPREFIX: ${{ matrix.prefix }}
-    runs-on: ubuntu-24.04
+      E2E_BACKUP_FOCUSED: ${{ startsWith(github.ref, 'refs/heads/diagnostic/backup/') && '1' || '0' }}
+      E2E_BACKUP_SESSION_PROBE: '1'
+    # Opera зависит от пакетов Qt5, доступных в Jammy.
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
 
     services:
@@ -35,20 +40,90 @@ jobs:
           --health-retries=10
 
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@v4
 
-      - name: Подготовить PHP 8.4
+      - &php_runtime
+        name: Подготовить PHP 8.4
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
           extensions: mysqli, pdo_mysql, mbstring, sodium, openssl, fileinfo, gd
           coverage: none
 
-      - name: Install dependencies
+      - &dependencies
+        name: Install dependencies
         run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
 
-      - name: Install Chromium
+      - name: Точечные испытания доставки Push
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        env:
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: 3306
+          TEST_DB_NAME: workspace_push_test
+          TEST_DB_USER: root
+          TEST_DB_PASS: root
+          BASE_PATH: /workspace
+        run: |
+          set -euo pipefail
+          php -r '$db = new mysqli("127.0.0.1", "root", "root", "", 3306); $db->query("CREATE DATABASE workspace_push_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
+          php -l tests/integration/notification_web_push_mysql_12.php
+          php tests/integration/notification_web_push_crypto_12.php
+          php tests/integration/notification_web_push_mysql_12.php
+          node tests/integration/notification_push_preferences_ui_12.mjs
+
+      - name: Точечное испытание общей квоты SMS
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        env:
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: 3306
+          TEST_DB_NAME: workspace_sms_quota_test
+          TEST_DB_USER: root
+          TEST_DB_PASS: root
+        run: |
+          set -euo pipefail
+          php -r '$db = new mysqli("127.0.0.1", "root", "root", "", 3306); $db->query("CREATE DATABASE workspace_sms_quota_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
+          php -l app/services/notifications/DatabaseNotificationDeliveryQueue.php
+          php -l app/services/notifications/NotificationDeliveryWorker.php
+          php tests/integration/notification_http_fallback_mysql_contract.php
+
+      - name: Точечные испытания версионных действий уведомлений
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        env:
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: 3306
+          TEST_DB_NAME: workspace_action_test
+          TEST_DB_USER: root
+          TEST_DB_PASS: root
+        run: |
+          set -euo pipefail
+          php -r '$db = new mysqli("127.0.0.1", "root", "root", "", 3306); $db->query("CREATE DATABASE workspace_action_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
+          php -l modules/tasks/controllers/TaskMutationController.php
+          php -l tests/integration/notification_action_delivery_mysql_12.php
+          php tests/integration/notification_action_token_contract.php
+          php tests/integration/notification_action_preview_contract.php
+          php tests/integration/notification_delivery_action_links_contract.php
+          php tests/integration/notification_task_action_contract.php
+          php tests/integration/notification_action_delivery_mysql_12.php
+
+      - name: Точечные испытания отложенной доставки Messenger
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        env:
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: 3306
+          TEST_DB_NAME: workspace_messenger_notice_test
+          TEST_DB_USER: root
+          TEST_DB_PASS: root
+        run: |
+          set -euo pipefail
+          php -r '$db = new mysqli("127.0.0.1", "root", "root", "", 3306); $db->query("CREATE DATABASE workspace_messenger_notice_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
+          php -l app/services/notifications/DatabaseNotificationRecipientResolver.php
+          php -l tests/integration/notification_messenger_events_mysql_12.php
+          php tests/integration/notification_messenger_events_mysql_12.php
+
+      - name: Установить движки Playwright и официальные Chrome/Edge
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -57,10 +132,54 @@ jobs:
           TOOLS="$RUNNER_TEMP/workspace-browser-tools"
           mkdir -p "$TOOLS"
           npm install --prefix "$TOOLS" --no-save playwright@1.55.0
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium firefox
+          node "$TOOLS/node_modules/playwright/cli.js" install chrome msedge
+
+      - name: Установить только Chromium для проверки резервирования
+        if: env.E2E_BACKUP_FOCUSED == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          mkdir -p "$TOOLS"
+          npm install --prefix "$TOOLS" --no-save playwright@1.55.0
           node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
           printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
 
+      - name: Установить Opera и Яндекс Браузер из подписанных репозиториев
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          install_browser() (
+            set -euo pipefail
+            local name="$1" key="$2" uri="$3" component="$4" package="$5"
+            curl --fail --silent --show-error --location --max-time 60 "$key" | sudo gpg --dearmor --yes -o "/usr/share/keyrings/notes-${name}.gpg"
+            printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/notes-%s.gpg] %s stable %s\n' "$name" "$uri" "$component" | sudo tee "/etc/apt/sources.list.d/notes-${name}.list" >/dev/null
+            # Обновление одного репозитория не должно удалять индексы Ubuntu:
+            # иначе APT не найдёт системные зависимости браузера.
+            sudo apt-get --no-list-cleanup -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/notes-${name}.list" -o Dir::Etc::sourceparts="-" update
+            if [[ "$name" == "opera" ]]; then
+              apt-cache policy libqt5core5a libqt5gui5 libqt5widgets5 opera-stable
+            fi
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$package"
+          )
+          if install_browser opera https://deb.opera.com/archive.key https://deb.opera.com/opera-stable/ non-free opera-stable; then
+            printf 'E2E_OPERA_PATH=%s\nE2E_OPERA_VERSION=%s\n' "$(command -v opera)" "$(dpkg-query -W -f='${Version}' opera-stable)" >> "$GITHUB_ENV"
+          else
+            echo '::warning::Opera не установлен; результат браузера должен быть BLOCKED'
+          fi
+          if install_browser yandex https://repo.yandex.ru/yandex-browser/YANDEX-BROWSER-KEY.GPG https://repo.yandex.ru/yandex-browser/deb main yandex-browser-stable; then
+            printf 'E2E_YANDEX_PATH=%s\nE2E_YANDEX_VERSION=%s\n' "$(command -v yandex-browser-stable || command -v yandex-browser)" "$(dpkg-query -W -f='${Version}' yandex-browser-stable)" >> "$GITHUB_ENV"
+          else
+            echo '::warning::Яндекс Браузер не установлен; результат браузера должен быть BLOCKED'
+          fi
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
+
       - name: Syntax and isolated ownership contracts
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -83,7 +202,8 @@ jobs:
           test ! -e assets/js/admin-page.js
           test ! -e assets/js/admin-settings-nav.js
 
-      - name: Подготовить схему БД из состава пакета 1.2
+      - &schema
+        name: Подготовить схему БД из состава пакета 1.2
         shell: bash
         env:
           DBHOST: 127.0.0.1
@@ -122,7 +242,8 @@ jobs:
           );
           PHP
 
-      - name: Seed admin, target user and environment
+      - &seed
+        name: Seed admin, target user and environment
         shell: bash
         env:
           DBHOST: 127.0.0.1
@@ -205,7 +326,7 @@ jobs:
           WS_PORT=27806
           WS_PUBLIC_URL=ws://127.0.0.1:27806/workspace/ws
           WS_ALLOWED_ORIGINS=http://127.0.0.1:18093
-          AUTH_RATE_LIMIT_ATTEMPTS=50
+          MAX_LOGIN_ATTEMPTS=50
           AUTH_RATE_LIMIT_WINDOW_SECONDS=60
           UPLOAD_RATE_LIMIT_ATTEMPTS=100
           UPLOAD_RATE_LIMIT_WINDOW_SECONDS=60
@@ -219,13 +340,15 @@ jobs:
           printf 'E2E_TARGET_USER=%s\n' 'admin-target-user' >> "$GITHUB_ENV"
           printf 'E2E_PASSWORD=%s\n' "$TEST_PASSWORD" >> "$GITHUB_ENV"
 
-      - name: Activate ephemeral CI license
+      - &license
+        name: Activate ephemeral CI license
         shell: bash
         run: |
           set -euo pipefail
           php tests/support/ci_license_fixture.php
 
-      - name: Start subdirectory application
+      - &http_server
+        name: Start subdirectory application
         shell: bash
         run: |
           set -euo pipefail
@@ -245,14 +368,128 @@ jobs:
             exit 1
           fi
 
-      - name: Run all module AJAX lifecycle in Chromium
+      - name: Контракт PWA и отсутствия перехвата приватных запросов
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        run: node tests/integration/notification_pwa_push_12.mjs
+
+      - name: Проверить обмен сообщениями в штатных Chrome, Edge, Opera и Яндекс Браузере
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_MESSENGER_TEXT_ONLY: '1'
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/messenger-two-users-live-12.mjs
+          for channel in chrome msedge; do
+            E2E_MESSENGER_BRAND="$channel" E2E_BROWSER_CHANNEL="$channel" node tests/e2e/messenger-two-users-live-12.mjs
+          done
+          for browser in OPERA YANDEX; do
+            variable="E2E_${browser}_PATH"
+            test -n "${!variable:-}"
+            E2E_MESSENGER_BRAND="${browser,,}" E2E_CHROMIUM_PATH="${!variable}" node tests/e2e/messenger-two-users-live-12.mjs
+          done
+
+      - name: Кросс-браузерная и мобильная проверка рабочего пространства
+        if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         env:
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
         run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          COOKIE="$RUNNER_TEMP/workspace-browser-sessions.txt"
+          RESULT="$RUNNER_TEMP/workspace-browser-evidence.json"
+          # ESM разрешает пакет относительно файла, поэтому используем ту же копию
+          # испытания рядом с изолированной установкой Playwright.
+          cp tests/e2e/release-browser-evidence.mjs "$TOOLS/release-browser-evidence.mjs"
+          php ws_server/server.php run >"$RUNNER_TEMP/workspace-browser-ws.log" 2>&1 &
+          WS_PID=$!
+          trap 'rm -f "$COOKIE"; kill "$WS_PID" 2>/dev/null || true' EXIT
+          READY=0
+          for i in {1..80}; do
+            if php ws_server/server.php status >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 0.25
+          done
+          test "$READY" = '1'
+          E2E_BRANDED_BROWSERS=1 E2E_USER="$E2E_TARGET_USER" E2E_COOKIE_OUT="$COOKIE" E2E_BROWSER_RESULT_OUT="$RESULT" \
+            node "$TOOLS/release-browser-evidence.mjs"
+          jq --arg sha "$(git rev-parse HEAD)" --arg prefix "$DBPREFIX" '. + {commit: $sha, dbprefix: $prefix}' "$RESULT" > "$RESULT.tmp"
+          mv "$RESULT.tmp" "$RESULT"
+
+      - name: Сохранить только обезличенный результат браузерной матрицы
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-browser-evidence-${{ github.sha }}-${{ matrix.prefix }}
+          path: ${{ runner.temp }}/workspace-browser-evidence.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Run all module AJAX lifecycle in Chromium
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+        run: |
+          set -euo pipefail
           node tests/e2e/workspace-ajax-lifecycle.mjs
+          for channel in chrome msedge; do
+            E2E_BROWSER_CHANNEL="$channel" node tests/e2e/workspace-ajax-lifecycle.mjs
+          done
+          for browser in OPERA YANDEX; do
+            variable="E2E_${browser}_PATH"
+            if [[ -n "${!variable:-}" ]]; then
+              E2E_CHROMIUM_PATH="${!variable}" node tests/e2e/workspace-ajax-lifecycle.mjs
+            fi
+          done
           node tests/e2e/admin-backup-lifecycle.mjs
+
+      - name: Точечная проверка создания и восстановления резервных копий
+        if: env.E2E_BACKUP_FOCUSED == '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+        run: node tests/e2e/admin-backup-lifecycle.mjs
+
+      - name: Испытать штатный Mozilla Firefox через WebDriver
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_WEBDRIVER_BROWSER: firefox
+          E2E_BROWSER_RESULT_OUT: ${{ runner.temp }}/firefox-evidence.json
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --max-time 180 'https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US' -o "$RUNNER_TEMP/firefox.tar.xz"
+          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          python3 -m venv "$RUNNER_TEMP/notes-webdriver"
+          "$RUNNER_TEMP/notes-webdriver/bin/pip" install 'selenium==4.38.0'
+          E2E_FIREFOX_BINARY="$RUNNER_TEMP/firefox/firefox" "$RUNNER_TEMP/notes-webdriver/bin/python" tests/e2e/installed-browser-evidence.py
+
+      - name: Сохранить результат Firefox
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-evidence-${{ github.sha }}-${{ matrix.prefix }}
+          path: ${{ runner.temp }}/firefox-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Проверить полноту реальных браузеров Linux
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        run: |
+          jq -e '.status == "ok" and (.checks | index("messenger-bidirectional") != null) and (.checks | index("messenger-reload") != null) and (.checks | index("pwa-worker") != null) and (.checks | index("pwa-manifest") != null) and (.checks | index("pwa-private-storage") != null) and (.checks | index("pwa-logout") != null)' "$RUNNER_TEMP/firefox-evidence.json" >/dev/null
+          jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 8 and (.scenarios | length) == 8 and ([.scenarios[].scenario] | sort) == (["chromium-desktop", "firefox-desktop", "chromium-mobile-390", "chromium-mobile-412", "chrome-desktop", "edge-desktop", "opera-desktop", "yandex-desktop"] | sort) and all(.scenarios[]; .status == "ok" and .pwa.workerActive == true and .pwa.validManifest == true and .pwa.noStore == true and .pwa.cacheEmpty == true and .pwa.privateStorageEmpty == true)' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
 
       - name: Logs on failure
         if: failure()
@@ -265,7 +502,8 @@ jobs:
           echo '--- application log ---'
           cat /tmp/workspace-ajax-browser/logs/app.log || true
 
-      - name: Stop local server
+      - &stop_server
+        name: Stop local server
         if: always()
         shell: bash
         run: |
