@@ -42,6 +42,7 @@ $pdo->exec('CREATE TABLE dialogs (id INTEGER PRIMARY KEY,type TEXT,name TEXT)');
 $pdo->exec('CREATE TABLE user_to_dialogs (dialog_id INT,user_id INT,role TEXT,is_deleted INT)');
 $pdo->exec('CREATE TABLE task_boards (id INTEGER PRIMARY KEY,owner_user_id INT,name TEXT,audience TEXT)');
 $pdo->exec('CREATE TABLE task_board_members (board_id INT,user_id INT)');
+$pdo->exec('CREATE TABLE project_workspaces (uid TEXT PRIMARY KEY,owner_user_id INT)');
 $db = DatabaseManager::forConnection($pdo);
 $checker = new BackgroundAccountRetention($db, $root . '/modules');
 $retentionModules = ModuleRegistry::discover($root . '/modules', Version::VERSION);
@@ -70,6 +71,11 @@ retentionGuardAssert($checker->blockingReason(17) === 'owned_shared_task_board',
 $pdo->exec('DELETE FROM task_boards');
 retentionGuardAssert($checker->blockingReason(17) === null,
     'После передачи или удаления общих объектов очистка снова разрешена');
+
+$pdo->exec("INSERT INTO project_workspaces VALUES ('project',17)");
+retentionGuardAssert($checker->blockingReason(17) === 'owned_project_workspace',
+    'Владелец пространства защищён при выключенном runtime');
+$pdo->exec('DELETE FROM project_workspaces');
 
 $pdo->exec('DROP TABLE task_boards');
 retentionGuardAssert($checker->blockingReason(17) === 'account_guard_unavailable:tasks',

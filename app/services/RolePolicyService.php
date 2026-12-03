@@ -25,6 +25,14 @@ final class RolePolicyService
      * @var array<string,array<string,array<string,mixed>>>
      */
     private const DEFINITIONS = [
+        'workspaces' => [
+            'max_members' => [
+                'label' => 'Участников рабочего пространства',
+                'type' => 'int',
+                'default' => 0,
+                'help' => '0 — системный предел 1000 участников, включая владельца.',
+            ],
+        ],
         'files' => [
             'max_storage_bytes' => [
                 'label' => 'Квота файлового хранилища',

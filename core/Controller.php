@@ -195,6 +195,7 @@ class Controller
         return [
             'notes' => $active('workspace.notes') && in_array('notes.use', $permissions, true),
             'tasks' => $active('workspace.tasks') && in_array('tasks.use', $permissions, true),
+            'workspaces' => $active('workspace.workspaces') && in_array('workspaces.use', $permissions, true),
             'calendar' => $active('workspace.calendar') && in_array('calendar.use', $permissions, true),
             'defects' => $active('workspace.defects') && in_array('defects.use', $permissions, true),
             'work_permits' => $active('workspace.work-permits') && in_array('work_permits.use', $permissions, true),
@@ -218,6 +219,7 @@ class Controller
         return [
             'notes' => false,
             'tasks' => false,
+            'workspaces' => false,
             'calendar' => false,
             'defects' => false,
             'work_permits' => false,
