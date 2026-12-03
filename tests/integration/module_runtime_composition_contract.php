@@ -39,8 +39,9 @@ function runtimeCompositionAssert(bool $condition, string $message): void
     }
 }
 
-$expected = ['admin', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits'];
+$expected = ['admin', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
 $providerClasses = [
+    'workspaces' => 'Modules\\Workspaces\\WorkspaceRuntimeProvider',
     'calendar' => 'Modules\\Calendar\\CalendarRuntimeProvider',
     'defects' => 'Modules\\Defects\\DefectsRuntimeProvider',
     'admin' => 'Modules\\Admin\\AdminRuntimeProvider',
@@ -52,6 +53,7 @@ $providerClasses = [
     'work-permits' => 'Modules\\WorkPermits\\WorkPermitsRuntimeProvider',
 ];
 $routeControllerClasses = [
+    'workspaces' => 'Modules\\Workspaces\\WorkspacePageController',
     'calendar' => 'Modules\\Calendar\\Controllers\\CalendarController',
     'defects' => 'Modules\\Defects\\Controllers\\DefectsPageController',
     'admin' => 'App\\Controllers\\Admin\\AdminController',
@@ -199,6 +201,18 @@ foreach ($routeControllerClasses as $moduleId => $controllerClass) {
         isset($routeControllers[$controllerClass]) === $active,
         "route registration state drifted for {$moduleId}"
     );
+}
+
+$workspacesActive = in_array('workspaces', $composition, true);
+runtimeCompositionAssert(($router->getRoute('workspaces') !== '') === $workspacesActive, 'workspace page must follow module lifecycle');
+if ($workspacesActive) {
+    $pages = array_values(array_filter($routes, static fn (array $route): bool => ($route['name'] ?? '') === 'workspaces'));
+    runtimeCompositionAssert(count($pages) === 1
+        && $pages[0]['method'] === 'GET'
+        && in_array(\App\Middlewares\LoginRequared::class, $pages[0]['middlewares'], true),
+        'workspace page is not protected behind login');
+    runtimeCompositionAssert(is_file($viewRoots['workspaces'] . '/index.php')
+        && is_file($assetRoots['workspaces'] . '/workspaces.js'), 'workspace page assets are not owned by the module');
 }
 
 fwrite(STDOUT, '[OK] module runtime composition ' . ($exclude === '' ? 'full' : $exclude) . "\n");

@@ -1,0 +1,281 @@
+(() => {
+    'use strict';
+    const root = document.querySelector('[data-workspaces]');
+    if (!root) return;
+
+    const create = root.querySelector('[data-workspace-create]');
+    const open = root.querySelector('[data-workspace-open]');
+    const member = root.querySelector('[data-workspace-member]');
+    const detail = root.querySelector('[data-workspace-detail]');
+    const inviteCreate = root.querySelector('[data-invitation-create]');
+    const inviteOpen = root.querySelector('[data-invitation-open]');
+    const inviteDetail = root.querySelector('[data-invitation-detail]');
+    const inviteResponse = root.querySelector('[data-invitation-response]');
+    const inviteHandoff = root.querySelector('[data-invitation-handoff]');
+    const inviteActions = Array.from(inviteResponse.querySelectorAll('button[name="action"]'));
+    const inviteStates = {pending: 'Ожидает принятия', accepted: 'Принято', revoked: 'Отозвано', expired: 'Срок истёк'};
+    const feedback = root.querySelector('[data-workspace-feedback]');
+    const csrf = root.querySelector('[name="csrf_token"]').value;
+    const fieldsets = Array.from(root.querySelectorAll('fieldset'));
+    const roles = {owner: 'Владелец', manager: 'Руководитель', member: 'Участник', viewer: 'Наблюдатель'};
+    let current = null;
+    let openedInvite = null;
+    let pending = null;
+
+    function randomId() {
+        return Array.from(crypto.getRandomValues(new Uint8Array(16)),
+            (byte) => byte.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function request(url, method = 'GET', payload = null) {
+        const headers = {Accept: 'application/json'};
+        if (payload) {
+            headers['Content-Type'] = 'application/json';
+            headers['X-CSRF-Token'] = csrf;
+        }
+        const response = await fetch(url, {
+            method, headers, credentials: 'same-origin',
+            body: payload ? JSON.stringify(payload) : undefined,
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data) {
+            const messages = {
+                401: 'Сессия истекла. Войдите снова.',
+                403: 'Операция недоступна. Проверьте права или обновите страницу.',
+                404: 'Пространство не найдено или недоступно.',
+                409: 'Данные изменились. Проверьте актуальную версию.',
+                422: 'Проверьте введённые данные.',
+            };
+            const error = new Error(messages[response.status] || 'Сервер не подтвердил операцию.');
+            error.status = response.status;
+            error.code = data?.error;
+            throw error;
+        }
+        return data;
+    }
+
+    async function show(uid) {
+        const previousUid = current?.uid;
+        current = null;
+        detail.hidden = true;
+        const result = await request(root.dataset.showUrl.replace('WORKSPACE_UID', uid));
+        if (previousUid !== result.uid) inviteCreate.reset();
+        current = result;
+        root.querySelector('[data-workspace-name]').textContent = current.name;
+        root.querySelector('[data-workspace-uid]').textContent = current.uid;
+        root.querySelector('[data-workspace-version]').textContent = current.version;
+        root.querySelector('[data-workspace-role]').textContent = roles[current.role] || 'Нет данных';
+        open.elements.uid.value = current.uid;
+        member.hidden = !['owner', 'manager'].includes(current.role);
+        member.elements.role.options.namedItem('workspaceManager').disabled = current.role !== 'owner';
+        inviteCreate.hidden = member.hidden;
+        inviteCreate.elements.role.querySelector('option[value="manager"]').disabled = current.role !== 'owner';
+        detail.hidden = false;
+    }
+
+    async function run(operation) {
+        if (root.getAttribute('aria-busy') === 'true') return;
+        root.setAttribute('aria-busy', 'true');
+        fieldsets.forEach((fieldset) => { fieldset.disabled = true; });
+        feedback.textContent = 'Загрузка…';
+        try {
+            feedback.textContent = await operation();
+        } catch (error) {
+            feedback.textContent = error.status ? error.message : 'Нет связи с сервером. Повторите действие.';
+        } finally {
+            fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
+            root.setAttribute('aria-busy', 'false');
+        }
+    }
+
+    function command(key, fields) {
+        if (pending?.key !== key) {
+            pending = {key, fields: {...fields(), command_id: randomId()}};
+        }
+        return pending.fields;
+    }
+
+    open.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const uid = open.elements.uid.value;
+        run(async () => {
+            await show(uid);
+            return 'Пространство открыто.';
+        });
+    });
+
+    create.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const name = create.elements.name.value.trim();
+        run(async () => {
+            const payload = command(JSON.stringify(['create', name]), () => ({name, uid: randomId()}));
+            await request(root.dataset.createUrl, 'POST', payload);
+            await show(payload.uid);
+            pending = null;
+            create.reset();
+            return 'Пространство создано.';
+        });
+    });
+
+    member.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!current) return;
+        const uid = current.uid;
+        const expectedVersion = current.version;
+        const id = member.elements.user_id.value;
+        const action = member.elements.role.value;
+        run(async () => {
+            const payload = command(JSON.stringify(['member', uid, id, action, expectedVersion]),
+                () => ({role: action === 'remove' ? null : action, expected_version: expectedVersion}));
+            const url = root.dataset.memberUrl.replace('WORKSPACE_UID', uid).replace('MEMBER_ID', id);
+            try {
+                await request(url, 'PATCH', payload);
+            } catch (error) {
+                if (error.status !== 409) throw error;
+                pending = null;
+                await show(uid);
+                return 'Состав уже изменился. Версия обновлена; проверьте действие и подтвердите его снова.';
+            }
+
+            // Не прячем форму до повторной авторизации, чтобы можно было
+            // повторить ту же команду, если чтение ответа временно недоступно.
+            try {
+                await show(uid);
+            } catch (error) {
+                if (error.status !== 404 && error.status !== 403) {
+                    current = {uid, version: expectedVersion};
+                    detail.hidden = false;
+                    throw error;
+                }
+                pending = null;
+                member.reset();
+                return 'Состав изменён. Пространство больше недоступно.';
+            }
+            pending = null;
+            member.reset();
+            return 'Состав изменён.';
+        });
+    });
+
+    function invitationUrl(template, workspace, uid) {
+        return template.replace('WORKSPACE_UID', workspace).replace('INVITATION_UID', uid);
+    }
+
+    async function showInvitation(workspace, uid) {
+        openedInvite = null;
+        inviteDetail.hidden = true;
+        const result = await request(invitationUrl(root.dataset.invitationShowUrl, workspace, uid));
+        openedInvite = {workspace, ...result};
+        inviteOpen.elements.code.value = workspace + '.' + uid;
+        root.querySelector('[data-invitation-role]').textContent = roles[result.role] || 'Нет данных';
+        root.querySelector('[data-invitation-state]').textContent = inviteStates[result.state] || 'Нет данных';
+
+        const date = new Date(result.expires_at);
+        const expiry = root.querySelector('[data-invitation-expiry]');
+        expiry.dateTime = result.expires_at;
+        expiry.textContent = Number.isNaN(date.getTime()) ? 'Нет данных' : date.toLocaleString('ru-RU');
+
+        const pending = result.state === 'pending';
+        for (const action of inviteActions) {
+            action.hidden = !pending || result['can_' + action.value] !== true;
+        }
+        inviteResponse.hidden = inviteActions.every((action) => action.hidden);
+        inviteHandoff.hidden = !pending || result.can_revoke !== true;
+        root.querySelector('[data-invitation-code]').value = inviteOpen.elements.code.value;
+        inviteDetail.hidden = false;
+        return result;
+    }
+
+    inviteOpen.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const code = inviteOpen.elements.code.value.trim();
+        run(async () => {
+            if (!/^[a-f0-9]{32}\.[a-f0-9]{32}$/.test(code)) return 'Проверьте код приглашения.';
+            await showInvitation(...code.split('.'));
+            return 'Приглашение открыто.';
+        });
+    });
+
+    inviteCreate.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!current) return;
+        const workspace = current.uid;
+        const expectedVersion = current.version;
+        const recipientId = Number(inviteCreate.elements.recipient_id.value);
+        const role = inviteCreate.elements.role.value;
+        const ttl = Number(inviteCreate.elements.ttl.value);
+        run(async () => {
+            if (!Number.isInteger(recipientId) || recipientId < 1 || recipientId > 2147483647) {
+                return 'Проверьте ID аккаунта адресата.';
+            }
+            const payload = command(JSON.stringify(['invite', workspace, recipientId, role, ttl, expectedVersion]),
+                () => ({uid: randomId(), recipient_id: recipientId, role, expires_in_seconds: ttl, expected_version: expectedVersion}));
+            try {
+                await request(invitationUrl(root.dataset.invitationCreateUrl, workspace, ''), 'POST', payload);
+            } catch (error) {
+                if (error.code !== 'version_conflict') throw error;
+                pending = null;
+                await show(workspace);
+                return 'Версия пространства обновлена. Проверьте приглашение и подтвердите снова.';
+            }
+
+            // При потере чтения предложения оставляем ту же команду и UID для повтора.
+            await showInvitation(workspace, payload.uid);
+            pending = null;
+            inviteCreate.reset();
+            try {
+                await show(workspace);
+            } catch {
+                return 'Приглашение создано. Не удалось обновить сведения пространства.';
+            }
+            return 'Приглашение создано.';
+        });
+    });
+
+    inviteResponse.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const action = event.submitter?.value;
+        const invite = openedInvite;
+        if (!invite || !['accept', 'revoke'].includes(action) || invite['can_' + action] !== true) return;
+        run(async () => {
+            const template = action === 'accept' ? root.dataset.invitationAcceptUrl : root.dataset.invitationRevokeUrl;
+            const key = JSON.stringify(['invite-response', action, invite.workspace, invite.uid, invite.version]);
+            const payload = command(key, () => ({expected_version: invite.version}));
+            try {
+                await request(invitationUrl(template, invite.workspace, invite.uid), 'POST', payload);
+            } catch (error) {
+                if (error.status === 403 || error.status === 404) {
+                    openedInvite = null;
+                    inviteDetail.hidden = true;
+                    pending = null;
+                    throw error;
+                }
+                if (error.status !== 409) throw error;
+                pending = null;
+                const latest = await showInvitation(invite.workspace, invite.uid);
+                return latest.state === 'pending'
+                    ? 'Версия обновлена. Проверьте приглашение и подтвердите действие снова.'
+                    : 'Приглашение больше не действует.';
+            }
+
+            pending = null;
+            const message = action === 'accept' ? 'Приглашение принято.' : 'Приглашение отозвано.';
+            try {
+                await showInvitation(invite.workspace, invite.uid);
+            } catch {
+                // Не показываем устаревшие кнопки после успешного ответа команды.
+                return message + ' Не удалось обновить сведения о приглашении.';
+            }
+            if (action === 'accept' || current?.uid === invite.workspace) {
+                try {
+                    await show(invite.workspace);
+                } catch {
+                    return message + ' Не удалось обновить сведения пространства.';
+                }
+            }
+            return message;
+        });
+    });
+
+    fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
+})();

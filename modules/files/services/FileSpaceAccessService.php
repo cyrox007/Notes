@@ -325,9 +325,24 @@ final class FileSpaceAccessService
     public function childrenRights(
         int $userId, ?int $parentId, array $items, array $permissions
     ): array {
-        $parentRights = $this->decisions($userId, 'global', $parentId, ['view', 'list']);
-        if (!$parentRights['view']['allowed'] || !$parentRights['list']['allowed']) {
+        // Обе проверки используют один свежий набор данных субъекта, пространства
+        // и цепочки в рамках этой пачки; следующая пачка читает их заново.
+        $actor = $this->actor($userId);
+        $space = $this->space('global');
+        $personal = $space['space_type'] === 'personal';
+        if ($personal && (int) $space['owner_user_id'] !== $userId) {
             throw new DomainException('Объект не найден или недоступен', 404);
+        }
+        $parentChain = $this->chain((int) $space['id'], $parentId);
+        if (!$personal) {
+            $required = ['view', 'list'];
+            $parentRules = $actor['is_admin'] ? [] : $this->loadRules(
+                (int) $space['id'], array_column($parentChain, 'key'), $required, $actor
+            );
+            $parentRights = $this->resolveChainPermissions($actor, $parentChain, $required, $parentRules);
+            if (!$parentRights['view']['allowed'] || !$parentRights['list']['allowed']) {
+                throw new DomainException('Объект не найден или недоступен', 404);
+            }
         }
         $permissions = array_values(array_unique($permissions));
         foreach ($permissions as $permission) {
@@ -342,9 +357,6 @@ final class FileSpaceAccessService
             return [];
         }
 
-        $actor = $this->actor($userId);
-        $space = $this->space('global');
-        $parentChain = $this->chain((int) $space['id'], $parentId);
         $result = [];
 
         if ($actor['is_admin']) {

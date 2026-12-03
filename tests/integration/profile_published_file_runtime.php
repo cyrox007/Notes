@@ -29,6 +29,7 @@ namespace {
         $root=dirname(__DIR__,2);
         require $root.'/app/services/PermissionService.php';
         require $root.'/modules/files/services/FileShareService.php';
+        require $root.'/modules/files/services/FileDownloadStream.php';
         require $root.'/modules/files/controllers/FileController.php';
         require $root.'/core/ProfileContentProvider.php';
         require $root.'/core/WorkspaceFileProvider.php';

@@ -21,14 +21,13 @@ pageScope.onInit( function () {
     const folderNameInput = document.getElementById('folder-name-input');
     const renameInput = document.getElementById('rename-input');
     const renameIdInput = document.getElementById('rename-id');
-    const progressBar = document.getElementById('upload-progress-bar');
-    const progressPercent = document.getElementById('progress-percent');
     const uploadFileName = document.getElementById('upload-file-name');
 
     const currentFolderId = Number.parseInt(root.dataset.currentFolderId || '0', 10) || 0;
     const configuredUploadLimit = Number.parseInt(root.dataset.maxUploadBytes || '0', 10) || 0;
     const effectiveUploadLimit = Number.parseInt(root.dataset.effectiveUploadBytes || '0', 10) || configuredUploadLimit;
     let currentItemId = null;
+    let uploadingFiles = false;
     let lastFocusedElement = null;
 
     const imageExtensions = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp']);
@@ -203,67 +202,38 @@ pageScope.onInit( function () {
         }
     }
 
-    function resetProgress(fileName) {
-        if (uploadFileName) uploadFileName.textContent = fileName;
-        if (progressBar instanceof HTMLProgressElement) progressBar.value = 0;
-        if (progressPercent) progressPercent.textContent = '0%';
-    }
-
     function formatUploadLimit(bytes) {
         if (!Number.isFinite(bytes) || bytes <= 0) return '';
         if (bytes >= 1024 * 1024 * 1024) return `${Math.round((bytes / (1024 * 1024 * 1024)) * 100) / 100} ГБ`;
         return `${Math.round((bytes / (1024 * 1024)) * 100) / 100} МБ`;
     }
 
-    function uploadSingleFile(file) {
-        return new Promise((resolve, reject) => {
-            if (effectiveUploadLimit > 0 && file.size > effectiveUploadLimit) {
-                const configured = formatUploadLimit(configuredUploadLimit);
-                const effective = formatUploadLimit(effectiveUploadLimit);
-                const suffix = configuredUploadLimit > effectiveUploadLimit
-                    ? ` Сервер сейчас допускает не более ${effective}, хотя в Workspace задано ${configured}.`
-                    : '';
-                reject(new Error(`Размер файла превышает допустимый лимит ${effective}.${suffix}`));
-                return;
-            }
-            const formData = new FormData();
-            formData.append('file', file);
-            formData.append('parent_id', String(currentFolderId));
+    async function uploadSingleFile(file) {
+        if (effectiveUploadLimit > 0 && file.size > effectiveUploadLimit) {
+            const configured = formatUploadLimit(configuredUploadLimit);
+            const effective = formatUploadLimit(effectiveUploadLimit);
+            const suffix = configuredUploadLimit > effectiveUploadLimit
+                ? ` Сервер сейчас допускает не более ${effective}, хотя в Workspace задано ${configured}.`
+                : '';
+            throw new Error(`Размер файла превышает допустимый лимит ${effective}.${suffix}`);
+        }
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('parent_id', String(currentFolderId));
 
-            resetProgress(file.name);
-            showModal(modalUploadProgress);
-
-            const xhr = pageScope.xhr();
-            xhr.open('POST', appPath('/files/upload/'), true);
-            xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-
-            xhr.upload.onprogress = function (event) {
-                if (!event.lengthComputable) return;
-                const percent = Math.round((event.loaded / event.total) * 100);
-                if (progressBar instanceof HTMLProgressElement) progressBar.value = percent;
-                if (progressPercent) progressPercent.textContent = `${percent}%`;
-            };
-
-            xhr.onload = function () {
-                let data;
-                try {
-                    data = JSON.parse(xhr.responseText || '{}');
-                } catch (error) {
-                    reject(new Error('Сервер вернул некорректный ответ'));
-                    return;
-                }
-                if (xhr.status >= 200 && xhr.status < 300 && data.success) {
-                    resolve(data);
-                } else {
-                    reject(new Error(data.message || `Ошибка загрузки (${xhr.status})`));
-                }
-            };
-            xhr.onerror = () => reject(new Error('Ошибка сети при загрузке'));
-            xhr.send(formData);
-        });
+        if (uploadFileName) uploadFileName.textContent = file.name;
+        showModal(modalUploadProgress);
+        const upload = window.wspace.fileUpload;
+        const { ok, status, result } = await upload.send(pageScope, appPath('/files/upload/'), formData,
+            (stage, percent) => upload.render(modalUploadProgress, stage, percent));
+        if (!ok || result.success !== true) {
+            throw new Error(result.message || `Ошибка загрузки (${status})`);
+        }
     }
 
     async function uploadFiles(files) {
+        if (uploadingFiles) return;
+        uploadingFiles = true;
         try {
             for (const file of Array.from(files)) {
                 await uploadSingleFile(file);
@@ -272,9 +242,12 @@ pageScope.onInit( function () {
             await refreshAfterMutation();
         } catch (error) {
             hideModal(modalUploadProgress);
-            console.error('Upload failed:', error);
-            showError(error instanceof Error ? error.message : 'Ошибка при загрузке файла');
+            if (error?.name !== 'AbortError') {
+                console.error('Upload failed:', error);
+                showError(error instanceof Error ? error.message : 'Ошибка при загрузке файла');
+            }
         } finally {
+            uploadingFiles = false;
             if (fileInput) fileInput.value = '';
         }
     }

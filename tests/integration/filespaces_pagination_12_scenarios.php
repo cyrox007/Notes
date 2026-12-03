@@ -73,4 +73,20 @@ try {
     $versionConflict = $error->getCode() === 409;
 }
 filespaceCheck($versionConflict, 'старый курсор не используется после изменения каталога');
+// Даже пустая пачка перечитывает доступ и не использует права прошлой страницы.
+$access->childrenRights($reader, null, [], ['view']);
+$pdo->beginTransaction();
+try {
+    $pdo->prepare("DELETE FROM file_space_acl WHERE space_id=:space AND scope_key='space' AND permission_key='list'")
+        ->execute([':space' => $spaceIdForPage]);
+    $denied = false;
+    try {
+        $access->childrenRights($reader, null, [], ['view']);
+    } catch (\DomainException $error) {
+        $denied = $error->getCode() === 404;
+    }
+    filespaceCheck($denied, 'после отзыва list пустая пачка не обходит права родителя');
+} finally {
+    $pdo->rollBack();
+}
 echo "Контракт постраничной выдачи общих файлов Files 1.2 выполнен\n";

@@ -81,6 +81,9 @@
     "20261031_messenger_e2ee_relay.sql",
     "20261107_messenger_e2ee_dialog_mode.sql",
     "20261108_messenger_e2ee_membership_epochs.sql",
-    "20261108_auth_session_epoch.sql"
+    "20261108_auth_session_epoch.sql",
+    "20261203_workspaces_foundation.sql",
+    "20261203_workspace_links.sql",
+    "20261203_workspaces_invitations.sql"
   ]
 }

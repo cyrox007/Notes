@@ -350,9 +350,8 @@ window.wspace.page.register('assets/js/messenger-connection-ux.js', (pageScope) 
             }
 
             const immediate = options.immediate === true;
-            const delay = immediate
-                ? 0
-                : Math.min(MAX_RECONNECT_DELAY, 1000 * (2 ** Math.min(app.reconnectAttempt, 3)));
+            const base = 1000 * (2 ** Math.min(app.reconnectAttempt, 3));
+            const delay = immediate ? 0 : base + Math.floor(Math.random() * (Math.min(MAX_RECONNECT_DELAY, base * 2) - base));
             if (!immediate) app.reconnectAttempt += 1;
 
             reconnectAt = Date.now() + delay;
@@ -420,8 +419,7 @@ window.wspace.page.register('assets/js/messenger-connection-ux.js', (pageScope) 
                 app.resumeLongPoll?.();
 
                 if (!app.socket || app.socket.readyState !== WebSocket.OPEN) {
-                    clearReconnectTimer();
-                    app.scheduleReconnect({ immediate: true });
+                    app.scheduleReconnect();
                 }
             }
             verifySessionIdentity();
@@ -431,8 +429,7 @@ window.wspace.page.register('assets/js/messenger-connection-ux.js', (pageScope) 
             verifySessionIdentity();
             const socketReady = app.socket?.readyState === WebSocket.OPEN && app.socketAuthorized === true;
             if (navigator.onLine !== false && !sessionUnavailable && !socketReady) {
-                clearReconnectTimer();
-                app.scheduleReconnect({ immediate: true });
+                app.scheduleReconnect();
             }
         });
 
@@ -445,8 +442,7 @@ window.wspace.page.register('assets/js/messenger-connection-ux.js', (pageScope) 
                 && !sessionUnavailable
                 && !socketReady
             ) {
-                clearReconnectTimer();
-                app.scheduleReconnect({ immediate: true });
+                app.scheduleReconnect();
             }
         });
 

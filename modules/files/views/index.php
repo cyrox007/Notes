@@ -292,11 +292,12 @@ ob_start();
             <div class="upload-progress-item" id="upload-progress-container">
                 <div class="upload-file-name" id="upload-file-name">Файл...</div>
                 <progress class="progress-bar"
-                          id="upload-progress-bar"
+                          id="upload-progress-bar" data-upload-bar
                           value="0"
                           max="100"
                           aria-label="Прогресс загрузки"></progress>
-                <div class="progress-percent" id="progress-percent">0%</div>
+                <div class="progress-percent" id="progress-percent" data-upload-percent>0%</div>
+                <div class="upload-progress-status" role="status" data-upload-status></div>
             </div>
         </div>
     </div>
@@ -319,6 +320,7 @@ echo $view->layout('core/base', [
         $view->moduleAsset('files', 'polish.css'),
     ],
     'module_scripts' => [
+        $view->moduleAsset('files', 'upload-progress.js'),
         $view->moduleAsset('files', 'script.js'),
         $view->moduleAsset('files', 'quota.js'),
         $view->moduleAsset('files', 'polish.js'),

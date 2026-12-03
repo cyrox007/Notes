@@ -34,7 +34,7 @@ def measured(opener, url, method="GET", payload=None, headers=None):
     # До отключения журнала дожидаемся завершения соединений приложения.
     mysql_command("SET GLOBAL log_output='TABLE'; SET GLOBAL general_log=ON")
     try:
-        started = mysql_command("SELECT CAST(NOW(6) AS CHAR)").strip()
+        started = mysql_command("SELECT CAST(UTC_TIMESTAMP(6) AS CHAR)").strip()
         status, body, latency = request(opener, url, method, payload, headers)
         rows = general_counts(started)
         changes = {row["template"]: row["executions"] for row in rows}
@@ -78,11 +78,18 @@ def main():
     parser.add_argument("--origin", default="http://127.0.0.1:18096")
     parser.add_argument("--fixture", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--local-disposable", action="store_true",
+                        help="Разрешить профиль одноразового локального MySQL вне GitHub CI")
     args = parser.parse_args()
     if args.origin != "http://127.0.0.1:18096":
         raise SystemExit("Профиль разрешён только для локального одноразового стенда")
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        raise SystemExit("Профиль разрешён только на одноразовом стенде GitHub Actions")
+    if os.environ.get("GITHUB_ACTIONS") != "true" and not (
+        args.local_disposable and os.environ.get("PERF_FIXTURE_CONFIRM") == "WORKSPACE_PERFORMANCE_ONLY"
+        and os.environ.get("PERF_ISOLATED_STAND") == "1"
+        and os.environ.get("PERF_SQL_LOG_DISPOSABLE") == "1"
+        and os.environ.get("DBHOST") == "127.0.0.1"
+    ):
+        raise SystemExit("Профиль разрешён только в GitHub Actions или на явно подтверждённом одноразовом локальном стенде")
     if os.environ.get("DBNAME") != "fsp_http_load":
         raise SystemExit("Требуется одноразовая база fsp_http_load")
 
@@ -142,6 +149,7 @@ def main():
     report = {
         "стенд": "изолированный HTTP, один авторизованный клиент, без фоновой нагрузки",
         "схема": "fsp_http_load",
+        "commit": os.environ.get("PERF_COMMIT_SHA"),
         "источник": "общий SQL-профиль 1.3 / General Log (Query и Execute; без Prepare)",
         "ограничение": "Журнал включается лишь на время одного HTTP-ответа; "
                        "в тестовом MySQL нет посторонних клиентов. Лог удаляется "

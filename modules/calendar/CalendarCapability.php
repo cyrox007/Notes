@@ -9,7 +9,7 @@ use Modules\Calendar\Services\CalendarReminderPlanner;
 use Modules\Calendar\Services\CalendarReminderPublisher;
 use Modules\Calendar\Services\CalendarReminderScheduler;
 
-final class CalendarCapability
+final class CalendarCapability implements \Core\WorkspaceCalendarLinkTargetProvider
 {
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
@@ -64,6 +64,33 @@ final class CalendarCapability
     private function scheduler(): CalendarReminderScheduler
     {
         return $this->scheduler ??= new CalendarReminderScheduler();
+    }
+
+    public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array
+    {
+        (new \App\Services\PermissionService())->requirePermission($userId, 'calendar.use');
+        $rows = \Core\DatabaseManager::getInstance()->fetchAll(
+            "SELECT uid FROM calendar_events WHERE owner_user_id=:user AND status='active' AND title LIKE :query ORDER BY id DESC LIMIT " . max(1,min(50,$limit)),
+            [':user' => $userId, ':query' => '%' . $query . '%']);
+        return array_values($this->resolveCalendarLinkTargets($userId, array_column($rows,'uid')));
+    }
+
+    public function resolveCalendarLinkTarget(int $userId, string $uid): array
+    {
+        (new \App\Services\PermissionService())->requirePermission($userId, 'calendar.use');
+        $event = (new \Modules\Calendar\Services\CalendarEventService())->detailForUser($userId,$uid);
+        return ['uid' => $uid, 'title' => (string)$event['title'], 'subtitle' => '', 'href' => '/calendar/'];
+    }
+
+    public function resolveCalendarLinkTargets(int $userId, array $uids): array
+    {
+        if (count($uids) > 100) throw new \InvalidArgumentException('Слишком много целей');
+        $result = [];
+        foreach (array_unique($uids) as $uid) {
+            try { $result[$uid] = $this->resolveCalendarLinkTarget($userId,$uid); }
+            catch (\DomainException) { /* Недоступная цель отсутствует. */ }
+        }
+        return $result;
     }
 
     private function publisher(): CalendarReminderPublisher
