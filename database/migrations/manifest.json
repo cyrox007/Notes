@@ -90,6 +90,7 @@
     "20261203_workspace_task_watchers.sql",
     "20261203_boards_metadata.sql",
     "20261203_boards_sharing.sql",
-    "20261203_boards_objects.sql"
+    "20261203_boards_objects.sql",
+    "20261204_boards_presence.sql"
   ]
 }

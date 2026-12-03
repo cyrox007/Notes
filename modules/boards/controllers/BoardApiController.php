@@ -44,6 +44,18 @@ final class BoardApiController
         $this->respond($request, static fn (BoardMetadataService $service, int $actor): array => $service->show($actor, $uid));
     }
 
+    public function sync(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request,$uid): array {
+            $body = $request->rawJson();
+            if (!is_array($body) || count($body) !== 2 || !array_key_exists('cursor',$body)
+                || ($body['cursor'] !== null && !is_array($body['cursor'])) || !is_array($body['selection'] ?? null)) {
+                throw new InvalidArgumentException('Некорректное состояние присутствия');
+            }
+            return $service->sync($actor,$uid,$body['cursor'],$body['selection']);
+        });
+    }
+
     public function command(Request $request, string $uid): void
     {
         $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request, $uid): array {

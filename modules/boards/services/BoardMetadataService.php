@@ -82,6 +82,56 @@ final class BoardMetadataService
         return $board;
     }
 
+    /** Short-lived presence. The only persisted state remains the existing command/version path. */
+    public function sync(int $actor, string $uid, ?array $cursor, array $selection): array
+    {
+        $this->authorize($actor);
+        $this->validUid($uid);
+        if (($cursor !== null && (!array_is_list($cursor) || count($cursor) !== 2
+                || array_filter($cursor, static fn ($value) => !is_int($value) || abs($value) > 1000000)))
+            || !array_is_list($selection) || count($selection) > 20) {
+            throw new InvalidArgumentException('Некорректное состояние присутствия');
+        }
+        foreach ($selection as $objectUid) {
+            if (!is_string($objectUid)) throw new InvalidArgumentException('Некорректное выделение');
+            $this->validUid($objectUid);
+        }
+        // Conditional atomic upsert: one presence row per account, never writes document data.
+        $this->db()->execute("INSERT INTO visual_board_presence
+            (user_id,board_uid,invite_uid,cursor_x,cursor_y,selection_json,expires_at)
+            SELECT :actor,b.uid,m.invite_uid,:x,:y,:selection,DATE_ADD(CURRENT_TIMESTAMP(6),INTERVAL 14 SECOND)
+            FROM visual_boards b
+            LEFT JOIN visual_board_members m ON m.board_uid=b.uid AND m.user_id=:member
+            WHERE b.uid=:uid AND b.lifecycle_state='active' AND (b.owner_user_id=:owner OR m.user_id IS NOT NULL)
+            ON DUPLICATE KEY UPDATE board_uid=VALUES(board_uid),invite_uid=VALUES(invite_uid),
+                cursor_x=VALUES(cursor_x),cursor_y=VALUES(cursor_y),
+                selection_json=VALUES(selection_json),expires_at=VALUES(expires_at)",
+            [':actor'=>$actor,':member'=>$actor,':owner'=>$actor,':uid'=>$uid,
+                ':x'=>$cursor[0] ?? null,':y'=>$cursor[1] ?? null,':selection'=>json_encode(array_values(array_unique($selection)),JSON_THROW_ON_ERROR)]);
+        // Actor membership and peers' current grants come from the same statement. Invitations,
+        // expired rows, disabled accounts and revoked grants cannot expose peer presence.
+        $rows = $this->db()->fetchAll("SELECT b.version,b.lifecycle_state,p.user_id,p.cursor_x,p.cursor_y,p.selection_json
+            FROM visual_boards b
+            LEFT JOIN visual_board_members v ON v.board_uid=b.uid AND v.user_id=:viewer
+            LEFT JOIN (SELECT q.*,m.invite_uid AS current_invite
+                FROM visual_board_presence q JOIN users u ON u.id=q.user_id AND u.is_active=1
+                    AND u.account_status='active'
+                LEFT JOIN visual_board_members m ON m.board_uid=q.board_uid AND m.user_id=q.user_id) p
+                ON p.board_uid=b.uid AND p.user_id<>:self AND p.expires_at>CURRENT_TIMESTAMP(6)
+                    AND b.lifecycle_state='active'
+                    AND ((p.user_id=b.owner_user_id AND p.invite_uid IS NULL) OR p.current_invite=p.invite_uid)
+            WHERE b.uid=:uid AND (b.owner_user_id=:owner OR (v.user_id IS NOT NULL AND b.lifecycle_state<>'deleted'))
+            ORDER BY p.user_id LIMIT 40",[':viewer'=>$actor,':self'=>$actor,':uid'=>$uid,':owner'=>$actor]);
+        if ($rows === []) throw new DomainException('Доска не найдена или недоступна',404);
+        $peers = [];
+        foreach ($rows as $row) {
+            if ($row['user_id'] === null) break;
+            $peers[] = ['user_id'=>(int) $row['user_id'],'cursor'=>$row['cursor_x'] === null ? null : [(int) $row['cursor_x'],(int) $row['cursor_y']],
+                'selection'=>json_decode($row['selection_json'],true,16,JSON_THROW_ON_ERROR)];
+        }
+        return ['version'=>(int) $rows[0]['version'],'state'=>$rows[0]['lifecycle_state'],'peers'=>$peers];
+    }
+
     public function fileTargets(int $actor, string $query): array
     {
         $this->authorize($actor);

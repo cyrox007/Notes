@@ -37,7 +37,8 @@ $fresh = file_get_contents($root . '/database/boards_schema.sql');
 $migration = file_get_contents($root . '/database/migrations/20261203_boards_metadata.sql');
 $accessMigration = file_get_contents($root . '/database/migrations/20261203_boards_sharing.sql');
 $objectsMigration = file_get_contents($root . '/database/migrations/20261203_boards_objects.sql');
-checkBoard($fresh === $migration . "\n" . $accessMigration . "\n" . $objectsMigration, 'Расхождение новой установки и миграции');
+$presenceMigration = file_get_contents($root . '/database/migrations/20261204_boards_presence.sql');
+checkBoard($fresh === $migration . "\n" . $accessMigration . "\n" . $objectsMigration . "\n" . $presenceMigration, 'Расхождение новой установки и миграции');
 foreach (['', 'boards_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -50,7 +51,7 @@ foreach (['', 'boards_'] as $prefix) {
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,2),(4,1)");
     try {
-        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration . $objectsMigration);
+        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration . $objectsMigration . $presenceMigration);
         $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
         $db = DatabaseManager::forConnection($pdo);
         $service = new BoardMetadataService($db);
@@ -95,6 +96,9 @@ foreach (['', 'boards_'] as $prefix) {
             $service->change(1,$uid,'invite',$key,$revision,subject:2,role:$role);
         rejectBoard(404, fn () => $service->change(1,$uid,'invite','denied-disabled-boards',6,subject:3,role:'viewer'));
         $invite(6,'share-viewer-first');
+        rejectBoard(404, fn () => $guest->sync(2,$uid,[4,5],[]));
+        checkBoard($service->sync(1,$uid,null,[]) === ['version'=>7,'state'=>'active','peers'=>[]],
+            'Присутствие не должно раскрывать приглашённых или повышать версию');
         $incoming = $guest->invitations(2,1)['items'][0];
         checkBoard($guest->invitations(4,1)['items'] === [], 'Раскрыто чужое приглашение');
         rejectBoard(404, fn () => $guest->change(4,$uid,'accept','forbidden-accept',7,invitation:$incoming['invite_uid']));
@@ -111,12 +115,31 @@ foreach (['', 'boards_'] as $prefix) {
         checkBoard(in_array($uid,array_column($guest->listing(2,'active')['items'],'uid'),true),'Общая доска не видна');
         rejectBoard(403, fn () => $guest->change(2,$uid,'rename','denied-viewer-edit',9,'Нет'));
         rejectBoard(404, fn () => $guest->change(2,$uid,'revoke_member','denied-viewer-access',9,subject:1));
+        $ack = $guest->sync(2,$uid,[40,-50],[]);
+        checkBoard($ack['version'] === 9 && $ack['peers'] === [['user_id'=>1,'cursor'=>null,'selection'=>[]]],
+            'Участник не видит владельца или видит самого себя');
+        $presence = $service->sync(1,$uid,null,[]);
+        checkBoard($presence['peers'] === [['user_id'=>2,'cursor'=>[40,-50],'selection'=>[]]],
+            'Курсор не передан между соединениями');
+        rejectBoard(422, fn () => $guest->sync(2,$uid,[40,2000000],[]));
+        rejectBoard(422, fn () => $guest->sync(2,$uid,null,['invalid']));
+        rejectBoard(422, fn () => $guest->sync(2,$uid,null,array_fill(0,21,str_repeat('1',32))));
+        checkBoard($guest->sync(2,$other,null,[])['peers'] === []
+            && $service->sync(1,$uid,null,[])['peers'] === [],'Присутствие из другой доски раскрыто');
+        $guest->sync(2,$uid,[40,-50],[]);
+        $db->execute("UPDATE visual_board_presence SET expires_at='2000-01-01' WHERE user_id=2");
+        checkBoard($service->sync(1,$uid,null,[])['peers'] === [],'Истёкший курсор по-прежнему виден');
+        $guest->sync(2,$uid,[40,-50],[]);
+        $pdo->exec($presenceMigration);
         $service->change(1,$uid,'revoke_member','share-revoke-viewer',9,subject:2);
+        rejectBoard(404, fn () => $guest->sync(2,$uid,null,[]));
+        checkBoard($service->sync(1,$uid,null,[])['peers'] === [],'Курсор остался виден после отзыва');
         rejectBoard(404, $accept);
         rejectBoard(404, fn () => $guest->show(2,$uid));
         $invite(10,'share-editor-third','editor');
         $editor = $guest->invitations(2,1)['items'][0];
         $guest->change(2,$uid,'accept','share-accept-editor',11,invitation:$editor['invite_uid']);
+        checkBoard($service->sync(1,$uid,null,[])['peers'] === [],'Новое приглашение воскресило прежнее присутствие');
         rejectBoard(404, $accept);
         $guest->change(2,$uid,'rename','editor-rename-allowed',12,'Общий план');
         checkBoard($service->show(1,$uid)['title'] === 'Общий план', 'Редактирование не применено');
@@ -280,6 +303,8 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'archive','object-archive-board',$boardVersion());
         checkBoard(count($guest->show(2,$uid)['objects']) === 3,'Архив не показал объекты');
         rejectBoard(409, fn () => $service->change(1,$uid,'object_remove','object-archive-remove',$boardVersion(),objectUid:$a['uid']));
+        checkBoard($guest->sync(2,$uid,null,[]) === ['version'=>$boardVersion(),'state'=>'archived','peers'=>[]],
+            'В архивной доске видно живое присутствие');
         $service->change(1,$uid,'restore','object-restore-board',$boardVersion());
         $service->change(1,$uid,'object_remove','object-remove-shape',$boardVersion(),objectUid:$a['uid']);
         checkBoard($service->show(1,$uid)['objects'] == [$b] && count($service->show(1,$objectCopy)['objects']) === 3,
@@ -291,10 +316,11 @@ foreach (['', 'boards_'] as $prefix) {
         rejectBoard(403, $add);
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 4, 'Деактивация уничтожила доску');
         $pdo->exec('DELETE FROM users WHERE id=2');
+        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_board_presence WHERE user_id=2') === 0, 'Каскад не удалил присутствие');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=2') === 0, 'Каскад физического purge не сработал');
         echo '[OK] Личные/общие визуальные доски, приглашения, отзыв, изоляция, версии и политика аккаунта; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }
