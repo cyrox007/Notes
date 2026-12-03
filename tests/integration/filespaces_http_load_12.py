@@ -197,6 +197,24 @@ def check_streaming(origin, fixture, password):
     return results
 
 
+def check_personal_pages(origin, fixture, password):
+    opener = connect(origin, fixture["username"], password, fixture["folder_id"])
+    personal = fixture["personal_pages"]
+    counts = {}
+    for location, path in (("root", "/files/"), ("folder", f"/files/folder/{personal['folder_id']}/")):
+        expected = personal[location]
+        counts[location] = []
+        for page in (1, 2, 3):
+            status, body, _ = request(opener, f"{origin}{path}?page={page}")
+            actual = [int(value) for value in re.findall(rb'class="file-manager__item"\s+data-id="(\d+)"', body)]
+            if status != 200 or actual != expected[50 * (page - 1):50 * page]:
+                raise RuntimeError(f"{location}: нарушены границы или порядок страницы {page}: HTTP {status}, строк {len(actual)}")
+            if b"private-fixture-path" in body or b"foreign-hidden" in body or b"deleted-hidden" in body:
+                raise RuntimeError(f"{location}: выдача содержит закрытые метаданные")
+            counts[location].append(len(actual))
+    return counts
+
+
 def quantile(values, rank):
     if not values:
         return None
@@ -321,13 +339,18 @@ def main():
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--seconds", type=int, default=12)
     parser.add_argument("--check-streaming", action="store_true")
+    parser.add_argument("--check-personal-pages", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.concurrency <= 16 or not 3 <= args.seconds <= 60:
         raise SystemExit("Допустимо 1–16 клиентов и 3–60 секунд нагрузки")
     fixture = json.loads(pathlib.Path(args.fixture).read_text())
     password = os.environ["FSP_HTTP_PASSWORD"]
-    if args.check_streaming:
-        report = {"commit": os.environ.get("PERF_COMMIT_SHA"), "streams": check_streaming(args.origin, fixture, password)}
+    if args.check_personal_pages or args.check_streaming:
+        report = {"commit": os.environ.get("PERF_COMMIT_SHA")}
+        if args.check_personal_pages:
+            report["personal_pages"] = check_personal_pages(args.origin, fixture, password)
+        if args.check_streaming:
+            report["streams"] = check_streaming(args.origin, fixture, password)
         pathlib.Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
         return

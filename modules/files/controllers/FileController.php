@@ -34,20 +34,7 @@ class FileController extends Controller
         }
 
         $page = ListQuery::pageNumber($request->get('page', 1));
-        $files = FileModel::select()
-            ->where('user_id', '=', $user->id)
-            ->where('parent_id', 'IS', null)
-            ->where('is_deleted', '=', 0)
-            ->orderBy('type', 'DESC')
-            ->orderBy('name', 'ASC')
-            ->orderBy('id', 'ASC')
-            ->limit(ListQuery::PAGE_SIZE + 1)
-            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
-            ->get();
-        $hasNext = count($files) > ListQuery::PAGE_SIZE;
-        if ($hasNext) {
-            array_pop($files);
-        }
+        [$files, $hasNext] = $this->listingPage((int) $user->id, null, $page);
 
         $uploadLimits = $this->uploadLimitContext();
         $this->render_template('@files/index', [
@@ -92,20 +79,7 @@ class FileController extends Controller
         }
 
         $page = ListQuery::pageNumber($request->get('page', 1));
-        $files = FileModel::select()
-            ->where('user_id', '=', $user->id)
-            ->where('parent_id', '=', $folderId)
-            ->where('is_deleted', '=', 0)
-            ->orderBy('type', 'DESC')
-            ->orderBy('name', 'ASC')
-            ->orderBy('id', 'ASC')
-            ->limit(ListQuery::PAGE_SIZE + 1)
-            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
-            ->get();
-        $hasNext = count($files) > ListQuery::PAGE_SIZE;
-        if ($hasNext) {
-            array_pop($files);
-        }
+        [$files, $hasNext] = $this->listingPage((int) $user->id, $folderId, $page);
 
         $uploadLimits = $this->uploadLimitContext();
         $this->render_template('@files/index', [
@@ -120,6 +94,28 @@ class FileController extends Controller
             'max_upload_bytes' => $uploadLimits['configured_bytes'],
             'effective_upload_bytes' => $uploadLimits['effective_known_file_bytes'],
         ]);
+    }
+
+    /** @return array{0:array,1:bool} */
+    private function listingPage(int $userId, ?int $parentId, int $page): array
+    {
+        $files = FileModel::select('id', 'uid', 'name', 'type', 'mime_type', 'size', 'extension')
+            ->where('user_id', '=', $userId)
+            ->where('parent_id', $parentId === null ? 'IS' : '=', $parentId)
+            ->where('is_deleted', '=', 0)
+            ->orderBy('type', 'DESC')
+            ->orderBy('name', 'ASC')
+            ->orderBy('id', 'ASC')
+            ->limit(ListQuery::PAGE_SIZE + 1)
+            ->offset(($page - 1) * ListQuery::PAGE_SIZE)
+            ->get();
+
+        $hasNext = count($files) > ListQuery::PAGE_SIZE;
+        if ($hasNext) {
+            array_pop($files);
+        }
+
+        return [$files, $hasNext];
     }
 
     public function createFolder(Request $request): void

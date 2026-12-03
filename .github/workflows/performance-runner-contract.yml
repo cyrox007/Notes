@@ -12,6 +12,7 @@ on:
       - 'tests/integration/defects_http_sql_profile_12.py'
       - 'tests/integration/filespaces_http_sql_profile_12.py'
       - 'tests/integration/filespaces_http_load_12.py'
+      - 'tests/integration/filespaces_http_seed_12.php'
       - 'modules/files/**'
       - 'tests/integration/performance_runner_smoke_12.mjs'
       - '.github/workflows/performance-runner-contract.yml'
@@ -159,7 +160,7 @@ jobs:
           CSRF_ENABLED=true
           ENV
           )
-          php tests/integration/filespaces_http_seed_12.php > "$tmp/fixture.json"
+          FILES_HTTP_PAGINATION_FIXTURE=1 php tests/integration/filespaces_http_seed_12.php > "$tmp/fixture.json"
           mysql -h "$DBHOST" -P "$DBPORT" -uroot -proot "$DBNAME" -e \
             "UPDATE system_settings SET setting_value=67108864 WHERE setting_key='file_manager_max_upload_bytes'"
           php tests/support/ci_license_fixture.php
@@ -175,7 +176,7 @@ jobs:
           if [[ "$ready" != '1' ]]; then cat "$tmp/http.log" >&2; exit 1; fi
           export PERF_COMMIT_SHA="$(git rev-parse HEAD)"
           python3 tests/integration/filespaces_http_load_12.py --origin "$origin" --fixture "$tmp/fixture.json" \
-            --out "$tmp/streaming.json" --check-streaming
+            --out "$tmp/streaming.json" --check-personal-pages --check-streaming
 
       - name: Убедиться, что CI не подменяет эталонный нагрузочный стенд
         run: |
