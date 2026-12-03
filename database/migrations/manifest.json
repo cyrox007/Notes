@@ -75,6 +75,7 @@
     "20261029_defects_archive.sql",
     "20261201_file_shares_owner_created_index.sql",
     "20261201_users_active_directory_index.sql",
-    "20261201_file_space_nodes_trash_index.sql"
+    "20261201_file_space_nodes_trash_index.sql",
+    "20261203_workspaces_foundation.sql"
   ]
 }

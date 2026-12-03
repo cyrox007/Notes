@@ -1,0 +1,104 @@
+<?php
+declare(strict_types=1);
+
+$root = dirname(__DIR__, 2);
+require_once $root . '/core/RuntimeAutoloader.php';
+\Core\RuntimeAutoloader::register($root);
+require_once $root . '/core/PrefixPDO.php';
+require_once $root . '/core/WorkspaceAccessProvider.php';
+require_once $root . '/modules/workspaces/WorkspaceService.php';
+
+use Core\DatabaseManager;
+use Core\PrefixPDO;
+use Modules\Workspaces\WorkspaceService;
+
+function wsAssert(bool $ok, string $message): void {
+    if (!$ok) throw new RuntimeException($message);
+}
+function wsDenied(callable $operation): void {
+    try { $operation(); } catch (DomainException $e) {
+        wsAssert(in_array($e->getCode(), [403,404], true), 'Неверный отказ'); return;
+    }
+    throw new RuntimeException('Ожидался отказ доступа');
+}
+
+$name = getenv('TEST_DB_NAME') ?: '';
+wsAssert(str_contains($name, 'test'), 'Нужна выделенная тестовая БД');
+$dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', getenv('TEST_DB_HOST') ?: '127.0.0.1',
+    (int) (getenv('TEST_DB_PORT') ?: 3306), $name);
+$user = getenv('TEST_DB_USER') ?: 'workspace';
+$pass = getenv('TEST_DB_PASS') === false ? 'workspace' : getenv('TEST_DB_PASS');
+$options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC];
+
+foreach (['', 'test_'] as $prefix) {
+    putenv('DBPREFIX=' . $prefix);
+    $pdo = new PrefixPDO($dsn, $user, $pass, $options);
+    $db = DatabaseManager::forConnection($pdo);
+    $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active');
+        CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32));
+        CREATE TABLE permissions(id INT AUTO_INCREMENT PRIMARY KEY,code VARCHAR(96) UNIQUE,module_id VARCHAR(64),description TEXT);
+        CREATE TABLE user_roles(user_id INT,role_id INT);
+        CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
+        CREATE TABLE role_module_policies(role_id INT,module_id VARCHAR(64),policy_key VARCHAR(64),value_type VARCHAR(32),value_json TEXT);
+        INSERT INTO roles VALUES(1,'user'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
+        INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,1)");
+    try {
+        $schema = (string) file_get_contents($root . '/database/workspaces_schema.sql');
+        $migration = (string) file_get_contents($root . '/database/migrations/20261203_workspaces_foundation.sql');
+        wsAssert($schema === $migration, 'Начальная миграция расходится со схемой');
+        $pdo->exec($schema);
+        $pdo->exec($migration);
+        $pdo->exec((string) file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
+        $service = new WorkspaceService($db);
+        $uid = str_repeat('a',32);
+        wsAssert($service->create(1,$uid,'Проект','create-project-001')['version'] === 1,'Создание');
+        wsAssert($service->create(1,$uid,'Проект','create-project-001')['replayed'] === true,'Повтор создания');
+        wsDenied(fn() => $service->requireWorkspaceAccess(2,$uid));
+        $service->changeMember(1,$uid,2,'manager',1,'member-add-002');
+        $service->changeMember(1,$uid,3,'manager',2,'member-add-003');
+        wsDenied(fn() => $service->changeMember(2,$uid,3,'viewer',3,'manager-denied-003'));
+        wsDenied(fn() => $service->changeMember(2,$uid,2,'manager',3,'self-promote-002'));
+        wsDenied(fn() => $service->changeMember(2,$uid,1,null,3,'owner-denied-001'));
+        $changed = $service->changeMember(2,$uid,4,'viewer',3,'viewer-add-004');
+        wsAssert($changed['version'] === 4,'Версия состава');
+        wsAssert($service->changeMember(2,$uid,4,'viewer',3,'viewer-add-004')['replayed'] === true,'Повтор состава');
+        wsDenied(fn() => $service->requireWorkspaceAccess(4,$uid,true));
+        wsAssert($service->requireWorkspaceAccess(4,$uid)['role'] === 'viewer','Чтение наблюдателем');
+        wsAssert($service->changeMember(1,$uid,5,'member',3,'stale-member-005')['error'] === 'version_conflict','Конфликт версии');
+        $service->changeMember(1,$uid,2,null,4,'revoke-manager-002');
+        wsDenied(fn() => $service->changeMember(2,$uid,4,'viewer',3,'viewer-add-004'));
+        wsDenied(fn() => $service->requireWorkspaceAccess(2,$uid));
+        $pdo->exec('DELETE FROM role_permissions');
+        wsDenied(fn() => $service->requireWorkspaceAccess(1,$uid));
+        $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+        $pdo->exec("UPDATE users SET account_status='blocked' WHERE id=1");
+        wsDenied(fn() => $service->create(1,$uid,'Проект','create-project-001'));
+        $pdo->exec("UPDATE users SET account_status='active' WHERE id=1");
+
+        // Отдельное соединение не может обойти блокировку пространства при отзыве/изменении состава.
+        $other = new PrefixPDO($dsn,$user,$pass,$options);
+        $other->exec('SET SESSION innodb_lock_wait_timeout=1');
+        $pdo->beginTransaction();
+        $pdo->query("SELECT uid FROM project_workspaces WHERE uid='" . $uid . "' FOR UPDATE")->fetch();
+        try {
+            try {
+                (new WorkspaceService(DatabaseManager::forConnection($other)))
+                    ->changeMember(1,$uid,5,'member',5,'concurrent-member-005');
+                throw new RuntimeException('Вторая транзакция обошла блокировку');
+            } catch (PDOException $e) { wsAssert((int) ($e->errorInfo[1] ?? 0) === 1205,'Ожидался timeout блокировки'); }
+        } finally { $pdo->rollBack(); }
+        wsAssert($service->changeMember(1,$uid,5,'member',5,'concurrent-member-005')['version'] === 6,'Повтор после отката');
+        $pdo->exec("INSERT INTO role_module_policies VALUES(1,'workspaces','max_members','int','4')");
+        // Владелец и три участника уже занимают весь лимит. Отказ не оставляет квитанции.
+        wsDenied(fn() => $service->changeMember(1,$uid,2,'member',6,'limited-member-002'));
+        wsAssert((int)$db->fetchValue("SELECT COUNT(*) FROM mutation_commands WHERE command_id='limited-member-002'") === 0,'Квитанция не откатилась');
+        $pdo->exec('DELETE FROM role_module_policies');
+        $service->changeMember(1,$uid,2,'member',6,'limited-member-002');
+        wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
+        echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
+    } finally {
+        foreach (['project_workspace_members','project_workspaces','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+            $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
+        }
+    }
+}

@@ -39,8 +39,9 @@ function runtimeCompositionAssert(bool $condition, string $message): void
     }
 }
 
-$expected = ['admin', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits'];
+$expected = ['admin', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
 $providerClasses = [
+    'workspaces' => 'Modules\\Workspaces\\WorkspaceRuntimeProvider',
     'calendar' => 'Modules\\Calendar\\CalendarRuntimeProvider',
     'defects' => 'Modules\\Defects\\DefectsRuntimeProvider',
     'admin' => 'Modules\\Admin\\AdminRuntimeProvider',

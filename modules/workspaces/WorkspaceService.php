@@ -1,0 +1,119 @@
+<?php
+declare(strict_types=1);
+namespace Modules\Workspaces;
+
+use App\Services\PermissionService;
+use App\Services\RolePolicyService;
+use Core\DatabaseManager;
+use Core\MutationCommandStore;
+use Core\WorkspaceAccessProvider;
+use DomainException;
+use InvalidArgumentException;
+use Throwable;
+
+/** Все изменения состава сериализуются строкой пространства, квитанция — в той же транзакции. */
+final class WorkspaceService implements WorkspaceAccessProvider
+{
+    public function __construct(private ?DatabaseManager $db = null) {}
+    private function db(): DatabaseManager { return $this->db ??= DatabaseManager::getInstance(); }
+
+    public function requireWorkspaceAccess(int $actorId, string $uid, bool $write = false): array
+    {
+        $this->validateUid($uid);
+        (new PermissionService($this->db()))->requirePermission($actorId, 'workspaces.use');
+        $row = $this->db()->fetchOne('SELECT w.uid,w.name,w.version,w.owner_user_id,m.role
+            FROM project_workspaces w LEFT JOIN project_workspace_members m
+            ON m.workspace_uid=w.uid AND m.user_id=:actor WHERE w.uid=:uid',
+            [':actor' => $actorId, ':uid' => $uid]);
+        if (!$row || ((int) $row['owner_user_id'] !== $actorId && $row['role'] === null)) {
+            throw new DomainException('Пространство не найдено или недоступно', 404);
+        }
+        $role = (int) $row['owner_user_id'] === $actorId ? 'owner' : (string) $row['role'];
+        if ($write && $role === 'viewer') throw new DomainException('Изменение пространства недоступно', 403);
+        return ['uid' => $uid, 'name' => (string) $row['name'], 'version' => (int) $row['version'], 'role' => $role];
+    }
+
+    /** Клиент задаёт UID, чтобы потерянный ответ создания можно было безопасно повторить. */
+    public function create(int $actorId, string $uid, string $name, string $commandId): array
+    {
+        $this->validateUid($uid);
+        $name = trim($name);
+        if ($name === '' || mb_strlen($name) > 160) throw new InvalidArgumentException('Название: от 1 до 160 символов');
+        $db = $this->db();
+        (new PermissionService($db))->requirePermission($actorId, 'workspaces.use');
+        $commands = new MutationCommandStore();
+        $hash = $commands->requestHash(['uid' => $uid, 'name' => $name]);
+        $db->beginTransaction();
+        try {
+            // Существующая строка сначала закрывает повтор для отозванного владельца.
+            $existing = $db->fetchOne('SELECT owner_user_id FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
+            if ($existing && (int) $existing['owner_user_id'] !== $actorId) throw new DomainException('Пространство недоступно', 404);
+            $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces', 'workspace.create', 'workspace', $uid, $hash);
+            if (!$receipt['owner']) {
+                $result = $commands->storedResponse($receipt['record']);
+            } else {
+                if ($existing) throw new DomainException('Идентификатор пространства занят', 409);
+                $db->execute('INSERT INTO project_workspaces(uid,owner_user_id,name,version) VALUES(:uid,:owner,:name,1)',
+                    [':uid' => $uid, ':owner' => $actorId, ':name' => $name]);
+                $result = ['success' => true, 'uid' => $uid, 'version' => 1];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'], MutationCommandStore::STATUS_APPLIED, $result, 1);
+            }
+            $db->endTransaction();
+            return $result;
+        } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
+    }
+
+    public function changeMember(int $actorId, string $uid, int $targetId, ?string $role, int $expectedVersion, string $commandId): array
+    {
+        $this->validateUid($uid);
+        if ($targetId < 1 || $expectedVersion < 1 || !in_array($role, [null, 'manager', 'member', 'viewer'], true)) {
+            throw new InvalidArgumentException('Некорректная команда членства');
+        }
+        $db = $this->db();
+        $commands = new MutationCommandStore();
+        $hash = $commands->requestHash(['target' => $targetId, 'role' => $role, 'expected_version' => $expectedVersion]);
+        $db->beginTransaction();
+        try {
+            $workspace = $db->fetchOne('SELECT owner_user_id FROM project_workspaces WHERE uid=:uid FOR UPDATE', [':uid' => $uid]);
+            $access = $this->requireWorkspaceAccess($actorId, $uid);
+            $actual = $db->fetchValue('SELECT role FROM project_workspace_members WHERE workspace_uid=:uid AND user_id=:target',
+                [':uid' => $uid, ':target' => $targetId]);
+            if (!$workspace || $targetId === (int) $workspace['owner_user_id']) throw new DomainException('Нельзя изменить владельца командой членства', 403);
+            $leaving = $targetId === $actorId && $role === null;
+            if (!$leaving && ($access['role'] !== 'owner' && ($access['role'] !== 'manager' || $actual === 'manager' || $role === 'manager'))) {
+                throw new DomainException('Управление этой ролью недоступно', 403);
+            }
+            $receipt = $commands->acquire($db, 'user:' . $actorId, $commandId, 'workspaces', 'workspace.member', 'workspace', $uid, $hash);
+            if (!$receipt['owner']) {
+                $result = $commands->storedResponse($receipt['record']);
+            } elseif ($expectedVersion !== $access['version']) {
+                $result = ['success' => false, 'error' => 'version_conflict', 'current_version' => $access['version']];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'], MutationCommandStore::STATUS_CONFLICT, $result, $access['version']);
+            } else {
+                if ($role !== null) {
+                    (new PermissionService($db))->requirePermission($targetId, 'workspaces.use');
+                    if ($actual === null) {
+                        $count = (int) $db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE workspace_uid=:uid', [':uid' => $uid]);
+                        $limit = (int) (new RolePolicyService($db))->effectiveValue($actorId, 'workspaces', 'max_members');
+                        if ($count + 2 > min(1000, $limit > 0 ? $limit : 1000)) throw new DomainException('Достигнут лимит участников', 403);
+                    }
+                    $db->execute('INSERT INTO project_workspace_members(workspace_uid,user_id,role) VALUES(:uid,:target,:role)
+                        ON DUPLICATE KEY UPDATE role=VALUES(role)', [':uid' => $uid, ':target' => $targetId, ':role' => $role]);
+                } else {
+                    $db->execute('DELETE FROM project_workspace_members WHERE workspace_uid=:uid AND user_id=:target', [':uid' => $uid, ':target' => $targetId]);
+                }
+                $db->execute('UPDATE project_workspaces SET version=version+1 WHERE uid=:uid', [':uid' => $uid]);
+                $version = $access['version'] + 1;
+                $result = ['success' => true, 'uid' => $uid, 'version' => $version];
+                $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'], MutationCommandStore::STATUS_APPLIED, $result, $version);
+            }
+            $db->endTransaction();
+            return $result;
+        } catch (Throwable $e) { $db->endTransaction(false); throw $e; }
+    }
+
+    private function validateUid(string $uid): void
+    {
+        if (preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1) throw new InvalidArgumentException('Некорректный идентификатор пространства');
+    }
+}
