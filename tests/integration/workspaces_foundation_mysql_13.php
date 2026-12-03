@@ -495,6 +495,136 @@ $user = getenv('TEST_DB_USER') ?: 'workspace';
 $pass = getenv('TEST_DB_PASS') === false ? 'workspace' : getenv('TEST_DB_PASS');
 $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC];
 
+function wsSharedTaskLinks(PrefixPDO $pdo, DatabaseManager $db, string $root): void
+{
+    $schema = (string) file_get_contents($root . '/database/tasks_schema.sql');
+    foreach (['task_boards', 'task_board_members', 'task_board_items'] as $table) {
+        wsAssert(preg_match('/CREATE TABLE IF NOT EXISTS \x60'. $table .'\x60[\s\S]+?;/', $schema, $match) === 1,
+            'Схема исходной доски отсутствует');
+        $pdo->exec($match[0]);
+    }
+
+    $board = str_repeat('6', 32);
+    $privateBoard = str_repeat('7', 32);
+    $publicBoard = str_repeat('8', 32);
+    $task = str_repeat('a', 32);
+    $privateTask = str_repeat('b', 32);
+    $publicTask = str_repeat('c', 32);
+    $personalTask = str_repeat('b', 32); // Одинаковый UID разных типов не смешивает источники.
+    $personalOnly = str_repeat('e', 32);
+    $pdo->exec("INSERT INTO tasks VALUES (2,'$personalOnly',1,'Только личная задача','pending','low',NULL,0,NOW())");
+    $pdo->exec("INSERT INTO task_boards(id,uid,owner_user_id,name,audience) VALUES
+        (1,'$board',1,'member audience','members'),(2,'$privateBoard',1,'private','members'),
+        (3,'$publicBoard',1,'all authorized','all_active')");
+    $pdo->exec("INSERT INTO task_board_members(board_id,user_id) VALUES (1,2),(1,3),(2,1)");
+    $pdo->exec("INSERT INTO task_board_items(uid,board_id,creator_user_id,title,description) VALUES
+        ('$task',1,1,'Общая задача','Скрытое описание'),('$privateTask',2,1,'Частная доска','Частное описание'),
+        ('$publicTask',3,1,'Задача открытой доски','Скрытое описание')");
+
+    $runtime = (static fn (string $file) => require $file)($root . '/modules/tasks/runtime.php');
+    $sourceCaps = $runtime->capabilities();
+    wsAssert($sourceCaps['workspace.tasks.shared-task-links'] instanceof \Core\WorkspaceCalendarLinkTargetProvider
+        && $sourceCaps['workspace.tasks.calendar-links'] instanceof \Modules\Tasks\TasksCalendarLinkProvider,
+        'Отдельный optional-поставщик в реальном Tasks runtime');
+    $registry = new \Core\ModuleCapabilityRegistry();
+    $registry->register('tasks', 'workspace.tasks.shared-task-links', new \Modules\Tasks\SharedTaskLinkProvider($db));
+    $registry->register('tasks', 'workspace.tasks.calendar-links', new \Modules\Tasks\TasksCalendarLinkProvider($db));
+    $registry->seal();
+    $service = new WorkspaceService($db, $registry);
+    $withoutTasks = new WorkspaceService($db, new \Core\ModuleCapabilityRegistry());
+    $other = str_repeat('ab', 16);
+    $project = str_repeat('f', 32);
+    $reject = static function (int $code, callable $call): void {
+        try {
+            $call();
+            throw new RuntimeException('Источник или связь открылись без права');
+        } catch (DomainException $error) {
+            wsAssert($error->getCode() === $code, 'Неожиданный код закрытия связи: ' . $error->getCode());
+        }
+    };
+    $base = getenv('BASE_PATH');
+    try {
+        putenv('BASE_PATH=/nested/team/');
+        $service->create(1,$project,'Первое пространство','shared-link-project-a');
+        $service->create(1,$other,'Другое пространство','shared-link-project-b');
+        $service->changeMember(1,$project,2,'member',1,'shared-link-grant-2');
+        $service->changeMember(1,$project,4,'member',2,'shared-link-grant-4');
+        $reject(404, fn() => $service->changeResourceLink(3,$project,'shared_task',$task,true,3,'shared-link-no-project'));
+        $reject(404, fn() => $service->changeResourceLink(4,$project,'shared_task',$task,true,3,'shared-link-no-source'));
+        $reject(404, fn() => $service->changeResourceLink(1,$project,'shared_task',$privateTask,true,3,'shared-link-private'));
+        $reject(404, fn() => $service->changeResourceLink(1,$project,'shared_task',$personalOnly,true,3,'shared-link-personal-only'));
+        wsAssert((new \App\Services\TaskBoardService($db))->taskForUser(1,$privateTask)['title'] === 'Частная доска',
+            'Исходный Tasks сохраняет доступ владельца к своей закрытой доске');
+        wsAssert($registry->require('workspace.tasks.calendar-links')->resolveCalendarLinkTarget(1,$personalTask)['title'] === 'Личная задача',
+            'Старый тип работает только с личной задачей, даже при совпадающем UID');
+        $reject(404, fn() => $withoutTasks->changeResourceLink(1,$project,'shared_task',$task,true,3,'shared-link-disabled'));
+
+        $attach = fn() => $service->changeResourceLink(2,$project,'shared_task',$task,true,3,'shared-link-attach');
+        wsAssert($attach()['version'] === 4 && $attach()['replayed'] === true, 'Разрешённое добавление и повтор без второй записи');
+        $expected = [['type'=>'shared_task','uid'=>$task,'title'=>'Общая задача','subtitle'=>'',
+            'href'=>'/tasks/boards/?board='.$board.'&task='.$task]];
+        wsAssert($service->resourceLinks(1,$project) === $expected && $service->resourceLinks(2,$project) === $expected,
+            'Пересечение двух ACL и минимальная карточка');
+        $router = \Core\Router::getInstance();
+        if ($router->getRoute('task_boards') === '') $runtime->registerRoutes($router);
+        wsAssert('/nested/team' . parse_url($expected[0]['href'], PHP_URL_PATH) === $router->getRoute('task_boards'),
+            'BASE_PATH применяется один раз и совпадает с реальным маршрутом Tasks');
+        putenv('BASE_PATH=/');
+        wsAssert($service->resourceLinks(1,$project) === $expected, 'Поставщик не добавляет префикс установки');
+        putenv('BASE_PATH=/nested/team/');
+        require_once $root . '/modules/calendar/services/CalendarLinkService.php';
+        $calendarLinks = new \Modules\Calendar\Services\CalendarLinkService($db,$registry);
+        $personalChoices = $calendarLinks->targetOptions(1,'task');
+        $personalTitles = array_column($personalChoices['targets'],'title');
+        sort($personalTitles);
+        wsAssert($personalTitles === ['Личная задача','Только личная задача'],
+            'Поиск Calendar не раскрывает общую задачу');
+        try {
+            $calendarLinks->targetOptions(1,'shared_task');
+            throw new RuntimeException('Calendar не должен принимать новый тип');
+        } catch (InvalidArgumentException) {}
+        $reject(404, fn() => $service->resourceLinks(3,$project));
+        wsAssert($service->resourceLinks(4,$project) === [] && $withoutTasks->resourceLinks(1,$project) === [],
+            'Нет названия, UID и счётчика без исходного ACL или состава модуля');
+
+        $service->changeResourceLink(1,$other,'shared_task',$publicTask,true,1,'shared-link-alt-project');
+        wsAssert($service->resourceLinks(1,$project) === $expected && $service->resourceLinks(1,$other)[0]['uid'] === $publicTask,
+            'Не выдавать ссылки другого пространства');
+        $pdo->exec("INSERT INTO roles VALUES(8,'workspace_only');
+            INSERT INTO role_permissions SELECT 8,id FROM permissions WHERE code='workspaces.use';
+            UPDATE user_roles SET role_id=8 WHERE user_id=2");
+        wsAssert($service->showWorkspace(2,$project)['role'] === 'member' && $service->resourceLinks(2,$project) === [],
+            'Отзыв tasks.use закрывает цель при действующих членствах обоих модулей');
+        $reject(403, $attach);
+        $pdo->exec('UPDATE user_roles SET role_id=1 WHERE user_id=2');
+        $pdo->exec('DELETE FROM task_board_members WHERE board_id=1 AND user_id=2');
+        wsAssert($service->resourceLinks(2,$project) === [], 'Отзыв исходных прав скрывает цель');
+        $reject(404, $attach);
+        $pdo->exec('INSERT INTO task_board_members(board_id,user_id) VALUES (1,2)');
+        $service->changeMember(1,$project,2,null,4,'shared-link-revoke-project');
+        $reject(404, $attach);
+        $reject(404, fn() => $service->resourceLinks(2,$project));
+
+        $pdo->exec("UPDATE task_board_items SET is_deleted=1 WHERE uid='$task'");
+        wsAssert($service->resourceLinks(1,$project) === [], 'Удалённая исходная задача не раскрывается');
+        $pdo->exec("UPDATE task_board_items SET is_deleted=0 WHERE uid='$task'");
+        $pdo->exec('UPDATE task_boards SET is_archived=1 WHERE id=1');
+        wsAssert($service->resourceLinks(1,$project) === [], 'Закрытая исходная доска не раскрывается');
+        $pdo->exec('UPDATE task_boards SET is_archived=0 WHERE id=1');
+        $pdo->exec('DELETE FROM task_board_members WHERE board_id=1');
+        wsAssert($service->resourceLinks(1,$project) === [], 'Перевод доски в режим только владельца скрывает ранее связанную цель');
+        $detach = fn() => $withoutTasks->changeResourceLink(1,$project,'shared_task',$task,false,5,'shared-link-detach');
+        wsAssert($detach()['version'] === 6 && $detach()['replayed'] === true,
+            'Владелец снимает известную ссылку даже при выключенном источнике');
+        wsAssert((int) $db->fetchValue('SELECT COUNT(*) FROM task_board_items') === 3
+            && (int) $db->fetchValue('SELECT COUNT(*) FROM project_workspace_links WHERE workspace_uid=:id', [':id'=>$project]) === 0,
+            'Снятие не изменило ни одной исходной задачи');
+        $pdo->exec("DELETE FROM tasks WHERE uid='$personalOnly'");
+    } finally {
+        putenv($base === false ? 'BASE_PATH' : 'BASE_PATH='.$base);
+    }
+}
+
 function wsAccountAdmin(DatabaseManager $db): \App\Services\AdminUserService
 {
     $registry = new \Core\ModuleCapabilityRegistry();
@@ -796,6 +926,8 @@ foreach (['', 'test_'] as $prefix) {
             INSERT INTO roles VALUES(2,'admin'); INSERT INTO users(id) VALUES(6); INSERT INTO user_roles VALUES(6,2);
             INSERT INTO permissions(code,module_id,description) VALUES('admin.users.manage','admin','Проверка');
             INSERT INTO role_permissions SELECT 2,id FROM permissions WHERE code='admin.users.manage'");
+        wsSharedTaskLinks($pdo, $db, $root);
+        echo '[OK] Связь общей задачи: два ACL, отдельный источник, отзыв, повторы и BASE_PATH; DBPREFIX=' . $prefix . PHP_EOL;
         $passwordHash = password_hash('workspaces-test-profile-password', PASSWORD_BCRYPT);
         $prepareProfile = $pdo->prepare("UPDATE users SET password_hash=?,username=CONCAT('profile-',id), role=999 WHERE id IN (1,4)");
         $prepareProfile->execute([$passwordHash]);
@@ -824,7 +956,7 @@ foreach (['', 'test_'] as $prefix) {
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }
