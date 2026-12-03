@@ -68,7 +68,7 @@ ob_start();
                             <option value="sticky">Стикер</option><option value="text">Текст</option>
                             <option value="rectangle">Прямоугольник</option><option value="ellipse">Овал</option>
                             <option value="diamond">Ромб</option><option value="line">Линия</option>
-                            <option value="arrow">Стрелка</option><option value="connector">Соединитель</option>
+                            <option value="arrow">Стрелка</option><option value="stroke">Карандаш</option><option value="connector">Соединитель</option>
                         </select>
                     </label>
                     <label>Цвет
@@ -87,13 +87,34 @@ ob_start();
                         <label>Из <select name="from"></select></label>
                         <label>В <select name="to"></select></label>
                     </span>
+                    <span data-board-object-geometry hidden>
+                        <label>Ширина <input type="number" name="width" min="24" max="1600" step="1"></label>
+                        <label>Высота <input type="number" name="height" min="24" max="1600" step="1"></label>
+                        <label>Поворот, ° <input type="number" name="rotation" min="-180" max="180" step="1"></label>
+                    </span>
                     <button class="ui-button ui-button--primary" type="submit" data-board-object-save>Добавить в центр</button>
                     <button class="ui-button ui-button--secondary" type="button" data-board-object-place>Поставить на холсте</button>
                     <button class="ui-button ui-button--danger" type="button" data-board-object-remove hidden>Удалить объект</button>
+                    <div data-board-object-tools hidden>
+                        <label>Добавить к выделению <select name="additional" aria-label="Добавить к выделению"></select></label>
+                        <button class="ui-button ui-button--secondary" type="button" data-board-object-select-add>Добавить</button>
+                        <label>Действие <select name="operation">
+                            <option value="duplicate">Копировать</option><option value="group">Группировать</option><option value="ungroup">Разгруппировать</option>
+                            <option value="lock">Заблокировать</option><option value="unlock">Разблокировать</option>
+                            <option value="grow">Увеличить на 20%</option><option value="shrink">Уменьшить на 20%</option>
+                            <option value="turnLeft">Повернуть влево на 15°</option><option value="turnRight">Повернуть вправо на 15°</option>
+                            <option value="front">На передний план</option><option value="back">На задний план</option>
+                            <option value="left">По левому краю</option><option value="centerX">По центру (горизонталь)</option><option value="right">По правому краю</option>
+                            <option value="top">По верхнему краю</option><option value="centerY">По центру (вертикаль)</option><option value="bottom">По нижнему краю</option>
+                            <option value="spreadX">Распределить по горизонтали</option><option value="spreadY">Распределить по вертикали</option>
+                        </select></label>
+                        <button class="ui-button ui-button--secondary" type="button" data-board-object-operate>Применить к выделению</button>
+                        <output data-board-object-selection aria-live="polite"></output>
+                    </div>
                     <p role="status" data-board-object-hint></p>
                 </fieldset>
             </form>
-            <p id="visualBoardViewportHelp">Перетащите холст или используйте стрелки. Прокрутка перемещает холст. Для масштаба используйте Ctrl и колесо, щипок на тачпаде или экране либо кнопки. Нажмите Esc, чтобы выйти к кнопкам.</p>
+            <p id="visualBoardViewportHelp">Перетащите холст или используйте стрелки. Прокрутка перемещает холст. Для масштаба используйте Ctrl и колесо, щипок на тачпаде или экране либо кнопки. По объекту: щелчок выделяет, Shift + щелчок добавляет или убирает из выделения, перетаскивание перемещает. Нажмите Esc, чтобы выйти к кнопкам.</p>
             <div class="board-viewport__surface" data-board-surface tabindex="0" role="region"
                  aria-label="Бесконечный холст" aria-describedby="visualBoardViewportHelp">
                 <svg class="board-viewport__world" aria-hidden="true">

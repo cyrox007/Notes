@@ -76,14 +76,15 @@ final class BoardMetadataService
     public function change(int $actor, string $uid, string $action, string $commandId,
         ?int $expectedVersion = null, ?string $title = null, ?string $copyUid = null,
         ?int $subject = null, ?string $role = null, ?string $invitation = null,
-        ?array $object = null, ?string $objectUid = null): array
+        ?array $object = null, ?string $objectUid = null, ?array $objectBatch = null): array
     {
         $this->validUid($uid);
         $accessActions = ['invite','accept','revoke_invitation','revoke_member'];
-        $objectAction = in_array($action, ['object_save','object_remove'], true);
+        $objectAction = in_array($action, ['object_save','object_remove','object_batch'], true);
         $editorAction = $action === 'rename' || $objectAction;
-        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete','object_save','object_remove',...$accessActions], true)
+        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete','object_save','object_remove','object_batch',...$accessActions], true)
             || (($action === 'object_save') !== ($object !== null))
+            || (($action === 'object_batch') !== ($objectBatch !== null))
             || (($action === 'object_remove') !== ($objectUid !== null))
             || (in_array($action, ['invite','revoke_invitation','revoke_member'], true) !== ($subject !== null))
             || ($subject !== null && ($subject < 1 || $subject === $actor))
@@ -104,11 +105,13 @@ final class BoardMetadataService
         $access = new BoardAccessService($this->db());
         $objects = new BoardObjectService($this->db());
         if ($object !== null) $object = $objects::normalize($object);
+        if ($objectBatch !== null) $objectBatch = $objects::normalizeBatch($objectBatch);
         if ($objectUid !== null) $objects::uid($objectUid);
         $commands = new MutationCommandStore();
         $hash = $commands->requestHash(['uid'=>$uid,'title'=>$title,'copy_uid'=>$copyUid,'version'=>$expectedVersion]
             + (in_array($action, $accessActions, true) ? ['subject'=>$subject,'role'=>$role,'invitation'=>$invitation] : [])
-            + ($objectAction ? ['object'=>$object,'object_uid'=>$objectUid] : []));
+            + ($objectAction ? ['object'=>$object,'object_uid'=>$objectUid] : [])
+            + ($objectBatch === null ? [] : ['objects'=>$objectBatch]));
         $this->db()->beginTransaction();
         try {
             (new AccountStateTransaction($this->db()))->lockAccounts($subject === null ? [$actor] : [$actor,$subject], false);
@@ -172,6 +175,7 @@ final class BoardMetadataService
                     $state = 'active';
                 } elseif ($objectAction) {
                     if ($object !== null) $objects->put($uid,$object);
+                    elseif ($objectBatch !== null) $objects->putBatch($uid,$objectBatch);
                     else $objects->remove($uid,$objectUid);
                     $this->db()->execute('UPDATE visual_boards SET version=version+1 WHERE uid=:uid', [':uid'=>$uid]);
                     $target = $uid;
@@ -199,7 +203,8 @@ final class BoardMetadataService
                     $version = (int) $row['version'] + 1;
                 }
                 $out = ['success'=>true,'uid'=>$target,'state'=>$state,'version'=>$version];
-                if ($objectAction) $out['object_uid'] = $object['uid'] ?? $objectUid;
+                if ($objectBatch !== null) $out['object_uids'] = array_column($objectBatch,'uid');
+                elseif ($objectAction) $out['object_uid'] = $object['uid'] ?? $objectUid;
                 if (isset($affectedUser)) {
                     $out += ['access_subject'=>$affectedUser,'access_role'=>$affectedRole];
                 }

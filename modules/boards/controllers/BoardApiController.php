@@ -47,6 +47,7 @@ final class BoardApiController
                 'create' => ['title'],
                 'rename' => ['expected_version','title'],
                 'object_save' => ['expected_version','object'],
+                'object_batch' => ['expected_version','objects'],
                 'object_remove' => ['expected_version','object_uid'],
                 'duplicate' => ['expected_version','copy_uid'],
                 'archive','restore','delete' => ['expected_version'],
@@ -63,6 +64,7 @@ final class BoardApiController
                 || (in_array('subject', $expected, true) && !is_int($body['subject']))
                 || (in_array('role', $expected, true) && !is_string($body['role']))
                 || (in_array('object', $expected, true) && !is_array($body['object']))
+                || (in_array('objects', $expected, true) && !is_array($body['objects']))
                 || (in_array('object_uid', $expected, true) && !is_string($body['object_uid']))
                 || (in_array('invitation', $expected, true) && !is_string($body['invitation']))) {
                 throw new InvalidArgumentException('Некорректные поля команды');
@@ -70,7 +72,7 @@ final class BoardApiController
             return $service->change($actor, $uid, $action, $body['command_id'],
                 $body['expected_version'] ?? null, $body['title'] ?? null, $body['copy_uid'] ?? null,
                 $body['subject'] ?? null, $body['role'] ?? null, $body['invitation'] ?? null,
-                $body['object'] ?? null, $body['object_uid'] ?? null);
+                $body['object'] ?? null, $body['object_uid'] ?? null, $body['objects'] ?? null);
         });
     }
 
