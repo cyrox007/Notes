@@ -7,6 +7,7 @@ ob_start();
          data-invitations-url="<?= $view->e($view->route('boards_invitations')) ?>"
          data-file-targets-url="<?= $view->e($view->route('boards_file_targets')) ?>"
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
+         data-discussions-url="<?= $view->e($view->route('boards_discussions', ['uid'=>'BOARD_UID'])) ?>"
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
          data-sync-url="<?= $view->e($view->route('boards_sync', ['uid'=>'BOARD_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('boards_command', ['uid'=>'BOARD_UID'])) ?>">
@@ -196,6 +197,38 @@ ob_start();
                 </svg>
             </button>
         </section>
+        <details data-board-discussions hidden>
+            <summary>Обсуждения на доске</summary>
+            <p data-board-discussion-status role="status" aria-live="polite"></p>
+            <form data-board-thread-create hidden>
+                <fieldset disabled>
+                    <legend>Новое обсуждение</legend>
+                    <label>Объект или область <select name="anchor" required></select></label>
+                    <label>Комментарий <textarea name="body" required maxlength="2000" rows="3"></textarea></label>
+                    <button class="ui-button ui-button--primary" type="submit">Начать обсуждение</button>
+                </fieldset>
+            </form>
+            <ul data-board-thread-list></ul>
+            <button type="button" class="ui-button ui-button--secondary" data-board-thread-prev hidden>Предыдущие обсуждения</button>
+            <button type="button" class="ui-button ui-button--secondary" data-board-thread-next hidden>Следующие обсуждения</button>
+            <section data-board-thread-detail hidden aria-label="Выбранное обсуждение">
+                <h3 data-board-thread-anchor></h3>
+                <p data-board-thread-state></p>
+                <p data-board-thread-author></p>
+                <p class="board-discussion__text" data-board-thread-body></p>
+                <ol data-board-thread-replies></ol>
+                <button type="button" class="ui-button ui-button--secondary" data-board-reply-prev hidden>Более новые ответы</button>
+                <button type="button" class="ui-button ui-button--secondary" data-board-reply-next hidden>Более ранние ответы</button>
+                <button type="button" class="ui-button ui-button--secondary" data-board-thread-toggle hidden>Закрыть обсуждение</button>
+                <form data-board-thread-reply hidden>
+                    <fieldset disabled>
+                        <legend>Ответить</legend>
+                        <label>Ответ <textarea name="body" required maxlength="2000" rows="3"></textarea></label>
+                        <button class="ui-button ui-button--primary" type="submit">Отправить ответ</button>
+                    </fieldset>
+                </form>
+            </section>
+        </details>
         <form data-board-edit>
             <fieldset disabled>
                 <legend>Действия с доской</legend>

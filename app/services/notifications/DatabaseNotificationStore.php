@@ -43,7 +43,9 @@ final class DatabaseNotificationStore implements NotificationStore
             $eventId = $this->persistEvent($event);
             $eligibleUserIds = $this->recipientResolver->eligibleUserIds($event->recipientUserIds);
             $notificationIdsByUser = $this->persistRecipients($eventId, $event, $eligibleUserIds);
-            $this->deliveryQueue->enqueueForEvent($event, $notificationIdsByUser);
+            if (!NotificationEvent::isInAppOnly($event->category)) {
+                $this->deliveryQueue->enqueueForEvent($event, $notificationIdsByUser);
+            }
             if ($ownsTransaction) {
                 $this->db->endTransaction(true);
             }

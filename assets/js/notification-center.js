@@ -25,7 +25,8 @@
         'system.storage': 'Хранилище',
         'security.policy': 'Безопасность',
         'messenger.realtime': 'Связь Messenger',
-        'messenger.messages': 'Новые сообщения Messenger'
+        'messenger.messages': 'Новые сообщения Messenger',
+        'boards.discussions': 'Обсуждения на досках'
     };
     const IMPORTANCE_LABELS = {
         low: 'Низкая',
@@ -589,6 +590,10 @@
         const internal = node('span', 'workspace-notification-preference__required', 'В Workspace · всегда');
         header.appendChild(internal);
         card.appendChild(header);
+        if (subscription.in_app_only === true) {
+            card.appendChild(node('small', '', 'Для этой категории нет внешней доставки.'));
+            return card;
+        }
 
         const external = switchControl('Внешняя доставка', 'Разрешить дополнительные каналы для этой категории.', subscription.external_enabled === true);
         card.appendChild(external.wrap);

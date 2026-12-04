@@ -56,6 +56,16 @@ final class BoardApiController
         });
     }
 
+    public function discussions(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request,$uid): array {
+            $thread = $request->get('thread',null);
+            $page = filter_var($request->get('page','1'),FILTER_VALIDATE_INT);
+            if (($thread !== null && !is_string($thread)) || $page === false) throw new InvalidArgumentException('Некорректный фильтр обсуждений');
+            return $service->discussions($actor,$uid,$thread,$page);
+        });
+    }
+
     public function command(Request $request, string $uid): void
     {
         $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request, $uid): array {
@@ -76,6 +86,9 @@ final class BoardApiController
                 'invite' => ['expected_version','subject','role'],
                 'accept' => ['expected_version','invitation'],
                 'revoke_invitation','revoke_member' => ['expected_version','subject'],
+                'thread_open' => ['expected_version','thread_uid','anchor_uid','comment'],
+                'thread_reply' => ['expected_version','thread_uid','comment'],
+                'thread_resolve','thread_reopen' => ['expected_version','thread_uid'],
                 default => throw new InvalidArgumentException('Неизвестная команда'),
             };
             $keys = ['action','command_id',...$expected];
@@ -89,13 +102,17 @@ final class BoardApiController
                 || (in_array('objects', $expected, true) && !is_array($body['objects']))
                 || (in_array('remove_uids', $expected, true) && !is_array($body['remove_uids']))
                 || (in_array('object_uid', $expected, true) && !is_string($body['object_uid']))
+                || (in_array('thread_uid', $expected, true) && !is_string($body['thread_uid']))
+                || (in_array('anchor_uid', $expected, true) && !is_string($body['anchor_uid']))
+                || (in_array('comment', $expected, true) && !is_string($body['comment']))
                 || (in_array('invitation', $expected, true) && !is_string($body['invitation']))) {
                 throw new InvalidArgumentException('Некорректные поля команды');
             }
             return $service->change($actor, $uid, $action, $body['command_id'],
                 $body['expected_version'] ?? null, $body['title'] ?? null, $body['copy_uid'] ?? null,
                 $body['subject'] ?? null, $body['role'] ?? null, $body['invitation'] ?? null,
-                $body['object'] ?? null, $body['object_uid'] ?? null, $body['objects'] ?? null, $body['remove_uids'] ?? null);
+                $body['object'] ?? null, $body['object_uid'] ?? null, $body['objects'] ?? null, $body['remove_uids'] ?? null,
+                $body['thread_uid'] ?? null,$body['anchor_uid'] ?? null,$body['comment'] ?? null);
         });
     }
 
@@ -113,6 +130,7 @@ final class BoardApiController
                 401 => 'authentication_required', 403 => 'forbidden', 404 => 'not_found',
                 409 => 'board_conflict', default => throw $e,
             }];
+            if ($status === 409) $result['message'] = $e->getMessage();
         }
         http_response_code($status);
         header('Content-Type: application/json; charset=utf-8');

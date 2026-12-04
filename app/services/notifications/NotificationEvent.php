@@ -74,6 +74,11 @@ final readonly class NotificationEvent
         ];
     }
 
+    public static function isInAppOnly(string $category): bool
+    {
+        return $category === 'boards.discussions';
+    }
+
     public function occurredAtSql(): string
     {
         return $this->occurredAt->format('Y-m-d H:i:s');

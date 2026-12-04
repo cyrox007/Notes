@@ -169,3 +169,10 @@
 [data-board-save-state] { overflow-wrap: anywhere; }
 [data-board-save-state][data-state="unsaved"],
 [data-board-save-state][data-state="error"] { color: var(--ui-danger, #a32323); }
+
+.board-discussion__text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+[data-board-discussions] { margin-block: 1rem; }
+[data-board-discussions] summary { cursor: pointer; }
