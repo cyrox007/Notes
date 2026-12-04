@@ -19,6 +19,7 @@ use App\Middlewares\LoginRequared;
 use App\Middlewares\RequireTasksUse;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
+use Core\ScopedApiTokenProvider;
 
 final class TasksRuntimeProvider implements ModuleRuntimeProvider
 {
@@ -46,6 +47,7 @@ final class TasksRuntimeProvider implements ModuleRuntimeProvider
     {
         return [
             'workspace.tasks' => $this->capability,
+            ScopedApiTokenProvider::CAPABILITY => new TaskApiTokenService(),
             'workspace.tasks.calendar-links' => $this->calendarLinks,
             'workspace.tasks.shared-task-links' => new SharedTaskLinkProvider(),
             'workspace.tasks.shared-board-links' => new SharedTaskLinkProvider(boardTarget: true),

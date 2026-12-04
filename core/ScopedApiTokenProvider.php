@@ -1,0 +1,14 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Core;
+
+/** Проверяет ключ на явно запрошенную область, но не заменяет проверку объекта, квоту и аудит. */
+interface ScopedApiTokenProvider
+{
+    public const CAPABILITY = 'platform.api-token-authentication';
+
+    /** @return array{user_id:int,scope:string,token_id:int}|null */
+    public function authenticate(string $authorization, string $neededScope): ?array;
+}

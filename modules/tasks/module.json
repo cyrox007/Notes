@@ -10,6 +10,7 @@
   "dependencies": [],
   "capabilities": [
     "workspace.tasks",
+    "platform.api-token-authentication",
     "workspace.tasks.calendar-links",
     "workspace.tasks.shared-task-links",
     "workspace.tasks.shared-board-links",
