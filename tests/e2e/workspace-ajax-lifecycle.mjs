@@ -513,7 +513,7 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
-    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1' || process.env.E2E_VISUAL_BOARDS_ROLES === '1' || process.env.E2E_VISUAL_BOARDS_EXPORT === '1') {
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1' || process.env.E2E_VISUAL_BOARDS_ROLES === '1' || process.env.E2E_VISUAL_BOARDS_EXPORT === '1' || process.env.E2E_VISUAL_BOARDS_RESOURCES === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const guest = await browser.newPage({viewport:{width:1280,height:800}});
@@ -549,6 +549,7 @@ try {
         const testHistory = process.env.E2E_VISUAL_BOARDS_HISTORY === '1';
         const testRoles = process.env.E2E_VISUAL_BOARDS_ROLES === '1';
         const testExport = process.env.E2E_VISUAL_BOARDS_EXPORT === '1';
+        const testResources = process.env.E2E_VISUAL_BOARDS_RESOURCES === '1';
         if (testCollab) assert.equal((await guest.request.post(url+'/sync/',{data:{cursor:null,selection:[]}})).status(),403,
             'Синхронизация не должна обходить CSRF');
         let privateHref, sharedHref, textHref;
@@ -620,6 +621,28 @@ try {
             await waitFeedback(page,'Объект сохранён.');
             assert.equal((await guest.request.get(url+'/discussions/')).status(),404);
         }
+        if (testResources) {
+            const form = boards.locator('[data-board-object-form]');
+            for (const [source, query] of [['note','Заметка карточки'],['task','Задача карточки'],
+                ['file','Личное изображение'],['event','Событие карточки']]) {
+                await form.locator('[name="existing"]').selectOption('');
+                await form.locator('[name="kind"]').selectOption('resource');
+                await form.locator('[name="resource_kind"]').selectOption(source);
+                await form.locator('[name="resource_query"]').fill(query);
+                const pending = page.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/api/boards/resource-targets/'));
+                await form.locator('[data-board-resource-search]').click();
+                const response = await pending;
+                assert.equal(response.status(),200,await response.text());
+                const {items} = await response.json();
+                assert.equal(items.length,1,source);
+                assert.match(items[0].title,new RegExp(query));
+                await form.locator('[name="resource_choice"]').selectOption(items[0].uid);
+                const world = boards.locator('[data-board-world]');
+                await form.locator('[data-board-object-save]').click();
+                await waitFeedback(page,'Объект сохранён.');
+                await world.locator('.board-file-card__link').filter({hasText:query}).waitFor();
+            }
+        }
         if (testExport) {
             const form = boards.locator('[data-board-object-form]');
             await form.locator('[name="existing"]').selectOption('');
@@ -641,6 +664,41 @@ try {
         await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
         await guestBoards.getByRole('button',{name:'Принять приглашение',exact:true}).click();
         await waitFeedback(guest,'Приглашение принято.');
+        if (testResources) {
+            const response = await guest.request.get(url);
+            assert.equal(response.status(),200);
+            assert.match(response.headers()['cache-control'],/no-store/);
+            const projection = await response.json();
+            assert.equal(projection.objects.length,4);
+            assert.ok(projection.objects.every(o=>o.type==='resource' && !o.resource_uid && !o.resource_kind && !o.resource));
+            const graphic = await (await guest.request.get(url+'/export/?format=svg')).json();
+            assert.ok(graphic.objects.every(o=>o.type==='resource' && !o.resource_uid && !o.resource_kind && !o.resource));
+            assert.equal(await guestBoards.locator('[data-board-world] .board-file-card').filter({hasText:'Ресурс недоступен'}).count(),4);
+            assert.equal(await guestBoards.locator('[data-board-world] .board-file-card__link').count(),0);
+            const target = boards.locator('[data-board-world] .board-file-card__link').filter({hasText:'Событие карточки'});
+            const href = await target.getAttribute('href');
+            assert.ok(href.startsWith(new URL(base).pathname+'/calendar/?event='),href);
+            // Use keyboard activation: all four freshly created objects can overlap.
+            await target.focus();
+            await target.press('Enter');
+            await page.waitForURL(u=>u.pathname.endsWith('/calendar/') && u.searchParams.has('event'));
+            const eventEditor = page.locator('[data-calendar-editor]');
+            await eventEditor.waitFor();
+            await page.waitForFunction(()=>document.querySelector('[data-calendar-editor] [data-field="title"]').value==='Событие карточки');
+            assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+            await eventEditor.getByRole('button',{name:'Закрыть',exact:true}).click();
+            await eventEditor.waitFor({state:'hidden'});
+            await page.setViewportSize({width:1280,height:800});
+            await visit('boards');
+            await boards.locator('[data-board-filter] fieldset:enabled').waitFor();
+            await boards.locator('[data-board-list] button[data-uid="'+uid+'"]').click();
+            await boards.getByRole('button',{name:'Отозвать доступ'}).click();
+            await waitFeedback(page,'Доступ отозван.');
+            assert.equal((await guest.request.get(url)).status(),404);
+            assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
+            assert.deepEqual(errors,[]);
+            console.log('Visual Boards resource cards: four real source modules, private guest projection, AJAX navigation and board revoke.');
+        }
         if (testFiles) {
             const response = await guest.request.get(url);
             const board = await response.json();
@@ -708,7 +766,9 @@ try {
             await page.locator('[data-board-title]').click();
             await ownerWorld.getByText('Решённый вручную вариант',{exact:true}).waitFor();
         }
-        if (testExport) {
+        if (testResources) {
+            // Completed above using real source modules and two accounts.
+        } else if (testExport) {
             const section = boards.locator('[data-board-export]');
             const exportForm = section.locator('form');
             const exportFile = async (format,frame='') => {

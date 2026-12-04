@@ -118,14 +118,14 @@
 .board-viewport__world .board-region__label { font: 600 18px system-ui, sans-serif; pointer-events: none; }
 
 
-.board-viewport__objects [data-board-object-files]:not([hidden]) {
+.board-viewport__objects :is([data-board-object-files], [data-board-object-resource]):not([hidden]) {
     display: flex;
     flex-wrap: wrap;
     align-items: end;
     gap: .5rem;
     min-inline-size: 0;
 }
-.board-viewport__objects [data-board-object-files] label { max-inline-size: 100%; }
+.board-viewport__objects :is([data-board-object-files], [data-board-object-resource]) label { max-inline-size: 100%; }
 .board-file-card {
     box-sizing: border-box;
     display: flex;

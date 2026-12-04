@@ -37,6 +37,7 @@ final class BoardObjectService
         $attachment = self::isFileType($type);
         $fields = match (true) {
             $attachment => ['uid','type','color','x','y','width','height','file_ref'],
+            $type === 'resource' => ['uid','type','color','x','y','width','height','resource_kind','resource_uid'],
             $region => ['uid','type','color','x','y','width','height','text'],
             $block => ['uid','type','color','x','y','width','height','text','bold','italic'],
             $type === 'line', $type === 'arrow' => ['uid','type','color','x','y','x2','y2'],
@@ -45,7 +46,7 @@ final class BoardObjectService
             default => throw new InvalidArgumentException('Неизвестный тип объекта'),
         };
         $optional = ['layer','group','locked'];
-        if ($block || $region || $attachment) $optional[] = 'rotation';
+        if ($block || $region || $attachment || $type === 'resource') $optional[] = 'rotation';
         if ($type === 'connector') $optional[] = 'caption';
         if (array_diff(array_keys($data),[...$fields,...$optional]) || array_diff($fields,array_keys($data))
             || !in_array($data['color'],self::COLORS,true)) throw new InvalidArgumentException('Некорректные поля объекта');
@@ -61,6 +62,11 @@ final class BoardObjectService
                     ? $v : throw new InvalidArgumentException('Текст: до 500 символов')),
                 'file_ref' => is_string($v) && preg_match('/^(?:[A-Za-z0-9._-]{1,64}|global:[1-9][0-9]{0,17})$/D',$v) === 1
                     ? $v : throw new InvalidArgumentException('Некорректная ссылка на Notes Files'),
+                'resource_kind' => in_array($v,['note','task','file','event'],true)
+                    ? $v : throw new InvalidArgumentException('Неизвестный вид ресурса'),
+                'resource_uid' => is_string($v) && preg_match('/^(?:[A-Za-z0-9._-]{1,64}|global:[1-9][0-9]{0,17})$/D',$v) === 1
+                    && ($data['resource_kind'] === 'file' || !str_contains($v,':')) && !in_array($v,['.','..'],true)
+                    ? $v : throw new InvalidArgumentException('Некорректный идентификатор ресурса'),
                 'points' => self::points($v),
                 'bold','italic' => is_bool($v) ? $v : throw new InvalidArgumentException('Некорректное оформление текста'),
                 default => $v,

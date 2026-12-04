@@ -17,6 +17,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const csrf = root.querySelector('[name="csrf_token"]').value;
     const fieldsets = root.querySelectorAll('fieldset');
     const labels = {active:'Активна',archived:'В архиве',deleted:'В корзине'};
+    const missingCardReference = o => o?.type === 'resource' ? !o.resource_uid
+        : o && ['image','file','link'].includes(o.type) && !o.file_ref;
     let selected = null;
     let query = {state:'active',q:''};
     let page = 1;
@@ -221,7 +223,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const palette = {yellow:'#fef08a',blue:'#93c5fd',green:'#86efac',pink:'#f9a8d4',white:'#ffffff',ink:'#302c35'};
         const strokes = {yellow:'#785716',blue:'#1e40af',green:'#166534',pink:'#9d174d',white:'#64748b',ink:'#302c35'};
         const labels = {sticky:'Стикер',text:'Текст',rectangle:'Прямоугольник',ellipse:'Овал',diamond:'Ромб',
-            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель',image:'Изображение',file:'Вложение',link:'Ссылка на файл',frame:'Фрейм',area:'Область',terminator:'Начало / конец',data:'Ввод / вывод',topic:'Тема карты'};
+            line:'Линия',arrow:'Стрелка',stroke:'Штрих',connector:'Соединитель',image:'Изображение',file:'Вложение',link:'Ссылка на файл',resource:'Карточка ресурса',frame:'Фрейм',area:'Область',terminator:'Начало / конец',data:'Ввод / вывод',topic:'Тема карты'};
         const regionType = type => type === 'frame' || type === 'area';
         const diagramShapes = {
             terminator:['Начало','green',152,70],rectangle:['Процесс','blue',160,88],
@@ -255,8 +257,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         };
         const isRegion = o => regionType(o.type);
         const fileType = type => ['image','file','link'].includes(type);
+        const cardType = type => type === 'resource' || fileType(type);
         const hasBox = o => 'width' in o;
-        const isBlock = o => hasBox(o) && !isRegion(o) && !fileType(o.type);
+        const isBlock = o => hasBox(o) && !isRegion(o) && !cardType(o.type);
         const boxRotation = o => o.rotation ? `rotate(${o.rotation} ${o.x+o.width/2} ${o.y+o.height/2})` : '';
         const spanType = (type) => type === 'line' || type === 'arrow';
         const svg = (tag, values = {}, text = null) => {
@@ -306,9 +309,16 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             const [path,query] = href.split('?');
             return window.wspace.path(path) + (query ? '?' + query : '');
         }
-        function renderFile(group,o,stroke) {
+        function resourceUrl(href) {
+            if (typeof href !== 'string' || !/^\/(?:notes\/[A-Za-z0-9._-]{1,64}\/edit|tasks\/\?task=[A-Za-z0-9._-]{1,64}|calendar\/\?event=[A-Za-z0-9._-]{1,64})$/.test(href)) return null;
+            const [path,query] = href.split('?');
+            return window.wspace.path(path) + (query ? '?' + query : '');
+        }
+        function renderCard(group,o,stroke) {
             const {x,y,width,height} = o;
-            const href = fileUrl(o.file?.href);
+            const isResource = o.type === 'resource';
+            const data = isResource ? o.resource : o.file;
+            const href = isResource && o.resource_kind !== 'file' ? resourceUrl(data?.href) : fileUrl(data?.href);
             const preview = fileUrl(o.file?.preview_href);
             group.append(svg('rect',{x,y,width,height,rx:4,fill:'#f8fafc',stroke,
                 'stroke-width':1.5,class:'board-object__outline'}));
@@ -329,17 +339,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 link.className = 'board-file-card__link';
                 link.style.pointerEvents = 'auto';
                 link.href = href;
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                link.textContent = o.file.title;
+                if (!isResource) {
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                } else if (o.resource_kind === 'file') link.setAttribute('download','');
+                link.textContent = data.title;
                 card.append(link);
-                if (o.type === 'file' && o.file.subtitle) {
+                if ((o.type === 'file' || isResource) && data.subtitle) {
                     const detail = document.createElement('small');
-                    detail.textContent = o.file.subtitle;
+                    detail.textContent = data.subtitle;
                     card.append(detail);
                 }
             } else {
-                card.textContent = 'Файл недоступен';
+                card.textContent = isResource ? 'Ресурс недоступен' : 'Файл недоступен';
             }
             group.append(inner);
             inner.append(card);
@@ -417,7 +429,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     group.toggleAttribute('data-board-object-selected',!presentation && selection.has(o.uid));
                     group.toggleAttribute('data-board-object-locked',o.locked === true);
                 }
-                const title = o.text || o.caption || o.file?.title;
+                const title = o.text || o.caption || o.file?.title || o.resource?.title;
                 group.append(svg('title',{},labels[o.type] + (title ? ': ' + title : '')));
                 const stroke = strokes[o.color];
                 if (hasBox(o) && o.rotation) group.setAttribute('transform',boxRotation(o));
@@ -428,13 +440,13 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                         'stroke-width':o.type==='frame' ? 3 : 2,'stroke-dasharray':o.type==='area' ? '8 6' : 'none',
                         'pointer-events':'stroke',class:'board-object__outline'}));
                     group.append(svg('text',{x:x+6,y:y-8,fill:exporting ? '#172033' : 'currentColor',class:'board-region__label'},o.text));
-                } else if (fileType(o.type)) {
-                    if (!exporting) renderFile(group,o,stroke);
+                } else if (cardType(o.type)) {
+                    if (!exporting) renderCard(group,o,stroke);
                     else {
                         const {x,y,width,height} = o, data = images.get(o.uid);
                         group.append(svg('rect',{x,y,width,height,rx:4,fill:'#f8fafc',stroke,'stroke-width':1.5}));
                         if (data) group.append(svg('image',{x,y,width,height,href:data}));
-                        else group.append(exportLabel(x,y,width,height,o.file?.title || 'Файл недоступен'));
+                        else group.append(exportLabel(x,y,width,height,o.type==='resource' ? o.resource?.title || 'Ресурс недоступен' : o.file?.title || 'Файл недоступен'));
                     }
                 } else if (isBlock(o)) {
                     const {x,y,width:w,height:h} = o;
@@ -524,7 +536,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             activeObject = selectedObject?.uid ?? null;
             cancelPlacement();
             const indexes = items.map((o,i) => {
-                const title = o.text || o.caption || o.file?.title;
+                const title = o.text || o.caption || o.file?.title || o.resource?.title;
                 return [o,labels[o.type] + ' ' + (i+1) + (title ? ': ' + title.slice(0,40) : '')];
             });
             fields.existing.replaceChildren(option('Новый объект',''),...indexes.map(([o,name])=>option(name,o.uid)));
@@ -546,6 +558,13 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             fields.region_name.value = selectedObject && isRegion(selectedObject) ? selectedObject.text : '';
             fields.file_reference.value = selectedObject?.file_ref ?? '';
             fields.file_query.value = '';
+            fields.resource_kind.value = selectedObject?.resource_kind ?? 'note';
+            fields.resource_query.value = '';
+            fields.resource_choice.replaceChildren(option('Выберите ресурс',''));
+            if (selectedObject?.resource_uid && selectedObject.resource) {
+                fields.resource_choice.append(option(selectedObject.resource.title,selectedObject.resource_uid));
+                fields.resource_choice.value = selectedObject.resource_uid;
+            }
             fields.connector_caption.value = selectedObject?.caption ?? '';
             fields.child_topic.value = '';
             fields.shape_set.value = '';
@@ -563,7 +582,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             const region = regionType(kind);
             const attachment = fileType(kind);
             find('object-files').hidden = !attachment;
-            find('object-style').hidden = attachment || region || kind === 'connector' || kind === 'stroke' || spanType(kind);
+            find('object-resource').hidden = kind !== 'resource';
+            find('object-style').hidden = cardType(kind) || region || kind === 'connector' || kind === 'stroke' || spanType(kind);
             find('object-region-name').hidden = !region;
             fields.region_name.required = region;
             find('object-geometry').hidden = !object || !hasBox(object);
@@ -593,6 +613,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             if (prev?.locked || (type === 'stroke' && !prev)) return;
             const o = prev ? {...prev} : {uid:id(),type};
             delete o.file;
+            delete o.resource;
             o.color = fields.color.value;
             if (type === 'connector') {
                 if (!fields.from.value || !fields.to.value || fields.from.value === fields.to.value) {
@@ -619,7 +640,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 }
                 if (!prev) {
                     const [width,height] = regionType(type) ? [480,300] :
-                        type === 'image' ? [320,200] : type === 'file' ? [240,76] : type === 'link' ? [220,52] :
+                        type === 'image' ? [320,200] : ['file','resource'].includes(type) ? [240,76] : type === 'link' ? [220,52] :
                         (['terminator','data','topic'].includes(type) || fields.shape_set.value===type ? diagramShapes[type]?.slice(2) : null) ?? [160,96];
                     const [x,y] = point ?? [Math.round(camera.x)-width/2,Math.round(camera.y)-height/2];
                     Object.assign(o,{x,y,width,height});
@@ -628,6 +649,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                     const ref = attachmentRef(fields.file_reference.value.trim());
                     if (!ref) { hint('Выберите файл или вставьте ссылку на скачивание из Notes Files.'); return; }
                     o.file_ref = ref;
+                } else if (type === 'resource') {
+                    if (!fields.resource_choice.value) { hint('Найдите и выберите доступный ресурс.'); return; }
+                    o.resource_kind = fields.resource_kind.value;
+                    o.resource_uid = fields.resource_choice.value;
                 } else if (regionType(type)) {
                     o.text = fields.region_name.value.trim();
                     if (!o.text) { hint('Укажите название фрейма или области.'); return; }
@@ -679,8 +704,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         function submitBatch(objects, retained = null) {
             if (!objects.length || !editable || !selected || busy || canvasPending) return;
             if (canvasDraft) { flushDraft(); return; }
-            if (objects.some(o=>fileType(o.type) && !o.file_ref)) return hint('В выделении есть недоступный файл.');
-            mutate('object_batch',selected,null,{objects:objects.map(({file,...o})=>o)},retained);
+            if (objects.some(missingCardReference)) return hint('В выделении есть недоступный ресурс.');
+            mutate('object_batch',selected,null,{objects:objects.map(plainObject)},retained);
         }
         function selectObject(uid, additive = false) {
             if (!additive) { showEditor(uid); return; }
@@ -927,6 +952,25 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             if (event.key !== 'Enter') return;
             event.preventDefault();
             find('file-search').click();
+        });
+        scope.listen(fields.resource_kind,'change',()=>{
+            fields.resource_choice.replaceChildren(option('Выберите ресурс',''));
+        });
+        scope.listen(find('resource-search'),'click',()=>run(async ()=>{
+            const kind = fields.resource_kind.value, board = selected?.uid, object = activeObject;
+            const query = fields.resource_query.value.trim();
+            const url = new URL(root.dataset.resourceTargetsUrl,location.href);
+            url.search = new URLSearchParams({kind,q:query});
+            const {items} = await request(url.href);
+            if (selected?.uid !== board || activeObject !== object || fields.kind.value !== 'resource'
+                || fields.resource_kind.value !== kind || fields.resource_query.value.trim() !== query) return;
+            fields.resource_choice.replaceChildren(option('Выберите ресурс',''),...items.map(item=>option(item.title,item.uid)));
+            hint(items.length ? 'Выберите найденный ресурс.' : 'Доступных ресурсов не найдено.');
+        }));
+        scope.listen(fields.resource_query,'keydown',(event)=>{
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            find('resource-search').click();
         });
 
         scope.listen(form,'input',(event)=>{
@@ -1331,16 +1375,18 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const board = selected;
         const now = Date.now();
         if (document.hidden || scope.disposed || syncRunning || board?.state !== 'active' || now < syncAt) return;
-        if (board.access_role === 'owner' && !board.members?.length && !board.invitations?.length) return;
+        const shared = board.access_role !== 'owner' || board.members?.length || board.invitations?.length;
+        const refreshDue = now - projectionAt >= 30000;
+        if (!shared && (!refreshDue || !board.objects?.some(o=>o.type==='resource'))) return;
         syncRunning = true;
         try {
-            const status = await request(root.dataset.syncUrl.replace('BOARD_UID',board.uid),viewBoard.presence(),true);
+            const status = shared ? await request(root.dataset.syncUrl.replace('BOARD_UID',board.uid),viewBoard.presence(),true) : null;
             if (document.hidden || scope.disposed || selected !== board) return;
             syncErrors = 0;
-            syncAt = Date.now() + (status.peers.length ? 1100 : 2800);
-            viewBoard.showPeers(status.peers);
-            const changed = status.version !== board.version || status.state !== board.state;
-            if (!(changed || now - projectionAt >= 30000) || busy || canvasPending || canvasDraft || !viewBoard.safeToRefresh()) return;
+            syncAt = Date.now() + (status?.peers.length ? 1100 : 2800);
+            if (status) viewBoard.showPeers(status.peers);
+            const changed = status !== null && (status.version !== board.version || status.state !== board.state);
+            if (!(changed || refreshDue) || busy || canvasPending || canvasDraft || !viewBoard.safeToRefresh()) return;
             const newer = await request(root.dataset.showUrl.replace('BOARD_UID',board.uid));
             if (document.hidden || scope.disposed || selected !== board || busy || canvasPending || canvasDraft || !viewBoard.safeToRefresh()) return;
             projectionAt = Date.now();
@@ -1397,7 +1443,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const object = selected?.objects?.find(o=>o.uid===anchor);
         if (!object) return 'Объект удалён или недоступен';
         const kinds = {frame:'Фрейм',area:'Область',sticky:'Стикер',text:'Текст',connector:'Соединитель',
-            link:'Ссылка',image:'Изображение',file:'Вложение'};
+            link:'Ссылка',image:'Изображение',file:'Вложение',resource:'Карточка ресурса'};
         return (kinds[object.type] ?? 'Объект') + ' · ' + (object.text || object.caption || object.uid.slice(0,8)).slice(0,80);
     }
 
@@ -1640,7 +1686,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     }
 
     function plainObject(object) {
-        const {file,...plain} = object;
+        const {file,resource,...plain} = object;
         return plain;
     }
 
@@ -1651,7 +1697,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         for (const uid of new Set([...before.keys(),...after.keys()])) {
             const a = before.get(uid), b = after.get(uid);
             if (JSON.stringify(a) === JSON.stringify(b)) continue;
-            if ([a,b].some(o=>o && ['image','file','link'].includes(o.type) && !o.file_ref)) return null;
+            if ([a,b].some(missingCardReference)) return null;
             if (a) backward.objects.push(a); else backward.remove_uids.push(uid);
             if (b) forward.objects.push(b); else forward.remove_uids.push(uid);
         }
@@ -1956,7 +2002,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             const result = await request(root.dataset.importPreviewUrl,{backup},true);
             if (importForm.elements.file.files[0] !== file || scope.disposed) return;
             readyImport = {backup,expected_hash:result.expected_hash};
-            importSummary.textContent = result.title+' · объектов: '+result.object_count+' · ссылок на файлы: '+result.file_count;
+            importSummary.textContent = result.title+' · объектов: '+result.object_count+' · вложений: '+result.file_count+
+                ' · карточек ресурсов: '+result.resource_count;
             importApply.hidden = false;
             return 'Копия проверена. Исходная доска не изменится.';
         });
