@@ -17,7 +17,9 @@ use JsonException;
 use Modules\Auto\Models\FuelSystem;
 use Modules\Auto\Models\MaintenanceEntry;
 use Modules\Auto\Models\MaintenanceReminder;
+use Modules\Auto\Models\OdometerEvent;
 use Modules\Auto\Models\Refuel;
+use Modules\Auto\Models\Vehicle;
 
 final class VehicleTransferService
 {
@@ -30,6 +32,8 @@ final class VehicleTransferService
     private const array SYSTEM = ['ref','title','fuel_type','fuel_unit','started_at','ended_at'];
     private const array REFUEL = ['ref','occurred_at','quantity_milli','fuel_unit','cost_amount','currency_code',
         'odometer_m','trip_m','distance_basis','is_full','reset_confirmed'];
+    private const int MAX_ODOMETER_EVENTS = 500;
+    private const array ODOMETER = ['event_type','entry_ref','occurred_at','old_odometer_m','new_odometer_m','reason','created_at'];
     private const array MAINTENANCE = ['occurred_at','kind','title','odometer_m','due_on','due_odometer_m','cost_amount','currency_code'];
 
     private readonly VehicleService $vehicles;
@@ -62,11 +66,11 @@ final class VehicleTransferService
                 $configuration[] = ['ref'=>$ref] + array_intersect_key($row,array_flip(self::SYSTEM));
             }
 
-            $fuel = ORM::fromTable($this->db,'auto_refuels','r','r.fuel_system_id',
+            $fuel = ORM::fromTable($this->db,'auto_refuels','r','r.fuel_system_id','r.uid',
                 ...array_map(static fn(string $f): string => 'r.' . $f,array_diff(self::REFUEL,['ref'])))
                 ->joinTable('auto_fuel_systems','s','r.fuel_system_id','s.id')
                 ->where('s.vehicle_id','=',$id)->orderBy('r.occurred_at','ASC')->orderBy('r.id','ASC')->limit(self::MAX_ROWS+1)->rows();
-            $work = ORM::fromTable($this->db,'auto_maintenance','m',...array_map(static fn(string $f): string => 'm.' . $f,self::MAINTENANCE))
+            $work = ORM::fromTable($this->db,'auto_maintenance','m','m.uid',...array_map(static fn(string $f): string => 'm.' . $f,self::MAINTENANCE))
                 ->where('m.vehicle_id','=',$id)->orderBy('m.occurred_at','ASC')->orderBy('m.id','ASC')->limit(self::MAX_ROWS+1)->rows();
             self::limits(count($configuration),count($fuel),count($work));
 
@@ -88,11 +92,41 @@ final class VehicleTransferService
             },$work);
             $bundle = ['format'=>self::FORMAT,'version'=>1,'vehicle'=>$config,'systems'=>$configuration,
                 'refuels'=>$refuels,'maintenance'=>$maintenance];
+            $events = $this->exportOdometer($id,$fuel,$work);
+            if ($events !== []) {
+                $bundle['version'] = 2;
+                $bundle['odometer_events'] = $events;
+            }
             if (strlen(json_encode($bundle, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) > self::MAX_BYTES) {
                 throw new InvalidArgumentException('Размер отчёта превышает лимит переноса');
             }
             return $bundle;
         });
+    }
+
+    private function exportOdometer(int $vehicle, array $fuel, array $work): array
+    {
+        $columns = array_diff(self::ODOMETER,['entry_ref']);
+        $events = ORM::fromTable($this->db,'auto_odometer_events','o','o.entry_uid',
+            ...array_map(static fn(string $f): string => 'o.' . $f,$columns))
+            ->where('o.vehicle_id','=',$vehicle)->orderBy('o.id','ASC')->limit(self::MAX_ODOMETER_EVENTS+1)->rows();
+        if (count($events) > self::MAX_ODOMETER_EVENTS) {
+            throw new InvalidArgumentException('Журнал содержит больше 500 изменений одометра');
+        }
+        $refs = ['refuel_corrected'=>[],'maintenance_corrected'=>[]];
+        foreach ($fuel as $i=>$row) $refs['refuel_corrected'][$row['uid']] = $i+1;
+        foreach ($work as $i=>$row) $refs['maintenance_corrected'][$row['uid']] = $i+1;
+        return array_map(static function (array $row) use ($refs): array {
+            $type = $row['event_type'];
+            $ref = $type === 'replaced' ? null : ($refs[$type][$row['entry_uid']] ?? null);
+            if ($type !== 'replaced' && $ref === null) {
+                throw new DomainException('Не найдена запись для переноса истории одометра',409);
+            }
+            return ['event_type'=>$type,'entry_ref'=>$ref,'occurred_at'=>$row['occurred_at'],
+                'old_odometer_m'=>(int)$row['old_odometer_m'],'new_odometer_m'=>(int)$row['new_odometer_m'],
+                'reason'=>$row['reason'],'created_at'=>(new DateTimeImmutable($row['created_at'],new DateTimeZone('UTC')))
+                    ->format('Y-m-d H:i:s.u')];
+        },$events);
     }
 
     public function preview(int $actor, string $contents): array
@@ -133,29 +167,48 @@ final class VehicleTransferService
                 $this->write((new FuelSystem($system + ['uid'=>self::newUid(),'vehicle_id'=>$vehicleId,'actor_user_id'=>null]))->insert());
                 $systemIds[$ref] = (int)$this->db->lastInsertId();
             }
-            foreach ($data['refuels'] as $row) {
+            $uids = ['refuel_corrected'=>[],'maintenance_corrected'=>[]];
+            foreach ($data['refuels'] as $i=>$row) {
                 $systemId = $systemIds[$row['ref']];
                 unset($row['ref']);
                 $row['is_full'] = (int)$row['is_full'];
                 $row['reset_confirmed'] = (int)$row['reset_confirmed'];
-                $this->write((new Refuel($row + ['uid'=>self::newUid(),'fuel_system_id'=>$systemId,'actor_user_id'=>null]))->insert());
+                $entryUid = $uids['refuel_corrected'][$i+1] = self::newUid();
+                $this->write((new Refuel($row + ['uid'=>$entryUid,'fuel_system_id'=>$systemId,'actor_user_id'=>null]))->insert());
+            }
+            $maintenanceIds = [];
+            foreach ($data['maintenance'] as $i=>$row) {
+                $entryUid = $uids['maintenance_corrected'][$i+1] = self::newUid();
+                $this->write((new MaintenanceEntry($row + ['uid'=>$entryUid,'vehicle_id'=>$vehicleId,'actor_user_id'=>null]))->insert());
+                $maintenanceIds[$i] = (int)$this->db->lastInsertId();
+            }
+            $version = 1;
+            foreach ($data['odometer_events'] ?? [] as $event) {
+                $ref = $event['entry_ref'];
+                unset($event['entry_ref']);
+                $this->write((new OdometerEvent($event + ['vehicle_id'=>$vehicleId,'actor_user_id'=>null,
+                    'entry_uid'=>$ref === null ? null : $uids[$event['event_type']][$ref],'vehicle_version'=>++$version]))->insert());
+            }
+            if ($version > 1) {
+                $row = $this->vehicles->journalAccess($actor,$uid)['vehicle'];
+                $row['version'] = $version;
+                $this->write((new Vehicle($row))->update());
             }
             $today = new DateTimeImmutable('today',new DateTimeZone($vehicle['time_zone']));
-            $currentOdometer = $this->vehicles->latestKnownOdometer($vehicleId);
-            foreach ($data['maintenance'] as $row) $currentOdometer = max($currentOdometer,$row['odometer_m']);
-            foreach ($data['maintenance'] as $row) {
-                $this->write((new MaintenanceEntry($row + ['uid'=>self::newUid(),'vehicle_id'=>$vehicleId,'actor_user_id'=>null]))->insert());
-                $entryId = (int)$this->db->lastInsertId();
+            $currentOdometer = $this->vehicles->latestOdometerSnapshot($vehicleId);
+            foreach ($data['maintenance'] as $i=>$row) {
                 // Не публикуем старые напоминания пачкой после импорта, но сохраняем ещё не наступившие сроки.
                 $dated = $row['due_on'] !== null && $row['due_on'] <= $today->format('Y-m-d');
-                $passed = $row['due_odometer_m'] !== null && $row['due_odometer_m'] <= $currentOdometer;
-                if (!$dated && !$passed && ($row['due_on'] !== null || $row['due_odometer_m'] !== null)) {
-                    $this->write((new MaintenanceReminder(['maintenance_id'=>$entryId]))->insert());
+                $activeDistance = $row['due_odometer_m'] !== null
+                    && ($currentOdometer['since'] === null || $row['occurred_at'] >= $currentOdometer['since']);
+                $passed = $activeDistance && $row['due_odometer_m'] <= $currentOdometer['odometer_m'];
+                if (!$dated && !$passed && ($row['due_on'] !== null || $activeDistance)) {
+                    $this->write((new MaintenanceReminder(['maintenance_id'=>$maintenanceIds[$i]]))->insert());
                 }
             }
             $result = ['uid'=>$uid,'replayed'=>false];
             $this->commands->complete($this->db,(int)$receipt['record']['id'],$receipt['token'],
-                MutationCommandStore::STATUS_APPLIED,$result,1);
+                MutationCommandStore::STATUS_APPLIED,$result,$version);
             return $result;
         });
     }
@@ -170,11 +223,13 @@ final class VehicleTransferService
         } catch (JsonException) {
             throw new InvalidArgumentException('Файл не является корректным JSON');
         }
-        self::fields($data,['format','version','vehicle','systems','refuels','maintenance']);
-        if ($data['format'] !== self::FORMAT || $data['version'] !== 1) {
+        $version = $data['version'] ?? null;
+        if (($data['format'] ?? null) !== self::FORMAT || !in_array($version,[1,2],true)) {
             throw new InvalidArgumentException('Неизвестная версия файла Авто');
         }
-        foreach (['systems','refuels','maintenance'] as $list) {
+        $fields = ['format','version','vehicle','systems','refuels','maintenance'];
+        self::fields($data,$version === 2 ? [...$fields,'odometer_events'] : $fields);
+        foreach (array_slice($fields,3) as $list) {
             if (!is_array($data[$list]) || !array_is_list($data[$list])) throw new InvalidArgumentException('Некорректный список');
         }
         self::limits(count($data['systems']),count($data['refuels']),count($data['maintenance']));
@@ -234,15 +289,80 @@ final class VehicleTransferService
             self::cost($row);
             $points[] = [$when,$row['odometer_m']];
         }
+        $replacements = self::validateOdometerEvents($data);
         sort($points);
-        for ($i=1;$i<count($points);++$i) {
-            [$prevTime,$before] = $points[$i-1];
-            [$time,$after] = $points[$i];
+        $next = 0;
+        $prevTime = null;
+        $before = 0;
+        foreach ($points as [$time,$after]) {
+            $boundary = $replacements[$next] ?? null;
+            while ($boundary !== null && $time >= $boundary['occurred_at']) {
+                if ($before > $boundary['old_odometer_m']) {
+                    throw new InvalidArgumentException('Показание больше последнего значения прежнего счётчика');
+                }
+                $prevTime = $boundary['occurred_at'];
+                $before = $boundary['new_odometer_m'];
+                $boundary = $replacements[++$next] ?? null;
+            }
             if ($before > $after || ($prevTime === $time && $before !== $after)) {
                 throw new InvalidArgumentException('В импортируемой истории противоречивый общий одометр');
             }
+            [$prevTime,$before] = [$time,$after];
+        }
+        while ($boundary = $replacements[$next++] ?? null) {
+            if ($before > $boundary['old_odometer_m']) {
+                throw new InvalidArgumentException('Показание больше последнего значения прежнего счётчика');
+            }
+            $before = $boundary['new_odometer_m'];
         }
         return $data;
+    }
+
+    private static function validateOdometerEvents(array $data): array
+    {
+        if ($data['version'] === 1) return [];
+        $events = $data['odometer_events'];
+        if (!is_array($events) || !array_is_list($events) || $events === [] || count($events) > self::MAX_ODOMETER_EVENTS) {
+            throw new InvalidArgumentException('Некорректный список изменений одометра');
+        }
+        $changes = [];
+        $lastValues = [];
+        $targetLists = ['refuel_corrected'=>'refuels','maintenance_corrected'=>'maintenance'];
+        $lastReplacement = '';
+        foreach ($events as $event) {
+            self::fields($event,self::ODOMETER);
+            self::measure($event['old_odometer_m']);
+            self::measure($event['new_odometer_m']);
+            self::label($event['reason'],240);
+            $time = self::utc($event['occurred_at']);
+            $created = $event['created_at'];
+            if (!is_string($created) || !preg_match('/^(.{19})\.\d{6}$/D',$created,$m)
+                || self::utc($m[1]) < $time) throw new InvalidArgumentException('Некорректная дата исправления одометра');
+            $type = $event['event_type'];
+            $ref = $event['entry_ref'];
+            if ($type === 'replaced') {
+                if ($ref !== null || $time <= $lastReplacement) throw new InvalidArgumentException('Некорректный порядок замен счётчика');
+                $lastReplacement = $time;
+                $changes[] = $event;
+                continue;
+            }
+            $list = is_string($type) ? ($targetLists[$type] ?? null) : null;
+            $target = $list !== null && is_int($ref) && $ref > 0 ? ($data[$list][$ref-1] ?? null) : null;
+            if ($target === null || $target['occurred_at'] !== $time
+                || $event['old_odometer_m'] === $event['new_odometer_m']
+                || (isset($lastValues[$list][$ref]) && $lastValues[$list][$ref] !== $event['old_odometer_m'])) {
+                throw new InvalidArgumentException('Некорректная история исправлений одометра');
+            }
+            $lastValues[$list][$ref] = $event['new_odometer_m'];
+        }
+        foreach ($lastValues as $list=>$entries) {
+            foreach ($entries as $ref=>$last) {
+                if ($data[$list][$ref-1]['odometer_m'] !== $last) {
+                    throw new InvalidArgumentException('Последнее исправление не совпадает с показанием в записи');
+                }
+            }
+        }
+        return $changes;
     }
 
     private static function fields(mixed $row,array $fields): void

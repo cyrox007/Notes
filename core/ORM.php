@@ -144,14 +144,14 @@ abstract class ORM {
     }
 
     /** @param callable(self):void $conditions */
-    public function whereExists(string $table, string $alias, callable $conditions, bool $or = false): static {
+    public function whereExists(string $table, string $alias, callable $conditions, bool $or = false, bool $negated = false): static {
         $subquery = self::fromTable($this->structuredDatabase(), $table, $alias);
         $subquery->columns = ['1'];
         // Общий счётчик параметров для вложенных выражений и внешней выборки.
         $subquery->params = $this->params;
         $conditions($subquery);
         $this->params = $subquery->params;
-        return $this->appendPredicate('EXISTS (' . $subquery->buildQuery() . ')', $or);
+        return $this->appendPredicate(($negated ? 'NOT EXISTS (' : 'EXISTS (') . $subquery->buildQuery() . ')', $or);
     }
 
     /** Строка без гидратации, с исходными именами выбранных колонок и алиасов. @return array<string,mixed>|null */

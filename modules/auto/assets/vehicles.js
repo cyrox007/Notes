@@ -43,6 +43,85 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         historyCursor = data.next_history_cursor;
         historyMore.hidden = !historyCursor;
     }
+    const odometerForm = find('odometer-form'), odometerHistory = find('odometer-history'),
+        odometerEvents = find('odometer-events'), odometerStatus = find('odometer-status'),
+        replaceOdometer = find('replace-odometer'), odometerMore = find('odometer-more');
+    let odometerAction = null, odometerEntry = null, odometerCursor = null, odometerSequence = 0;
+    const odometerLabels = {replaced:'Счётчик заменён', refuel_corrected:'Исправлена заправка',
+        maintenance_corrected:'Исправлено обслуживание'};
+    function closeOdometerForm() {
+        odometerForm.reset(); odometerForm.hidden = true; odometerAction = odometerEntry = null;
+    }
+    function openOdometerForm(action, row = null) {
+        if (busy || !selected || selected.vehicle.archived) return;
+        closeOdometerForm();
+        odometerAction = action; odometerEntry = row?.uid || null;
+        const replace = action === 'replace_odometer';
+        find('odometer-title').textContent = replace ? 'Замена общего одометра'
+            : 'Исправление показания: было ' + Number(row.odometer_m)/1000 + ' км';
+        for (const [label, name] of [['odometer-at','at'],['odometer-old','old_odometer_km']]) {
+            find(label).hidden = !replace;
+            odometerForm.elements[name].disabled = !replace;
+            odometerForm.elements[name].required = replace;
+        }
+        odometerForm.hidden = false;
+        (replace ? odometerForm.elements.at : odometerForm.elements.odometer_km).focus();
+    }
+    function odometerCorrectionButton(action, row) {
+        const button = element('button','Исправить одометр');
+        scope.listen(button,'click',() => openOdometerForm(action,row));
+        return button;
+    }
+    function clearOdometer(switchingVehicle) {
+        ++odometerSequence;
+        closeOdometerForm();
+        odometerEvents.replaceChildren(); odometerStatus.textContent = '';
+        odometerMore.hidden = replaceOdometer.hidden = true; odometerCursor = null;
+        if (switchingVehicle) odometerHistory.open = false;
+    }
+    async function loadOdometerHistory(append = false) {
+        const uid = selected?.vehicle.uid;
+        if (!uid || !odometerHistory.open) return;
+        const n = ++odometerSequence;
+        odometerStatus.textContent = 'Загружаем историю…';
+        try {
+            const data = await request(route('odometerUrl',uid) + '?before=' + (append ? odometerCursor || 0 : 0));
+            if (n !== odometerSequence || selected?.vehicle.uid !== uid || !odometerHistory.open) return;
+            if (!append) odometerEvents.replaceChildren();
+            for (const event of data.items) {
+                odometerEvents.append(element('li', odometerLabels[event.event_type] + ' · '
+                    + Number(event.old_odometer_m)/1000 + ' → ' + Number(event.new_odometer_m)/1000 + ' км'
+                    + ' · показание от ' + reportDate(event.occurred_at,data.time_zone)
+                    + ' · изменение записано ' + reportDate(event.created_at,data.time_zone)
+                    + (event.actor_user_id ? ' · автор #' + event.actor_user_id : '')
+                    + (event.reason ? ' · причина: ' + event.reason : '')));
+            }
+            odometerCursor = data.next_cursor;
+            odometerMore.hidden = !odometerCursor;
+            odometerStatus.textContent = odometerEvents.children.length ? '' : 'Изменений одометра пока нет.';
+        } catch (error) {
+            if (n !== odometerSequence || selected?.vehicle.uid !== uid) return;
+            odometerStatus.textContent = error.message;
+            if ([403,404].includes(error.status)) {
+                clearOdometer(true);
+                await show(uid).catch(() => {});
+            }
+        }
+    }
+    scope.listen(replaceOdometer,'click',() => openOdometerForm('replace_odometer'));
+    scope.listen(find('odometer-cancel'),'click',closeOdometerForm);
+    scope.listen(odometerHistory,'toggle',() => {
+        if (odometerHistory.open) void loadOdometerHistory();
+        else ++odometerSequence;
+    });
+    scope.listen(odometerMore,'click',() => void loadOdometerHistory(true));
+    scope.listen(odometerForm,'submit', event => {
+        event.preventDefault();
+        if (!odometerAction || !selected) return;
+        const fields = Object.fromEntries(new FormData(odometerForm));
+        if (odometerEntry) fields.entry_uid = odometerEntry;
+        void command(odometerAction,fields);
+    });
     const fuel = find('fuel'), fuelSystem = find('fuel-system'), fuelRows = find('refuels'),
         fuelMore = find('refuels-more'), addFuel = find('add-fuel'), retireFuel = find('retire-fuel'), refuel = find('refuel');
     const fuelNames = {gasoline:'Бензин', lpg:'Пропан (LPG)', cng:'Метан (CNG)'};
@@ -94,8 +173,10 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 const when = new Date(row.occurred_at.replace(' ','T') + 'Z').toLocaleString('ru-RU', {timeZone:data.time_zone});
                 const money = row.cost_amount != null ? ' · ' + row.cost_amount + ' ' + row.currency_code : '';
                 const trip = row.trip_m != null ? ' · интервал ' + (Number(row.trip_m) / 1000) + ' км' : '';
-                fuelRows.append(element('li', when + ' · ' + amount + ' · ' + (Number(row.is_full) ? 'до полного' : 'частично')
-                    + ' · одометр ' + (Number(row.odometer_m) / 1000) + ' км' + trip + money));
+                const line = element('li', when + ' · ' + amount + ' · ' + (Number(row.is_full) ? 'до полного' : 'частично')
+                    + ' · одометр ' + (Number(row.odometer_m) / 1000) + ' км' + trip + money);
+                if (row.can_correct_odometer) line.append(' ',odometerCorrectionButton('correct_refuel',row));
+                fuelRows.append(line);
             }
             if (!fuelRows.children.length) fuelRows.append(element('li','Заправок пока нет.'));
         } catch (error) {
@@ -250,7 +331,9 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 const money = row.cost_amount != null ? ' · ' + row.cost_amount + ' ' + row.currency_code : '';
                 const date = row.due_on ? ' · срок ' + row.due_on + (row.due_by_date ? ' (наступил)' : '') : '';
                 const distance = row.due_odometer_m != null
-                    ? ' · срок на ' + Number(row.due_odometer_m) / 1000 + ' км' + (row.due_by_distance ? ' (наступил)' : '') : '';
+                    ? ' · срок на ' + Number(row.due_odometer_m) / 1000 + ' км'
+                        + (row.due_by_distance ? ' (наступил)' : row.due_distance_previous_odometer ? ' (на прежнем счётчике)' : '')
+                    : '';
                 const author = row.actor_user_id ? ' · автор #' + row.actor_user_id : '';
                 const line = element('li', when + ' · ' + maintenanceLabels[row.kind] + ' · ' + row.title
                     + ' · одометр ' + Number(row.odometer_m) / 1000 + ' км' + money + date + distance + author);
@@ -262,7 +345,9 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                     heading.focus();
                     void loadLinks(uid,row.uid);
                 });
-                line.append(' ',button); maintenanceRows.append(line);
+                line.append(' ',button);
+                if (row.can_correct_odometer) line.append(' ',odometerCorrectionButton('correct_maintenance',row));
+                maintenanceRows.append(line);
             }
             if (!maintenanceRows.children.length) maintenanceRows.append(element('li', 'Работ и расходов пока нет.'));
         } catch (error) {
@@ -328,7 +413,8 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             const o = data.odometer;
             const km = meters => (Number(meters)/1000).toLocaleString('ru-RU', {maximumFractionDigits:3}) + ' км';
             const vehicleDistance = o.distance_m == null
-                ? (o.consistent ? 'Недостаточно показаний одометра' : 'Показания одометра противоречат друг другу')
+                ? (!o.consistent ? 'Показания одометра противоречат друг другу'
+                    : o.odometer_replaced ? 'За период менялся одометр, общего пробега нет' : 'Недостаточно показаний одометра')
                 : km(o.distance_m) + ' между показаниями ' + reportDate(o.first_at,data.time_zone)
                     + ' и ' + reportDate(o.last_at,data.time_zone);
             reportResult.append(element('p','Общий пробег: ' + vehicleDistance + '. Показаний: ' + o.samples + '.'));
@@ -459,6 +545,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         const n = ++sequence;
         if (!before) {
             clearReport(selected?.vehicle.uid !== uid);
+            clearOdometer(selected?.vehicle.uid !== uid);
             transferExport.hidden = true;
         }
         try {
@@ -474,6 +561,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             edit.elements.title.value = car.title;
             stateButton.hidden = !owner;
             transferExport.hidden = !owner;
+            replaceOdometer.hidden = car.archived || !['owner','manager'].includes(data.role);
             stateButton.textContent = car.archived ? 'Вернуть из архива' : 'Архивировать';
             find('access').hidden = !owner && data.role !== 'manager';
             assign.elements.can_view_finance.disabled = !data.can_grant_finance;
@@ -498,6 +586,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             if (!before) await Promise.all([
                 loadFuel(uid, fuelCar === uid ? fuelSystem.value : ''),
                 loadMaintenance(uid),
+                loadOdometerHistory(),
             ]);
         } catch (error) {
             if (n !== sequence) return;
@@ -506,6 +595,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 fuelRows.replaceChildren(); find('cycle').textContent = '';
                 clearMaintenance();
                 clearReport(true);
+                clearOdometer(true);
                 transferExport.hidden = true;
                 find('title').textContent = ''; find('history').replaceChildren(); find('members').replaceChildren();
             }

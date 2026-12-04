@@ -63,6 +63,11 @@ final class FuelJournalService
             $rows = $query->orderBy('r.occurred_at','DESC')->limit(self::LIMIT+1)->rows();
             $history = array_map(static fn (array $row): array => array_filter($row,is_string(...),ARRAY_FILTER_USE_KEY),
                 array_slice($rows,0,self::LIMIT));
+            foreach ($history as &$entry) {
+                $entry['can_correct_odometer'] = !$result['archived']
+                    && VehicleService::canCorrectOdometer($actor,$access['role'],$entry['actor_user_id']);
+            }
+            unset($entry);
             $result += ['refuels'=>$history,'next_cursor'=>count($rows)>self::LIMIT
                 ? $history[array_key_last($history)]['occurred_at'] : null];
             if ($before === null) {
@@ -79,13 +84,16 @@ final class FuelJournalService
                 }
                 $result['cycle'] = count($cycleRows) > 500
                     ? ['quality'=>'unknown','rate_l_100km'=>null,'reason'=>'Цикл превышает лимит расчёта']
-                    : FuelCycle::latest($system['fuel_type'],$cycleRows);
+                    : FuelCycle::latest($system['fuel_type'],$this->vehicles->annotateOdometerEpochs($id,$cycleRows));
             }
         }
         // Do not return old financial projection after revocation or a scope change.
         $now = $this->vehicles->journalAccess($actor,$vehicleUid);
         if ($now['role'] !== $access['role'] || $now['can_view_finance'] !== $access['can_view_finance']) {
             throw new DomainException('Права на журнал изменились',403);
+        }
+        if ((int)$now['vehicle']['version'] !== (int)$vehicle['version']) {
+            throw new DomainException('Журнал изменился; обновите данные',409);
         }
         return $result;
     }

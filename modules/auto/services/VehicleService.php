@@ -13,6 +13,9 @@ use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Auto\Models\MaintenanceEntry;
+use Modules\Auto\Models\OdometerEvent;
+use Modules\Auto\Models\Refuel;
 use Modules\Auto\Models\Vehicle;
 use Modules\Auto\Models\VehicleAssignment;
 use Modules\Auto\Models\VehicleEvent;
@@ -122,31 +125,207 @@ final class VehicleService
             });
     }
 
-    public function latestKnownOdometer(int $vehicle): int
+    private function odometerReplacements(int $vehicle): ORM
     {
-        $maintenance = ORM::fromTable($this->db, 'auto_maintenance', 'm', 'm.odometer_m')
-            ->where('m.vehicle_id', '=', $vehicle)->orderBy('m.odometer_m','DESC')->firstRow();
-        $fuel = ORM::fromTable($this->db, 'auto_refuels', 'r', 'r.odometer_m')
-            ->joinTable('auto_fuel_systems', 's', 'r.fuel_system_id', 's.id')
-            ->where('s.vehicle_id', '=', $vehicle)->orderBy('r.odometer_m','DESC')->firstRow();
-        return max((int)($maintenance['odometer_m'] ?? 0), (int)($fuel['odometer_m'] ?? 0));
+        return ORM::fromTable($this->db,'auto_odometer_events','o','o.id','o.occurred_at',
+            'o.old_odometer_m','o.new_odometer_m')
+            ->where('o.vehicle_id','=',$vehicle)->where('o.event_type','=','replaced');
     }
 
-    /** Проверяется при общей блокировке машины для обоих журналов. */
-    public function requireConsistentOdometer(int $vehicle, string $time, int $distance): void
+    /** Минута замены принадлежит новому счётчику. Старый журнал переопределять не нужно. */
+    public function odometerEpochAt(int $vehicle, string $time): int
     {
-        foreach ([['<=', '>'], ['>=', '<']] as [$timeOp, $odometerOp]) {
-            $fuel = ORM::fromTable($this->db, 'auto_refuels', 'r', 'r.id')
-                ->joinTable('auto_fuel_systems', 's', 'r.fuel_system_id', 's.id')
-                ->where('s.vehicle_id', '=', $vehicle)->where('r.occurred_at', $timeOp, $time)
-                ->where('r.odometer_m', $odometerOp, $distance)->limit(1)->firstRow();
-            $maintenance = ORM::fromTable($this->db, 'auto_maintenance', 'm', 'm.id')
-                ->where('m.vehicle_id', '=', $vehicle)->where('m.occurred_at', $timeOp, $time)
-                ->where('m.odometer_m', $odometerOp, $distance)->limit(1)->firstRow();
-            if ($fuel !== null || $maintenance !== null) {
-                throw new DomainException('Общий одометр конфликтует с журналом машины', 409);
+        return (int)($this->odometerReplacements($vehicle)->where('o.occurred_at','<=',$time)
+            ->orderBy('o.occurred_at','DESC')->firstRow()['id'] ?? 0);
+    }
+
+    /** При отсутствии замен старые строки относятся к исходному счётчику (эпоха 0). */
+    public function annotateOdometerEpochs(int $vehicle, array $rows): array
+    {
+        if ($rows === []) return $rows;
+        $times = array_column($rows,'occurred_at');
+        $from = min($times);
+        $until = max($times);
+        $epoch = $this->odometerEpochAt($vehicle,$from);
+        $changes = $this->odometerReplacements($vehicle)->where('o.occurred_at','>',$from)
+            ->where('o.occurred_at','<=',$until)->orderBy('o.occurred_at','ASC')->limit(501)->rows();
+        if (count($changes) > 500) {
+            throw new DomainException('Сократите период: слишком много замен счётчика',409);
+        }
+        foreach ($rows as &$row) {
+            $row['odometer_epoch'] = $epoch;
+            foreach ($changes as $change) {
+                if ($change['occurred_at'] > $row['occurred_at']) break;
+                $row['odometer_epoch'] = (int)$change['id'];
             }
         }
+        unset($row);
+        return $rows;
+    }
+
+    /** Два журнала используют одни ограничения выборки и проверки общего пробега. */
+    private function odometerSamples(int $vehicle, string $journal, string ...$columns): ORM
+    {
+        if ($journal === 'refuel') {
+            return ORM::fromTable($this->db,'auto_refuels','j',...$columns)
+                ->joinTable('auto_fuel_systems','s','j.fuel_system_id','s.id')
+                ->where('s.vehicle_id','=',$vehicle);
+        }
+        return ORM::fromTable($this->db,'auto_maintenance','j',...$columns)->where('j.vehicle_id','=',$vehicle);
+    }
+
+    /** Показание и граница текущей эпохи из одного снимка для сроков ТО. */
+    public function latestOdometerSnapshot(int $vehicle): array
+    {
+        $boundary = $this->odometerReplacements($vehicle)->orderBy('o.occurred_at','DESC')->firstRow();
+        $latest = ['occurred_at'=>$boundary['occurred_at'] ?? '', 'odometer_m'=>$boundary['new_odometer_m'] ?? 0];
+        foreach (['refuel','maintenance'] as $journal) {
+            $samples = $this->odometerSamples($vehicle,$journal,'j.occurred_at','j.odometer_m');
+            if ($boundary !== null) $samples->where('j.occurred_at','>=',$boundary['occurred_at']);
+            $sample = $samples->orderBy('j.occurred_at','DESC')->firstRow();
+            if ($sample !== null && $sample['occurred_at'] >= $latest['occurred_at']) $latest = $sample;
+        }
+        return ['odometer_m'=>(int)$latest['odometer_m'],'since'=>$boundary['occurred_at'] ?? null];
+    }
+
+    public function latestKnownOdometer(int $vehicle): int
+    {
+        return $this->latestOdometerSnapshot($vehicle)['odometer_m'];
+    }
+
+    /** Проверяется при общей блокировке машины для обоих журналов.
+     * При исправлении не сверяем запись с её прежним показанием. */
+    public function requireConsistentOdometer(int $vehicle, string $time, int $distance,
+        ?string $skipJournal = null, ?string $skipUid = null): void
+    {
+        $from = $this->odometerReplacements($vehicle)->where('o.occurred_at','<=',$time)
+            ->orderBy('o.occurred_at','DESC')->firstRow();
+        $until = $this->odometerReplacements($vehicle)->where('o.occurred_at','>',$time)
+            ->orderBy('o.occurred_at','ASC')->firstRow();
+        if (($from !== null && ($distance < (int)$from['new_odometer_m']
+                || ($time === $from['occurred_at'] && $distance !== (int)$from['new_odometer_m'])))
+            || ($until !== null && $distance > (int)$until['old_odometer_m'])) {
+            throw new DomainException('Показание выходит за границы работы этого счётчика',409);
+        }
+        foreach ([['<=','>'],['>=','<']] as [$timeOp,$odometerOp]) {
+            foreach (['refuel','maintenance'] as $journal) {
+                $sample = $this->odometerSamples($vehicle,$journal,'j.id')
+                    ->where('j.occurred_at',$timeOp,$time)->where('j.odometer_m',$odometerOp,$distance);
+                if ($from !== null) $sample->where('j.occurred_at','>=',$from['occurred_at']);
+                if ($until !== null) $sample->where('j.occurred_at','<',$until['occurred_at']);
+                if ($skipJournal === $journal && $skipUid !== null) $sample->where('j.uid','<>',$skipUid);
+                if ($sample->firstRow() !== null) {
+                    throw new DomainException('Общий одометр конфликтует с журналом машины',409);
+                }
+            }
+        }
+    }
+
+    public static function canCorrectOdometer(int $actor, string $role, mixed $author): bool
+    {
+        return in_array($role,['owner','manager'],true) || $actor === (int)$author;
+    }
+
+    public function odometerHistory(int $actor, string $uid, int $before): array
+    {
+        $access = $this->journalAccess($actor,$uid);
+        $vehicle = $access['vehicle'];
+        $id = (int)$vehicle['id'];
+        $query = ORM::fromTable($this->db,'auto_odometer_events','o','o.id','o.actor_user_id','o.event_type',
+            'o.created_at','o.occurred_at','o.old_odometer_m','o.new_odometer_m','o.reason','o.vehicle_version')
+            ->where('o.vehicle_id','=',$id);
+        if ($before > 0) $query->where('o.id','<',$before);
+        $items = $query->orderBy('o.id','DESC')->limit(self::PAGE+1)->rows();
+        $next = count($items) > self::PAGE ? (int)$items[self::PAGE-1]['id'] : null;
+        $canManage = in_array($access['role'],['owner','manager'],true);
+        $items = array_map(static function (array $row) use ($canManage,$actor): array {
+            unset($row['id']);
+            if (!$canManage && (int)$row['actor_user_id'] !== $actor) unset($row['reason']);
+            return $row;
+        },array_slice($items,0,self::PAGE));
+        $current = $this->journalAccess($actor,$uid);
+        if ($current['role'] !== $access['role'] || (int)$current['vehicle']['version'] !== (int)$vehicle['version']) {
+            throw new DomainException('История одометра изменилась; обновите данные',409);
+        }
+        return ['items'=>$items,'next_cursor'=>$next,'time_zone'=>$vehicle['time_zone']];
+    }
+
+    public function changeOdometer(int $actor, string $uid, array $input): array
+    {
+        $action = $input['action'] ?? null;
+        $version = $input['expected_version'] ?? null;
+        $command = $input['command_id'] ?? null;
+        $reason = is_string($input['reason'] ?? null) ? trim($input['reason']) : '';
+        if (!in_array($action,['correct_refuel','correct_maintenance','replace_odometer'],true)
+            || !is_int($version) || $version < 1 || !is_string($command)
+            || $reason === '' || !mb_check_encoding($reason,'UTF-8') || mb_strlen($reason)>240
+            || preg_match('/[\x00-\x1F\x7F]/',$reason)) {
+            throw new InvalidArgumentException('Укажите действие, текущую версию и причину изменения');
+        }
+        $replace = $action === 'replace_odometer';
+        $entryUid = $replace ? null : JournalInput::uid($input['entry_uid'] ?? null);
+        $new = JournalInput::milli($input['odometer_km'] ?? null);
+        $old = $replace ? JournalInput::milli($input['old_odometer_km'] ?? null) : null;
+        return $this->withJournalWrite($actor,$uid,function (array $access) use (
+            $actor,$uid,$input,$action,$command,$reason,$version,$replace,$entryUid,$new,$old
+        ): array {
+            $vehicle = $access['vehicle'];
+            $id = (int)$vehicle['id'];
+            $manager = in_array($access['role'],['owner','manager'],true);
+            if ($replace && !$manager) throw new DomainException('Замена доступна владельцу или управляющему',403);
+            if ((bool)$vehicle['archived']) throw new DomainException('Архивная машина доступна только для чтения',409);
+            $entry = null;
+            $journal = $action === 'correct_refuel' ? 'refuel' : 'maintenance';
+            if (!$replace) {
+                $entry = $this->odometerSamples($id,$journal,'j.*')->where('j.uid','=',$entryUid)->firstRow()
+                    ?? throw new DomainException('Запись автомобильного журнала не найдена',404);
+                if (!self::canCorrectOdometer($actor,$access['role'],$entry['actor_user_id'])) {
+                    throw new DomainException('Можно исправить только собственную запись',403);
+                }
+            }
+            $receipt = $this->commands->acquire($this->db,'user:'.$actor,$command,'auto',$action,'vehicle',$uid,
+                $this->commands->requestHash($input));
+            if (!$receipt['owner']) return $this->commands->storedResponse($receipt['record']);
+            if ((int)$vehicle['version'] !== $version) throw new DomainException('Версия карточки изменилась; обновите данные',409);
+            if ($replace) {
+                $at = JournalInput::time($input['at'] ?? null,$vehicle['time_zone']);
+                if ($at > gmdate('Y-m-d H:i:s') || $old < $this->latestKnownOdometer($id)) {
+                    throw new DomainException('Проверьте время замены и последнее показание старого счётчика',409);
+                }
+                foreach (['refuel','maintenance'] as $source) {
+                    if ($this->odometerSamples($id,$source,'j.id')->where('j.occurred_at','>=',$at)->firstRow() !== null) {
+                        throw new DomainException('Замена должна быть позже уже записанных показаний',409);
+                    }
+                }
+                if ($this->odometerReplacements($id)->where('o.occurred_at','>=',$at)->firstRow() !== null) {
+                    throw new DomainException('Уже есть замена счётчика на это время или позже',409);
+                }
+                $event = 'replaced';
+            } else {
+                $at = $entry['occurred_at'];
+                if ($at > gmdate('Y-m-d H:i:s')) throw new InvalidArgumentException('Нельзя исправить будущее показание');
+                $old = (int)$entry['odometer_m'];
+                if ($old === $new) throw new InvalidArgumentException('Новое показание должно отличаться от прежнего');
+                if ($journal === 'maintenance' && $entry['due_odometer_m'] !== null && $new >= (int)$entry['due_odometer_m']) {
+                    throw new InvalidArgumentException('Показание должно быть меньше заданного в записи срока обслуживания');
+                }
+                $this->requireConsistentOdometer($id,$at,$new,$journal,$entryUid);
+                $data = $this->named($entry);
+                $data['odometer_m'] = $new;
+                $this->write(($journal === 'refuel' ? new Refuel($data) : new MaintenanceEntry($data))->update());
+                $event = $journal === 'refuel' ? 'refuel_corrected' : 'maintenance_corrected';
+            }
+            $vehicle['version'] = $version+1;
+            $this->write((new Vehicle($vehicle))->update());
+            $this->write((new OdometerEvent(['vehicle_id'=>$id,'actor_user_id'=>$actor,'vehicle_version'=>$version+1,
+                'event_type'=>$event,'entry_uid'=>$entryUid,'occurred_at'=>$at,'old_odometer_m'=>$old,
+                'new_odometer_m'=>$new,'reason'=>$reason,
+                'created_at'=>(new DateTimeImmutable('now',new DateTimeZone('UTC')))->format('Y-m-d H:i:s.u')]))->insert());
+            $result = ['uid'=>$uid,'version'=>$version+1,'replayed'=>false];
+            $this->commands->complete($this->db,(int)$receipt['record']['id'],$receipt['token'],
+                MutationCommandStore::STATUS_APPLIED,$result,$version+1);
+            return $result;
+        });
     }
 
     public function command(int $actor, string $uid, array $input): array
