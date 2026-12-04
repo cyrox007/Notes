@@ -12,6 +12,7 @@ ob_start();
          data-fuel-url="<?= $view->e($view->route('auto_fuel_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-maintenance-url="<?= $view->e($view->route('auto_maintenance_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-report-url="<?= $view->e($view->route('auto_vehicle_report', ['uid'=>'VEHICLE_UID'])) ?>"
+         data-refuel-links-url="<?= $view->e($view->route('auto_refuel_links', ['uid'=>'VEHICLE_UID','entry'=>'ENTRY_UID'])) ?>"
          data-maintenance-links-url="<?= $view->e($view->route('auto_maintenance_links', ['uid'=>'VEHICLE_UID','entry'=>'ENTRY_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('auto_vehicle_command', ['uid'=>'VEHICLE_UID'])) ?>">
     <header class="module-page-header"><h1>Авто</h1></header>

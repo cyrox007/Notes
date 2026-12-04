@@ -100,6 +100,7 @@
     "20261204_auto_integrations.sql",
     "20261204_auto_odometer.sql",
     "20261204_auto_fuel_forecast.sql",
-    "20261204_auto_fuel_preference.sql"
+    "20261204_auto_fuel_preference.sql",
+    "20261204_auto_refuel_links.sql"
   ]
 }
