@@ -378,9 +378,89 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         }
     }
     scope.listen(reportForm,'submit', event => {event.preventDefault(); void loadReport();});
+    const transferForm = find('transfer-form'), transferStatus = find('transfer-status'),
+        transferApply = find('transfer-apply'), transferExport = find('transfer-export');
+    let transferPreview = null, transferSequence = 0;
+    function resetTransfer() {
+        transferSequence++;
+        transferPreview = null;
+        transferApply.hidden = true;
+        transferStatus.textContent = '';
+    }
+    scope.listen(transferForm.elements.file, 'change', resetTransfer);
+    scope.listen(transferForm, 'submit', event => {
+        event.preventDefault();
+        void previewTransfer();
+    });
+    scope.listen(transferApply, 'click', () => void applyTransfer());
+    scope.listen(transferExport, 'click', () => void exportTransfer());
+    async function previewTransfer() {
+        resetTransfer();
+        const file = transferForm.elements.file.files[0];
+        if (!file || file.size > 500000) {
+            transferStatus.textContent = 'Выберите JSON-файл не более 500 КБ.';
+            return;
+        }
+        const n = transferSequence;
+        transferStatus.textContent = 'Проверяем файл…';
+        try {
+            const contents = await file.text();
+            if (n !== transferSequence) return;
+            const report = await request(root.dataset.importUrl,{mode:'preview',contents});
+            if (n !== transferSequence) return;
+            transferPreview = {contents,sha256:report.sha256};
+            transferStatus.textContent = 'Новая машина: ' + report.title + ' · контуров: ' + report.systems
+                + ' · заправок: ' + report.refuels + ' · записей ТО: ' + report.maintenance + '.';
+            transferApply.hidden = false;
+        } catch (error) {
+            if (n === transferSequence) transferStatus.textContent = error.message;
+        }
+    }
+    async function applyTransfer() {
+        if (busy || !transferPreview) return;
+        const n = transferSequence, preview = transferPreview;
+        busy = transferApply.disabled = true;
+        transferStatus.textContent = 'Импортируем журнал…';
+        try {
+            const data = await request(root.dataset.importUrl,{mode:'apply',...preview});
+            if (n !== transferSequence) return;
+            resetTransfer();
+            transferForm.reset();
+            transferStatus.textContent = data.replayed ? 'Этот журнал уже был импортирован.' : 'Новая машина добавлена.';
+            await load();
+            await show(data.uid);
+        } catch (error) {
+            if (n === transferSequence) transferStatus.textContent = error.message;
+        } finally {busy = transferApply.disabled = false;}
+    }
+    async function exportTransfer() {
+        const uid = selected?.vehicle.uid;
+        if (!uid || selected.role !== 'owner' || busy) return;
+        const n = sequence;
+        busy = transferExport.disabled = true;
+        try {
+            const data = await request(route('exportUrl',uid));
+            if (n !== sequence || selected?.vehicle.uid !== uid) return;
+            const blob = new Blob([JSON.stringify(data.bundle)],{type:'application/json'});
+            const href = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = href; anchor.download = 'notes-auto.json';
+            anchor.click();
+            setTimeout(() => URL.revokeObjectURL(href),1000);
+            notify('Файл журнала подготовлен.');
+        } catch (error) {
+            if (n === sequence) {
+                if ([403,404].includes(error.status)) transferExport.hidden = true;
+                notify(error.message);
+            }
+        } finally {busy = transferExport.disabled = false;}
+    }
     async function show(uid, before = 0) {
         const n = ++sequence;
-        if (!before) clearReport(selected?.vehicle.uid !== uid);
+        if (!before) {
+            clearReport(selected?.vehicle.uid !== uid);
+            transferExport.hidden = true;
+        }
         try {
             const data = await request(route('showUrl', uid) + '?before=' + before);
             if (n !== sequence) return;
@@ -393,6 +473,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             edit.hidden = car.archived || !['owner','manager'].includes(data.role);
             edit.elements.title.value = car.title;
             stateButton.hidden = !owner;
+            transferExport.hidden = !owner;
             stateButton.textContent = car.archived ? 'Вернуть из архива' : 'Архивировать';
             find('access').hidden = !owner && data.role !== 'manager';
             assign.elements.can_view_finance.disabled = !data.can_grant_finance;
@@ -425,6 +506,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 fuelRows.replaceChildren(); find('cycle').textContent = '';
                 clearMaintenance();
                 clearReport(true);
+                transferExport.hidden = true;
                 find('title').textContent = ''; find('history').replaceChildren(); find('members').replaceChildren();
             }
             throw error;

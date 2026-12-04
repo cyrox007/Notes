@@ -174,10 +174,8 @@ final class VehicleService
         $mode = $action === 'create' ? ($input['usage_mode'] ?? null) : null;
         $zone = $action === 'create' ? ($input['time_zone'] ?? 'UTC') : null;
         $currency = $action === 'create' ? ($input['currency_code'] ?? 'RUB') : null;
-        if ($action === 'create' && (!in_array($mode, ['personal','fleet'], true) || !is_string($zone)
-            || !in_array($zone, DateTimeZone::listIdentifiers(), true) || !is_string($currency)
-            || !preg_match('/^[A-Z]{3}$/D', $currency))) {
-            throw new InvalidArgumentException('Укажите режим, часовой пояс IANA и код валюты');
+        if ($action === 'create') {
+            self::validateSettings($mode, $zone, $currency);
         }
         $snapshot = $action === 'create' ? null : $this->readable($actor)->where('v.uid', '=', $uid)->firstRow();
         if ($action !== 'create' && $snapshot === null) throw $this->notFound();
@@ -224,9 +222,7 @@ final class VehicleService
             }
             $newVersion = $version + 1;
             if ($action === 'create') {
-                $this->write((new Vehicle(['uid'=>$uid,'owner_user_id'=>$actor,'title'=>$title,
-                    'usage_mode'=>$mode,'time_zone'=>$zone,'currency_code'=>$currency]))->insert());
-                $id = (int) $this->db->lastInsertId();
+                $id = $this->insertOwnedVehicle($actor, $uid, $title, $mode, $zone, $currency);
             } else {
                 if ($action === 'assign') {
                     if ($row['usage_mode'] === 'personal' ? $newRole !== 'family' : $newRole === 'family') {
@@ -260,13 +256,40 @@ final class VehicleService
             }
             $events = ['create'=>'created','rename'=>'renamed','archive'=>'archived',
                 'restore'=>'restored','assign'=>'assigned','revoke'=>'revoked'];
-            $this->write((new VehicleEvent(['vehicle_id'=>$id,'actor_user_id'=>$actor,
-                'event_type'=>$events[$action],'subject_user_id'=>$target,'version'=>$newVersion]))->insert());
+            if ($action !== 'create') {
+                $this->write((new VehicleEvent(['vehicle_id'=>$id,'actor_user_id'=>$actor,
+                    'event_type'=>$events[$action],'subject_user_id'=>$target,'version'=>$newVersion]))->insert());
+            }
             $result = ['uid'=>$uid,'version'=>$newVersion,'replayed'=>false];
             $this->commands->complete($this->db, (int) $receipt['record']['id'], $receipt['token'],
                 MutationCommandStore::STATUS_APPLIED, $result, $newVersion);
             return $result;
         });
+    }
+
+    /** Используется командами создания и восстановления личной копии. */
+    public static function validateSettings(mixed $mode, mixed $zone, mixed $currency): void
+    {
+        if (!in_array($mode, ['personal','fleet'], true) || !is_string($zone)
+            || !in_array($zone, DateTimeZone::listIdentifiers(), true) || !is_string($currency)
+            || !preg_match('/^[A-Z]{3}$/D', $currency)) {
+            throw new InvalidArgumentException('Укажите режим, часовой пояс IANA и код валюты');
+        }
+    }
+
+    /** Вызывать только в действующей транзакции с блокировкой аккаунта владельца. */
+    public function insertOwnedVehicle(int $actor, string $uid, string $title, string $mode, string $zone,
+        string $currency, bool $archived = false): int
+    {
+        if (!$this->db->inTransaction()) throw new \LogicException('Нужна транзакция создания машины');
+        $this->permissions->requirePermission($actor, 'auto.use');
+        self::validateSettings($mode,$zone,$currency);
+        $this->write((new Vehicle(['uid'=>$this->uid($uid),'owner_user_id'=>$actor,'title'=>$this->title($title),
+            'usage_mode'=>$mode,'time_zone'=>$zone,'currency_code'=>$currency,'archived'=>(int)$archived]))->insert());
+        $id = (int)$this->db->lastInsertId();
+        $this->write((new VehicleEvent(['vehicle_id'=>$id,'actor_user_id'=>$actor,
+            'event_type'=>'created','version'=>1]))->insert());
+        return $id;
     }
 
     private function assignment(int $vehicle, int $user): ?array

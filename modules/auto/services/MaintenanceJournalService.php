@@ -16,7 +16,7 @@ use Modules\Auto\Models\MaintenanceReminder;
 
 final class MaintenanceJournalService
 {
-    private const array KINDS = ['service', 'repair', 'part', 'expense', 'lpg_install', 'lpg_tune',
+    public const array KINDS = ['service', 'repair', 'part', 'expense', 'lpg_install', 'lpg_tune',
         'lpg_service', 'lpg_repair', 'lpg_inspection'];
     private const int LIMIT = 50;
     private readonly VehicleService $vehicles;
