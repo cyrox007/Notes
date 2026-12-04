@@ -25,7 +25,7 @@ final class MaintenanceReminderService
     private function dueRows(): ORM
     {
         return ORM::fromTable($this->db, 'auto_maintenance_reminders', 'r', 'r.id', 'r.maintenance_id', 'm.uid AS entry_uid',
-            'm.due_on','m.due_odometer_m','v.uid AS vehicle_uid','v.owner_user_id','v.time_zone')
+            'm.due_on','m.due_odometer_m','m.occurred_at','v.uid AS vehicle_uid','v.owner_user_id','v.time_zone')
             ->joinTable('auto_maintenance','m','r.maintenance_id','m.id')
             ->joinTable('auto_vehicles','v','m.vehicle_id','v.id')
             ->joinTable('users','u','v.owner_user_id','u.id')
@@ -41,12 +41,17 @@ final class MaintenanceReminderService
         $dateRows = $this->dueRows()->where('m.due_on','<=',$now->modify('+1 day')->format('Y-m-d'))
             ->orderBy('m.due_on','ASC')->orderBy('r.id','ASC')->limit($limit * 3)->rows();
         $distanceRows = $this->dueRows()->where('m.due_odometer_m','IS NOT',null)
+            ->whereExists('auto_odometer_events','o', static fn(ORM $q): ORM => $q
+                ->whereColumn('o.vehicle_id','=','m.vehicle_id')->where('o.event_type','=','replaced')
+                ->whereColumn('o.occurred_at','>','m.occurred_at'), negated:true)
             ->whereGroup(static fn (ORM $group): ORM => $group
                 ->whereExists('auto_maintenance','mp', static fn(ORM $q): ORM => $q
-                    ->whereColumn('mp.vehicle_id','=','m.vehicle_id')->whereColumn('mp.odometer_m','>=','m.due_odometer_m'))
+                    ->whereColumn('mp.vehicle_id','=','m.vehicle_id')->whereColumn('mp.odometer_m','>=','m.due_odometer_m')
+                    ->whereColumn('mp.occurred_at','>=','m.occurred_at'))
                 ->whereExists('auto_refuels','rf', static fn(ORM $q): ORM => $q
                     ->joinTable('auto_fuel_systems','sf','rf.fuel_system_id','sf.id')
-                    ->whereColumn('sf.vehicle_id','=','m.vehicle_id')->whereColumn('rf.odometer_m','>=','m.due_odometer_m'), true))
+                    ->whereColumn('sf.vehicle_id','=','m.vehicle_id')->whereColumn('rf.odometer_m','>=','m.due_odometer_m')
+                    ->whereColumn('rf.occurred_at','>=','m.occurred_at'), true))
             ->orderBy('r.id','ASC')->limit($limit * 2)->rows();
 
         $seen = [];
@@ -72,8 +77,11 @@ final class MaintenanceReminderService
                 if ($current === null) return false;
                 $today = $now->setTimezone(new DateTimeZone($current['time_zone']))->format('Y-m-d');
                 $byDate = $current['due_on'] !== null && $current['due_on'] <= $today;
-                $byDistance = $current['due_odometer_m'] !== null
-                    && (int)$current['due_odometer_m'] <= $this->vehicles->latestKnownOdometer((int)$access['vehicle']['id']);
+                $odometer = $current['due_odometer_m'] !== null
+                    ? $this->vehicles->latestOdometerSnapshot((int)$access['vehicle']['id']) : null;
+                $byDistance = $odometer !== null
+                    && ($odometer['since'] === null || $current['occurred_at'] >= $odometer['since'])
+                    && (int)$current['due_odometer_m'] <= $odometer['odometer_m'];
                 if (!$byDate && !$byDistance) return false;
                 $this->notifications->publish(new NotificationEvent(
                     name:'auto.maintenance_due', version:1, idempotencyKey:'auto:maintenance:' . $current['entry_uid'],

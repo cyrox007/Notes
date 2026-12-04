@@ -8,6 +8,7 @@ ob_start();
          data-show-url="<?= $view->e($view->route('auto_vehicle_show', ['uid'=>'VEHICLE_UID'])) ?>"
          data-import-url="<?= $view->e($view->route('auto_vehicle_import')) ?>"
          data-export-url="<?= $view->e($view->route('auto_vehicle_export', ['uid'=>'VEHICLE_UID'])) ?>"
+         data-odometer-url="<?= $view->e($view->route('auto_odometer_history', ['uid'=>'VEHICLE_UID'])) ?>"
          data-fuel-url="<?= $view->e($view->route('auto_fuel_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-maintenance-url="<?= $view->e($view->route('auto_maintenance_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-report-url="<?= $view->e($view->route('auto_vehicle_report', ['uid'=>'VEHICLE_UID'])) ?>"
@@ -62,6 +63,27 @@ ob_start();
                 <button type="submit" class="ui-button ui-button--primary">Назначить</button>
             </form>
             <ul data-auto-members></ul>
+        </section>
+        <section>
+            <h3>Общий одометр</h3>
+            <button type="button" class="ui-button ui-button--secondary" data-auto-replace-odometer hidden>Зарегистрировать замену счётчика</button>
+            <form data-auto-odometer-form hidden>
+                <fieldset>
+                    <legend data-auto-odometer-title>Исправление показания</legend>
+                    <label data-auto-odometer-at hidden>Дата и время замены <input type="datetime-local" name="at" disabled></label>
+                    <label data-auto-odometer-old hidden>Старое показание, км <input name="old_odometer_km" inputmode="decimal" disabled></label>
+                    <label>Новое показание, км <input name="odometer_km" inputmode="decimal" required></label>
+                    <label>Причина <input name="reason" maxlength="240" required></label>
+                    <button class="ui-button ui-button--primary" type="submit">Сохранить изменение</button>
+                    <button class="ui-button ui-button--secondary" type="button" data-auto-odometer-cancel>Отменить</button>
+                </fieldset>
+            </form>
+            <details data-auto-odometer-history>
+                <summary>История исправлений и замен</summary>
+                <p data-auto-odometer-status role="status"></p>
+                <ul data-auto-odometer-events></ul>
+                <button type="button" class="ui-button ui-button--secondary" data-auto-odometer-more hidden>Ещё изменения</button>
+            </details>
         </section>
         <section data-auto-fuel>
             <h3>Заправки</h3>

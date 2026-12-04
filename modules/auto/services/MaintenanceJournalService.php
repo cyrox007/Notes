@@ -44,22 +44,30 @@ final class MaintenanceJournalService
         $query = $this->entries($id, ...$columns);
         if ($before > 0) $query->where('m.id', '<', $before);
         $rows = $query->orderBy('m.id', 'DESC')->limit(self::LIMIT + 1)->rows();
-        $odometer = $this->vehicles->latestKnownOdometer($id);
+        $odometer = $this->vehicles->latestOdometerSnapshot($id);
         $today = new DateTimeImmutable('today', new DateTimeZone($vehicle['time_zone']));
-        $items = array_map(static function (array $row) use ($odometer, $today): array {
+        $items = array_map(static function (array $row) use ($odometer, $today, $access, $actor, $vehicle): array {
             $entry = array_filter($row, is_string(...), ARRAY_FILTER_USE_KEY);
             unset($entry['id']);
+            $entry['can_correct_odometer'] = !(bool)$vehicle['archived']
+                && VehicleService::canCorrectOdometer($actor,$access['role'],$entry['actor_user_id']);
             $entry['due_by_date'] = $entry['due_on'] !== null && $entry['due_on'] <= $today->format('Y-m-d');
-            $entry['due_by_distance'] = $entry['due_odometer_m'] !== null && (int)$entry['due_odometer_m'] <= $odometer;
+            $entry['due_distance_previous_odometer'] = $entry['due_odometer_m'] !== null && $odometer['since'] !== null
+                && $entry['occurred_at'] < $odometer['since'];
+            $entry['due_by_distance'] = $entry['due_odometer_m'] !== null && !$entry['due_distance_previous_odometer']
+                && (int)$entry['due_odometer_m'] <= $odometer['odometer_m'];
             return $entry;
         }, array_slice($rows, 0, self::LIMIT));
         $now = $this->vehicles->journalAccess($actor, $uid);
         if ($now['role'] !== $access['role'] || $now['can_view_finance'] !== $access['can_view_finance']) {
             throw new DomainException('Права на журнал изменились', 403);
         }
+        if ((int)$now['vehicle']['version'] !== (int)$vehicle['version']) {
+            throw new DomainException('Журнал изменился; обновите данные',409);
+        }
         return ['entries' => $items, 'next_cursor' => count($rows) > self::LIMIT ? (int)$rows[self::LIMIT - 1]['id'] : null,
             'role' => $access['role'], 'can_view_finance' => $access['can_view_finance'], 'archived' => (bool)$vehicle['archived'],
-            'time_zone' => $vehicle['time_zone'], 'odometer_m' => $odometer];
+            'time_zone' => $vehicle['time_zone'], 'odometer_m' => $odometer['odometer_m']];
     }
 
     public function record(int $actor, string $vehicleUid, array $input): array

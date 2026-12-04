@@ -62,9 +62,14 @@ final class VehicleReportService
         if (count($fuel) + count($work) > self::MAX_ROWS) {
             throw new InvalidArgumentException('За период больше 400 записей. Сократите диапазон отчёта.');
         }
+        $fuel = $this->vehicles->annotateOdometerEpochs($id,$fuel);
+        $work = $this->vehicles->annotateOdometerEpochs($id,$work);
         $current = $this->vehicles->journalAccess($actor,$uid);
         if ($current['role'] !== $access['role'] || $current['can_view_finance'] !== $finance) {
             throw new DomainException('Права на отчёт изменились',403);
+        }
+        if ((int)$current['vehicle']['version'] !== (int)$vehicle['version']) {
+            throw new DomainException('Журнал изменился; подготовьте отчёт заново',409);
         }
         return ['from'=>$dayFrom,'to'=>$dayTo,'today'=>$now->format('Y-m-d'),'time_zone'=>$vehicle['time_zone']]
             + self::summary($fuel,$work,$finance,(string)$vehicle['currency_code']);
@@ -127,19 +132,26 @@ final class VehicleReportService
         $last = $count > 0 ? $entries[$count-1] : null;
         $distance = null;
         $consistent = true;
+        $changed = false;
         for ($i=1;$i<$count;++$i) {
-            if ((int)$entries[$i]['odometer_m'] < (int)$entries[$i-1]['odometer_m']
+            $epoch = (int)($entries[$i]['odometer_epoch'] ?? 0);
+            $previous = (int)($entries[$i-1]['odometer_epoch'] ?? 0);
+            if ($epoch > $previous && $entries[$i]['occurred_at'] > $entries[$i-1]['occurred_at']) {
+                $changed = true;
+                continue;
+            }
+            if ($epoch !== $previous || (int)$entries[$i]['odometer_m'] < (int)$entries[$i-1]['odometer_m']
                 || ($entries[$i]['occurred_at'] === $entries[$i-1]['occurred_at']
                     && (int)$entries[$i]['odometer_m'] !== (int)$entries[$i-1]['odometer_m'])) {
                 $consistent = false;
                 break;
             }
         }
-        if ($consistent && $count >= 2 && $first['occurred_at'] !== $last['occurred_at']) {
+        if ($consistent && !$changed && $count >= 2 && $first['occurred_at'] !== $last['occurred_at']) {
             $distance = (int)$last['odometer_m'] - (int)$first['odometer_m'];
         }
         return ['distance_m'=>$distance,'first_at'=>$first['occurred_at'] ?? null,'last_at'=>$last['occurred_at'] ?? null,
-            'samples'=>$count,'consistent'=>$consistent];
+            'samples'=>$count,'consistent'=>$consistent,'odometer_replaced'=>$changed];
     }
 
     private static function moneyReport(array $rows,string $currency): array

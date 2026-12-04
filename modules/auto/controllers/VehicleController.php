@@ -51,8 +51,15 @@ final class VehicleController extends Controller
         $this->respond($request, static function (VehicleService $service, int $actor) use ($request, $uid): array {
             $body = $request->rawJson();
             if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
-            return $service->command($actor, $uid, $body);
+            return in_array($body['action'] ?? null,['correct_refuel','correct_maintenance','replace_odometer'],true)
+                ? $service->changeOdometer($actor,$uid,$body) : $service->command($actor,$uid,$body);
         });
+    }
+
+    public function odometerHistory(Request $request, string $uid): void
+    {
+        $this->respond($request, fn (VehicleService $service, int $actor): array =>
+            $service->odometerHistory($actor,$uid,$this->cursor($request)));
     }
 
     public function fuel(Request $request, string $uid): void

@@ -24,6 +24,7 @@ final class FuelCycle
 
         $first = $entries[$firstFull];
         $last = $entries[$lastFull];
+        $epoch = (int) ($first['odometer_epoch'] ?? 0);
         $amountMl = 0;
         $fuelMeters = 0;
         $confirmed = true;
@@ -34,6 +35,9 @@ final class FuelCycle
         $previousTime = $first['occurred_at'];
         for ($i=$firstFull+1; $i<=$lastFull; $i++) {
             $entry = $entries[$i];
+            if ((int) ($entry['odometer_epoch'] ?? 0) !== $epoch) {
+                return self::unknown('В цикле менялся общий одометр; нужны две полные заправки после замены');
+            }
             if ($entry['fuel_unit'] !== 'l' || (int) $entry['quantity_milli'] <= 0) {
                 return self::unknown('В цикле несовместимые единицы или количество топлива');
             }

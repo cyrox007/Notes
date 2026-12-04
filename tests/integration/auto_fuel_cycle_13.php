@@ -28,6 +28,12 @@ $ok = FuelCycle::latest('lpg', [$first,$partial,$last,$next]);
 fuelCheck($ok['quality'] === 'measured' && $ok['rate_l_100km'] === 10.86 && $ok['open_cycle']
     && $ok['fuel_milli'] === 38000 && $ok['distance_m'] === 350000, 'Частичная заправка участвует только в закрытом цикле');
 fuelCheck(FuelCycle::latest('lpg', [$first,$partial])['rate_l_100km'] === null, 'Доливка не закрывает цикл');
+$replaced = array_replace($last,['odometer_epoch'=>1]);
+fuelCheck(FuelCycle::latest('lpg', [$first,$partial,$replaced])['rate_l_100km'] === null,
+    'После замены одометра даже растущие цифры не замыкают старый цикл');
+$postReplacementFull = array_replace($record(5,10450000,10000,true,100000),['odometer_epoch'=>1]);
+fuelCheck(FuelCycle::latest('lpg', [$first,$partial,$replaced,$postReplacementFull])['rate_l_100km'] === 10.0,
+    'Новые полные заправки снова образуют измеряемый цикл');
 $mix = array_replace($partial,['distance_basis'=>'mostly_fuel','trip_m'=>null,'reset_confirmed'=>false]);
 fuelCheck(FuelCycle::latest('lpg', [$first,$mix,$last])['quality'] === 'estimate', 'Смешанный пробег используется только как оценка');
 $unknown = array_replace($partial,['distance_basis'=>'unknown','trip_m'=>null]);
@@ -83,6 +89,14 @@ fuelCheck($onlyWork['odometer']['distance_m'] === null && $onlyWork['finance']['
 $inconsistent = VehicleReportService::summary($reportEntries,[array_replace($workRow,['odometer_m'=>10100001])],true,'RUB');
 fuelCheck(!$inconsistent['odometer']['consistent'] && $inconsistent['finance']['recorded_cost_per_km'] === null,
     'Разный одометр одной минуты исключает коэффициент');
+$spanningReplacement = $reportEntries;
+$spanningReplacement[2]['odometer_epoch'] = 1;
+$spanningReplacement[2]['odometer_m'] = 100000;
+$across = VehicleReportService::summary($spanningReplacement,[$workRow],true,'RUB');
+fuelCheck($across['odometer']['consistent'] && $across['odometer']['odometer_replaced']
+    && $across['odometer']['distance_m'] === null && $across['finance']['recorded_cost_per_km'] === null
+    && $across['finance']['total']['known_total'] === '350.5000',
+    'Замена одометра не даёт общего пробега и цены за км, но не убирает денежные итоги');
 $mismatch = VehicleReportService::summary($reportEntries,[array_replace($workRow,['currency_code'=>'USD'])],true,'RUB');
 fuelCheck($mismatch['finance']['total']['known_total'] === '300.0000' && $mismatch['finance']['total']['missing'] === 1,
     'Неподдержанную валюту не складываем');
@@ -114,5 +128,28 @@ foreach ([
     try {$codec::parse(json_encode($mutate($bundle),JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR));}
     catch (InvalidArgumentException $expected) {$rejected=true;}
     fuelCheck($rejected,'Файл с чужими правами, связью или противоречивой историей отклоняется');
+}
+$v2 = array_replace($bundle,['version'=>2,'odometer_events'=>[
+    ['event_type'=>'refuel_corrected','entry_ref'=>1,'occurred_at'=>'2020-01-02 12:00:00',
+        'old_odometer_m'=>90000,'new_odometer_m'=>100000,'reason'=>'Уточнено по журналу',
+        'created_at'=>'2020-01-03 15:00:00.123456'],
+    ['event_type'=>'replaced','entry_ref'=>null,'occurred_at'=>'2020-01-03 10:00:00',
+        'old_odometer_m'=>102000,'new_odometer_m'=>0,'reason'=>'Новый счётчик',
+        'created_at'=>'2020-01-03 15:00:00.234567'],
+]]);
+$v2['maintenance'][0]['odometer_m'] = 1000;
+fuelCheck($codec::parse(json_encode($v2,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)) === $v2,
+    'Версия 2 переносит исходный след и легитимное снижение после замены');
+foreach ([
+    static function (array $b): array {$b['odometer_events'][0]['entry_ref']=2;return $b;},
+    static function (array $b): array {$b['odometer_events'][0]['new_odometer_m']=99999;return $b;},
+    static function (array $b): array {$b['odometer_events'][1]['old_odometer_m']=95000;return $b;},
+    static function (array $b): array {$b['odometer_events'][1]['occurred_at']='2020-01-03 12:00:00';return $b;},
+    static function (array $b): array {$b['odometer_events'][1]['actor_user_id']=7;return $b;},
+] as $mutate) {
+    $rejected=false;
+    try {$codec::parse(json_encode($mutate($v2),JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR));}
+    catch (InvalidArgumentException $expected) {$rejected=true;}
+    fuelCheck($rejected,'Файл не принимает подменённую ссылку, автора, исправление или границу замены');
 }
 echo "Авто: закрытые циклы, доливки, пробег и точность расхода проверены\n";

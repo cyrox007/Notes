@@ -97,6 +97,7 @@
     "20261204_auto_vehicle_cards.sql",
     "20261204_auto_refuels.sql",
     "20261204_auto_maintenance.sql",
-    "20261204_auto_integrations.sql"
+    "20261204_auto_integrations.sql",
+    "20261204_auto_odometer.sql"
   ]
 }

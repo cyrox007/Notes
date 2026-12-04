@@ -39,7 +39,8 @@ $migration = file_get_contents($root . '/database/migrations/20261204_auto_vehic
 $refuelsMigration = file_get_contents($root . '/database/migrations/20261204_auto_refuels.sql');
 $maintenanceMigration = file_get_contents($root . '/database/migrations/20261204_auto_maintenance.sql');
 $integrationsMigration = file_get_contents($root . '/database/migrations/20261204_auto_integrations.sql');
-checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration, 'Расхождение схемы и миграции');
+$odometerMigration = file_get_contents($root . '/database/migrations/20261204_auto_odometer.sql');
+checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration, 'Расхождение схемы и миграции');
 foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -51,7 +52,7 @@ foreach (['', 'auto_'] as $prefix) {
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,2)");
-    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration);
+    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration);
     $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
     $db = DatabaseManager::forConnection($pdo);
     $service = new VehicleService($db);
@@ -280,5 +281,70 @@ foreach (['', 'auto_'] as $prefix) {
     rejectAuto(404, fn () => $transfer->export(3,$copy['uid']));
     checkAuto(count($maintenance->listing(1,$uid,0)['entries']) === 2 && count($service->show(1,$copy['uid'])['history']) === 1,
         'Оригинал не изменён; у копии только собственное событие создания');
+    // Отдельная машина для коррекции, замены, старых сроков и переносимой истории.
+    $odoUid = str_repeat('b1',16);
+    $odoSystem = str_repeat('b2',16);
+    $odoEntry = str_repeat('b3',16);
+    $odoWork = str_repeat('b4',16);
+    $service->command(1,$odoUid,array_replace($add,['command_id'=>'odo-create','title'=>'Проверка одометра']));
+    $service->command(1,$odoUid,['action'=>'assign','expected_version'=>1,'command_id'=>'odo-driver-a','user_id'=>4,'role'=>'driver']);
+    $service->command(1,$odoUid,['action'=>'assign','expected_version'=>2,'command_id'=>'odo-driver-b','user_id'=>2,'role'=>'driver']);
+    $systemInput = ['action'=>'add_system','uid'=>$odoSystem,'at'=>'2026-11-30T09:00','fuel_type'=>'gasoline',
+        'fuel_unit'=>'l','title'=>'Бензин','command_id'=>'odo-fuel-system'];
+    $fuel->change(1,$odoUid,$systemInput);
+    $oldFill = ['action'=>'refuel','uid'=>$odoEntry,'system_uid'=>$odoSystem,'at'=>'2026-12-01T10:00',
+        'quantity'=>'40','odometer_km'=>'1000','distance_basis'=>'fuel_only','is_full'=>true,'command_id'=>'odo-old-fill'];
+    $fuel->change(4,$odoUid,$oldFill);
+    $maintenance->record(1,$odoUid,array_replace($work,['uid'=>$odoWork,'at'=>'2026-12-01T12:00',
+        'command_id'=>'odo-old-work','odometer_km'=>'1010','due_odometer_km'=>'1200','due_on'=>'']));
+    $correction = ['action'=>'correct_refuel','entry_uid'=>$odoEntry,'odometer_km'=>'1005','reason'=>'Исправлена цифра',
+        'expected_version'=>3,'command_id'=>'odo-correct-fill'];
+    rejectAuto(403,fn () => $service->changeOdometer(2,$odoUid,$correction));
+    rejectAuto(404,fn () => $service->changeOdometer(4,$odoUid,array_replace($correction,['entry_uid'=>$record['uid']])));
+    rejectAuto(409,fn () => $service->changeOdometer(4,$odoUid,array_replace($correction,['odometer_km'=>'1011'])));
+    checkAuto($service->changeOdometer(4,$odoUid,$correction)['version'] === 4
+        && $service->changeOdometer(4,$odoUid,$correction)['replayed'],
+        'Автор исправляет свою запись один раз; проверка обоих журналов');
+    $history = $service->odometerHistory(1,$odoUid,0)['items'];
+    checkAuto(count($history) === 1 && (int)$history[0]['actor_user_id'] === 4
+        && (int)$history[0]['old_odometer_m'] === 1000000 && (int)$history[0]['new_odometer_m'] === 1005000
+        && $history[0]['reason'] === 'Исправлена цифра'
+        && !isset($service->odometerHistory(2,$odoUid,0)['items'][0]['reason']),
+        'История сохраняет автора и показания; причину видит не любой читатель');
+    $replacement = ['action'=>'replace_odometer','expected_version'=>4,'command_id'=>'odo-replace',
+        'at'=>'2026-12-02T10:00','old_odometer_km'=>'1015','odometer_km'=>'50','reason'=>'Заменён прибор'];
+    rejectAuto(403,fn () => $service->changeOdometer(4,$odoUid,$replacement));
+    rejectAuto(409,fn () => $service->changeOdometer(1,$odoUid,array_replace($replacement,['expected_version'=>3])));
+    checkAuto($service->changeOdometer(1,$odoUid,$replacement)['version'] === 5
+        && (int)$maintenance->listing(1,$odoUid,0)['odometer_m'] === 50000,
+        'Показание новой эпохи сразу становится текущим');
+    $newFill = array_replace($oldFill,['uid'=>str_repeat('b5',16),'at'=>'2026-12-02T11:00',
+        'odometer_km'=>'1250','command_id'=>'odo-new-fill']);
+    $fuel->change(4,$odoUid,$newFill);
+    checkAuto($fuel->listing(1,$odoUid,$odoSystem)['cycle']['rate_l_100km'] === null
+        && $report->listing(1,$odoUid,'2026-12-01','2026-12-03',$reportNow)['odometer']['odometer_replaced'],
+        'Даже увеличение числа после замены не замыкает старый цикл и не даёт ложного пробега');
+    $oldWork = $maintenance->listing(1,$odoUid,0)['entries'][0];
+    checkAuto($oldWork['due_distance_previous_odometer'] && !$oldWork['due_by_distance']
+        && $reminder->run(20,$afterLocalMidnight) === 0,'Порог старого счётчика не отправляет ложного напоминания');
+    $fuel->change(4,$odoUid,array_replace($newFill,['uid'=>str_repeat('b6',16),'at'=>'2026-12-03T11:00',
+        'odometer_km'=>'1650','command_id'=>'odo-new-fill-2']));
+    checkAuto($fuel->listing(1,$odoUid,$odoSystem)['cycle']['rate_l_100km'] === 10.0,
+        'Между двумя новыми полными заправками расход снова измеряется');
+    $pdo->exec($odometerMigration);
+    checkAuto(count($service->odometerHistory(1,$odoUid,0)['items']) === 2,'Повтор миграции не меняет историю');
+    $service->command(1,$odoUid,['action'=>'revoke','expected_version'=>5,'command_id'=>'odo-driver-revoke','user_id'=>4]);
+    rejectAuto(404,fn () => $service->changeOdometer(4,$odoUid,$correction));
+    rejectAuto(404,fn () => $service->odometerHistory(4,$odoUid,0));
+    $odoBundle = $transfer->export(1,$odoUid);
+    checkAuto($odoBundle['version'] === 2 && count($odoBundle['odometer_events']) === 2
+        && $odoBundle['odometer_events'][0]['entry_ref'] === 1
+        && !isset($odoBundle['odometer_events'][0]['actor_user_id'],$odoBundle['odometer_events'][0]['entry_uid']),
+        'История переносит локальные ссылки и не раскрывает исходного автора или внутренний UID');
+    $odoContents = json_encode($odoBundle,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+    $odoCopy = $transfer->import(1,$odoContents,hash('sha256',$odoContents));
+    checkAuto($transfer->export(1,$odoCopy['uid']) === $odoBundle
+        && (int)$service->show(1,$odoCopy['uid'])['vehicle']['version'] === 3,
+        'Импорт сохраняет историю, эпохи и версии новой машины без назначения старых участников');
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }
