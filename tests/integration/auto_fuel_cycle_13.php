@@ -95,6 +95,29 @@ fuelCheck($r['odometer']['distance_m'] === 350000 && $r['finance']['total']['kno
     && $r['finance']['recorded_cost_per_km'] === '1.00'
     && $r['fuels'][0]['measured_cycle_cost_per_100km'] === '57.14',
     'Стоимость первого чека не входит в измеренный цикл; общие расходы считаются один раз');
+$gasolineEntries = array_map(static fn(array $entry): array => $entry + [
+    'system_uid'=>'fuel-gasoline','system_title'=>'Бензин','fuel_type'=>'gasoline','currency_code'=>'RUB',
+], [
+    $record(5,9900000,20000,true,null),
+    $record(6,10400000,12000,true,150000,'known_fuel'),
+]);
+$gasolineEntries[0] = array_replace($gasolineEntries[0],['occurred_at'=>'2026-12-01 09:00:00','cost_amount'=>'500.0000']);
+$gasolineEntries[1] = array_replace($gasolineEntries[1],['occurred_at'=>'2026-12-03 15:00:00','cost_amount'=>'900.0000']);
+$both = VehicleReportService::summary([
+    $gasolineEntries[0], ...$reportEntries, $gasolineEntries[1],
+], [$workRow], true, 'RUB');
+$byFuel = array_column($both['fuels'],null,'fuel_type');
+fuelCheck(count($both['fuels']) === 2
+    && $byFuel['gasoline']['cycle']['rate_l_100km'] === 8.0
+    && $byFuel['gasoline']['measured_cycle_cost_per_100km'] === '600.00'
+    && $byFuel['lpg']['cycle']['rate_l_100km'] === 10.86
+    && $byFuel['lpg']['measured_cycle_cost_per_100km'] === '57.14',
+    'Бензин и LPG рассчитываются на своём пробеге; первый чек не входит в стоимость закрытого цикла');
+fuelCheck($both['odometer']['distance_m'] === 500000
+    && $both['finance']['total']['known_total'] === '1750.5000'
+    && $both['finance']['recorded_cost_per_km'] === '3.50',
+    'На общем одометре складываются только денежные расходы, включая обслуживание');
+
 $entriesNoCost = $reportEntries;
 $entriesNoCost[1]['cost_amount'] = null;
 $m = VehicleReportService::summary($entriesNoCost,[$workRow],true,'RUB');
