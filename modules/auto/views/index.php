@@ -123,12 +123,13 @@ ob_start();
                     <label>Стоимость <input name="cost" inputmode="decimal"></label>
                     <label>Общий одометр, км <input name="odometer_km" inputmode="decimal" required></label>
                     <label>Пробег на топливе или показание счётчика до сброса, км <input name="trip_km" inputmode="decimal"></label>
-                    <label>Основание <select name="distance_basis">
+                    <label>Основание <select name="distance_basis" aria-describedby="auto-distance-basis-help">
                         <option value="unknown">Не знаю</option>
                         <option value="fuel_only">Участок целиком на этом топливе</option>
                         <option value="known_fuel">Отдельно известны километры на этом топливе</option>
                         <option value="mostly_fuel">Преимущественно на этом топливе, смешанный пробег</option>
                     </select></label>
+                    <p id="auto-distance-basis-help">Если при запуске, прогреве или переключении двигатель работал на бензине, а отдельный пробег на LPG неизвестен, выберите «смешанный пробег», если участок был преимущественно на газу. Расход по общему одометру будет приблизительным.</p>
                     <label><input name="reset_confirmed" type="checkbox"> Счётчик был сброшен после предыдущей заправки этого контура</label>
                     <label><input name="is_full" type="checkbox"> Заправка до полного</label>
                     <button class="ui-button ui-button--primary" type="submit">Записать заправку</button>
