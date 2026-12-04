@@ -1177,6 +1177,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         detail.hidden = false;
         viewBoard(board, objectUid);
         setDiscussionControls();
+        setVersionControls();
         if (!keepCurrent) {
             if (history.board !== board.uid || history.version !== board.version) resetHistory(board);
             setCanvasStatus('Все изменения сохранены','saved');
@@ -1208,6 +1209,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         canvasDraft = null;
         clearConflict();
         wipeDiscussions();
+        wipeVersions();
         resetHistory(null);
         detail.hidden = true;
         viewBoard();
@@ -1236,6 +1238,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 applyBoard(newer,viewBoard.selection(),true);
                 if (newer.version !== board.version) {
                     if (discussions.open) readDiscussions();
+                    if (versions.open) readVersions();
                     if (history.board===board.uid && history.version===board.version && newer.access_role===board.access_role &&
                         newer.state===board.state && JSON.stringify(newer.objects)===JSON.stringify(board.objects)) {
                         history.version = newer.version;
@@ -1649,14 +1652,97 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         event.returnValue = '';
     });
 
+    const versions = find('versions');
+    const versionStatus = find('versions-status');
+    const versionMore = find('versions-more');
+    const versionList = find('version-list');
+    const pointList = find('checkpoint-list');
+    const eventNames = {
+        create:'Создание доски',rename:'Переименование',duplicate:'Создание копии',archive:'В архив',
+        restore:'Восстановление доски',delete:'В корзину',invite:'Приглашение',accept:'Принятие приглашения',
+        revoke_invitation:'Отзыв приглашения',revoke_member:'Отзыв доступа',
+        object_save:'Сохранение объекта',object_remove:'Удаление объекта',object_batch:'Добавление объектов',
+        object_patch:'Изменение объектов',thread_open:'Новое обсуждение',thread_reply:'Ответ в обсуждении',
+        thread_resolve:'Закрытие обсуждения',thread_reopen:'Открытие обсуждения',
+        checkpoint_create:'Точка восстановления',checkpoint_copy:'Восстановление в личную копию',
+    };
+    let versionBoard = null, versionEpoch = 0, versionBefore = null;
+    function wipeVersions() {
+        ++versionEpoch;
+        versionBoard = null;
+        versionBefore = null;
+        versions.open = false;
+        versions.hidden = true;
+        versionMore.hidden = true;
+        versionStatus.textContent = '';
+        versionList.replaceChildren();
+        pointList.replaceChildren();
+    }
+    function setVersionControls() {
+        if (!selected || selected.state === 'deleted') { wipeVersions(); return; }
+        if (versionBoard !== selected.uid) { wipeVersions(); versionBoard = selected.uid; }
+        versions.hidden = false;
+        find('checkpoints').hidden = selected.access_role !== 'owner';
+        find('checkpoint-create').hidden = selected.state !== 'active';
+    }
+    function versionLabel(row) {
+        return 'Версия ' + row.version + ' · ' + threadAuthor(row.author_id) + ' · ' + row.created_at;
+    }
+    async function readVersions(more = false) {
+        const board = selected;
+        if (!board || !versions.open || versionBoard !== board.uid) return;
+        const epoch = ++versionEpoch;
+        const before = more ? versionBefore : null;
+        versionMore.hidden = true;
+        versionStatus.textContent = 'Загрузка истории…';
+        try {
+            const url = root.dataset.historyUrl.replace('BOARD_UID',board.uid);
+            const data = await request(url + (before ? '?before=' + before : ''));
+            if (epoch !== versionEpoch || scope.disposed || selected?.uid !== board.uid || !versions.open) return;
+            if (!before) {
+                versionList.replaceChildren();
+                pointList.replaceChildren();
+                for (const point of data.checkpoints) {
+                    const item = document.createElement('li');
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'ui-button ui-button--secondary';
+                    button.dataset.checkpoint = String(point.version);
+                    button.textContent = 'Открыть личную копию';
+                    item.append(document.createTextNode(versionLabel(point) + ' '),button);
+                    pointList.append(item);
+                }
+            }
+            for (const event of data.items) {
+                const item = document.createElement('li');
+                item.textContent = versionLabel(event) + ' · ' + (eventNames[event.action] || 'Изменение');
+                versionList.append(item);
+            }
+            versionBefore = data.next_before;
+            versionMore.hidden = versionBefore === null;
+            versionStatus.textContent = versionList.childElementCount ? '' : 'Записей пока нет.';
+        } catch (error) {
+            if (epoch !== versionEpoch || scope.disposed || selected?.uid !== board.uid) return;
+            if ([401,403,404].includes(error.status)) removeBoardAccess(error);
+            else { versionStatus.textContent = error.message; versionMore.hidden = versionBefore === null; }
+        }
+    }
+    scope.listen(versions,'toggle',()=>{ if (versions.open) readVersions(); else ++versionEpoch; });
+    scope.listen(versionMore,'click',()=>readVersions(true));
+    scope.listen(find('checkpoint-create'),'click',()=>{ if (selected) mutate('checkpoint_create',selected); });
+    scope.listen(pointList,'click',event=>{
+        const checkpoint = event.target.closest('button[data-checkpoint]');
+        if (selected && checkpoint) mutate('checkpoint_copy',selected,null,{checkpoint_version:Number(checkpoint.dataset.checkpoint)});
+    });
+
     function mutate(action, board, title = null, fields = {}, retained = null) {
         if (action.startsWith('object_')) { queueCanvas(action,board,fields,retained); return; }
         if (!canLeaveCanvas()) return;
-        if (hasDiscussionDraft() && (['create','duplicate','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
+        if (hasDiscussionDraft() && (['create','duplicate','checkpoint_copy','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
             threadStatus.textContent = 'Отправьте или очистите черновик комментария перед этим действием.';
             return;
         }
-        if (conflict && (['create','duplicate','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
+        if (conflict && (['create','duplicate','checkpoint_copy','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
             setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения','unsaved');
             return;
         }
@@ -1666,7 +1752,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 const payload = {action,command_id:id(),...fields};
                 if (board) payload.expected_version = board.version;
                 if (title !== null) payload.title = title;
-                if (action === 'duplicate') payload.copy_uid = id();
+                if (['duplicate','checkpoint_copy'].includes(action)) payload.copy_uid = id();
                 pending = {key,uid:board?.uid || id(),payload};
             }
             let result;
@@ -1688,13 +1774,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             pending = null;
             if (action === 'create') create.reset();
             if (action === 'invite') inviteForm.reset();
+            if (action === 'checkpoint_create') {
+                if (history.board === board.uid && history.version === board.version) history.version = result.version;
+                await show(board.uid,viewBoard.selection(),true);
+                await readVersions();
+                return 'Точка восстановления сохранена.';
+            }
             await loadInbox();
             filter.elements.state.value = result.state;
             query = {state:result.state,q:''};
             filter.elements.q.value = '';
             await loadList();
             await show(result.uid);
-            return ({create:'Доска создана.',rename:'Название сохранено.',duplicate:'Копия создана.',
+            return ({create:'Доска создана.',rename:'Название сохранено.',duplicate:'Копия создана.',checkpoint_copy:'Личная копия открыта. Оригинал не изменён.',
                 invite:'Приглашение создано.',accept:'Приглашение принято.',revoke_member:'Доступ отозван.',
                 revoke_invitation:'Приглашение отозвано.',archive:'Доска в архиве.',restore:'Доска восстановлена.',delete:'Доска в корзине.'})[action];
         });

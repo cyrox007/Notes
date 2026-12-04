@@ -66,6 +66,16 @@ final class BoardApiController
         });
     }
 
+    public function history(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request,$uid): array {
+            $value = $request->get('before',null);
+            $before = $value === null ? null : filter_var($value,FILTER_VALIDATE_INT);
+            if ($before === false) throw new InvalidArgumentException('Некорректная страница истории');
+            return $service->history($actor,$uid,$before);
+        });
+    }
+
     public function command(Request $request, string $uid): void
     {
         $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request, $uid): array {
@@ -82,6 +92,8 @@ final class BoardApiController
                 'object_patch' => ['expected_version','objects','remove_uids'],
                 'object_remove' => ['expected_version','object_uid'],
                 'duplicate' => ['expected_version','copy_uid'],
+                'checkpoint_create' => ['expected_version'],
+                'checkpoint_copy' => ['expected_version','copy_uid','checkpoint_version'],
                 'archive','restore','delete' => ['expected_version'],
                 'invite' => ['expected_version','subject','role'],
                 'accept' => ['expected_version','invitation'],
@@ -96,6 +108,7 @@ final class BoardApiController
                 || (in_array('expected_version', $expected, true) && !is_int($body['expected_version']))
                 || (in_array('title', $expected, true) && !is_string($body['title']))
                 || (in_array('copy_uid', $expected, true) && !is_string($body['copy_uid']))
+                || (in_array('checkpoint_version', $expected, true) && !is_int($body['checkpoint_version']))
                 || (in_array('subject', $expected, true) && !is_int($body['subject']))
                 || (in_array('role', $expected, true) && !is_string($body['role']))
                 || (in_array('object', $expected, true) && !is_array($body['object']))
@@ -112,7 +125,7 @@ final class BoardApiController
                 $body['expected_version'] ?? null, $body['title'] ?? null, $body['copy_uid'] ?? null,
                 $body['subject'] ?? null, $body['role'] ?? null, $body['invitation'] ?? null,
                 $body['object'] ?? null, $body['object_uid'] ?? null, $body['objects'] ?? null, $body['remove_uids'] ?? null,
-                $body['thread_uid'] ?? null,$body['anchor_uid'] ?? null,$body['comment'] ?? null);
+                $body['thread_uid'] ?? null,$body['anchor_uid'] ?? null,$body['comment'] ?? null,$body['checkpoint_version'] ?? null);
         });
     }
 

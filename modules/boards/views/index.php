@@ -8,6 +8,7 @@ ob_start();
          data-file-targets-url="<?= $view->e($view->route('boards_file_targets')) ?>"
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
          data-discussions-url="<?= $view->e($view->route('boards_discussions', ['uid'=>'BOARD_UID'])) ?>"
+         data-history-url="<?= $view->e($view->route('boards_history', ['uid'=>'BOARD_UID'])) ?>"
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
          data-sync-url="<?= $view->e($view->route('boards_sync', ['uid'=>'BOARD_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('boards_command', ['uid'=>'BOARD_UID'])) ?>">
@@ -228,6 +229,18 @@ ob_start();
                     </fieldset>
                 </form>
             </section>
+        </details>
+        <details data-board-versions hidden>
+            <summary>История изменений</summary>
+            <p data-board-versions-status role="status" aria-live="polite"></p>
+            <section aria-label="Точки восстановления" data-board-checkpoints hidden>
+                <h3>Точки восстановления</h3>
+                <p>Хранятся десять последних точек. Восстановление открывает личную копию холста без изменения оригинала.</p>
+                <button type="button" class="ui-button ui-button--secondary" data-board-checkpoint-create>Сохранить точку восстановления</button>
+                <ul data-board-checkpoint-list></ul>
+            </section>
+            <ol data-board-version-list></ol>
+            <button type="button" class="ui-button ui-button--secondary" data-board-versions-more hidden>Более ранние изменения</button>
         </details>
         <form data-board-edit>
             <fieldset disabled>
