@@ -3,6 +3,7 @@ declare(strict_types=1);
 $root=dirname(__DIR__,2);
 require_once $root.'/core/ModuleManifest.php';
 require_once $root.'/core/DatabaseOwnership.php';
+require_once $root.'/core/MigrationManifest.php';
 require_once $root.'/core/InstallerDatabaseService.php';
 require_once $root.'/core/InstallerEnvironmentService.php';
 require_once $root.'/core/SchemaReadiness.php';
@@ -14,12 +15,38 @@ $installer=new Core\InstallerDatabaseService();
 $pdo=$installer->connect($host,$port,$name,$user,$pass);
 if($installer->existingTables($pdo)!==[])throw new RuntimeException('Fresh installation requires an empty namespace');
 $ownership=Core\DatabaseOwnership::fromPackageRoot($root);
-foreach(['defects','work-permits'] as $id){
+foreach(['boards','defects','work-permits'] as $id){
  if(!in_array($id,$ownership->moduleIds(),true)||!is_file($root.'/modules/'.$id.'/runtime.php'))throw new RuntimeException('Missing bundled module '.$id);
 }
 $installer->importSchemas($host,$port,$name,$user,$pass,array_map(fn($file)=>$root.'/'.$file,$ownership->schemaFiles()));
 $missing=array_diff($ownership->tables(),$installer->existingTables($pdo));
 if($missing!==[])throw new RuntimeException('Missing owned tables: '.implode(',',$missing));
+
+$boards = Core\ModuleManifest::fromFile($root . '/modules/boards/module.json', 'boards');
+$boardTables = $boards->databaseTables();
+$actualBoardTables = preg_grep('/^visual_boards?(?:_|$)/', $installer->existingTables($pdo));
+if ($boardTables === [] || array_diff($boardTables, $actualBoardTables) !== []
+    || array_diff($actualBoardTables, $boardTables) !== []) {
+    throw new RuntimeException('Fresh Boards installation does not match declared table ownership');
+}
+if ($boards->databaseSchemas() !== ['database/boards_schema.sql']
+    || !in_array('database/boards_schema.sql', $ownership->schemaFiles(), true)) {
+    throw new RuntimeException('Fresh Boards installation lost its owned schema');
+}
+$boardMigrations = array_map('basename', $boards->databaseMigrations());
+$canonical = $ownership->migrationNamesInCanonicalOrder((new Core\MigrationManifest($root))->names());
+if ($boardMigrations === [] || array_values(array_intersect($canonical, $boardMigrations)) !== $boardMigrations) {
+    throw new RuntimeException('Boards migrations are missing or out of declared order');
+}
+$boardRoles = $pdo->query(
+    "SELECT r.code FROM roles r
+     JOIN role_permissions rp ON rp.role_id=r.id
+     JOIN permissions p ON p.id=rp.permission_id
+     WHERE p.code='boards.use' AND p.module_id='boards' ORDER BY r.code"
+)->fetchAll(PDO::FETCH_COLUMN);
+if ($boardRoles !== ['admin', 'superadmin', 'user']) {
+    throw new RuntimeException('Стартовые роли модуля досок не соответствуют схеме');
+}
 
 // Проверяем именно начальные права после импорта схем без запуска миграций.
 // При отсутствии calendar.use модуль виден в админке, но скрыт в меню.
