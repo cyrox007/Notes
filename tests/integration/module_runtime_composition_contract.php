@@ -39,8 +39,9 @@ function runtimeCompositionAssert(bool $condition, string $message): void
     }
 }
 
-$expected = ['admin', 'boards', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
+$expected = ['admin', 'auto', 'boards', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
 $providerClasses = [
+    'auto' => 'Modules\\Auto\\AutoRuntimeProvider',
     'boards' => 'Modules\\Boards\\BoardsRuntimeProvider',
     'workspaces' => 'Modules\\Workspaces\\WorkspaceRuntimeProvider',
     'calendar' => 'Modules\\Calendar\\CalendarRuntimeProvider',
@@ -54,6 +55,7 @@ $providerClasses = [
     'work-permits' => 'Modules\\WorkPermits\\WorkPermitsRuntimeProvider',
 ];
 $routeControllerClasses = [
+    'auto' => 'Modules\\Auto\\Controllers\\VehicleController',
     'boards' => 'Modules\\Boards\\Controllers\\BoardPageController',
     'workspaces' => 'Modules\\Workspaces\\WorkspacePageController',
     'calendar' => 'Modules\\Calendar\\Controllers\\CalendarController',
@@ -99,6 +101,11 @@ $boards = $registry->get('boards');
 runtimeCompositionAssert($boards->runtimeMode() === 'isolated' && $boards->bundled()
     && !$boards->defaultEnabled() && $boards->licenseFeature() === 'workspace.boards',
     'boards must remain an isolated, opt-in module with its own entitlement');
+
+$auto = $registry->get('auto');
+runtimeCompositionAssert($auto->runtimeMode() === 'isolated' && $auto->bundled()
+    && !$auto->defaultEnabled() && $auto->licenseFeature() === 'workspace.auto',
+    'auto must remain isolated and opt-in');
 
 $exclude = trim((string) (getenv('MODULE_EXCLUDE') ?: ''));
 if ($exclude === 'core-only') {

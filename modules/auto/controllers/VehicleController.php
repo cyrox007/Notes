@@ -1,0 +1,82 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Modules\Auto\Controllers;
+
+use App\Services\PermissionService;
+use Core\Controller;
+use Core\DatabaseManager;
+use Core\Request;
+use DomainException;
+use InvalidArgumentException;
+use Modules\Auto\Services\VehicleService;
+use Throwable;
+
+final class VehicleController extends Controller
+{
+    public function page(Request $request): void
+    {
+        header('Cache-Control: no-store');
+        if (!(new PermissionService())->hasPermission((int) $request->session('user_id'), 'auto.use')) {
+            http_response_code(403);
+            echo 'Нет доступа к автомобильному журналу';
+            return;
+        }
+        $this->render_template('@auto/index', []);
+    }
+
+    public function listing(Request $request): void
+    {
+        $this->respond($request, function (VehicleService $service, int $actor) use ($request): array {
+            $filter = $request->get('archived', '0');
+            if (!in_array($filter, ['0','1'], true)) throw new InvalidArgumentException('Некорректный фильтр');
+            return $service->listing($actor, $filter === '1', $this->cursor($request));
+        });
+    }
+
+    public function show(Request $request, string $uid): void
+    {
+        $this->respond($request, fn (VehicleService $service, int $actor): array =>
+            $service->show($actor, $uid, $this->cursor($request)));
+    }
+
+    public function command(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (VehicleService $service, int $actor) use ($request, $uid): array {
+            $body = $request->rawJson();
+            if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
+            return $service->command($actor, $uid, $body);
+        });
+    }
+
+    private function cursor(Request $request): int
+    {
+        $cursor = filter_var($request->get('before', '0'), FILTER_VALIDATE_INT, ['options'=>['min_range'=>0]]);
+        if ($cursor === false) throw new InvalidArgumentException('Некорректная страница');
+        return $cursor;
+    }
+
+    private function respond(Request $request, callable $operation): void
+    {
+        $status = 200;
+        try {
+            $result = ['status'=>'ok'] + $operation(new VehicleService(DatabaseManager::getInstance()),
+                (int) $request->session('user_id'));
+        } catch (InvalidArgumentException $error) {
+            $status = 422;
+            $result = ['status'=>'error','message'=>$error->getMessage()];
+        } catch (DomainException $error) {
+            $status = in_array($error->getCode(), [401,403,404,409], true) ? $error->getCode() : 409;
+            $result = ['status'=>'error','message'=>$error->getMessage()];
+        } catch (Throwable $error) {
+            $status = 500;
+            error_log('Ошибка автомобильного журнала: ' . $error::class);
+            $result = ['status'=>'error','message'=>'Не удалось выполнить операцию с машиной'];
+        }
+        http_response_code($status);
+        header('Cache-Control: private, no-store');
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+    }
+}

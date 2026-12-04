@@ -90,7 +90,7 @@ function removeFixtureTree(string $path): void
 }
 
 $registry = ModuleRegistry::discover($root . '/modules', Version::VERSION);
-$expected = ['admin', 'boards', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
+$expected = ['admin', 'auto', 'boards', 'calendar', 'defects', 'files', 'messenger', 'notes', 'profile', 'tasks', 'work-permits', 'workspaces'];
 $defaultModules = ['admin', 'calendar', 'files', 'messenger', 'notes', 'profile', 'tasks'];
 $isolated = $expected;
 
@@ -111,6 +111,7 @@ foreach ($registry->all() as $id => $manifest) {
 }
 
 moduleAssert($registry->resolveComposition(['defects']) === ['defects'], 'Defects composition failed');
+moduleAssert($registry->resolveComposition(['auto']) === ['auto'], 'Auto must be independently composable');
 moduleAssert($registry->resolveComposition(['calendar']) === ['calendar'], 'Calendar composition failed');
 moduleAssert($registry->resolveComposition(['notes']) === ['notes'], 'Notes composition failed');
 moduleAssert($registry->resolveComposition(['tasks']) === ['tasks'], 'Tasks composition failed');

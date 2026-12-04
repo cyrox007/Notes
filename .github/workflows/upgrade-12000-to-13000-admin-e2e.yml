@@ -86,11 +86,11 @@ jobs:
         run: |
           set -euo pipefail
           # Сохраняем исходную композицию r2 в одноразовом кандидате этого профиля.
-          for new_module in workspaces boards; do
+          for new_module in workspaces boards auto; do
             [[ -d "./modules/$new_module" ]] || continue
             php -r '
               [$root, $moduleId] = array_slice($argv, 1);
-              if (!in_array($moduleId, ["workspaces", "boards"], true)) exit(1);
+              if (!in_array($moduleId, ["workspaces", "boards", "auto"], true)) exit(1);
               $path = $root . "/database/migrations/manifest.json";
               $manifest = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
               $module = json_decode(file_get_contents($root . "/modules/" . $moduleId . "/module.json"), true, 512, JSON_THROW_ON_ERROR);

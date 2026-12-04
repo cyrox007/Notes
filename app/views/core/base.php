@@ -29,7 +29,7 @@ $workspaceSection = 'home';
 $workspaceRouteName = '';
 $currentPath = rtrim((string) parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH), '/') ?: '/';
 $bestSectionLength = -1;
-foreach (['main' => 'home', 'notes' => 'notes', 'tasks' => 'tasks', 'workspaces' => 'workspaces', 'boards' => 'boards', 'defects' => 'defects', 'files' => 'files', 'messenger' => 'messenger', 'profile' => 'profile', 'adminpanel' => 'admin', 'admin_settings' => 'admin', 'system_license' => 'license'] as $routeName => $sectionName) {
+foreach (['main' => 'home', 'notes' => 'notes', 'tasks' => 'tasks', 'workspaces' => 'workspaces', 'boards' => 'boards', 'auto_vehicles_page' => 'auto', 'defects' => 'defects', 'files' => 'files', 'messenger' => 'messenger', 'profile' => 'profile', 'adminpanel' => 'admin', 'admin_settings' => 'admin', 'system_license' => 'license'] as $routeName => $sectionName) {
     $routeUrl = $view->route($routeName);
     if ($routeUrl === '') {
         continue;

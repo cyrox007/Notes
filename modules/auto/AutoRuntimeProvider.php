@@ -1,0 +1,32 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Modules\Auto;
+
+use App\Middlewares\ApiLoginRequired;
+use App\Middlewares\CSRFMiddleware;
+use App\Middlewares\LoginRequared;
+use Core\ModuleRuntimeProvider;
+use Core\Router;
+use Modules\Auto\Controllers\VehicleController;
+
+final class AutoRuntimeProvider implements ModuleRuntimeProvider
+{
+    public function moduleId(): string { return 'auto'; }
+    public function boot(): void {}
+    public function capabilities(): array { return ['workspace.auto' => $this]; }
+
+    public function registerRoutes(Router $router): void
+    {
+        $router->group('/auto')
+            ->add('GET', '/', [VehicleController::class, 'page'], [LoginRequared::class], 'auto_vehicles_page')
+            ->endGroup();
+        $router->group('/api/auto')
+            ->add('GET', '/', [VehicleController::class, 'listing'], [ApiLoginRequired::class], 'auto_vehicles_list')
+            ->add('GET', '/{str:uid}', [VehicleController::class, 'show'], [ApiLoginRequired::class], 'auto_vehicle_show')
+            ->add('POST', '/{str:uid}', [VehicleController::class, 'command'],
+                [ApiLoginRequired::class, CSRFMiddleware::class], 'auto_vehicle_command')
+            ->endGroup();
+    }
+}
