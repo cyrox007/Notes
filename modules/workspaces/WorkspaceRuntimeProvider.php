@@ -22,6 +22,10 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
             ->add('GET', '/', [WorkspacePageController::class, 'index'], [LoginRequared::class], 'workspaces')
             ->endGroup();
 
+        $router->group('/api/v1/workspaces')
+            ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'readExternal'], [], 'api_v1_workspace_read')
+            ->endGroup();
+
         $router->group('/api/workspaces')
             ->add('POST', '/', [WorkspaceApiController::class, 'create'], $mutation, 'workspace_create')
             ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'show'], $session, 'workspace_show')

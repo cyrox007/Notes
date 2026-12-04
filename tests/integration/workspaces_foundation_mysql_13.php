@@ -16,10 +16,9 @@ if (PHP_SAPI === 'cli-server') {
     $router = \Core\Router::getInstance();
     if (!defined('SITEPATH')) define('SITEPATH', $root);
     $registry = \Core\ModuleRegistry::discover($root . '/modules', \Core\Version::VERSION);
-    \Core\ModuleRuntimeLoader::boot($registry, getenv('WORKSPACE_HTTP_WORK_ROLES') === '1' ? ['tasks', 'files', 'notes', 'calendar', 'boards'] : ['profile'])->registerRoutes($router);
+    \Core\ModuleRuntimeLoader::boot($registry, getenv('WORKSPACE_HTTP_WORK_ROLES') === '1' ? ['tasks', 'files', 'notes', 'calendar', 'boards', 'workspaces'] : ['profile', 'workspaces'])->registerRoutes($router);
     $router->add('GET', '/auth/login', [\App\Controllers\ProfileController::class, 'index'], [], 'authpage');
     $router->add('GET', '/module-assets', [\Core\ModuleAssetController::class, 'serve'], [], 'module_asset');
-    (require $root . '/modules/workspaces/runtime.php')->registerRoutes($router);
     $router->dispatch();
     return;
 }
@@ -34,6 +33,8 @@ require_once $root . '/modules/admin/services/AdminUserService.php';
 use Core\DatabaseManager;
 use Core\PrefixPDO;
 use Modules\Workspaces\WorkspaceService;
+use Modules\Tasks\TaskApiTokenService;
+use Core\ScopedApiTokenProvider;
 
 function wsAssert(bool $ok, string $message): void {
     if (!$ok) throw new RuntimeException($message);
@@ -82,31 +83,96 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         fclose($socket);
 
         $call = static function (int $status, string $method, string $path, ?int $actor = null,
-            ?array $payload = null, bool $csrf = true) use ($address, $sessions, $token): array {
+            ?array $payload = null, bool $csrf = true, ?string $bearer = null, string $base = '/api/workspaces', bool $form = false) use ($address, $sessions, $token): array {
             $headers = ['Accept: application/json'];
             if ($actor !== null) $headers[] = 'Cookie: PHPSESSID=' . $sessions[$actor];
-            if ($payload !== null) $headers[] = 'Content-Type: application/json';
+            if ($bearer !== null) $headers[] = 'Authorization: Bearer ' . $bearer;
+            if ($payload !== null) $headers[] = $form ? 'Content-Type: application/x-www-form-urlencoded' : 'Content-Type: application/json';
             if ($csrf) $headers[] = 'X-CSRF-Token: ' . $token;
             $context = stream_context_create(['http' => [
                 'method' => $method, 'header' => $headers, 'timeout' => 5, 'ignore_errors' => true,
-                'follow_location' => 0, 'content' => $payload === null ? '' : json_encode($payload, JSON_THROW_ON_ERROR),
+                'follow_location' => 0, 'content' => $payload === null ? '' : ($form ? http_build_query($payload) : json_encode($payload, JSON_THROW_ON_ERROR)),
             ]]);
-            $body = file_get_contents('http://' . $address . '/notes-test/api/workspaces' . $path, false, $context);
+            $body = file_get_contents('http://' . $address . '/notes-test' . $base . $path, false, $context);
             $responseHeaders = http_get_last_response_headers() ?? [];
             wsAssert(is_string($body) && preg_match('~^HTTP/\S+ ' . $status . '\b~', $responseHeaders[0] ?? '') === 1,
                 "$method $path: ожидался $status, получен " . ($responseHeaders[0] ?? 'нет ответа'));
             wsAssert(in_array('Content-Type: application/json; charset=utf-8', $responseHeaders, true), 'Ожидался JSON');
+            if ($base === '/api/v1/workspaces') {
+                wsAssert(in_array('Cache-Control: no-store, private', $responseHeaders, true), 'Внешний ответ не кешируется');
+            }
             return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         };
 
+        $fixturePath = '/' . str_repeat('ab', 16);
+        $external = '/api/v1/workspaces';
+        require_once dirname(__DIR__, 2) . '/modules/tasks/services/TaskApiTokenService.php';
+        $keys = new TaskApiTokenService(DatabaseManager::forConnection($pdo));
+        $call(401, 'GET', $fixturePath, actor: 1, base: $external);
+        if (!$workRoles) {
+            $reader = $keys->issue(1, 'Изолированный ключ', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
+            $call(503, 'GET', $fixturePath, bearer: $reader['token'], base: $external);
+            $keys->revoke(1, $reader['id']);
+        }
+
         if ($workRoles) {
-            $roleWorkspace = '/' . str_repeat('ab', 16);
+            $roleWorkspace = $fixturePath;
+            $keyBase = '/tasks/api-tokens';
+            $keyForm = ['name' => 'Внешнее чтение', 'days' => '7', 'scope' => ScopedApiTokenProvider::SCOPE_WORKSPACES_READ];
+            $call(403, 'POST', '/', 1, $keyForm, false, base: $keyBase, form: true);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', '/', 1, $keyForm, base: $keyBase, form: true);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $reader = $call(201, 'POST', '/', 1, $keyForm, base: $keyBase, form: true)['created'];
+            wsAssert($reader['scope'] === ScopedApiTokenProvider::SCOPE_WORKSPACES_READ,
+                'Форма выпустила ключ не той области');
+            $taskKey = $keys->issue(1, 'Штатный ключ Tasks', 1, TaskApiTokenService::SCOPE_WRITE);
+            $call(401, 'GET', $roleWorkspace, bearer: $taskKey['token'], base: $external);
+            $call(401, 'GET', '/', bearer: $reader['token'], base: '/api/v1/tasks');
+            $call(401, 'GET', $roleWorkspace, bearer: $reader['token']);
+            $metadata = $call(200, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
+            wsAssert(array_keys($metadata) === ['api_version', 'uid', 'name', 'version', 'role', 'state']
+                && $metadata['uid'] === substr($roleWorkspace, 1) && $metadata['role'] === 'owner',
+                'Внешний маршрут выдаёт только согласованные метаданные');
+            $outsider = $keys->issue(4, 'Ключ пользователя вне пространства', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
+            $call(404, 'GET', $roleWorkspace, bearer: $outsider['token'], base: $external);
+            $pdo->exec("UPDATE users SET account_status='blocked' WHERE id=1");
+            try {
+                $call(403, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
+            } finally {
+                $pdo->exec("UPDATE users SET account_status='active' WHERE id=1");
+            }
+            $minute = (int) (floor(time() / 60) * 60);
+            $bucket = $pdo->prepare("UPDATE task_api_rate_buckets SET requests=120 WHERE token_id=?");
+            $bucket->execute([$reader['id']]);
+            $next = $pdo->prepare("INSERT IGNORE INTO task_api_rate_buckets(token_id,window_start,requests) VALUES (?,?,120)");
+            foreach ([$minute, $minute + 60] as $window) $next->execute([$reader['id'], gmdate('Y-m-d H:i:s', $window)]);
+            $call(429, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
+            $audit = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action='workspaces.read' ORDER BY id");
+            $audit->execute([$reader['id']]);
+            wsAssert(array_map('intval', $audit->fetchAll(PDO::FETCH_COLUMN)) === [200, 403, 429],
+                'В журнале только обращения ключа с отдельным действием Workspaces');
+            $keys->revoke(1, $reader['id']);
+            $call(401, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
+            $keys->revoke(4, $outsider['id']);
+            $keys->revoke(1, $taskKey['id']);
+            echo "[OK] Внешний API Workspaces: область ключа, право, членство, квота и отзыв; DBPREFIX=$prefix
+";
+
             $roleTask = $roleWorkspace . '/shared-tasks/' . str_repeat('c', 32);
             $call(401, 'GET', $roleTask . '/roles');
             $call(404, 'GET', $roleTask . '/roles', 4);
             wsAssert($call(200, 'GET', $roleTask . '/roles', 1)['creator_id'] === 1, 'HTTP показывает постановщика из Tasks');
             $call(200, 'PATCH', $roleWorkspace . '/members/4', 1,
                 ['role'=>'viewer','expected_version'=>2,'command_id'=>'http-roles-member']);
+            $memberKey = $keys->issue(4, 'Ключ наблюдателя', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
+            wsAssert($call(200, 'GET', $roleWorkspace, bearer: $memberKey['token'], base: $external)['role'] === 'viewer',
+                'Наблюдатель может читать только при штатном членстве');
+            $keys->revoke(4, $memberKey['id']);
             $watch = ['user_id'=>4,'watch'=>true,'expected_version'=>3,'command_id'=>'http-roles-watch'];
             $call(403, 'PATCH', $roleTask . '/watcher', 1, $watch, false);
             $call(422, 'PATCH', $roleTask . '/watcher', 1, array_replace($watch, ['watch'=>'true']));
@@ -1220,11 +1286,14 @@ foreach (['', 'test_'] as $prefix) {
             INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code IN ('files.use','notes.use','calendar.use')");
         $pdo->exec((string)file_get_contents($root.'/database/boards_schema.sql'));
         $pdo->exec("INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(REPEAT('9',32),1,'Исходная визуальная доска')");
+        foreach (['20261022_tasks_api_tokens.sql', '20261022_tasks_api_rate_audit.sql'] as $migration) {
+            $pdo->exec((string) file_get_contents($root . '/database/migrations/' . $migration));
+        }
         wsHttp($name, $user, $pass, $prefix, $pdo, true);
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['calendar_event_reminder_offsets','calendar_events','notes','user_files','visual_board_checkpoints','visual_board_events','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['calendar_event_reminder_offsets','calendar_events','notes','user_files','visual_board_checkpoints','visual_board_events','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','task_api_access_log','task_api_rate_buckets','task_api_tokens','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

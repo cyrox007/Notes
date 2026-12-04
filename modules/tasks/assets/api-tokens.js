@@ -18,7 +18,8 @@
     const csrf = form.querySelector('[name="csrf_token"]');
     const scopeNames = {
         'tasks.read': 'Только просмотр',
-        'tasks.write': 'Просмотр и изменение'
+        'tasks.write': 'Просмотр и изменение задач',
+        'workspaces.read': 'Только просмотр рабочих пространств'
     };
     let busy = false;
 
@@ -146,7 +147,8 @@
     const actionLabels = {
         read: 'Просмотр задач',
         create: 'Создание задачи',
-        update: 'Изменение задачи'
+        update: 'Изменение задачи',
+        'workspaces.read': 'Просмотр рабочего пространства'
     };
 
     function showAudit(entries) {

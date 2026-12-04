@@ -8,6 +8,7 @@ use App\Services\PermissionService;
 use App\Models\UserModel;
 use Core\Controller;
 use Core\DatabaseManager;
+use Core\ModuleRuntimeLoader;
 use Core\Request;
 use InvalidArgumentException;
 use Modules\Tasks\TaskApiTokenService;
@@ -33,7 +34,10 @@ final class TaskApiTokenController extends Controller
         }
         header('Cache-Control: no-store, private');
         header('Referrer-Policy: no-referrer');
-        $this->render_template('@tasks/api-tokens', ['user' => $user]);
+        $this->render_template('@tasks/api-tokens', [
+            'user' => $user,
+            'can_issue_workspace_key' => $this->canIssueWorkspaceKey($userId),
+        ]);
     }
 
     public function index(Request $request): void
@@ -69,6 +73,11 @@ final class TaskApiTokenController extends Controller
             return;
         }
 
+        if ($scope === TaskApiTokenService::SCOPE_WORKSPACES_READ && !$this->canIssueWorkspaceKey($userId)) {
+            $this->respond(['error' => 'forbidden'], 403);
+            return;
+        }
+
         try {
             $created = (new TaskApiTokenService(DatabaseManager::getInstance()))
                 ->issue($userId, $name, (int) $days, $scope);
@@ -87,6 +96,13 @@ final class TaskApiTokenController extends Controller
         $revoked = (new TaskApiTokenService(DatabaseManager::getInstance()))
             ->revoke($userId, $tokenId);
         $this->respond($revoked ? ['revoked' => true] : ['error' => 'not_found'], $revoked ? 200 : 404);
+    }
+
+    private function canIssueWorkspaceKey(int $userId): bool
+    {
+        return ModuleRuntimeLoader::isBooted()
+            && ModuleRuntimeLoader::getInstance()->capabilities()->has('workspace.workspaces')
+            && (new PermissionService())->hasPermission($userId, 'workspaces.use');
     }
 
     private function owner(Request $request): ?int
