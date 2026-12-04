@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/modules/auto/services/FuelCycle.php';
+require_once dirname(__DIR__, 2) . '/modules/auto/services/JournalInput.php';
 use Modules\Auto\Services\FuelCycle;
+use Modules\Auto\Services\JournalInput;
 
 function fuelCheck(bool $okay, string $test): void
 {
@@ -37,4 +39,15 @@ fuelCheck($gasMix['rate_l_100km'] === 10.0, 'При известных бенз�
 fuelCheck(FuelCycle::latest('cng',[$first,$last])['rate_l_100km'] === null, 'Метан не пользуется формулой LPG');
 $bad = array_replace($last,['fuel_unit'=>'kg']);
 fuelCheck(FuelCycle::latest('lpg',[$first,$bad])['rate_l_100km'] === null, 'Смешанные единицы не суммируются');
+fuelCheck(JournalInput::milli('450,025') === 450025 && JournalInput::cost('1200,5') === '1200.5',
+    'Общие парсеры сохраняют единицы и десятичную сумму без округления');
+fuelCheck(JournalInput::date('2028-02-29', 'Europe/Moscow') === '2028-02-29'
+    && JournalInput::time('2026-12-01T10:00', 'Europe/Moscow') === '2026-12-01 07:00:00',
+    'Календарный срок и время машины не смешиваются');
+foreach ([fn () => JournalInput::date('2027-02-29', 'UTC'), fn () => JournalInput::cost('-1'),
+    fn () => JournalInput::milli('1,0001')] as $invalid) {
+    $rejected = false;
+    try { $invalid(); } catch (InvalidArgumentException $expected) { $rejected = true; }
+    fuelCheck($rejected, 'Несуществующая дата, отрицательная сумма или лишняя точность отклоняются');
+}
 echo "Авто: закрытые циклы, доливки, пробег и точность расхода проверены\n";

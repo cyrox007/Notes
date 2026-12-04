@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS `auto_maintenance` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `uid` CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `vehicle_id` BIGINT UNSIGNED NOT NULL,
+    `actor_user_id` INT DEFAULT NULL,
+    `kind` ENUM('service','repair','part','expense','lpg_install','lpg_tune','lpg_service','lpg_repair','lpg_inspection') NOT NULL,
+    `title` VARCHAR(160) NOT NULL,
+    `occurred_at` DATETIME NOT NULL,
+    `odometer_m` BIGINT UNSIGNED NOT NULL,
+    `due_on` DATE DEFAULT NULL,
+    `due_odometer_m` BIGINT UNSIGNED DEFAULT NULL,
+    `cost_amount` DECIMAL(16,4) UNSIGNED DEFAULT NULL,
+    `currency_code` CHAR(3) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_auto_maintenance_uid` (`uid`),
+    KEY `idx_auto_maintenance_vehicle_time` (`vehicle_id`,`occurred_at`,`id`),
+    CONSTRAINT `fk_auto_maintenance_vehicle` FOREIGN KEY (`vehicle_id`) REFERENCES `auto_vehicles` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_auto_maintenance_actor` FOREIGN KEY (`actor_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `ck_auto_maintenance_odometer` CHECK (`due_odometer_m` IS NULL OR `due_odometer_m` > `odometer_m`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

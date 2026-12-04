@@ -122,6 +122,23 @@ final class VehicleService
             });
     }
 
+    /** Проверяется при общей блокировке машины для обоих журналов. */
+    public function requireConsistentOdometer(int $vehicle, string $time, int $distance): void
+    {
+        foreach ([['<=', '>'], ['>=', '<']] as [$timeOp, $odometerOp]) {
+            $fuel = ORM::fromTable($this->db, 'auto_refuels', 'r', 'r.id')
+                ->joinTable('auto_fuel_systems', 's', 'r.fuel_system_id', 's.id')
+                ->where('s.vehicle_id', '=', $vehicle)->where('r.occurred_at', $timeOp, $time)
+                ->where('r.odometer_m', $odometerOp, $distance)->limit(1)->firstRow();
+            $maintenance = ORM::fromTable($this->db, 'auto_maintenance', 'm', 'm.id')
+                ->where('m.vehicle_id', '=', $vehicle)->where('m.occurred_at', $timeOp, $time)
+                ->where('m.odometer_m', $odometerOp, $distance)->limit(1)->firstRow();
+            if ($fuel !== null || $maintenance !== null) {
+                throw new DomainException('Общий одометр конфликтует с журналом машины', 409);
+            }
+        }
+    }
+
     public function command(int $actor, string $uid, array $input): array
     {
         $this->permissions->requirePermission($actor, 'auto.use');

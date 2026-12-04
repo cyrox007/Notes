@@ -36,7 +36,8 @@ $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', getenv('TEST_D
 $fresh = file_get_contents($root . '/database/auto_schema.sql');
 $migration = file_get_contents($root . '/database/migrations/20261204_auto_vehicle_cards.sql');
 $refuelsMigration = file_get_contents($root . '/database/migrations/20261204_auto_refuels.sql');
-checkAuto($fresh === $migration . "\n" . $refuelsMigration, 'Расхождение схемы и миграции');
+$maintenanceMigration = file_get_contents($root . '/database/migrations/20261204_auto_maintenance.sql');
+checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration, 'Расхождение схемы и миграции');
 foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -48,7 +49,7 @@ foreach (['', 'auto_'] as $prefix) {
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,2)");
-    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration);
+    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration);
     $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
     $db = DatabaseManager::forConnection($pdo);
     $service = new VehicleService($db);
@@ -128,10 +129,39 @@ foreach (['', 'auto_'] as $prefix) {
     rejectAuto(409,fn () => $fuel->change(4,$uid,$badOdo));
     rejectAuto(422,fn () => $fuel->change(1,$uid,array_replace($addSystem,['uid'=>str_repeat('1',32),
         'fuel_type'=>'cng','command_id'=>'auto-fuel-bad-unit'])));
+    $maintenance = new \Modules\Auto\Services\MaintenanceJournalService($db);
+    $work = ['uid'=>str_repeat('3',32), 'command_id'=>'auto-maint-001', 'kind'=>'lpg_service',
+        'title'=>'Заменён фильтр ГБО', 'at'=>'2026-12-01T12:00', 'odometer_km'=>'10010',
+        'due_odometer_km'=>'10320', 'due_on'=>'2026-12-03', 'cost'=>'1200,5'];
+    $pdo->exec($maintenanceMigration);
+    rejectAuto(404, fn () => $maintenance->record(2,$uid,$work));
+    checkAuto($maintenance->record(4,$uid,$work)['uid'] === $work['uid']
+        && $maintenance->record(4,$uid,$work)['replayed'], 'Повтор записи ТО идемпотентен');
+    $driverWork = $maintenance->listing(4,$uid,0)['entries'][0];
+    $managerWork = $maintenance->listing(3,$uid,0)['entries'][0];
+    checkAuto($driverWork['kind'] === 'lpg_service' && (int)$driverWork['actor_user_id'] === 4
+        && !array_key_exists('cost_amount',$driverWork) && !array_key_exists('currency_code',$driverWork)
+        && (float)$managerWork['cost_amount'] === 1200.5 && $driverWork['due_by_distance']
+        && $driverWork['due_by_date'], 'Раздельный доступ к сумме, автор и оба срока');
+    checkAuto($maintenance->listing(1,$personal,0)['entries'] === [], 'Работы одного автомобиля не переносятся в другой');
+    rejectAuto(422, fn () => $maintenance->record(1,$uid,array_replace($work,['uid'=>str_repeat('4',32),
+        'command_id'=>'auto-maint-bad-date','due_on'=>'2026-02-31'])));
+    rejectAuto(409, fn () => $fuel->change(4,$uid,array_replace($record, ['at'=>'2026-12-01T12:05',
+        'odometer_km'=>'10005','uid'=>str_repeat('5',32),'command_id'=>'auto-refuel-v-maint'])));
+    rejectAuto(409, fn () => $maintenance->record(4,$uid,array_replace($work, ['at'=>'2026-12-01T12:05',
+        'odometer_km'=>'10005','uid'=>str_repeat('6',32),'command_id'=>'auto-maint-v-fuel'])));
+    checkAuto(count($maintenance->listing(1,$uid,0)['entries']) === 1
+        && count($fuel->listing(1,$uid,$system)['refuels']) === 3, 'Нет дублей расходов и заправок');
     $retire = ['action'=>'retire_system','uid'=>$system,'at'=>'2026-12-04T12:00','command_id'=>'auto-retire-001'];
     $fuel->change(1,$uid,$retire);
     checkAuto(count($fuel->listing(4,$uid,$system)['refuels']) === 3, 'Снятие ГБО не стирает историю');
     rejectAuto(409,fn () => $fuel->change(4,$uid,array_replace($record,['at'=>'2026-12-05T11:00',
         'uid'=>str_repeat('2',32),'command_id'=>'auto-refuel-closed'])));
+    $run(1,'archive',8);
+    rejectAuto(409, fn () => $maintenance->record(4,$uid,array_replace($work,
+        ['uid'=>str_repeat('7',32),'command_id'=>'auto-maint-archived'])));
+    checkAuto(count($maintenance->listing(4,$uid,0)['entries']) === 1, 'Архив не стирает обслуживание');
+    $run(1,'revoke',9,['user_id'=>4]);
+    rejectAuto(404, fn () => $maintenance->listing(4,$uid,0));
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }

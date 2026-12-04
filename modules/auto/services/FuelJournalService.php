@@ -7,8 +7,6 @@ namespace Modules\Auto\Services;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
 use Core\ORM;
-use DateTimeImmutable;
-use DateTimeZone;
 use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Models\FuelSystem;
@@ -48,7 +46,7 @@ final class FuelJournalService
         $result = ['systems'=>$items,'role'=>$access['role'],'can_view_finance'=>$access['can_view_finance'],
             'archived'=>(bool) $vehicle['archived'],'time_zone'=>$vehicle['time_zone'],'currency_code'=>$vehicle['currency_code']];
         if ($systemUid !== null) {
-            $system = $this->systems($id)->where('s.uid','=',$this->uid($systemUid))->firstRow()
+            $system = $this->systems($id)->where('s.uid','=',JournalInput::uid($systemUid))->firstRow()
                 ?? throw new DomainException('Топливная система не найдена',404);
             $columns = ['r.uid','r.occurred_at','r.actor_user_id','r.quantity_milli','r.fuel_unit','r.odometer_m',
                 'r.trip_m','r.distance_basis','r.is_full','r.reset_confirmed'];
@@ -98,7 +96,7 @@ final class FuelJournalService
         if (!in_array($action, ['add_system','retire_system','refuel'], true) || !is_string($command)) {
             throw new InvalidArgumentException('Некорректная команда журнала');
         }
-        $entryUid = $this->uid($input['uid'] ?? null);
+        $entryUid = JournalInput::uid($input['uid'] ?? null);
         return $this->vehicles->withJournalWrite($actor,$vehicleUid,function(array $access) use (
             $actor,$vehicleUid,$input,$action,$command,$entryUid
         ): array {
@@ -111,7 +109,7 @@ final class FuelJournalService
             $receipt = $this->commands->acquire($this->db,'user:'.$actor,$command,'auto',$action,'vehicle',$vehicleUid,
                 $this->commands->requestHash($input));
             if (!$receipt['owner']) return $this->commands->storedResponse($receipt['record']);
-            $time = $this->time($input['at'] ?? null,$vehicle['time_zone']);
+            $time = JournalInput::time($input['at'] ?? null,$vehicle['time_zone']);
             if ($action === 'add_system') {
                 $type = $input['fuel_type'] ?? null;
                 $unit = $input['fuel_unit'] ?? null;
@@ -127,7 +125,7 @@ final class FuelJournalService
                 $this->write((new FuelSystem(['uid'=>$entryUid,'vehicle_id'=>$id,'fuel_type'=>$type,'fuel_unit'=>$unit,
                     'title'=>$title,'started_at'=>$time,'actor_user_id'=>$actor]))->insert());
             } else {
-                $systemUid = $action === 'retire_system' ? $entryUid : $this->uid($input['system_uid'] ?? null);
+                $systemUid = $action === 'retire_system' ? $entryUid : JournalInput::uid($input['system_uid'] ?? null);
                 $system = $this->systems($id)->where('s.uid','=',$systemUid)->firstRow()
                     ?? throw new DomainException('Топливная система не найдена',404);
                 $sid = (int) $system['id'];
@@ -158,16 +156,15 @@ final class FuelJournalService
         if ($time > gmdate('Y-m-d H:i:s',time()+300)) {
             throw new InvalidArgumentException('Заправку нельзя записать в будущем');
         }
-        $amount = $this->milli($input['quantity'] ?? null);
-        $distance = $this->milli($input['odometer_km'] ?? null);
-        $trip = ($input['trip_km'] ?? '') === '' ? null : $this->milli($input['trip_km']);
+        $amount = JournalInput::milli($input['quantity'] ?? null);
+        $distance = JournalInput::milli($input['odometer_km'] ?? null);
+        $trip = ($input['trip_km'] ?? '') === '' ? null : JournalInput::milli($input['trip_km']);
         $basis = $input['distance_basis'] ?? 'unknown';
         $full = $input['is_full'] ?? null;
         $reset = $input['reset_confirmed'] ?? false;
-        $cost = ($input['cost'] ?? '') === '' ? null : $input['cost'];
+        $cost = JournalInput::cost($input['cost'] ?? null);
         if ($amount<1 || !in_array($basis,['fuel_only','known_fuel','mostly_fuel','unknown'],true)
-            || !is_bool($full) || !is_bool($reset) || ($cost !== null
-                && (!is_string($cost) || !preg_match('/^\d{1,12}(?:[.,]\d{1,4})?$/D',$cost)))
+            || !is_bool($full) || !is_bool($reset)
             || ($basis === 'known_fuel' && $trip === null)) {
             throw new InvalidArgumentException('Некорректные данные заправки');
         }
@@ -176,45 +173,11 @@ final class FuelJournalService
             ->where('r.occurred_at','=',$time)->firstRow() !== null) {
             throw new DomainException('На это время уже записана заправка в этом контуре',409);
         }
-        foreach ([['<=','>'],['>=','<']] as [$at,$distanceOperator]) {
-            $conflict = ORM::fromTable($this->db,'auto_refuels','r','r.id')
-                ->joinTable('auto_fuel_systems','s','r.fuel_system_id','s.id')
-                ->where('s.vehicle_id','=',(int)$vehicle['id'])->where('r.occurred_at',$at,$time)
-                ->where('r.odometer_m',$distanceOperator,$distance)->firstRow();
-            if ($conflict !== null) throw new DomainException('Общий одометр конфликтует с журналом машины',409);
-        }
+        $this->vehicles->requireConsistentOdometer((int)$vehicle['id'], $time, $distance);
         $this->write((new Refuel(['uid'=>$uid,'fuel_system_id'=>$sid,'actor_user_id'=>$actor,'occurred_at'=>$time,
-            'quantity_milli'=>$amount,'fuel_unit'=>$system['fuel_unit'],'cost_amount'=>$cost === null ? null : str_replace(',','.',$cost),
+            'quantity_milli'=>$amount,'fuel_unit'=>$system['fuel_unit'],'cost_amount'=>$cost,
             'currency_code'=>$vehicle['currency_code'],'odometer_m'=>$distance,'trip_m'=>$trip,'distance_basis'=>$basis,
             'is_full'=>(int)$full,'reset_confirmed'=>(int)$reset]))->insert());
-    }
-
-    private function milli(mixed $value): int
-    {
-        if (!is_string($value) || !preg_match('/^(\d{1,9})(?:[.,](\d{1,3}))?$/D',$value,$m)) {
-            throw new InvalidArgumentException('Укажите неотрицательное число с точностью до трёх знаков');
-        }
-        return (int)$m[1]*1000+(int)str_pad($m[2] ?? '',3,'0');
-    }
-
-    private function time(mixed $value,string $zone): string
-    {
-        if (!is_string($value) || !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/D',$value)) {
-            throw new InvalidArgumentException('Укажите дату и время по часовому поясу машины');
-        }
-        $local = DateTimeImmutable::createFromFormat('!Y-m-d\TH:i',$value,new DateTimeZone($zone));
-        if (!$local || $local->format('Y-m-d\TH:i') !== $value || (int)$local->format('Y') < 1900) {
-            throw new InvalidArgumentException('Некорректная дата или время');
-        }
-        return $local->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
-    }
-
-    private function uid(mixed $uid): string
-    {
-        if (!is_string($uid) || !preg_match('/^[a-f0-9]{32}$/D',$uid)) {
-            throw new InvalidArgumentException('Некорректный идентификатор журнала');
-        }
-        return $uid;
     }
 
     private function write(array $query): void
