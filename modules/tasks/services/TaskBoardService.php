@@ -354,6 +354,37 @@ final class TaskBoardService
         return $this->attachTaskAssignees($this->taskRows((int) $board['id'], null, 1, $taskUid));
     }
 
+    /** Курсор внешнего API не зависит от сортировки колонок и не раскрывает внутренние поля задач. */
+    public function apiTaskPage(int $userId, string $boardUid, int $limit, int $afterId): array
+    {
+        if ($limit < 1 || $limit > 100 || $afterId < 0) {
+            throw new InvalidArgumentException('Некорректные параметры списка');
+        }
+
+        $board = $this->boardForUser($userId, $boardUid);
+        $rows = ORM::fromTable($this->db, 'task_board_items', 'i',
+            'i.id', 'i.uid', 'i.title', 'i.description', 'i.status', 'i.priority', 'i.due_date', 'i.completed_at',
+            'i.accepted_by_user_id', 'i.accepted_at', 'i.archived_at', 'i.version', 'i.updated_at')
+            ->where('i.board_id', '=', (int) $board['id'])
+            ->where('i.is_deleted', '=', 0)
+            ->where('i.id', '>', $afterId)
+            ->orderBy('i.id', 'ASC')
+            ->limit($limit + 1)
+            ->rows();
+
+        $hasMore = count($rows) > $limit;
+        if ($hasMore) array_pop($rows);
+        $cursor = $hasMore ? (int) $rows[array_key_last($rows)]['id'] : null;
+        foreach ($rows as &$row) {
+            unset($row['id']);
+            $row['version'] = (int) $row['version'];
+        }
+        unset($row);
+
+        return ['board_uid' => (string) $board['uid'], 'access_role' => (string) $board['access_role'],
+            'items' => $rows, 'has_more' => $hasMore, 'next_after_id' => $cursor, 'limit' => $limit];
+    }
+
     /** Независимая страница для каждой колонки, включая архив; итоги по всей доске. */
     public function listTaskPages(int $userId, string $boardUid, array $pages): array
     {

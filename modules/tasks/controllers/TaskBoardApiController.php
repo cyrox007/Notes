@@ -73,34 +73,9 @@ final class TaskBoardApiController
                 || preg_match('/^(0|[1-9][0-9]{0,17})$/D', $rawAfter) !== 1) {
                 throw new InvalidArgumentException('Некорректные параметры списка');
             }
-            $service = new TaskBoardService(DatabaseManager::getInstance());
-            $board = $service->boardForUser($owner, $boardUid);
-            $limit = (int) $rawLimit;
-            $rows = DatabaseManager::getInstance()->fetchAll(
-                'SELECT id,uid,title,description,status,priority,due_date,completed_at,
-                        accepted_by_user_id,accepted_at,archived_at,version,updated_at
-                 FROM task_board_items
-                 WHERE board_id=:board_id AND is_deleted=0 AND id>:after_id
-                 ORDER BY id ASC LIMIT ' . ($limit + 1),
-                [':board_id' => (int) $board['id'], ':after_id' => (int) $rawAfter]
-            );
-            $hasMore = count($rows) > $limit;
-            $page = array_slice($rows, 0, $limit);
-            $cursor = $hasMore ? (int) $page[array_key_last($page)]['id'] : null;
-            $items = array_map(static function (array $row): array {
-                unset($row['id']);
-                $row['version'] = (int) $row['version'];
-                return $row;
-            }, $page);
-            $this->respond([
-                'api_version' => 'v1',
-                'board_uid' => (string) $board['uid'],
-                'access_role' => (string) $board['access_role'],
-                'items' => $items,
-                'has_more' => $hasMore,
-                'next_after_id' => $cursor,
-                'limit' => $limit,
-            ], 200);
+            $page = (new TaskBoardService(DatabaseManager::getInstance()))
+                ->apiTaskPage($owner, $boardUid, (int) $rawLimit, (int) $rawAfter);
+            $this->respond(['api_version' => 'v1', ...$page], 200);
         } catch (InvalidArgumentException $error) {
             $this->respond(['error' => 'invalid_parameter', 'message' => $error->getMessage()], 422);
         } catch (DomainException $error) {

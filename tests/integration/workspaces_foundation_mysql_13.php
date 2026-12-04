@@ -193,6 +193,39 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             echo "[OK] Внешний API личных заметок: только метаданные, ACL, аудит и отзыв; DBPREFIX=$prefix
 ";
 
+            $apiBoards = '/api/v1/task-boards';
+            $boardPath = '/' . str_repeat('7', 32) . '/tasks';
+            $archiveUid = 'f1' . str_repeat('d', 30);
+            $removedUid = 'f2' . str_repeat('d', 30);
+            $addTask = $pdo->prepare("INSERT INTO task_board_items
+                (uid, board_id, creator_user_id, title, description, archived_at, is_deleted)
+                VALUES (?, 2, 1, 'Страница тестовой доски', '', UTC_TIMESTAMP(), ?)");
+            $addTask->execute([$archiveUid, 0]);
+            $addTask->execute([$removedUid, 1]);
+            $boardReader = $keys->issue(1, 'Владелец закрытой доски', 1);
+            $boardOutsider = $keys->issue(4, 'Без членства закрытой доски', 1);
+            try {
+                $page = $call(200, 'GET', $boardPath . '?limit=1', bearer: $boardReader['token'], base: $apiBoards);
+                wsAssert($page['board_uid'] === str_repeat('7', 32) && $page['access_role'] === 'owner'
+                    && $page['items'][0]['uid'] === str_repeat('b', 32) && count($page['items']) === 1
+                    && array_keys($page['items'][0]) === ['uid','title','description','status','priority',
+                        'due_date','completed_at','accepted_by_user_id','accepted_at','archived_at','version','updated_at']
+                    && $page['has_more'] === true && is_int($page['next_after_id']) && is_int($page['items'][0]['version']),
+                    'Внешняя выдача сохраняет порядок, поля и целочисленный курсор');
+                $tail = $call(200, 'GET', $boardPath . '?limit=1&after_id=' . $page['next_after_id'],
+                    bearer: $boardReader['token'], base: $apiBoards);
+                wsAssert(count($tail['items']) === 1 && $tail['items'][0]['uid'] === $archiveUid
+                    && $tail['items'][0]['archived_at'] !== null && !$tail['has_more'] && $tail['next_after_id'] === null,
+                    'Архивная задача доступна, удалённая не влияет на признак следующей страницы');
+                $call(404, 'GET', $boardPath . '?limit=1', bearer: $boardOutsider['token'], base: $apiBoards);
+            } finally {
+                $keys->revoke(1, $boardReader['id']);
+                $keys->revoke(4, $boardOutsider['id']);
+                $dropTasks = $pdo->prepare('DELETE FROM task_board_items WHERE uid IN (?, ?)');
+                $dropTasks->execute([$archiveUid, $removedUid]);
+            }
+            echo "[OK] Выдача задач доски через ORM: поля, курсор, архив, исключение удалённых и права; DBPREFIX=$prefix\n";
+
             $roleTask = $roleWorkspace . '/shared-tasks/' . str_repeat('c', 32);
             $call(401, 'GET', $roleTask . '/roles');
             $call(404, 'GET', $roleTask . '/roles', 4);
