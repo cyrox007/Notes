@@ -158,6 +158,25 @@ foreach (['', 'auto_'] as $prefix) {
         'odometer_km'=>'10005','uid'=>str_repeat('6',32),'command_id'=>'auto-maint-v-fuel'])));
     checkAuto(count($maintenance->listing(1,$uid,0)['entries']) === 1
         && count($fuel->listing(1,$uid,$system)['refuels']) === 3, 'Нет дублей расходов и заправок');
+    $historyBefore = [
+        $fuel->listing(1,$uid,$system)['refuels'],
+        $maintenance->listing(1,$uid,0)['entries'],
+    ];
+    rejectAuto(422, fn () => $fuel->change(4,$uid,array_replace($record,[
+        'uid'=>str_repeat('91',16),'command_id'=>'auto-negative-refuel-odo','odometer_km'=>'-1',
+    ])));
+    rejectAuto(422, fn () => $maintenance->record(4,$uid,array_replace($work,[
+        'uid'=>str_repeat('92',16),'command_id'=>'auto-negative-work-odo','odometer_km'=>'-1',
+    ])));
+    rejectAuto(422, fn () => $fuel->change(1,$uid,array_replace($addSystem,[
+        'uid'=>str_repeat('93',16),'command_id'=>'auto-invalid-unit-history','fuel_type'=>'lpg','fuel_unit'=>'kg',
+    ])));
+    checkAuto($maintenance->record(4,$uid,$work)['replayed'], 'После отказа старую команду можно безопасно повторить');
+    checkAuto([
+        $fuel->listing(1,$uid,$system)['refuels'],
+        $maintenance->listing(1,$uid,0)['entries'],
+    ] === $historyBefore, 'Неверные единицы, отрицательный одометр и повтор не меняют существующую историю');
+
     $report = new \Modules\Auto\Services\VehicleReportService($db);
     $reportNow = new DateTimeImmutable('2026-12-04T20:00:00Z');
     $ownerReport = $report->listing(1,$uid,'2026-12-01','2026-12-03',$reportNow);
