@@ -5,19 +5,27 @@ declare(strict_types=1);
 namespace Modules\Tasks;
 
 use Core\DatabaseManager;
+use Core\ScopedApiTokenProvider;
 use InvalidArgumentException;
+
+require_once dirname(__DIR__, 3) . '/core/ScopedApiTokenProvider.php';
 
 /**
  * Личные ключи API Tasks. Секрет не читается из базы и не сохраняется открытым.
  * Наличие ключа не отменяет текущие права его владельца.
  */
-final class TaskApiTokenService
+final class TaskApiTokenService implements ScopedApiTokenProvider
 {
     public const SCOPE_READ = 'tasks.read';
     public const SCOPE_WRITE = 'tasks.write';
 
-    public function __construct(private readonly DatabaseManager $db)
+    public function __construct(private ?DatabaseManager $db = null)
     {
+    }
+
+    private function database(): DatabaseManager
+    {
+        return $this->db ??= DatabaseManager::getInstance();
     }
 
     /** @return array{id:int,token:string,scope:string,expires_at:string} */
@@ -37,7 +45,7 @@ final class TaskApiTokenService
 
         $token = 'ntk1_' . bin2hex(random_bytes(32));
         $expiresAt = gmdate('Y-m-d H:i:s', time() + $days * 86400);
-        $result = $this->db->execute(
+        $result = $this->database()->execute(
             'INSERT INTO task_api_tokens (user_id,name,token_hash,scope,expires_at)
              VALUES (:user_id,:name,:token_hash,:scope,:expires_at)',
             [
@@ -52,7 +60,7 @@ final class TaskApiTokenService
             throw new \RuntimeException('Ключ API не удалось сохранить');
         }
 
-        $row = $this->db->fetchOne(
+        $row = $this->database()->fetchOne(
             'SELECT id FROM task_api_tokens WHERE token_hash=:hash AND user_id=:owner LIMIT 1',
             [':hash' => hash('sha256', $token), ':owner' => $userId]
         );
@@ -78,7 +86,7 @@ final class TaskApiTokenService
             return null;
         }
 
-        $row = $this->db->fetchOne(
+        $row = $this->database()->fetchOne(
             'SELECT id,user_id,scope,expires_at,revoked_at
              FROM task_api_tokens WHERE token_hash=:hash LIMIT 1',
             [':hash' => hash('sha256', $matches[1])]
@@ -100,7 +108,7 @@ final class TaskApiTokenService
         if ($userId <= 0) {
             throw new InvalidArgumentException('Требуется авторизация');
         }
-        return $this->db->fetchAll(
+        return $this->database()->fetchAll(
             'SELECT id,name,scope,expires_at,revoked_at,created_at,last_used_at
              FROM task_api_tokens WHERE user_id=:owner ORDER BY id DESC LIMIT 100',
             [':owner' => $userId]
@@ -112,14 +120,14 @@ final class TaskApiTokenService
         if ($userId <= 0 || $id <= 0) {
             return false;
         }
-        $exists = $this->db->fetchValue(
+        $exists = $this->database()->fetchValue(
             'SELECT id FROM task_api_tokens WHERE id=:id AND user_id=:owner LIMIT 1',
             [':id' => $id, ':owner' => $userId]
         );
         if ($exists === null) {
             return false;
         }
-        $this->db->execute(
+        $this->database()->execute(
             'UPDATE task_api_tokens SET revoked_at=COALESCE(revoked_at,:revoked_at)
              WHERE id=:id AND user_id=:owner',
             [':id' => $id, ':owner' => $userId, ':revoked_at' => gmdate('Y-m-d H:i:s')]

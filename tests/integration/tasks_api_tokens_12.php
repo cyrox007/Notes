@@ -3,7 +3,11 @@
 declare(strict_types=1);
 
 $root = dirname(__DIR__, 2);
+require_once $root . '/core/RuntimeAutoloader.php';
+\Core\RuntimeAutoloader::register($root);
 require_once $root . '/core/DatabaseManager.php';
+use Core\ModuleCapabilityRegistry;
+use Core\ScopedApiTokenProvider;
 require_once $root . '/modules/tasks/services/TaskApiTokenService.php';
 
 use Core\DatabaseManager;
@@ -31,8 +35,23 @@ $connection->exec('CREATE TABLE task_api_tokens (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_used_at TEXT
 )');
+$runtime = (static fn (string $path) => require $path)($root . '/modules/tasks/runtime.php');
+$manifest = json_decode(file_get_contents($root . '/modules/tasks/module.json'), true, 512, JSON_THROW_ON_ERROR);
+$capability = ScopedApiTokenProvider::CAPABILITY;
+$registry = new ModuleCapabilityRegistry();
+apiTokenCheck(!$registry->has($capability), 'без Tasks способ проверки ключа недоступен');
+apiTokenCheck(in_array($capability,$manifest['capabilities'],true), 'возможность не объявлена');
+$registry->register($runtime->moduleId(),$capability,$runtime->capabilities()[$capability]);
+$registry->seal();
+$provider = $registry->require($capability,ScopedApiTokenProvider::class);
+apiTokenCheck($provider->authenticate('','workspaces.read') === null,
+    'провайдер без подключения к БД не должен открывать незаявленные области');
+
 $db = DatabaseManager::forConnection($connection);
-$service = new TaskApiTokenService($db);
+$fixture = new ModuleCapabilityRegistry();
+$fixture->register('tasks',$capability,new TaskApiTokenService($db));
+$fixture->seal();
+$service = $fixture->require($capability,ScopedApiTokenProvider::class);
 
 $created = $service->issue(11, 'Мобильный клиент', 30);
 apiTokenCheck(preg_match('/^ntk1_[0-9a-f]{64}$/D', $created['token']) === 1,
@@ -67,6 +86,9 @@ apiTokenCheck($service->authenticate('Bearer ' . $write['token'], TaskApiTokenSe
     'ключ записи не работает');
 apiTokenCheck($service->authenticate('Bearer ' . $write['token']) !== null,
     'ключ записи не может читать');
+apiTokenCheck($service->authenticate('Bearer ' . $write['token'], 'workspaces.read') === null
+    && $service->authenticate('Bearer ' . $write['token'], 'tasks.*') === null,
+    'существующий ключ не расширяет область по имени модуля или шаблону');
 apiTokenCheck($service->authenticate($auth, TaskApiTokenService::SCOPE_WRITE) === null,
     'отозванный ключ чтения получил запись');
 $readAgain = $service->issue(11, 'Только чтение', 1);
