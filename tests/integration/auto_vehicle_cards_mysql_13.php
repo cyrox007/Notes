@@ -562,5 +562,36 @@ foreach (['', 'auto_'] as $prefix) {
     ksort($savedKinds);
     checkAuto($savedKinds === $categoryEntries, 'Категории ГБО и обычные расходы сохранены раздельно');
 
+    // Retrofit after a year must not reclassify or overwrite the gasoline/maintenance history.
+    $retrofit = str_repeat('d1',16);
+    $retrofitPetrol = str_repeat('d2',16);
+    $retrofitLpg = str_repeat('d3',16);
+    $service->command(1,$retrofit,array_replace($add,['command_id'=>'auto-retrofit-car',
+        'usage_mode'=>'personal','title'=>'ГБО через год']));
+    $fuel->change(1,$retrofit,array_replace($systemInput,['uid'=>$retrofitPetrol,
+        'at'=>'2025-12-01T09:00','command_id'=>'auto-retrofit-petrol']));
+    $fuel->change(1,$retrofit,array_replace($oldFill,['uid'=>str_repeat('d4',16),
+        'system_uid'=>$retrofitPetrol,'at'=>'2025-12-01T10:00','odometer_km'=>'1000',
+        'command_id'=>'auto-retrofit-old-refuel']));
+    $maintenance->record(1,$retrofit,['uid'=>str_repeat('d5',16),'command_id'=>'auto-retrofit-old-service',
+        'kind'=>'service','title'=>'ТО на бензине','at'=>'2025-12-01T11:00','odometer_km'=>'1010','cost'=>'100']);
+    $beforeRetrofit = [
+        $fuel->listing(1,$retrofit,$retrofitPetrol)['refuels'],
+        $maintenance->listing(1,$retrofit,0)['entries'],
+        $report->listing(1,$retrofit,'2025-12-01','2025-12-01',$reportNow),
+    ];
+    $fuel->change(1,$retrofit,array_replace($systemInput,['uid'=>$retrofitLpg,'fuel_type'=>'lpg',
+        'at'=>'2026-12-01T09:00','title'=>'Пропан','command_id'=>'auto-retrofit-lpg']));
+    $maintenance->record(1,$retrofit,['uid'=>str_repeat('d6',16),'command_id'=>'auto-retrofit-install',
+        'kind'=>'lpg_install','title'=>'Установка ГБО','at'=>'2026-12-01T10:00','odometer_km'=>'2000','cost'=>'200']);
+    $fuel->change(1,$retrofit,array_replace($oldFill,['uid'=>str_repeat('d7',16),'system_uid'=>$retrofitLpg,
+        'at'=>'2026-12-01T11:00','odometer_km'=>'2001','quantity'=>'18','command_id'=>'auto-retrofit-lpg-refuel']));
+    $afterRetrofit = $maintenance->listing(1,$retrofit,0)['entries'];
+    checkAuto(count($afterRetrofit) === 2 && $afterRetrofit[0]['kind'] === 'lpg_install'
+        && [$fuel->listing(1,$retrofit,$retrofitPetrol)['refuels'], [$afterRetrofit[1]],
+            $report->listing(1,$retrofit,'2025-12-01','2025-12-01',$reportNow)] === $beforeRetrofit
+        && count($fuel->listing(1,$retrofit,$retrofitLpg)['refuels']) === 1,
+        'Установка ГБО через год не изменяет записи бензина, прежнее ТО и отчёт исходного периода');
+
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }
