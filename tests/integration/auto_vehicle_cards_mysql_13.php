@@ -494,5 +494,27 @@ foreach (['', 'auto_'] as $prefix) {
     $cngCopy = $transfer->import(1,$cngJson,hash('sha256',$cngJson));
     checkAuto($transfer->export(1,$cngCopy['uid']) === $cngBundle,
         'Перенос сохраняет обе исходные единицы и точное количество');
+    // Один автомобиль: категории ГБО и обычные расходы не подменяют друг друга.
+    $categoryVehicle = str_repeat('90',16);
+    $service->command(1,$categoryVehicle,array_replace($add,[
+        'command_id'=>'auto-maint-category-car','usage_mode'=>'personal','title'=>'Проверка категорий',
+    ]));
+    $categoryEntries = [];
+    foreach (['lpg_install','lpg_tune','lpg_service','lpg_repair','lpg_inspection',
+        'service','repair','part','expense'] as $index => $kind) {
+        $entryUid = str_repeat(sprintf('%02x',0xa0 + $index),16);
+        $categoryEntries[$entryUid] = $kind;
+        $entry = ['uid'=>$entryUid,'command_id'=>'auto-maint-kind-'.$kind,'kind'=>$kind,
+            'title'=>'Профиль категории '.$kind,'at'=>sprintf('2026-12-01T10:%02d',$index),
+            'odometer_km'=>(string)(1000 + $index),'cost'=>'10.50'];
+        checkAuto(!$maintenance->record(1,$categoryVehicle,$entry)['replayed']
+            && $maintenance->record(1,$categoryVehicle,$entry)['replayed'],
+            'Повтор категории не создаёт дубликат');
+    }
+    $savedKinds = array_column($maintenance->listing(1,$categoryVehicle,0)['entries'],'kind','uid');
+    ksort($categoryEntries);
+    ksort($savedKinds);
+    checkAuto($savedKinds === $categoryEntries, 'Категории ГБО и обычные расходы сохранены раздельно');
+
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }
