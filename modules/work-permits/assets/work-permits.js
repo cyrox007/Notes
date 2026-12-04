@@ -46,9 +46,12 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             const options = { credentials: 'same-origin', headers: { Accept: 'application/json' } };
             if (body !== undefined) {
                 options.method = 'POST';
-                options.headers['Content-Type'] = 'application/json';
                 options.headers['X-CSRF-Token'] = csrf?.value || '';
-                options.body = JSON.stringify(body);
+                if (body instanceof FormData) options.body = body;
+                else {
+                    options.headers['Content-Type'] = 'application/json';
+                    options.body = JSON.stringify(body);
+                }
             }
             const response = await pageScope.fetch(api + suffix, options);
             const result = await response.json().catch(() => null);
@@ -370,6 +373,69 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                 } finally {
                     refState.editing = false;
                     button.disabled = false;
+                }
+            });
+        }
+
+        const importForm = root.querySelector('[data-wp-reference-import]');
+        if (importForm) {
+            const file = importForm.elements.namedItem('file');
+            const preview = importForm.querySelector('[data-wp-import-preview]');
+            const apply = importForm.querySelector('[data-wp-import-apply]');
+            const inspect = importForm.querySelector('[type="submit"]');
+            let hash = null;
+            const clear = () => {
+                hash = null;
+                apply.disabled = true;
+                preview.replaceChildren();
+            };
+            pageScope.listen(file, 'change', clear);
+            pageScope.listen(importForm, 'submit', async event => {
+                event.preventDefault();
+                if (inspect.disabled) return;
+                clear();
+                const data = new FormData(importForm);
+                inspect.disabled = file.disabled = true;
+                notify('Проверяем файл…');
+                try {
+                    const {preview: result} = await request('/reference-import/preview', data);
+                    const errors = result.errors || [];
+                    const lines = errors.length ? errors : result.rows.map(row =>
+                        'Строка ' + row.line + ': ' + row.fields.join(' · '));
+                    const list = node('ol', '');
+                    for (const line of lines) list.append(node('li', line));
+                    preview.append(list);
+                    if (errors.length) notify('Исправьте ошибки перед импортом.', true);
+                    else {
+                        notify('Проверьте записи. Справочник ещё не изменён.');
+                        hash = result.hash;
+                        apply.disabled = false;
+                    }
+                } catch (error) {
+                    notify(error.message, true);
+                } finally {
+                    inspect.disabled = file.disabled = false;
+                }
+            });
+            pageScope.listen(apply, 'click', async () => {
+                if (!hash || apply.disabled) return;
+                const data = new FormData(importForm);
+                data.set('expected_hash', hash);
+                apply.disabled = inspect.disabled = file.disabled = true;
+                notify('Импорт выполняется…');
+                try {
+                    const {import: result} = await request('/reference-import/apply', data);
+                    importForm.reset();
+                    clear();
+                    notify('Создано: ' + result.created + '. Уже было: ' + result.existing + '.');
+                    await loadReferenceList(true);
+                    await loadOrgChoices();
+                    await loadAdminDept();
+                } catch (error) {
+                    notify(error.message, true);
+                } finally {
+                    inspect.disabled = file.disabled = false;
+                    apply.disabled = !hash;
                 }
             });
         }

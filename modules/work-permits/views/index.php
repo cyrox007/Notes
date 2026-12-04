@@ -425,6 +425,20 @@ ob_start();
             </label>
             <button class="ui-button ui-button--primary" type="submit">Добавить</button>
         </form>
+        <form data-wp-reference-import>
+            <h3>Импорт справочников</h3>
+            <p>Текст UTF-8, поля через точку с запятой, без заголовка; до 200 записей и 512 КиБ.</p>
+            <ul>
+                <li><code>organizations;Организация;Europe/Moscow</code></li>
+                <li><code>departments;Организация;Подразделение</code></li>
+                <li><code>facilities;Организация;Объект</code></li>
+                <li><code>employees;Организация;ФИО;Подразделение;III</code> (два последних поля могут быть пустыми)</li>
+            </ul>
+            <label>Файл <input type="file" name="file" accept=".txt,text/plain" required></label>
+            <button type="submit" class="ui-button ui-button--secondary">Предпросмотр</button>
+            <button type="button" class="ui-button ui-button--primary" data-wp-import-apply disabled>Применить импорт</button>
+            <div data-wp-import-preview aria-live="polite"></div>
+        </form>
         <label><input type="checkbox" data-wp-show-archive> Показать архивные записи</label>
         <div data-wp-reference-list aria-live="polite"></div>
         <button class="ui-button ui-button--secondary" type="button" data-wp-reference-more hidden>Показать ещё</button>
