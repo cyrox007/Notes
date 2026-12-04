@@ -7,6 +7,7 @@ require_once $root . '/core/RuntimeAutoloader.php';
 require_once $root . '/modules/boards/services/BoardAccessService.php';
 require_once $root . '/modules/boards/services/BoardObjectService.php';
 require_once $root . '/modules/boards/services/BoardDiscussionService.php';
+require_once $root . '/modules/boards/services/BoardHistoryService.php';
 require_once $root . '/modules/boards/services/BoardMetadataService.php';
 
 use Core\DatabaseManager;
@@ -40,7 +41,8 @@ $accessMigration = file_get_contents($root . '/database/migrations/20261203_boar
 $objectsMigration = file_get_contents($root . '/database/migrations/20261203_boards_objects.sql');
 $presenceMigration = file_get_contents($root . '/database/migrations/20261204_boards_presence.sql');
 $discussionMigration = file_get_contents($root . '/database/migrations/20261204_boards_discussions.sql');
-checkBoard($fresh === $migration . "\n" . $accessMigration . "\n" . $objectsMigration . "\n" . $presenceMigration . "\n" . $discussionMigration, 'Расхождение новой установки и миграции');
+$historyMigration = file_get_contents($root . '/database/migrations/20261204_boards_history.sql');
+checkBoard($fresh === $migration . "\n" . $accessMigration . "\n" . $objectsMigration . "\n" . $presenceMigration . "\n" . $discussionMigration . "\n" . $historyMigration, 'Расхождение новой установки и миграции');
 foreach (['', 'boards_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -53,7 +55,7 @@ foreach (['', 'boards_'] as $prefix) {
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,2),(4,1)");
     try {
-        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration . $objectsMigration . $presenceMigration . $discussionMigration);
+        $pdo->exec($prefix === '' ? $fresh : $migration . $accessMigration . $objectsMigration . $presenceMigration . $discussionMigration . $historyMigration);
         $pdo->exec(file_get_contents($root . '/database/notifications_schema.sql'));
         $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
         $db = DatabaseManager::forConnection($pdo);
@@ -250,6 +252,13 @@ foreach (['', 'boards_'] as $prefix) {
         $editor = array_slice($files->show(2,$uid)['objects'],3);
         checkBoard($owned[0]['file']['title'] === 'Личное изображение' && !isset($editor[0]['file_ref']) && !isset($editor[0]['file'])
             && $editor[1]['file']['title'] === 'Общий файл','Доска раскрыла недоступный файл или потеряла общий');
+        $filePoint = $files->change(1,$uid,'checkpoint_create','boards-history-file-point',$boardVersion())['version'];
+        $uncreated = str_repeat('7',32);
+        rejectBoard(422, fn () => $service->change(1,$uid,'checkpoint_copy','boards-history-file-denied',$filePoint,
+            copyUid:$uncreated,checkpointVersion:$filePoint));
+        rejectBoard(404, fn () => $service->show(1,$uncreated));
+        checkBoard($boardVersion() === $filePoint && !str_contains(json_encode($guest->history(2,$uid,null),JSON_THROW_ON_ERROR),'privateImage'),
+            'Точка обошла проверку прав на файл или изменила доску при отказе');
         $files->change(1,$uid,'object_remove','file-detach-image',$boardVersion(),objectUid:$image['uid']);
         $files->change(1,$uid,'object_remove','file-detach-link',$boardVersion(),objectUid:$link['uid']);
         $terminator = array_replace($a,['uid'=>str_repeat('a',32),'type'=>'terminator','text'=>'Старт']);
@@ -322,7 +331,45 @@ foreach (['', 'boards_'] as $prefix) {
             && (int) $db->fetchValue('SELECT COUNT(*) FROM notification_delivery_jobs') === 0,
             'Неверные адресаты, повтор либо внешняя очередь обсуждения');
         $pdo->exec($discussionMigration);
+        $pointBase = $boardVersion();
+        $makePoint = fn () => $service->change(1,$uid,'checkpoint_create','boards-history-point',$pointBase);
+        $point = $makePoint()['version'];
+        $pdo->exec($historyMigration);
+        checkBoard($point === $pointBase + 1 && $makePoint()['replayed']
+            && array_column($service->history(1,$uid,null)['checkpoints'],'version') === [$point,$filePoint],
+            'Точка восстановления потеряна при повторе команды или миграции');
+        $audited = $guest->history(2,$uid,null);
+        checkBoard($audited['checkpoints'] === [] && array_keys($audited['items'][0]) === ['version','author_id','action','created_at']
+            && !str_contains(json_encode($audited,JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),'Текст не выносить')
+            && $audited['next_before'] !== null
+            && $audited['next_before'] > $guest->history(2,$uid,$audited['next_before'])['items'][0]['version'],
+            'Журнал раскрыл содержимое, не ограничил точки по роли или не разделил страницы');
+        rejectBoard(403, fn () => $guest->history(3,$uid,null));
+        rejectBoard(404, fn () => $guest->change(2,$uid,'checkpoint_create','boards-history-not-owner',$boardVersion()));
+        $restored = str_repeat('0',32);
+        $guest->change(2,$uid,'object_save','boards-history-later-edit',$point,object:array_replace($a,['x'=>$a['x']+1]));
+        checkBoard($service->change(1,$uid,'checkpoint_copy','boards-history-stale',$point,copyUid:$restored,
+            checkpointVersion:$point)['error'] === 'version_conflict','Устаревшая команда восстановления принята');
+        rejectBoard(404, fn () => $service->show(1,$restored));
+        checkBoard($service->history(1,$uid,null)['items'][0]['author_id'] === 2,'Потерян автор изменения');
+        $liveVersion = $boardVersion();
+        $restorePoint = fn () => $service->change(1,$uid,'checkpoint_copy','boards-history-recover',$liveVersion,
+            copyUid:$restored,checkpointVersion:$point);
+        checkBoard($restorePoint()['uid'] === $restored && $restorePoint()['replayed']
+            && $service->show(1,$restored)['objects'] == [$a,$b,$wire]
+            && $service->show(1,$uid)['objects'][0]['x'] === $a['x']+1
+            && $service->discussions(1,$restored,null,1)['items'] === [],
+            'Точка не восстановилась как независимый холст или затёрла более свежие данные');
+        rejectBoard(404, fn () => $guest->show(2,$restored));
+        for ($v=1; $v<=12; $v++) $service->change(1,$restored,'checkpoint_create','boards-point-cap-'.str_pad((string) $v,3,'0',STR_PAD_LEFT),$v);
+        checkBoard(array_column($service->history(1,$restored,null)['checkpoints'],'version') === range(13,4),
+            'Граница хранения точек не применена');
+        for ($v=13; $v<=205; $v++) $service->change(1,$restored,'rename','boards-event-cap-'.str_pad((string) $v,3,'0',STR_PAD_LEFT),$v,'Журнал');
+        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_board_events WHERE board_uid=:board',[':board'=>$restored]) === 200,
+            'Журнал превысил границу хранения');
+        $guest->change(2,$uid,'object_save','boards-history-restore-fixture',$boardVersion(),object:$a);
         $service->change(1,$uid,'revoke_member','object-revoke-editor',$boardVersion(),subject:2);
+        rejectBoard(404, fn () => $guest->history(2,$uid,null));
         rejectBoard(404, $put);
         rejectBoard(404, fn () => $guest->discussions(2,$uid,$thread,1));
         $service->change(1,$uid,'thread_reply','boards-notify-revoked',$boardVersion(),thread:$thread,comment:'После отзыва');
@@ -361,14 +408,14 @@ foreach (['', 'boards_'] as $prefix) {
         rejectBoard(404, fn () => $guest->show(2,$uid));
         $pdo->exec("UPDATE users SET is_active=0,account_status='deactivated' WHERE id=1");
         rejectBoard(403, $add);
-        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 4, 'Деактивация уничтожила доску');
+        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 5, 'Деактивация уничтожила доску');
         $pdo->exec('DELETE FROM notifications WHERE recipient_user_id=2');
         $pdo->exec('DELETE FROM users WHERE id=2');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_board_presence WHERE user_id=2') === 0, 'Каскад не удалил присутствие');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=2') === 0, 'Каскад физического purge не сработал');
         echo '[OK] Личные/общие визуальные доски, приглашения, отзыв, изоляция, версии и политика аккаунта; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['notification_sms_quota','notification_action_tokens','notification_receipt_attestations','notification_push_subscriptions','notification_runtime_state','notification_delivery_attempts','notification_delivery_jobs','notification_channel_configs','notification_subscriptions','notifications','notification_events','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['notification_sms_quota','notification_action_tokens','notification_receipt_attestations','notification_push_subscriptions','notification_runtime_state','notification_delivery_attempts','notification_delivery_jobs','notification_channel_configs','notification_subscriptions','notifications','notification_events','visual_board_events','visual_board_checkpoints','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

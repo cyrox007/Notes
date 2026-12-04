@@ -513,7 +513,7 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
-    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1') {
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const guest = await browser.newPage({viewport:{width:1280,height:800}});
@@ -546,6 +546,7 @@ try {
         const testFiles = process.env.E2E_VISUAL_BOARDS_FILES === '1';
         const testCollab = process.env.E2E_VISUAL_BOARDS_COLLAB === '1';
         const testDiscussions = process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1';
+        const testHistory = process.env.E2E_VISUAL_BOARDS_HISTORY === '1';
         if (testCollab) assert.equal((await guest.request.post(url+'/sync/',{data:{cursor:null,selection:[]}})).status(),403,
             'Синхронизация не должна обходить CSRF');
         let privateHref, sharedHref, textHref;
@@ -609,7 +610,7 @@ try {
             await waitFeedback(page,'Объект сохранён.');
             assert.equal(await world.locator('.board-file-card__link').count(),4);
         }
-        if (testDiscussions) {
+        if (testDiscussions || testHistory) {
             const form = boards.locator('[data-board-object-form]');
             await form.locator('[name="kind"]').selectOption('area');
             await form.locator('[name="region_name"]').fill('Область ревью');
@@ -691,7 +692,62 @@ try {
             await page.locator('[data-board-title]').click();
             await ownerWorld.getByText('Решённый вручную вариант',{exact:true}).waitFor();
         }
-        if (testDiscussions) {
+        if (testHistory) {
+            const ownerPanel = boards.locator('[data-board-versions]');
+            const editorPanel = guestBoards.locator('[data-board-versions]');
+            const readRevision = async () => (await (await page.request.get(url)).json()).version;
+            const waitRevision = (session,v) => session.waitForFunction(version =>
+                document.querySelector('[data-board-state]').textContent.includes('версия '+version+' ·'),v);
+            await waitRevision(page,await readRevision());
+            await ownerPanel.locator('summary').click();
+            await ownerPanel.getByText('Создание доски',{exact:false}).waitFor();
+            const saving = page.waitForResponse(resp => resp.request().method()==='POST'
+                && resp.request().postDataJSON()?.action==='checkpoint_create');
+            await ownerPanel.getByRole('button',{name:'Сохранить точку восстановления'}).click();
+            const savedPoint = await saving;
+            assert.equal(savedPoint.status(),200,await savedPoint.text());
+            await waitFeedback(page,'Точка восстановления сохранена.');
+            await ownerPanel.getByRole('button',{name:'Открыть личную копию'}).waitFor();
+            const access = await page.request.get(url+'/history/');
+            assert.equal(access.status(),200);
+            assert.match(access.headers()['cache-control'],/no-store/);
+            const saved = await access.json();
+            assert.ok(saved.checkpoints[0].version > 1);
+            assert.deepEqual(Object.keys(saved.checkpoints[0]).sort(),['author_id','created_at','version']);
+            await editorPanel.locator('summary').click();
+            await editorPanel.getByText('Создание доски',{exact:false}).waitFor();
+            assert.equal(await editorPanel.locator('[data-board-checkpoints]').isVisible(),false);
+            await waitRevision(guest,await readRevision());
+            const guestEditor = guestBoards.locator('[data-board-object-form]');
+            const source = (await (await page.request.get(url)).json()).objects[0];
+            await guestEditor.locator('[name="existing"]').selectOption(source.uid);
+            await guestEditor.locator('[name="region_name"]').fill('Более свежая область редактора');
+            await guestEditor.locator('[data-board-object-save]').click();
+            await waitFeedback(guest,'Объект сохранён.');
+            await waitRevision(page,await readRevision());
+            await ownerPanel.getByText(new RegExp('ID '+accountId+' · .*Сохранение объекта')).waitFor();
+            await ownerPanel.getByRole('button',{name:'Открыть личную копию'}).click();
+            await waitFeedback(page,'Личная копия открыта. Оригинал не изменён.');
+            const matching = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+            const ids = await matching.evaluateAll(buttons=>buttons.map(node=>node.dataset.uid));
+            assert.equal(ids.length,2);
+            const copyUrl = base + '/api/boards/' + ids.find(id=>id!==uid);
+            const copy = await (await page.request.get(copyUrl)).json();
+            assert.deepEqual(copy.objects,[source],'Точка не восстановила выбранную версию');
+            const original = await (await page.request.get(url)).json();
+            assert.equal(original.objects[0].text,'Более свежая область редактора','Восстановление затёрло правку другого человека');
+            assert.equal((await guest.request.get(copyUrl)).status(),404);
+            await boards.locator('[data-board-list] button[data-uid="'+uid+'"]').click();
+            await boards.getByRole('button',{name:'Отозвать доступ'}).click();
+            await waitFeedback(page,'Доступ отозван.');
+            await guestBoards.locator('[data-board-detail]').waitFor({state:'hidden'});
+            assert.equal((await guest.request.get(url+'/history/')).status(),404);
+            assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+            assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
+            assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+            assert.deepEqual(errors,[]);
+            console.log('Visual Boards history: owner/editor, attributed metadata, checkpoint and private copy without overwriting; Chromium '+browser.version());
+        } else if (testDiscussions) {
             const opened = guestBoards.locator('[data-board-discussions]');
             await opened.locator('summary').click();
             const creation = opened.locator('[data-board-thread-create]');

@@ -11,9 +11,9 @@
   "runtime": {"mode": "isolated", "entrypoint": "runtime.php"},
   "storage_namespaces": [],
   "database": {
-    "tables": ["visual_boards", "visual_board_members", "visual_board_invitations", "visual_board_objects", "visual_board_presence", "visual_board_threads", "visual_board_replies"],
+    "tables": ["visual_boards", "visual_board_members", "visual_board_invitations", "visual_board_objects", "visual_board_presence", "visual_board_threads", "visual_board_replies", "visual_board_events", "visual_board_checkpoints"],
     "schemas": ["database/boards_schema.sql"],
-    "migrations": ["database/migrations/20261203_boards_metadata.sql", "database/migrations/20261203_boards_sharing.sql", "database/migrations/20261203_boards_objects.sql", "database/migrations/20261204_boards_presence.sql", "database/migrations/20261204_boards_discussions.sql"]
+    "migrations": ["database/migrations/20261203_boards_metadata.sql", "database/migrations/20261203_boards_sharing.sql", "database/migrations/20261203_boards_objects.sql", "database/migrations/20261204_boards_presence.sql", "database/migrations/20261204_boards_discussions.sql", "database/migrations/20261204_boards_history.sql"]
   },
   "background": {
     "account_purge_guard": "none",

@@ -72,6 +72,12 @@ final class BoardMetadataService
         return $result;
     }
 
+    public function history(int $actor, string $uid, ?int $before): array
+    {
+        if ($this->readableBoard($actor,$uid)['state'] === 'deleted') throw new DomainException('Доска не найдена или недоступна',404);
+        return (new BoardHistoryService($this->db()))->listing($actor,$uid,$before);
+    }
+
     public function show(int $actor, string $uid): array
     {
         $board = $this->readableBoard($actor,$uid);
@@ -200,14 +206,15 @@ final class BoardMetadataService
         ?int $expectedVersion = null, ?string $title = null, ?string $copyUid = null,
         ?int $subject = null, ?string $role = null, ?string $invitation = null,
         ?array $object = null, ?string $objectUid = null, ?array $objectBatch = null, ?array $removeUids = null,
-        ?string $thread = null, ?string $anchor = null, ?string $comment = null): array
+        ?string $thread = null, ?string $anchor = null, ?string $comment = null, ?int $checkpointVersion = null): array
     {
         $this->validUid($uid);
         $accessActions = ['invite','accept','revoke_invitation','revoke_member'];
         $objectAction = in_array($action, ['object_save','object_remove','object_batch','object_patch'], true);
         $editorAction = $action === 'rename' || $objectAction;
         $discussionAction = in_array($action,BoardDiscussionService::ACTIONS,true);
-        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete','object_save','object_remove','object_batch','object_patch',...$accessActions,...BoardDiscussionService::ACTIONS], true)
+        $historyAction = in_array($action,['checkpoint_create','checkpoint_copy'],true);
+        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete','object_save','object_remove','object_batch','object_patch','checkpoint_create','checkpoint_copy',...$accessActions,...BoardDiscussionService::ACTIONS], true)
             || (($action === 'object_save') !== ($object !== null))
             || (in_array($action, ['object_batch','object_patch'], true) !== ($objectBatch !== null))
             || (($action === 'object_patch') !== ($removeUids !== null))
@@ -222,7 +229,9 @@ final class BoardMetadataService
             || (($action === 'accept') !== ($invitation !== null))
             || ($action === 'create' ? $expectedVersion !== null : ($expectedVersion ?? 0) < 1)
             || in_array($action, ['create','rename'], true) !== ($title !== null)
-            || ($action === 'duplicate') !== ($copyUid !== null)) throw new InvalidArgumentException('Некорректная команда доски');
+            || in_array($action,['duplicate','checkpoint_copy'],true) !== ($copyUid !== null)
+            || (($action === 'checkpoint_copy') !== ($checkpointVersion !== null))
+            || ($checkpointVersion !== null && $checkpointVersion < 1)) throw new InvalidArgumentException('Некорректная команда доски');
         if ($title !== null && (!$this->validText($title = trim($title), 160) || $title === '')) {
             throw new InvalidArgumentException('Название: от 1 до 160 символов');
         }
@@ -246,7 +255,8 @@ final class BoardMetadataService
             + ($objectAction ? ['object'=>$object,'object_uid'=>$objectUid] : [])
             + ($objectBatch === null ? [] : ['objects'=>$objectBatch])
             + ($removeUids === null ? [] : ['remove_uids'=>$removeUids])
-            + ($discussionAction ? ['thread'=>$thread,'anchor'=>$anchor,'comment'=>$comment] : []));
+            + ($discussionAction ? ['thread'=>$thread,'anchor'=>$anchor,'comment'=>$comment] : [])
+            + ($checkpointVersion === null ? [] : ['checkpoint_version'=>$checkpointVersion]));
         $this->db()->beginTransaction();
         try {
             (new AccountStateTransaction($this->db()))->lockAccounts($subject === null ? [$actor] : [$actor,$subject], false);
@@ -285,6 +295,10 @@ final class BoardMetadataService
             if (($objectAction || $discussionAction) && $row['lifecycle_state'] !== 'active') {
                 throw new DomainException('Архив и корзина недоступны для редактирования холста',409);
             }
+            if ($historyAction && ($row['lifecycle_state'] === 'deleted'
+                || ($action === 'checkpoint_create' && $row['lifecycle_state'] !== 'active'))) {
+                throw new DomainException('Действие недоступно для текущего состояния доски',409);
+            }
             $receipt = $commands->acquire($this->db(), 'user:' . $actor, $commandId, 'boards', 'board.' . $action,
                 'visual_board', $uid, $hash);
             if (!$receipt['owner']) {
@@ -296,7 +310,28 @@ final class BoardMetadataService
                 $commands->complete($this->db(), (int) $receipt['record']['id'], $receipt['token'],
                     MutationCommandStore::STATUS_CONFLICT, $out, (int) $row['version']);
             } else {
-                if ($action === 'create' || $action === 'duplicate') {
+                $history = new BoardHistoryService($this->db());
+                if ($historyAction) {
+                    $sourceVersion = (int) $row['version'] + 1;
+                    if ($action === 'checkpoint_create') {
+                        $history->checkpoint($uid,$sourceVersion,$actor,$row['title'],$objects->visible($uid,$actor));
+                        $target = $uid;
+                        $version = $sourceVersion;
+                    } else {
+                        if ($copy !== null) throw new DomainException('Идентификатор доски занят',409);
+                        $snapshot = $history->snapshot($uid,$checkpointVersion);
+                        // No copy is created if access to any referenced file has since been lost.
+                        $this->requireFiles($actor,$snapshot['objects']);
+                        $this->db()->execute('INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(:uid,:owner,:title)',
+                            [':uid'=>$copyUid, ':owner'=>$actor, ':title'=>$snapshot['title']]);
+                        $objects->putBatch($copyUid,$snapshot['objects']);
+                        $history->record($uid,$sourceVersion,$actor,$action);
+                        $target = $copyUid;
+                        $version = 1;
+                    }
+                    $this->db()->execute('UPDATE visual_boards SET version=version+1 WHERE uid=:uid', [':uid'=>$uid]);
+                    $state = 'active';
+                } elseif ($action === 'create' || $action === 'duplicate') {
                     if ($action === 'duplicate' && $row['lifecycle_state'] !== 'active') {
                         throw new DomainException('Дублировать можно только активную доску', 409);
                     }
@@ -347,6 +382,7 @@ final class BoardMetadataService
                             ':state'=>$state, ':previous'=>$previous]);
                     $version = (int) $row['version'] + 1;
                 }
+                $history->record($target,$version,$actor,$action);
                 $out = ['success'=>true,'uid'=>$target,'state'=>$state,'version'=>$version];
                 if ($discussionAction) $out['thread_uid'] = $thread;
                 if ($objectBatch !== null) $out['object_uids'] = array_column($objectBatch,'uid');
