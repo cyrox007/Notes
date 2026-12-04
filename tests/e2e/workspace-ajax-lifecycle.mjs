@@ -513,7 +513,7 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
-    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1') {
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1' || process.env.E2E_VISUAL_BOARDS_ROLES === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const guest = await browser.newPage({viewport:{width:1280,height:800}});
@@ -547,6 +547,7 @@ try {
         const testCollab = process.env.E2E_VISUAL_BOARDS_COLLAB === '1';
         const testDiscussions = process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1';
         const testHistory = process.env.E2E_VISUAL_BOARDS_HISTORY === '1';
+        const testRoles = process.env.E2E_VISUAL_BOARDS_ROLES === '1';
         if (testCollab) assert.equal((await guest.request.post(url+'/sync/',{data:{cursor:null,selection:[]}})).status(),403,
             'Синхронизация не должна обходить CSRF');
         let privateHref, sharedHref, textHref;
@@ -610,7 +611,7 @@ try {
             await waitFeedback(page,'Объект сохранён.');
             assert.equal(await world.locator('.board-file-card__link').count(),4);
         }
-        if (testDiscussions || testHistory) {
+        if (testDiscussions || testHistory || testRoles) {
             const form = boards.locator('[data-board-object-form]');
             await form.locator('[name="kind"]').selectOption('area');
             await form.locator('[name="region_name"]').fill('Область ревью');
@@ -620,7 +621,7 @@ try {
         }
         const invite = boards.locator('[data-board-invite]');
         await invite.locator('[name="subject"]').fill(accountId);
-        await invite.locator('[name="role"]').selectOption(testDiscussions ? 'commenter' : 'editor');
+        await invite.locator('[name="role"]').selectOption(testRoles ? 'viewer' : testDiscussions ? 'commenter' : 'editor');
         await invite.getByRole('button',{name:'Пригласить'}).click();
         await waitFeedback(page,'Приглашение создано.');
         await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
@@ -692,7 +693,60 @@ try {
             await page.locator('[data-board-title]').click();
             await ownerWorld.getByText('Решённый вручную вариант',{exact:true}).waitFor();
         }
-        if (testHistory) {
+        if (testRoles) {
+            const panel = guestBoards.locator('[data-board-discussions]');
+            const creation = panel.locator('[data-board-thread-create]');
+            const source = (await (await page.request.get(url)).json()).objects[0].uid;
+            const management = boards.locator('[data-board-access]');
+            const revision = async () => (await (await page.request.get(url)).json()).version;
+            const waitOwnerRevision = async () => page.waitForFunction(v =>
+                document.querySelector('[data-board-state]').textContent.includes('версия '+v+' ·'),await revision());
+            const verifyGuest = async (label,canRename,canDiscuss) => {
+                await guest.waitForFunction(role => document.querySelector('[data-board-state]').textContent.endsWith(' · '+role),label);
+                assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
+                assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
+                assert.equal(await guestBoards.locator('[data-board-rename]').isVisible(),canRename);
+                if (await panel.evaluate(el=>!el.open)) await panel.locator('summary').click();
+                assert.equal(await creation.isVisible(),canDiscuss);
+            };
+            const revoke = async () => {
+                await waitOwnerRevision();
+                await management.getByRole('button',{name:'Отозвать доступ',exact:true}).click();
+                await waitFeedback(page,'Доступ отозван.');
+                await guestBoards.locator('[data-board-detail]').waitFor({state:'hidden'});
+                assert.equal((await guest.request.get(url)).status(),404);
+            };
+            const assign = async role => {
+                await invite.locator('[name="subject"]').fill(accountId);
+                await invite.locator('[name="role"]').selectOption(role);
+                await invite.getByRole('button',{name:'Пригласить'}).click();
+                await waitFeedback(page,'Приглашение создано.');
+                await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
+                await guestBoards.getByRole('button',{name:'Принять приглашение',exact:true}).click();
+                await waitFeedback(guest,'Приглашение принято.');
+            };
+            assert.equal(await management.isVisible(),true);
+            assert.equal(await boards.getByRole('button',{name:'Архивировать'}).count(),1);
+            await verifyGuest('Просмотр',false,false);
+            await revoke();
+            await assign('commenter');
+            await verifyGuest('Комментарии',false,true);
+            await creation.locator('[name="anchor"]').selectOption(source);
+            await creation.locator('[name="body"]').fill('Комментарий доступен этой роли');
+            await creation.getByRole('button',{name:'Начать обсуждение'}).click();
+            await waitFeedback(guest,'Обсуждение создано.');
+            await revoke();
+            await assign('editor');
+            await verifyGuest('Редактирование',true,true);
+            await guestBoards.locator('[data-board-edit] [name="title"]').fill(title+' обновлена');
+            await guestBoards.getByRole('button',{name:'Переименовать'}).click();
+            await waitFeedback(guest,'Название сохранено.');
+            assert.equal((await (await page.request.get(url)).json()).title,title+' обновлена');
+            assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+            assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
+            assert.deepEqual(errors,[]);
+            console.log('Visual Boards roles: management vs viewer, commenter, editor with revoke/reinvite; Chromium '+browser.version());
+        } else if (testHistory) {
             const ownerPanel = boards.locator('[data-board-versions]');
             const editorPanel = guestBoards.locator('[data-board-versions]');
             const readRevision = async () => (await (await page.request.get(url)).json()).version;
