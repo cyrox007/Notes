@@ -258,5 +258,27 @@ foreach (['', 'auto_'] as $prefix) {
     $run(1,'revoke',9,['user_id'=>4]);
     rejectAuto(404, fn () => $maintenance->listing(4,$uid,0));
     rejectAuto(404, fn () => $links->listing(4,$uid,$work['uid'],null));
+    $transfer = new \Modules\Auto\Services\VehicleTransferService($db);
+    rejectAuto(404, fn () => $transfer->export(4,$uid));
+    rejectAuto(403, fn () => $transfer->export(3,$uid));
+    $bundle = $transfer->export(1,$uid);
+    checkAuto($bundle['vehicle']['archived'] && count($bundle['refuels']) === 3 && count($bundle['maintenance']) === 2
+        && !isset($bundle['vehicle']['uid'],$bundle['refuels'][0]['uid'],$bundle['refuels'][0]['actor_user_id'])
+        && !isset($bundle['maintenance'][0]['links']), 'Переносит содержимое и архив, но не права, авторов и внешние ссылки');
+    $contents = json_encode($bundle,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+    $plan = $transfer->preview(1,$contents);
+    checkAuto($plan['refuels'] === 3 && $plan['maintenance'] === 2 && $plan['sha256'] === hash('sha256',$contents),
+        'Предпросмотр привязан к точным байтам');
+    rejectAuto(422, fn () => $transfer->import(1,$contents . ' ',$plan['sha256']));
+    $copy = $transfer->import(1,$contents,$plan['sha256']);
+    checkAuto($copy['uid'] !== $uid && !$copy['replayed']
+        && $transfer->import(1,$contents,$plan['sha256'])['uid'] === $copy['uid'],
+        'Перенос создаёт только одну новую машину, повтор не дублирует данные');
+    $exportedAgain = $transfer->export(1,$copy['uid']);
+    checkAuto($exportedAgain === $bundle && count($service->show(1,$copy['uid'])['assignments']) === 0,
+        'Повторный экспорт сохраняет данные; назначения не наследуются');
+    rejectAuto(404, fn () => $transfer->export(3,$copy['uid']));
+    checkAuto(count($maintenance->listing(1,$uid,0)['entries']) === 2 && count($service->show(1,$copy['uid'])['history']) === 1,
+        'Оригинал не изменён; у копии только собственное событие создания');
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }

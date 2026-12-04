@@ -24,6 +24,10 @@ final class AutoRuntimeProvider implements ModuleRuntimeProvider
             ->endGroup();
         $router->group('/api/auto')
             ->add('GET', '/', [VehicleController::class, 'listing'], [ApiLoginRequired::class], 'auto_vehicles_list')
+            ->add('POST', '/import', [VehicleController::class, 'transferImport'],
+                [ApiLoginRequired::class, CSRFMiddleware::class], 'auto_vehicle_import')
+            ->add('GET', '/{str:uid}/export', [VehicleController::class, 'transferExport'],
+                [ApiLoginRequired::class], 'auto_vehicle_export')
             ->add('GET', '/{str:uid}/fuel', [VehicleController::class, 'fuel'], [ApiLoginRequired::class], 'auto_fuel_list')
             ->add('POST', '/{str:uid}/fuel', [VehicleController::class, 'fuelCommand'],
                 [ApiLoginRequired::class, CSRFMiddleware::class], 'auto_fuel_command')

@@ -15,6 +15,7 @@ use Modules\Auto\Services\MaintenanceJournalService;
 use Modules\Auto\Services\MaintenanceLinkService;
 use Modules\Auto\Services\VehicleService;
 use Modules\Auto\Services\VehicleReportService;
+use Modules\Auto\Services\VehicleTransferService;
 use Throwable;
 
 final class VehicleController extends Controller
@@ -120,6 +121,28 @@ final class VehicleController extends Controller
                 throw new InvalidArgumentException('Некорректный диапазон отчёта');
             }
             return (new VehicleReportService(DatabaseManager::getInstance()))->listing($actor,$uid,$from,$to);
+        });
+    }
+
+    public function transferExport(Request $request, string $uid): void
+    {
+        $this->respond($request, static fn (VehicleService $unused, int $actor): array =>
+            ['bundle'=>(new VehicleTransferService(DatabaseManager::getInstance()))->export($actor,$uid)]);
+    }
+
+    public function transferImport(Request $request): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request): array {
+            $input = $request->rawJson();
+            $mode = $input['mode'] ?? null;
+            $contents = $input['contents'] ?? null;
+            $hash = $input['sha256'] ?? null;
+            if (!is_string($contents) || !in_array($mode, ['preview','apply'], true)
+                || ($mode === 'apply' && !is_string($hash))) {
+                throw new InvalidArgumentException('Укажите корректный файл или выполните его проверку');
+            }
+            $service = new VehicleTransferService(DatabaseManager::getInstance());
+            return $mode === 'preview' ? $service->preview($actor,$contents) : $service->import($actor,$contents,$hash);
         });
     }
 

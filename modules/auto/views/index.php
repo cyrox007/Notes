@@ -6,6 +6,8 @@ ob_start();
 <section class="ui-form" data-auto-vehicles
          data-list-url="<?= $view->e($view->route('auto_vehicles_list')) ?>"
          data-show-url="<?= $view->e($view->route('auto_vehicle_show', ['uid'=>'VEHICLE_UID'])) ?>"
+         data-import-url="<?= $view->e($view->route('auto_vehicle_import')) ?>"
+         data-export-url="<?= $view->e($view->route('auto_vehicle_export', ['uid'=>'VEHICLE_UID'])) ?>"
          data-fuel-url="<?= $view->e($view->route('auto_fuel_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-maintenance-url="<?= $view->e($view->route('auto_maintenance_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-report-url="<?= $view->e($view->route('auto_vehicle_report', ['uid'=>'VEHICLE_UID'])) ?>"
@@ -25,6 +27,16 @@ ob_start();
             <button type="submit" class="ui-button ui-button--primary">Добавить машину</button>
         </fieldset>
     </form>
+    <details>
+        <summary>Перенос своего журнала</summary>
+        <p>Проверенный JSON создаст новую машину. Назначения, ссылки Files и Calendar не переносятся.</p>
+        <form data-auto-transfer-form>
+            <label>JSON-файл до 500 КБ <input name="file" type="file" accept=".json,application/json" required></label>
+            <button type="submit" class="ui-button ui-button--secondary">Проверить файл</button>
+            <p data-auto-transfer-status role="status"></p>
+            <button type="button" class="ui-button ui-button--primary" data-auto-transfer-apply hidden>Импортировать новую машину</button>
+        </form>
+    </details>
     <label><input type="checkbox" data-auto-archive> Показать архив</label>
     <div data-auto-list aria-live="polite"></div>
     <button type="button" class="ui-button ui-button--secondary" data-auto-more hidden>Показать ещё</button>
@@ -36,6 +48,7 @@ ob_start();
             <button type="submit" class="ui-button ui-button--primary">Сохранить</button>
         </form>
         <button type="button" class="ui-button ui-button--secondary" data-auto-change-state hidden></button>
+        <button type="button" class="ui-button ui-button--secondary" data-auto-transfer-export hidden>Скачать свой журнал JSON</button>
         <section data-auto-access hidden>
             <h3>Доступ к машине</h3>
             <form data-auto-assign>

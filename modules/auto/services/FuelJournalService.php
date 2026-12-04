@@ -14,7 +14,8 @@ use Modules\Auto\Models\Refuel;
 
 final class FuelJournalService
 {
-    private const array UNITS = ['gasoline'=>['l'], 'lpg'=>['l'], 'cng'=>['kg','m3']];
+    public const array UNITS = ['gasoline'=>['l'], 'lpg'=>['l'], 'cng'=>['kg','m3']];
+    public const array DISTANCE_BASES = ['fuel_only','known_fuel','mostly_fuel','unknown'];
     private const array SYSTEM_COLUMNS = [
         's.id','s.uid','s.vehicle_id','s.fuel_type','s.fuel_unit','s.title','s.started_at','s.ended_at','s.actor_user_id',
     ];
@@ -163,7 +164,7 @@ final class FuelJournalService
         $full = $input['is_full'] ?? null;
         $reset = $input['reset_confirmed'] ?? false;
         $cost = JournalInput::cost($input['cost'] ?? null);
-        if ($amount<1 || !in_array($basis,['fuel_only','known_fuel','mostly_fuel','unknown'],true)
+        if ($amount<1 || !in_array($basis,self::DISTANCE_BASES,true)
             || !is_bool($full) || !is_bool($reset)
             || ($basis === 'known_fuel' && $trip === null)) {
             throw new InvalidArgumentException('Некорректные данные заправки');

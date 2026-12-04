@@ -86,4 +86,33 @@ fuelCheck(!$inconsistent['odometer']['consistent'] && $inconsistent['finance']['
 $mismatch = VehicleReportService::summary($reportEntries,[array_replace($workRow,['currency_code'=>'USD'])],true,'RUB');
 fuelCheck($mismatch['finance']['total']['known_total'] === '300.0000' && $mismatch['finance']['total']['missing'] === 1,
     'Неподдержанную валюту не складываем');
+require_once dirname(__DIR__, 2) . '/modules/auto/services/FuelJournalService.php';
+require_once dirname(__DIR__, 2) . '/modules/auto/services/MaintenanceJournalService.php';
+require_once dirname(__DIR__, 2) . '/modules/auto/services/VehicleService.php';
+require_once dirname(__DIR__, 2) . '/modules/auto/services/VehicleTransferService.php';
+$bundle = ['format'=>'notes.auto.vehicle','version'=>1,
+    'vehicle'=>['title'=>'Машина','usage_mode'=>'personal','time_zone'=>'Europe/Moscow','currency_code'=>'RUB','archived'=>false],
+    'systems'=>[['ref'=>1,'title'=>'Пропан','fuel_type'=>'lpg','fuel_unit'=>'l',
+        'started_at'=>'2020-01-01 10:00:00','ended_at'=>null]],
+    'refuels'=>[['ref'=>1,'occurred_at'=>'2020-01-02 12:00:00','quantity_milli'=>100000,'fuel_unit'=>'l',
+        'cost_amount'=>'1000.0100','currency_code'=>'RUB','odometer_m'=>100000,'trip_m'=>10000,
+        'distance_basis'=>'known_fuel','is_full'=>true,'reset_confirmed'=>true]],
+    'maintenance'=>[['occurred_at'=>'2020-01-03 12:00:00','kind'=>'lpg_service','title'=>'Фильтр','odometer_m'=>110000,
+        'due_on'=>'2020-05-01','due_odometer_m'=>500000,'cost_amount'=>null,'currency_code'=>'RUB']]];
+$codec = \Modules\Auto\Services\VehicleTransferService::class;
+$raw = json_encode($bundle, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+fuelCheck($codec::parse($raw) === $bundle,'Перенос сохраняет точную сумму, UTC и связанные единицы');
+foreach ([
+    static function (array $b): array {$b['vehicle']['owner_user_id']=7;return $b;},
+    static function (array $b): array {$b['refuels'][0]['fuel_unit']='kg';return $b;},
+    static function (array $b): array {$b['refuels'][]=$b['refuels'][0];return $b;},
+    static function (array $b): array {$b['maintenance'][0]['odometer_m']=99000;return $b;},
+    static function (array $b): array {$b['systems'][0]['href']='/files/get/7/';return $b;},
+    static function (array $b): array {$b['maintenance'][0]['due_on']='2020-01-01';return $b;},
+] as $mutate) {
+    $rejected=false;
+    try {$codec::parse(json_encode($mutate($bundle),JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR));}
+    catch (InvalidArgumentException $expected) {$rejected=true;}
+    fuelCheck($rejected,'Файл с чужими правами, связью или противоречивой историей отклоняется');
+}
 echo "Авто: закрытые циклы, доливки, пробег и точность расхода проверены\n";
