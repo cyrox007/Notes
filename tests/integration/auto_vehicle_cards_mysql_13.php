@@ -522,17 +522,20 @@ foreach (['', 'auto_'] as $prefix) {
         checkAuto(!$fuel->change(1,$odoUid,$refuelCng)['replayed'] && $fuel->change(1,$odoUid,$refuelCng)['replayed'],
             'Повтор команды CNG не дублирует запись');
     }
-    foreach ([[$meters,'m3',2,20000],[$kilos,'kg',1,8125]] as [$cngUid,$unit,$number,$total]) {
+    foreach ([[$meters,'m3',2,20000,15.25],[$kilos,'kg',1,8125,null]] as [$cngUid,$unit,$number,$total,$rate]) {
         $cngJournal = $fuel->listing(1,$odoUid,$cngUid);
         checkAuto(count($cngJournal['refuels']) === $number
             && array_unique(array_column($cngJournal['refuels'],'fuel_unit')) === [$unit]
             && array_sum(array_column($cngJournal['refuels'],'quantity_milli')) === $total
+            && ($cngJournal['cycle']['rate_per_100km'] ?? null) === $rate
+            && ($cngJournal['cycle']['rate_unit'] ?? null) === ($rate !== null ? $unit : null)
             && $cngJournal['cycle']['rate_l_100km'] === null && $cngJournal['forecast']['lower_km'] === null,
-            'Журнал сохраняет единицу метана и не рассчитывает расход по формуле LPG');
+            'Журнал рассчитывает метан в исходной единице только после закрытия цикла, без прогноза');
     }
     $byFuel = array_column($report->listing(1,$odoUid,'2026-12-03','2026-12-03',$reportNow)['fuels'],null,'uid');
     checkAuto($byFuel[$meters]['filled_milli'] === 20000 && $byFuel[$meters]['fuel_unit'] === 'm3'
         && $byFuel[$kilos]['filled_milli'] === 8125 && $byFuel[$kilos]['fuel_unit'] === 'kg'
+        && $byFuel[$meters]['cycle']['rate_per_100km'] === 15.25 && $byFuel[$meters]['cycle']['rate_unit'] === 'm3'
         && $byFuel[$gas]['filled_milli'] === 7000 && $byFuel[$gas]['fuel_unit'] === 'l',
         'Отчёт не смешивает объёмы метана в м³ и кг с литрами пропана');
     $cngBundle = $transfer->export(1,$odoUid);

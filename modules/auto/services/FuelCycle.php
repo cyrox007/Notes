@@ -10,8 +10,7 @@ final class FuelCycle
     /** @param list<array<string,mixed>> $entries @return array<string,mixed> */
     public static function latest(string $fuel, array $entries): array
     {
-        if ($fuel === 'cng') return self::unknown('Метан хранится отдельно, методика расхода не утверждена');
-        if (!in_array($fuel, ['gasoline','lpg'], true)) return self::unknown('Неизвестная топливная система');
+        if (!in_array($fuel, ['gasoline','lpg','cng'], true)) return self::unknown('Неизвестная топливная система');
 
         $lastFull = null;
         $firstFull = null;
@@ -25,7 +24,11 @@ final class FuelCycle
         $first = $entries[$firstFull];
         $last = $entries[$lastFull];
         $epoch = (int) ($first['odometer_epoch'] ?? 0);
-        $amountMl = 0;
+        $unit = $fuel === 'cng' ? $first['fuel_unit'] : 'l';
+        if ($fuel === 'cng' && !in_array($unit,['kg','m3'],true)) {
+            return self::unknown('Для метана нужны кг или м³');
+        }
+        $amountMilli = 0;
         $fuelMeters = 0;
         $confirmed = true;
         $mostlyFuel = true;
@@ -38,10 +41,10 @@ final class FuelCycle
             if ((int) ($entry['odometer_epoch'] ?? 0) !== $epoch) {
                 return self::unknown('В цикле менялся общий одометр; нужны две полные заправки после замены');
             }
-            if ($entry['fuel_unit'] !== 'l' || (int) $entry['quantity_milli'] <= 0) {
+            if ($entry['fuel_unit'] !== $unit || (int) $entry['quantity_milli'] <= 0) {
                 return self::unknown('В цикле несовместимые единицы или количество топлива');
             }
-            $amountMl += (int) $entry['quantity_milli'];
+            $amountMilli += (int) $entry['quantity_milli'];
             $currentOdometer = (int) $entry['odometer_m'];
             $interval = $currentOdometer - $previousOdometer;
             $odometerValid = $odometerValid && $interval >= 0;
@@ -60,15 +63,17 @@ final class FuelCycle
         }
         if (!$odometerValid || !$distinctTimestamps) return self::unknown('Уточните порядок или показания одометра');
         $distance = $confirmed ? $fuelMeters : ((int) $last['odometer_m'] - (int) $first['odometer_m']);
-        if ($distance <= 0 || (!$confirmed && !$mostlyFuel)) {
+        if ($distance <= 0 || (!$confirmed && ($fuel === 'cng' || !$mostlyFuel))) {
             return self::unknown('Недостаточно данных о пробеге на выбранном топливе');
         }
 
+        $rate = round($amountMilli * 100 / $distance, 2);
         return [
             'quality'=>$confirmed ? 'measured' : 'estimate',
-            'rate_l_100km'=>round($amountMl * 100 / $distance, 2),
+            'rate_l_100km'=>$unit === 'l' ? $rate : null,
+            'rate_per_100km'=>$rate,'rate_unit'=>$unit,
             'distance_m'=>$distance,
-            'fuel_milli'=>$amountMl,
+            'fuel_milli'=>$amountMilli,
             'first_uid'=>$first['uid'], 'last_uid'=>$last['uid'],
             'open_cycle'=>count($entries) > $lastFull+1,
             'reason'=>$confirmed ? 'Закрытый цикл с подтверждённым пробегом'
@@ -147,7 +152,7 @@ final class FuelCycle
     {
         if ($interval < 0) return null;
         $basis = $entry['distance_basis'];
-        if ($fuel === 'gasoline' && $basis === 'fuel_only') return $interval;
+        if (in_array($fuel,['gasoline','cng'],true) && $basis === 'fuel_only') return $interval;
         if ($basis !== 'known_fuel' && !($fuel === 'lpg' && $basis === 'fuel_only')) return null;
         if ($entry['trip_m'] === null || ($fuel === 'lpg' && !(bool)$entry['reset_confirmed'])) return null;
         $distance = (int)$entry['trip_m'];
