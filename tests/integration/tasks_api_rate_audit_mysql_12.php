@@ -67,6 +67,18 @@ try {
     trafficCheck(!$traffic->consume(32, 'read', $minute + 120)['allowed'],
         'чтение выше квоты не заблокировано');
 
+    $sharedWindow = $minute + 180;
+    for ($i = 0; $i < TaskApiTrafficService::READ_PER_MINUTE - 1; ++$i) {
+        trafficCheck($traffic->consume(32, 'read', $sharedWindow)['allowed'], 'базовая квота расходуется раньше лимита');
+    }
+    trafficCheck($traffic->consume(32, 'workspaces.read', $sharedWindow)['allowed'],
+        'чтение Workspaces не использует общий остаток');
+    trafficCheck(!$traffic->consume(32, 'workspaces.read', $sharedWindow)['allowed'],
+        'Workspaces получило отдельную квоту для того же ключа');
+    $traffic->record(32, 12, 'workspaces.read', 429);
+    trafficCheck($traffic->recentForOwner(12)[0]['action'] === 'workspaces.read',
+        'операцию Workspaces не отличить в журнале');
+
     $traffic->record(31, 11, 'create', 201);
     $traffic->record(31, 11, 'update', 409);
     $traffic->record(32, 12, 'read', 429);
@@ -75,8 +87,8 @@ try {
         'журнал не упорядочен');
     trafficCheck(!array_key_exists('token_hash', $owned[0])
         && !array_key_exists('authorization', $owned[0]), 'секрет попал в журнал');
-    trafficCheck(count($traffic->recentForOwner(12)) === 1, 'нарушена изоляция журнала');
-    trafficCheck($db->fetchValue('SELECT COUNT(*) FROM task_api_access_log') == 3,
+    trafficCheck(count($traffic->recentForOwner(12)) === 2, 'нарушена изоляция журнала');
+    trafficCheck($db->fetchValue('SELECT COUNT(*) FROM task_api_access_log') == 4,
         'записи журнала потеряны');
 
     // Испытание реального задания общей фоновой очистки и ограничения размера пачки.
