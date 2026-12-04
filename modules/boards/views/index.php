@@ -208,6 +208,11 @@ ob_start();
                     <p class="board-viewport__empty" data-board-canvas-empty hidden></p>
                 </div>
             </div>
+            <div popover="auto" data-board-camera-menu role="group" aria-label="Действия с холстом">
+                <button type="button" class="ui-button ui-button--secondary" data-camera-action="zoom-in">Увеличить масштаб</button>
+                <button type="button" class="ui-button ui-button--secondary" data-camera-action="zoom-out">Уменьшить масштаб</button>
+                <button type="button" class="ui-button ui-button--secondary" data-camera-action="fit">Показать всё</button>
+            </div>
             <dialog class="board-viewport__presentation" data-board-presentation aria-labelledby="visualBoardPresentationTitle">
                 <div class="board-viewport__toolbar">
                     <h3 id="visualBoardPresentationTitle">Презентация доски</h3>
