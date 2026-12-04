@@ -46,6 +46,11 @@ usabilityAssert(str_contains($summary, 'ProfileContentProvider')
     && str_contains($summary, 'ModuleRuntimeLoader::isBooted()')
     && str_contains($summary, 'profileMetrics($userId)'),
     'главная должна собирать личные данные только через контракты активных модулей');
+usabilityAssert(str_contains($summary, "'workspace.boards.resource-links'")
+    && str_contains($summary, 'WorkspaceCalendarLinkTargetProvider::class')
+    && str_contains($home, "if (!empty(\$access['boards']))")
+    && str_contains($home, "if (!empty(\$access['boards']) && isset(\$summary['recent_board']))"),
+    'доски в списке модулей и личной сводке должны учитывать права и активный поставщик');
 usabilityAssert(str_contains($profile, 'profile-metrics__attention')
     && str_contains($profile, 'open_tasks_count'),
     'профиль должен выделять задачи в работе');

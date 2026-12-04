@@ -45,7 +45,72 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
-    if (process.env.E2E_VISUAL_BOARDS_SAVING === '1') {
+    if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
+        await page.setViewportSize({width:360,height:800});
+        await page.emulateMedia({reducedMotion:'reduce'});
+        const tile = page.locator('[data-home-boards]');
+        await tile.waitFor();
+        assert.equal(await page.locator('[data-home-recent-board]').count(),0);
+        const lists = url=>url.pathname.endsWith('/api/boards/');
+        const invitations = url=>url.pathname.endsWith('/api/boards/invitations/list/');
+        let releaseList;
+        const gate = new Promise(resolve=>{ releaseList = resolve; });
+        const unavailable = route=>route.fulfill({status:503,contentType:'application/json',body:'{}'});
+        await page.route(lists,async route=>{ await gate; await unavailable(route); });
+        await page.route(invitations,unavailable);
+        await tile.click();
+        const boards = page.locator('[data-visual-boards]');
+        const list = state=>boards.locator(`[data-board-list-status][data-state="${state}"]`);
+        const inbox = state=>boards.locator(`[data-board-inbox-status][data-state="${state}"]`);
+        try { await list('loading').waitFor({timeout:10000}); }
+        finally { releaseList(); }
+        await list('error').waitFor();
+        await inbox('error').waitFor();
+        assert.equal(await list('error').textContent(),'Не удалось загрузить список досок.');
+        assert.equal(await inbox('error').textContent(),'Не удалось загрузить приглашения.');
+        await page.unroute(lists);
+        await page.unroute(invitations);
+        const ready = () => boards.locator('[data-board-filter] fieldset:enabled').waitFor();
+        await ready();
+        await boards.locator('[data-board-list-retry]').click();
+        await list('empty').waitFor();
+        await ready();
+        await boards.locator('[data-board-inbox-retry]').click();
+        await inbox('empty').waitFor();
+        await ready();
+        const title = 'Мобильная доска <тест> ' + 'Д'.repeat(65);
+        await boards.locator('[data-board-create] [name="title"]').fill(title);
+        await boards.locator('[data-board-create] [name="title"]').press('Enter');
+        await boards.locator('[data-board-canvas-empty]').waitFor();
+        assert.equal(await boards.locator('[data-board-detail]').evaluate(el=>getComputedStyle(el).animationName),'none');
+        assert.equal(await boards.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true,'Страница досок шире мобильного контейнера');
+        await page.evaluate(href=>window.wspace.navigation.visit(href),base+'/');
+        const recent = page.locator('[data-home-recent-board]');
+        await recent.waitFor();
+        assert.equal(await recent.locator('small').textContent(),title);
+        const href = new URL(await recent.getAttribute('href'),base);
+        assert.match(href.searchParams.get('board'),/^[a-f0-9]{32}$/);
+        await recent.click();
+        await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
+        await ready();
+        await boards.locator('[data-board-filter] [name="q"]').fill('нет такой доски');
+        await boards.locator('[data-board-filter] button[type="submit"]').click();
+        await list('empty').waitFor();
+        assert.equal(await boards.locator('[data-board-detail]').isVisible(),false,'Поиск вновь открыл доску из исходного URL');
+        assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+        const guest = await browser.newPage({viewport:{width:1280,height:800}});
+        await guest.goto(base + '/auth/login/');
+        await guest.locator('#login').fill(process.env.E2E_BOARDS_GUEST);
+        await guest.locator('#password').fill(process.env.E2E_BOARDS_GUEST_PASSWORD);
+        await Promise.all([
+            guest.waitForURL(url=>!url.pathname.includes('/auth/login')),
+            guest.getByRole('button',{name:'Войти',exact:true}).click(),
+        ]);
+        await guest.locator('[data-home-boards]').waitFor();
+        assert.equal(await guest.locator('[data-home-recent-board]').count(),0,'Чужая доска раскрыта в личной сводке');
+        assert.deepEqual(errors,[]);
+        console.log('Visual Boards UI: dashboard and private recent link, loading/empty/error/retry, 360px and reduced-motion without page reload.');
+    } else if (process.env.E2E_VISUAL_BOARDS_SAVING === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const boards = page.locator('[data-visual-boards]');
