@@ -6,6 +6,7 @@ namespace App\Services;
 
 use Core\ModuleRuntimeLoader;
 use Core\ProfileContentProvider;
+use Core\WorkspaceCalendarLinkTargetProvider;
 use Throwable;
 
 /**
@@ -14,7 +15,7 @@ use Throwable;
  */
 final class WorkspaceHomeSummary
 {
-    /** @return array<string,int> */
+    /** @return array<string,int|array{uid:string,title:string}> */
     public function forUser(int $userId): array
     {
         if ($userId < 1 || !ModuleRuntimeLoader::isBooted()) {
@@ -40,6 +41,21 @@ final class WorkspaceHomeSummary
             } catch (Throwable $error) {
                 // Отказ одного модуля не должен ломать всю главную страницу.
                 error_log('Главная: не удалось получить сводку ' . $module . ': ' . $error::class);
+            }
+        }
+        if ($registry->has('workspace.boards.resource-links')) {
+            try {
+                $boards = $registry->require('workspace.boards.resource-links', WorkspaceCalendarLinkTargetProvider::class);
+                $board = $boards->listCalendarLinkTargets($userId,'',1)[0] ?? null;
+                if ($board !== null && preg_match('/^[a-f0-9]{32}$/D',$board['uid']) === 1) {
+                    $result['recent_board'] = ['uid'=>$board['uid'],'title'=>$board['title']];
+                }
+            } catch (\DomainException $error) {
+                if (!in_array((int) $error->getCode(),[401,403,404],true)) {
+                    error_log('Главная: не удалось получить сводку досок: ' . $error::class);
+                }
+            } catch (Throwable $error) {
+                error_log('Главная: не удалось получить сводку досок: ' . $error::class);
             }
         }
 

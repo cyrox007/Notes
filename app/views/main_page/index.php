@@ -65,6 +65,13 @@ ob_start();
                     <i class="fa fa-angle-right" aria-hidden="true"></i>
                 </a>
             <?php endif; ?>
+            <?php if (!empty($access['boards']) && isset($summary['recent_board'])): ?>
+                <a data-home-recent-board href="<?= $view->e($view->route('boards') . '?board=' . rawurlencode($summary['recent_board']['uid'])) ?>" class="workspace-home__overview-item">
+                    <span class="workspace-home__overview-value"><i class="fa fa-columns" aria-hidden="true"></i></span>
+                    <span><strong>Недавняя доска</strong><small class="workspace-home__board-title"><?= $view->e($summary['recent_board']['title']) ?></small></span>
+                    <i class="fa fa-angle-right" aria-hidden="true"></i>
+                </a>
+            <?php endif; ?>
         </div>
     </section>
     <?php endif; ?>
@@ -85,6 +92,13 @@ ob_start();
             <a class="workspace-module workspace-module--tasks" href="<?= $view->e($view->route('tasks')) ?>">
                 <span class="workspace-module__icon"><i class="fa fa-check-square-o" aria-hidden="true"></i></span>
                 <span class="workspace-module__body"><strong>Задачи</strong><small>Канбан, сроки, приоритеты и подзадачи.</small></span>
+                <i class="fa fa-angle-right workspace-module__arrow" aria-hidden="true"></i>
+            </a>
+        <?php endif; ?>
+        <?php if (!empty($access['boards'])): ?>
+            <a data-home-boards class="workspace-module workspace-module--boards" href="<?= $view->e($view->route('boards')) ?>">
+                <span class="workspace-module__icon"><i class="fa fa-columns" aria-hidden="true"></i></span>
+                <span class="workspace-module__body"><strong>Визуальные доски</strong><small>Схемы, идеи и совместная работа на холсте.</small></span>
                 <i class="fa fa-angle-right workspace-module__arrow" aria-hidden="true"></i>
             </a>
         <?php endif; ?>

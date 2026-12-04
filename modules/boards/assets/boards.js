@@ -13,6 +13,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const access = find('access');
     const roles = {owner:'Владелец',viewer:'Просмотр',commenter:'Комментарии',editor:'Редактирование'};
     let inboxPage = 1;
+    let retryListPage = 1, retryInboxPage = 1;
     const feedback = find('feedback');
     const csrf = root.querySelector('[name="csrf_token"]').value;
     const fieldsets = root.querySelectorAll('fieldset');
@@ -1196,6 +1197,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             panel.hidden = !uid;
             items = next ? board.objects ?? [] : [];
             editable = Boolean(next && board.state === 'active' && ['owner','editor'].includes(board.access_role));
+            const empty = find('canvas-empty');
+            empty.hidden = !next || items.length > 0;
+            empty.textContent = editable ? 'Холст пуст. Добавьте первый объект.' : 'На холсте пока нет объектов.';
             showEditor(Array.isArray(objectUid) ? null : objectUid,Array.isArray(objectUid) ? objectUid : null);
         };
         view.presence = () => ({cursor:presentation ? null : cursor,selection:presentation ? [] : [...selection].slice(0,20)});
@@ -1270,15 +1274,34 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         return view;
     }
 
+    function collectionStatus(key, state, message = '') {
+        const status = find(key+'-status');
+        status.hidden = !message;
+        status.dataset.state = state;
+        status.textContent = message;
+        find(key+'-retry').hidden = state !== 'error';
+    }
+
     async function loadList(nextPage = 1) {
+        retryListPage = nextPage;
         list.replaceChildren();
-        find('list-status').textContent = 'Загрузка списка…';
+        collectionStatus('list','loading','Загрузка списка…');
         find('previous').hidden = true;
         find('next').hidden = true;
         const params = new URLSearchParams({...query,page:nextPage});
-        const result = await request(root.dataset.listUrl + '?' + params);
+        let result;
+        try { result = await request(root.dataset.listUrl + '?' + params); }
+        catch (error) {
+            if (error.name !== 'AbortError') collectionStatus('list','error','Не удалось загрузить список досок.');
+            return;
+        }
         page = result.page;
-        find('list-status').textContent = result.items.length ? '' : 'Досок не найдено.';
+        const empty = query.q ? 'Досок не найдено.' : {
+            active:'Активных досок пока нет. Создайте личную доску или примите приглашение.',
+            archived:'В архиве пока нет досок.',
+            deleted:'Корзина пуста.',
+        }[query.state];
+        collectionStatus('list',result.items.length ? 'ready' : 'empty',result.items.length ? '' : empty);
         find('previous').hidden = page <= 1;
         find('next').hidden = !result.has_more;
         for (const board of result.items) {
@@ -1643,9 +1666,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     }
 
     async function loadInbox(next = 1) {
-        const result = await request(root.dataset.invitationsUrl + '?' + new URLSearchParams({page:next}));
-        inboxPage = next;
+        retryInboxPage = next;
         inbox.replaceChildren();
+        collectionStatus('inbox','loading','Загрузка приглашений…');
+        find('inbox-next').hidden = true;
+        find('inbox-prev').hidden = true;
+        let result;
+        try { result = await request(root.dataset.invitationsUrl + '?' + new URLSearchParams({page:next})); }
+        catch (error) {
+            if (error.name !== 'AbortError') collectionStatus('inbox','error','Не удалось загрузить приглашения.');
+            return;
+        }
+        inboxPage = next;
+        collectionStatus('inbox',result.items.length ? 'ready' : 'empty',result.items.length ? '' : 'Новых приглашений нет.');
         for (const invite of result.items) {
             const row = document.createElement('li');
             row.append(document.createTextNode(invite.title + ' · ' + roles[invite.role] + ' '),
@@ -2080,21 +2113,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         viewBoard();
         query = {state:filter.elements.state.value,q:filter.elements.q.value.trim()};
         run(async () => {
-        await loadList();
-        await loadInbox();
-        const params = new URLSearchParams(location.search);
-        const board = params.get('board');
-        const thread = params.get('thread');
-        if (board && boardUidPattern.test(board)) {
-            await show(board);
-            if (thread && boardUidPattern.test(thread) && !discussions.hidden) {
-                ignoreDiscussionToggle = true;
-                discussions.open = true;
-                await readDiscussions(1,thread,1);
-                if (!threadDetail.hidden) threadDetail.scrollIntoView({block:'nearest'});
-            }
-        }
-    });
+            await loadList();
+            await loadInbox();
+        });
     });
     scope.listen(list,'click',(event) => {
         const button = event.target.closest('button[data-uid]');
@@ -2116,6 +2137,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     });
     scope.listen(find('previous'),'click',() => run(() => loadList(page - 1)));
     scope.listen(find('next'),'click',() => run(() => loadList(page + 1)));
+    scope.listen(find('list-retry'),'click',() => run(() => loadList(retryListPage)));
     scope.listen(inviteForm,'submit',(event) => {
         event.preventDefault();
         if (selected) mutate('invite', selected, null, {
@@ -2124,6 +2146,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     });
     scope.listen(find('inbox-prev'),'click',() => run(() => loadInbox(inboxPage - 1)));
     scope.listen(find('inbox-next'),'click',() => run(() => loadInbox(inboxPage + 1)));
+    scope.listen(find('inbox-retry'),'click',() => run(() => loadInbox(retryInboxPage)));
     run(async () => {
         await loadList();
         await loadInbox();

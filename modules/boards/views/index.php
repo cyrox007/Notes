@@ -51,14 +51,17 @@ ob_start();
             <button type="submit" class="ui-button ui-button--secondary">Найти</button>
         </fieldset>
     </form>
-    <p data-board-list-status></p>
-    <ul data-board-list></ul>
+    <p class="board-collection-status" data-board-list-status role="status" hidden></p>
+    <button type="button" class="ui-button ui-button--secondary" data-board-list-retry hidden>Повторить загрузку списка</button>
+    <ul class="board-collection" data-board-list></ul>
     <button type="button" class="ui-button ui-button--secondary" data-board-previous hidden>Предыдущие</button>
     <button type="button" class="ui-button ui-button--secondary" data-board-next hidden>Следующие</button>
     <section aria-label="Приглашения на доски">
         <h2>Входящие приглашения</h2>
         <p>Ваш ID для приглашений: <?= (int) $viewer_id ?></p>
-        <ul data-board-inbox></ul>
+        <p class="board-collection-status" data-board-inbox-status role="status" hidden></p>
+        <button type="button" class="ui-button ui-button--secondary" data-board-inbox-retry hidden>Повторить загрузку приглашений</button>
+        <ul class="board-collection" data-board-inbox></ul>
         <button type="button" class="ui-button ui-button--secondary" data-board-inbox-prev hidden>Предыдущие приглашения</button>
         <button type="button" class="ui-button ui-button--secondary" data-board-inbox-next hidden>Ещё приглашения</button>
     </section>
@@ -202,6 +205,7 @@ ob_start();
                         <g data-board-world></g>
                         <g data-board-presence-layer pointer-events="none"></g>
                     </svg>
+                    <p class="board-viewport__empty" data-board-canvas-empty hidden></p>
                 </div>
             </div>
             <dialog class="board-viewport__presentation" data-board-presentation aria-labelledby="visualBoardPresentationTitle">
