@@ -40,7 +40,8 @@ $refuelsMigration = file_get_contents($root . '/database/migrations/20261204_aut
 $maintenanceMigration = file_get_contents($root . '/database/migrations/20261204_auto_maintenance.sql');
 $integrationsMigration = file_get_contents($root . '/database/migrations/20261204_auto_integrations.sql');
 $odometerMigration = file_get_contents($root . '/database/migrations/20261204_auto_odometer.sql');
-checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration, 'Расхождение схемы и миграции');
+$forecastMigration = file_get_contents($root . '/database/migrations/20261204_auto_fuel_forecast.sql');
+checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration, 'Расхождение схемы и миграции');
 foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -52,7 +53,7 @@ foreach (['', 'auto_'] as $prefix) {
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,2)");
-    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration);
+    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration);
     $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
     $db = DatabaseManager::forConnection($pdo);
     $service = new VehicleService($db);
@@ -346,5 +347,36 @@ foreach (['', 'auto_'] as $prefix) {
     checkAuto($transfer->export(1,$odoCopy['uid']) === $odoBundle
         && (int)$service->show(1,$odoCopy['uid'])['vehicle']['version'] === 3,
         'Импорт сохраняет историю, эпохи и версии новой машины без назначения старых участников');
+    // Прогноз по текущему счётчику с настройками и переносом.
+    $settings = ['action'=>'set_forecast','uid'=>$odoSystem,'expected_version'=>0,'command_id'=>'odo-range-1',
+        'capacity_l'=>'40','rate_low'=>'8','rate_high'=>'12','refuel_uid'=>'','level_low_l'=>'','level_high_l'=>''];
+    rejectAuto(403,fn () => $fuel->change(2,$odoUid,$settings));
+    rejectAuto(404,fn () => $fuel->change(1,$personal,$settings));
+    checkAuto($fuel->change(1,$odoUid,$settings)['version'] === 1
+        && $fuel->change(1,$odoUid,$settings)['replayed'],'Настройка бака версионируется и не дублируется');
+    $onFull = $fuel->listing(2,$odoUid,$odoSystem)['forecast'];
+    checkAuto($onFull['lower_km'] === 333 && $onFull['upper_km'] === 500
+        && $onFull['source'] === 'manual_rate','Водитель видит оценку без доступа к расходам');
+    rejectAuto(409,fn () => $fuel->change(1,$odoUid,array_replace($settings,['command_id'=>'odo-range-stale'])));
+    $manualLevel = array_replace($settings,['expected_version'=>1,'command_id'=>'odo-range-2','refuel_uid'=>str_repeat('b6',16),
+        'level_low_l'=>'12','level_high_l'=>'15']);
+    rejectAuto(409,fn () => $fuel->change(1,$odoUid,array_replace($manualLevel,['refuel_uid'=>$odoEntry])));
+    rejectAuto(422,fn () => $fuel->change(1,$odoUid,array_replace($manualLevel,['level_high_l'=>'41'])));
+    checkAuto($fuel->change(1,$odoUid,$manualLevel)['version'] === 2,'Ручной остаток привязан к своей опорной записи');
+    $fuel->change(2,$odoUid,array_replace($newFill,['uid'=>str_repeat('b7',16),'at'=>'2026-12-03T12:00',
+        'odometer_km'=>'1700','quantity'=>'2','is_full'=>false,'command_id'=>'odo-range-partial']));
+    $afterTopUp = $fuel->listing(1,$odoUid,$odoSystem)['forecast'];
+    checkAuto($afterTopUp['lower_km'] === 66 && $afterTopUp['upper_km'] === 163,
+        'Доливка увеличивает остаток после учёта участка до неё');
+    $pdo->exec($forecastMigration);
+    $rangeBundle = $transfer->export(1,$odoUid);
+    checkAuto($rangeBundle['version'] === 3 && $rangeBundle['fuel_forecasts'][0]['level_refuel'] === 3,
+        'Параметры переносятся по локальному номеру заправки, без внешнего UID');
+    $rangeJson = json_encode($rangeBundle,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+    $rangeCopy = $transfer->import(1,$rangeJson,hash('sha256',$rangeJson));
+    $copySystem = $fuel->listing(1,$rangeCopy['uid'],null)['systems'][0]['uid'];
+    checkAuto($transfer->export(1,$rangeCopy['uid']) === $rangeBundle
+        && $fuel->listing(1,$rangeCopy['uid'],$copySystem)['forecast'] === $afterTopUp,
+        'Перенос v3 сохраняет тот же рассчитанный диапазон и опорную заправку');
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }

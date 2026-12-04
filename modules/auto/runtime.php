@@ -7,6 +7,7 @@ require_once __DIR__ . '/models/VehicleAssignment.php';
 require_once __DIR__ . '/models/VehicleEvent.php';
 require_once __DIR__ . '/models/OdometerEvent.php';
 require_once __DIR__ . '/models/FuelSystem.php';
+require_once __DIR__ . '/models/FuelForecast.php';
 require_once __DIR__ . '/models/Refuel.php';
 require_once __DIR__ . '/models/MaintenanceEntry.php';
 require_once __DIR__ . '/models/MaintenanceLink.php';

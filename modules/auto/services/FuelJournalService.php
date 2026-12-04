@@ -9,6 +9,7 @@ use Core\MutationCommandStore;
 use Core\ORM;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Auto\Models\FuelForecast;
 use Modules\Auto\Models\FuelSystem;
 use Modules\Auto\Models\Refuel;
 
@@ -71,6 +72,7 @@ final class FuelJournalService
             $result += ['refuels'=>$history,'next_cursor'=>count($rows)>self::LIMIT
                 ? $history[array_key_last($history)]['occurred_at'] : null];
             if ($before === null) {
+                $result += $this->forecastView($id,$system,array_slice($columns,0,10));
                 // Latest two full anchors determine the exact candidate window; do not call a truncated cycle measured.
                 $anchors = ORM::fromTable($this->db,'auto_refuels','r','r.occurred_at')
                     ->where('r.fuel_system_id','=',(int)$system['id'])->where('r.is_full','=',1)
@@ -98,11 +100,109 @@ final class FuelJournalService
         return $result;
     }
 
+    private function forecasts(int $system): ORM
+    {
+        return ORM::fromTable($this->db,'auto_fuel_forecast','f','f.*')->where('f.fuel_system_id','=',$system);
+    }
+
+    private function forecastView(int $vehicle, array $system, array $columns): array
+    {
+        if ($system['fuel_type'] === 'cng') return ['forecast'=>FuelCycle::forecast('cng',[],0,null)];
+        if ($system['ended_at'] !== null) {
+            return ['forecast'=>['lower_km'=>null,'upper_km'=>null,'reason'=>'Для закрытого контура прогноз не рассчитывается']];
+        }
+        $sid = (int)$system['id'];
+        $settings = $this->forecasts($sid)->firstRow();
+        $capacity = isset($settings['capacity_milli']) ? (int)$settings['capacity_milli'] : null;
+        $reference = isset($settings['level_refuel_id']) ? ORM::fromTable($this->db,'auto_refuels','r','r.uid','r.occurred_at')
+            ->where('r.fuel_system_id','=',$sid)->where('r.id','=', (int)$settings['level_refuel_id'])->firstRow() : null;
+        $rate = isset($settings['rate_low_milli'],$settings['rate_high_milli'])
+            ? ['low'=>(int)$settings['rate_low_milli'],'high'=>(int)$settings['rate_high_milli']] : null;
+        $level = $reference !== null ? ['uid'=>$reference['uid'],'low'=>(int)$settings['level_low_milli'],
+            'high'=>(int)$settings['level_high_milli']] : null;
+        $result = ['forecast_settings'=>['version'=>(int)($settings['version'] ?? 0),'capacity_milli'=>$capacity,
+            'rate'=>$rate,'level'=>$level,'level_at'=>$reference['occurred_at'] ?? null]];
+        $changes = $capacity !== null ? $this->vehicles->latestOdometerSnapshot($vehicle) : ['since'=>null];
+        $since = $changes['since'];
+        $epoch = $since !== null ? $this->vehicles->odometerEpochAt($vehicle,$since) : 0;
+        $rows = [];
+        if ($capacity !== null) {
+            $ceiling = gmdate('Y-m-d H:i:s');
+            $anchors = ORM::fromTable($this->db,'auto_refuels','r','r.occurred_at')
+                ->where('r.fuel_system_id','=',$sid)->where('r.is_full','=',1)->where('r.occurred_at','<=',$ceiling);
+            if ($since !== null) $anchors->where('r.occurred_at','>=',$since);
+            $anchors = $anchors->orderBy('r.occurred_at','DESC')->limit(5)->rows();
+            $from = $anchors[array_key_last($anchors)]['occurred_at'] ?? null;
+            if ($reference !== null && ($since === null || $reference['occurred_at'] >= $since)
+                && ($from === null || $anchors[0]['occurred_at'] < $reference['occurred_at'])) {
+                $from ??= $reference['occurred_at'];
+            }
+            if ($from !== null) {
+                $rows = ORM::fromTable($this->db,'auto_refuels','r',...$columns)
+                    ->where('r.fuel_system_id','=',$sid)->where('r.occurred_at','>=',$from)->where('r.occurred_at','<=',$ceiling)
+                    ->orderBy('r.occurred_at','ASC')->limit(501)->rows();
+            }
+        }
+        $result['forecast'] = count($rows)>500
+            ? ['lower_km'=>null,'upper_km'=>null,'reason'=>'Для расчёта слишком много записей в выбранном контуре']
+            : FuelCycle::forecast($system['fuel_type'],$this->vehicles->annotateOdometerEpochs($vehicle,$rows),
+                $epoch,$capacity,$rate,$level);
+        return $result;
+    }
+
+    private function configureForecast(int $vehicle, string $systemUid, array $input): int
+    {
+        $system = $this->systems($vehicle)->where('s.uid','=',$systemUid)->firstRow()
+            ?? throw new DomainException('Топливная система не найдена',404);
+        if (!in_array($system['fuel_type'],['gasoline','lpg'],true) || $system['ended_at'] !== null) {
+            throw new DomainException('Прогноз настраивается только для открытого контура бензина или пропана',409);
+        }
+        $sid = (int)$system['id'];
+        $row = $this->forecasts($sid)->firstRow();
+        $version = $input['expected_version'] ?? null;
+        if (!is_int($version) || $version < 0) throw new InvalidArgumentException('Укажите версию настроек');
+        if ((int)($row['version'] ?? 0) !== $version) throw new DomainException('Настройки запаса хода изменились; обновите данные',409);
+        $optional = static fn(string $name): ?int => in_array($input[$name] ?? null,[null,''],true)
+            ? null : JournalInput::milli($input[$name]);
+        $capacity = $optional('capacity_l');
+        $rateLow = $optional('rate_low');
+        $rateHigh = $optional('rate_high');
+        $levelLow = $optional('level_low_l');
+        $levelHigh = $optional('level_high_l');
+        $ref = $input['refuel_uid'] ?? '';
+        if ($capacity === 0 || ($capacity === null && ($rateLow !== null || $rateHigh !== null
+                || $levelLow !== null || $levelHigh !== null || $ref !== ''))
+            || (($rateLow !== null || $rateHigh !== null)
+                && ($rateLow === null || $rateHigh === null || $rateLow <= 0 || $rateLow >= $rateHigh))
+            || (($levelLow !== null || $levelHigh !== null || $ref !== '')
+                && ($levelLow === null || $levelHigh === null || $levelLow > $levelHigh || $levelHigh > $capacity || $ref === ''))) {
+            throw new InvalidArgumentException('Проверьте полезную ёмкость, диапазон расхода и остаток после выбранной заправки');
+        }
+        $reference = $ref !== '' ? ORM::fromTable($this->db,'auto_refuels','r','r.id','r.occurred_at')
+            ->where('r.fuel_system_id','=',$sid)->where('r.uid','=',JournalInput::uid($ref))->firstRow() : null;
+        if ($ref !== '') {
+            if ($reference === null) throw new DomainException('Заправка опоры не найдена в этом контуре',404);
+            if ($reference['occurred_at'] > gmdate('Y-m-d H:i:s')) {
+                throw new InvalidArgumentException('Нельзя оценить остаток по будущей заправке');
+            }
+            $since = $this->vehicles->latestOdometerSnapshot($vehicle)['since'];
+            if ($since !== null && $reference['occurred_at'] < $since) {
+                throw new DomainException('Остаток отмечается только для текущего счётчика',409);
+            }
+        }
+        $values = ['fuel_system_id'=>$sid,'capacity_milli'=>$capacity,'rate_low_milli'=>$rateLow,'rate_high_milli'=>$rateHigh,
+            'level_refuel_id'=>$reference['id'] ?? null,'level_low_milli'=>$levelLow,'level_high_milli'=>$levelHigh,
+            'version'=>$version+1];
+        $model = new FuelForecast($row === null ? $values : $values + ['id'=>(int)$row['id']]);
+        $this->write($row === null ? $model->insert() : $model->update());
+        return $version+1;
+    }
+
     public function change(int $actor, string $vehicleUid, array $input): array
     {
         $action = $input['action'] ?? null;
         $command = $input['command_id'] ?? null;
-        if (!in_array($action, ['add_system','retire_system','refuel'], true) || !is_string($command)) {
+        if (!in_array($action, ['add_system','retire_system','refuel','set_forecast'], true) || !is_string($command)) {
             throw new InvalidArgumentException('Некорректная команда журнала');
         }
         $entryUid = JournalInput::uid($input['uid'] ?? null);
@@ -118,6 +218,13 @@ final class FuelJournalService
             $receipt = $this->commands->acquire($this->db,'user:'.$actor,$command,'auto',$action,'vehicle',$vehicleUid,
                 $this->commands->requestHash($input));
             if (!$receipt['owner']) return $this->commands->storedResponse($receipt['record']);
+            if ($action === 'set_forecast') {
+                $version = $this->configureForecast($id,$entryUid,$input);
+                $result = ['uid'=>$entryUid,'version'=>$version,'replayed'=>false];
+                $this->commands->complete($this->db,(int)$receipt['record']['id'],$receipt['token'],
+                    MutationCommandStore::STATUS_APPLIED,$result,$version);
+                return $result;
+            }
             $time = JournalInput::time($input['at'] ?? null,$vehicle['time_zone']);
             if ($action === 'add_system') {
                 $type = $input['fuel_type'] ?? null;

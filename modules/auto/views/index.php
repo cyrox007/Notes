@@ -125,6 +125,23 @@ ob_start();
                 </fieldset>
             </form>
             <p data-auto-cycle aria-live="polite"></p>
+            <section data-auto-forecast hidden>
+                <h4>Ориентировочный запас хода</h4>
+                <p data-auto-forecast-summary aria-live="polite"></p>
+                <form data-auto-forecast-form hidden>
+                    <fieldset>
+                        <legend>Данные для прогноза</legend>
+                        <label>Полезная ёмкость, л <input name="capacity_l" inputmode="decimal"></label>
+                        <p>Укажите известную полезную ёмкость, не паспортный объём баллона. Чтобы отключить прогноз, очистите все поля и сохраните.</p>
+                        <label>Ручная оценка расхода от, л/100 км <input name="rate_low" inputmode="decimal"></label>
+                        <label>Ручная оценка расхода до, л/100 км <input name="rate_high" inputmode="decimal"></label>
+                        <label>Заправка, после которой оценён остаток <select name="refuel_uid"></select></label>
+                        <label>Остаток после неё от, л <input name="level_low_l" inputmode="decimal"></label>
+                        <label>Остаток после неё до, л <input name="level_high_l" inputmode="decimal"></label>
+                        <button class="ui-button ui-button--secondary" type="submit">Сохранить данные прогноза</button>
+                    </fieldset>
+                </form>
+            </section>
             <ul data-auto-refuels aria-live="polite"></ul>
             <button type="button" class="ui-button ui-button--secondary" data-auto-refuels-more hidden>Ещё заправки</button>
         </section>
