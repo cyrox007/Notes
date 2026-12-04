@@ -396,6 +396,17 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'invite','discussion-commenter-invite',$boardVersion(),subject:4,role:'commenter');
         $inviteCommenter = $guest->invitations(4,1)['items'][0]['invite_uid'];
         $guest->change(4,$uid,'accept','discussion-commenter-accept',$boardVersion(),invitation:$inviteCommenter);
+        $matrixVersion = $boardVersion();
+        checkBoard(array_map(fn ($id) => $guest->show($id,$uid)['access_role'],[1,2,4]) === ['owner','viewer','commenter']
+            && !isset($guest->show(4,$uid)['members']) && $guest->history(4,$uid,null)['checkpoints'] === [],
+            'Проекции прав роли не совпадают с выданным доступом');
+        rejectBoard(422, fn () => $service->change(1,$uid,'invite','role-owner-not-assignable',$matrixVersion,subject:3,role:'owner'));
+        rejectBoard(403, fn () => $guest->change(4,$uid,'rename','role-commenter-no-rename',$matrixVersion,'Недоступно'));
+        rejectBoard(403, fn () => $guest->change(4,$uid,'object_remove','role-commenter-no-object',$matrixVersion,objectUid:$b['uid']));
+        rejectBoard(404, fn () => $guest->change(4,$uid,'invite','role-commenter-no-invite',$matrixVersion,subject:2,role:'editor'));
+        rejectBoard(404, fn () => $guest->change(2,$uid,'archive','role-viewer-no-archive',$matrixVersion));
+        rejectBoard(404, fn () => $guest->change(4,$uid,'checkpoint_create','role-commenter-no-checkpoint',$matrixVersion));
+        checkBoard($boardVersion() === $matrixVersion && $boardObjects() == [$b],'Отказы изменили холст или версию');
         rejectBoard(403,fn () => $guest->change(4,$uid,'thread_resolve','discussion-alien-close',$boardVersion(),thread:$thread));
         $own = str_repeat('5',32);
         $guest->change(4,$uid,'thread_open','discussion-own-open',$boardVersion(),thread:$own,anchor:$b['uid'],comment:'Моя ветка');
@@ -403,6 +414,18 @@ foreach (['', 'boards_'] as $prefix) {
         checkBoard($guest->discussions(4,$uid,$own,1)['thread']['resolved_at'] !== null,'Комментатор не закрыл собственную ветку');
         rejectBoard(404,fn () => $guest->change(4,$uid,'thread_open','discussion-missing-anchor',$boardVersion(),
             thread:str_repeat('6',32),anchor:$a['uid'],comment:'Больше нет'));
+        $service->change(1,$uid,'revoke_member','role-revoke-viewer',$boardVersion(),subject:2);
+        $service->change(1,$uid,'invite','role-assign-editor',$boardVersion(),subject:2,role:'editor');
+        $editorTicket = $guest->invitations(2,1)['items'][0]['invite_uid'];
+        $guest->change(2,$uid,'accept','role-accept-editor',$boardVersion(),invitation:$editorTicket);
+        $editorVersion = $boardVersion();
+        rejectBoard(404, fn () => $guest->change(2,$uid,'invite','role-editor-no-invite',$editorVersion,subject:4,role:'editor'));
+        rejectBoard(404, fn () => $guest->change(2,$uid,'revoke_member','role-editor-no-revoke',$editorVersion,subject:4));
+        rejectBoard(404, fn () => $guest->change(2,$uid,'archive','role-editor-no-archive',$editorVersion));
+        checkBoard($guest->show(2,$uid)['access_role'] === 'editor' && $boardVersion() === $editorVersion,
+            'Смена роли не применилась или редактор получил управление');
+        $guest->change(2,$uid,'rename','role-editor-rename',$editorVersion,'Обновлено редактором');
+        checkBoard($service->show(1,$uid)['title'] === 'Обновлено редактором','Редактор не смог изменить доску');
         $service->change(1,$uid,'delete','object-trash-board',$boardVersion());
         checkBoard(!isset($service->show(1,$uid)['objects']), 'Корзина раскрыла холст');
         rejectBoard(404, fn () => $guest->show(2,$uid));
