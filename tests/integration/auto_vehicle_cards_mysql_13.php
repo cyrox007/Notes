@@ -438,11 +438,38 @@ foreach (['', 'auto_'] as $prefix) {
     $future = str_repeat('b9',16);
     $fuel->change(1,$odoUid,array_replace($systemInput,['uid'=>$gas,'fuel_type'=>'lpg','title'=>'Пропан',
         'command_id'=>'odo-pref-propane']));
-    $fuel->change(1,$odoUid,array_replace($systemInput,['uid'=>$future,'fuel_type'=>'cng','fuel_unit'=>'kg',
-        'at'=>'2091-01-01T10:00','title'=>'Будущий метан','command_id'=>'odo-pref-future']));
     $fillGas = array_replace($oldFill,['uid'=>str_repeat('ba',16),'system_uid'=>$gas,'at'=>'2026-12-03T13:00',
         'odometer_km'=>'1700','quantity'=>'7','command_id'=>'odo-pref-refuel']);
     $fuel->change(2,$odoUid,$fillGas);
+    // One owner, two cars: the fuel selector and reports must not share journals.
+    $personalFuel = str_repeat('be',16);
+    $fuel->change(1,$personal,array_replace($systemInput,[
+        'uid'=>$personalFuel,'command_id'=>'auto-personal-gasoline-system',
+    ]));
+    foreach ([['bf','2026-12-01T10:00','2000','35','100'],['c1','2026-12-03T10:00','2400','32','80']] as
+            [$entry,$at,$distance,$litres,$cost]) {
+        $fuel->change(1,$personal,array_replace($oldFill,[
+            'uid'=>str_repeat($entry,16),'system_uid'=>$personalFuel,'at'=>$at,'odometer_km'=>$distance,
+            'quantity'=>$litres,'cost'=>$cost,'command_id'=>'auto-personal-gasoline-'.$entry,
+        ]));
+    }
+    checkAuto(array_column($fuel->listing(1,$personal,null)['systems'],'fuel_type') === ['gasoline']
+        && array_column($fuel->listing(1,$odoUid,null)['systems'],'fuel_type') === ['lpg','gasoline'],
+        'В одном аккаунте у одной машины только бензин, у другой — бензин и пропан');
+    rejectAuto(404, fn () => $fuel->listing(1,$personal,$gas));
+    rejectAuto(404, fn () => $fuel->listing(1,$odoUid,$personalFuel));
+    $personalFuelReport = $report->listing(1,$personal,'2026-12-01','2026-12-03',$reportNow);
+    $dualFuelReport = $report->listing(1,$odoUid,'2026-12-01','2026-12-03',$reportNow);
+    checkAuto(array_column($personalFuelReport['fuels'],'uid') === [$personalFuel]
+        && $personalFuelReport['fuels'][0]['refuels'] === 2
+        && $personalFuelReport['fuels'][0]['cycle']['rate_l_100km'] === 8.0
+        && $personalFuelReport['odometer']['distance_m'] === 400000
+        && $personalFuelReport['finance']['total']['known_total'] === '180.0000'
+        && count($dualFuelReport['fuels']) === 2
+        && array_intersect([$odoSystem,$gas],array_column($dualFuelReport['fuels'],'uid')) === [$odoSystem,$gas],
+        'Отчёты двух машин не смешивают заправки, пробег или расходы');
+    $fuel->change(1,$odoUid,array_replace($systemInput,['uid'=>$future,'fuel_type'=>'cng','fuel_unit'=>'kg',
+        'at'=>'2091-01-01T10:00','title'=>'Будущий метан','command_id'=>'odo-pref-future']));
     $preference = ['action'=>'set_preferences','uid'=>$odoUid,'expected_version'=>0,'command_id'=>'odo-pref-set',
         'primary_uid'=>$gas,'secondary_uid'=>$odoSystem];
     rejectAuto(403,fn () => $fuel->change(2,$odoUid,$preference));
