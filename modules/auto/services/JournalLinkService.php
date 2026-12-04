@@ -13,8 +13,9 @@ use Core\WorkspaceCalendarLinkTargetProvider;
 use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Models\MaintenanceLink;
+use Modules\Auto\Models\RefuelLink;
 
-final class MaintenanceLinkService
+final class JournalLinkService
 {
     private const array SOURCES = [
         'file' => 'workspace.files.resource-links',
@@ -23,7 +24,8 @@ final class MaintenanceLinkService
     private readonly VehicleService $vehicles;
     private readonly MutationCommandStore $commands;
 
-    public function __construct(private readonly DatabaseManager $db, private readonly ?ModuleCapabilityRegistry $registry = null)
+    public function __construct(private readonly DatabaseManager $db, private readonly ?ModuleCapabilityRegistry $registry = null,
+        private readonly bool $refuel = false)
     {
         $this->vehicles = new VehicleService($db);
         $this->commands = new MutationCommandStore();
@@ -39,15 +41,25 @@ final class MaintenanceLinkService
 
     private function entry(int $vehicle, string $uid): array
     {
+        if ($this->refuel) {
+            return ORM::fromTable($this->db,'auto_refuels','r','r.id','r.actor_user_id')
+                ->joinTable('auto_fuel_systems','s','r.fuel_system_id','s.id')
+                ->where('r.uid','=',JournalInput::uid($uid))->where('s.vehicle_id','=',$vehicle)->firstRow()
+                ?? throw new DomainException('Заправка не найдена',404);
+        }
         return ORM::fromTable($this->db, 'auto_maintenance', 'm', 'm.id', 'm.actor_user_id')
             ->where('m.uid', '=', JournalInput::uid($uid))->where('m.vehicle_id', '=', $vehicle)->firstRow()
             ?? throw new DomainException('Запись обслуживания не найдена', 404);
     }
 
-    private function links(int $entry): ORM
+    private function links(int $entry, ?string $kind = null): ORM
     {
-        return ORM::fromTable($this->db, 'auto_maintenance_links', 'l', 'l.id', 'l.link_kind', 'l.target_uid')
+        if ($this->refuel) {
+            return ORM::fromTable($this->db,'auto_refuel_links','l','l.id','l.target_uid')->where('l.refuel_id','=',$entry);
+        }
+        $query = ORM::fromTable($this->db, 'auto_maintenance_links', 'l', 'l.id', 'l.link_kind', 'l.target_uid')
             ->where('l.maintenance_id', '=', $entry);
+        return $kind === null ? $query : $query->where('l.link_kind','=',$kind);
     }
 
     private function allowed(array $access, string $kind): bool
@@ -79,7 +91,7 @@ final class MaintenanceLinkService
         $canEdit = $this->canEdit($access, $entry, $actor);
         $items = [];
         $kinds = [];
-        foreach (array_keys(self::SOURCES) as $kind) {
+        foreach ($this->refuel ? ['file'] : array_keys(self::SOURCES) as $kind) {
             if (!$this->allowed($access, $kind) || ($provider = $this->provider($kind)) === null) continue;
             $kinds[] = $kind;
             if ($searchKind !== null) {
@@ -90,7 +102,7 @@ final class MaintenanceLinkService
                 }
                 continue;
             }
-            $rows = $this->links((int)$entry['id'])->where('l.link_kind', '=', $kind)->orderBy('l.id','ASC')->limit(30)->rows();
+            $rows = $this->links((int)$entry['id'],$kind)->orderBy('l.id','ASC')->limit(30)->rows();
             $uids = array_column($rows, 'target_uid');
             try {
                 $sources = $provider->resolveCalendarLinkTargets($actor, $uids);
@@ -119,7 +131,7 @@ final class MaintenanceLinkService
         $uid = $input['target_uid'] ?? null;
         $action = $input['action'] ?? null;
         $command = $input['command_id'] ?? null;
-        if (!is_string($kind) || !isset(self::SOURCES[$kind]) || !is_string($uid)
+        if (!is_string($kind) || !isset(self::SOURCES[$kind]) || ($this->refuel && $kind !== 'file') || !is_string($uid)
             || preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $uid) !== 1 || !in_array($action, ['add','remove'], true)
             || !is_string($command)) {
             throw new InvalidArgumentException('Некорректная команда связи');
@@ -132,10 +144,11 @@ final class MaintenanceLinkService
                 throw new DomainException('Изменение связи недоступно', 403);
             }
             $id = (int)$entry['id'];
+            $journal = $this->refuel ? 'refuel' : 'maintenance';
             $receipt = $this->commands->acquire($this->db, 'user:' . $actor, $command, 'auto',
-                'maintenance_link_' . $action, 'maintenance', $entryUid, $this->commands->requestHash([$kind,$uid]));
+                $journal . '_link_' . $action, $journal, $entryUid, $this->commands->requestHash([$kind,$uid]));
             if (!$receipt['owner']) return $this->commands->storedResponse($receipt['record']);
-            $existing = $this->links($id)->where('l.link_kind', '=', $kind)->where('l.target_uid', '=', $uid)->firstRow();
+            $existing = $this->links($id,$kind)->where('l.target_uid', '=', $uid)->firstRow();
             if ($action === 'add') {
                 $source = $this->provider($kind) ?? throw new DomainException('Источник связи недоступен', 404);
                 if ($this->target($kind, $uid, $source->resolveCalendarLinkTarget($actor, $uid)) === null) {
@@ -145,12 +158,14 @@ final class MaintenanceLinkService
                     if (count($this->links($id)->limit(30)->rows()) >= 30) {
                         throw new DomainException('В записи уже 30 связей', 409);
                     }
-                    $query = (new MaintenanceLink(['maintenance_id'=>$id,'link_kind'=>$kind,'target_uid'=>$uid,
-                        'actor_user_id'=>$actor]))->insert();
+                    $model = $this->refuel ? new RefuelLink(['refuel_id'=>$id,'target_uid'=>$uid,'actor_user_id'=>$actor])
+                        : new MaintenanceLink(['maintenance_id'=>$id,'link_kind'=>$kind,'target_uid'=>$uid,'actor_user_id'=>$actor]);
+                    $query = $model->insert();
                     $this->db->execute($query['query'], $query['parameters']);
                 }
             } elseif ($existing !== null) {
-                $query = (new MaintenanceLink(['id'=>(int)$existing['id']]))->delete();
+                $key = ['id'=>(int)$existing['id']];
+                $query = ($this->refuel ? new RefuelLink($key) : new MaintenanceLink($key))->delete();
                 $this->db->execute($query['query'], $query['parameters']);
             }
             $result = ['replayed'=>false];

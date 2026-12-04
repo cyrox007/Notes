@@ -11,9 +11,9 @@
   "runtime": {"mode":"isolated","entrypoint":"runtime.php"},
   "storage_namespaces": [],
   "database": {
-    "tables": ["auto_vehicles","auto_vehicle_assignments","auto_vehicle_events","auto_fuel_systems","auto_refuels","auto_maintenance","auto_maintenance_links","auto_maintenance_reminders","auto_odometer_events","auto_fuel_forecast","auto_fuel_preferences"],
+    "tables": ["auto_vehicles","auto_vehicle_assignments","auto_vehicle_events","auto_fuel_systems","auto_refuels","auto_maintenance","auto_maintenance_links","auto_maintenance_reminders","auto_odometer_events","auto_fuel_forecast","auto_fuel_preferences","auto_refuel_links"],
     "schemas": ["database/auto_schema.sql"],
-    "migrations": ["database/migrations/20261204_auto_vehicle_cards.sql","database/migrations/20261204_auto_refuels.sql","database/migrations/20261204_auto_maintenance.sql","database/migrations/20261204_auto_integrations.sql","database/migrations/20261204_auto_odometer.sql","database/migrations/20261204_auto_fuel_forecast.sql","database/migrations/20261204_auto_fuel_preference.sql"]
+    "migrations": ["database/migrations/20261204_auto_vehicle_cards.sql","database/migrations/20261204_auto_refuels.sql","database/migrations/20261204_auto_maintenance.sql","database/migrations/20261204_auto_integrations.sql","database/migrations/20261204_auto_odometer.sql","database/migrations/20261204_auto_fuel_forecast.sql","database/migrations/20261204_auto_fuel_preference.sql","database/migrations/20261204_auto_refuel_links.sql"]
   },
   "background": {"account_purge_guard":"none","retention_cleanup":"none"}
 }

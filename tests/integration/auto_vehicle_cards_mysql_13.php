@@ -42,7 +42,8 @@ $integrationsMigration = file_get_contents($root . '/database/migrations/2026120
 $odometerMigration = file_get_contents($root . '/database/migrations/20261204_auto_odometer.sql');
 $forecastMigration = file_get_contents($root . '/database/migrations/20261204_auto_fuel_forecast.sql');
 $preferenceMigration = file_get_contents($root . '/database/migrations/20261204_auto_fuel_preference.sql');
-checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration . $preferenceMigration, 'Расхождение схемы и миграции');
+$refuelLinksMigration = file_get_contents($root . '/database/migrations/20261204_auto_refuel_links.sql');
+checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration . $preferenceMigration . $refuelLinksMigration, 'Расхождение схемы и миграции');
 foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -54,7 +55,7 @@ foreach (['', 'auto_'] as $prefix) {
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,2)");
-    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration . $preferenceMigration);
+    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration . $preferenceMigration . $refuelLinksMigration);
     $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
     $db = DatabaseManager::forConnection($pdo);
     $service = new VehicleService($db);
@@ -203,8 +204,37 @@ foreach (['', 'auto_'] as $prefix) {
     };
     $sources->register('files','workspace.files.resource-links',$fileSource);
     $sources->register('calendar','workspace.calendar.calendar-links',$eventSource);
-    $links = new \Modules\Auto\Services\MaintenanceLinkService($db,$sources);
+    $links = new \Modules\Auto\Services\JournalLinkService($db,$sources);
     $attach = ['action'=>'add','kind'=>'file','target_uid'=>'fixture-file','command_id'=>'auto-link-file-1'];
+    $receipts = new \Modules\Auto\Services\JournalLinkService($db,$sources,refuel:true);
+    $receiptCommand = array_replace($attach,['command_id'=>'auto-refuel-file-1']);
+    rejectAuto(403,fn () => $receipts->change(4,$uid,$record['uid'],$receiptCommand));
+    rejectAuto(404,fn () => $receipts->listing(1,$personal,$record['uid'],null));
+    rejectAuto(404,fn () => $receipts->listing(1,$uid,$work['uid'],null));
+    rejectAuto(422,fn () => $receipts->change(1,$uid,$record['uid'],array_replace($receiptCommand,['kind'=>'event'])));
+    checkAuto(count($receipts->listing(1,$uid,$record['uid'],'file')['items']) === 1,
+        'Заправка ищет только доступные файлы по существующему провайдеру');
+    checkAuto(!$receipts->change(1,$uid,$record['uid'],$receiptCommand)['replayed']
+        && $receipts->change(1,$uid,$record['uid'],$receiptCommand)['replayed'],
+        'Чек привязывается к заправке один раз');
+    $items = $receipts->listing(1,$uid,$record['uid'],null);
+    checkAuto($items['kinds'] === ['file'] && count($items['items']) === 1
+        && $receipts->listing(4,$uid,$record['uid'],null)['items'] === []
+        && $fuel->listing(3,$uid,null)['can_view_finance'] && $receipts->listing(3,$uid,$record['uid'],null)['items'] === []
+        && $receipts->listing(3,$uid,$record['uid'],null)['items'] === []
+        && $links->listing(1,$uid,$work['uid'],null)['items'] === [],
+        'Чеки изолированы по записи и не выдаются без права расходов и исходного Files');
+    $fileSource->revoked = true;
+    checkAuto($receipts->listing(1,$uid,$record['uid'],null)['items'] === [],
+        'Отзыв исходного Files скрывает имя и адрес чека');
+    $fileSource->revoked = false;
+    $receipts->change(1,$uid,$record['uid'],array_replace($receiptCommand,['action'=>'remove','command_id'=>'auto-refuel-file-remove']));
+    checkAuto($receipts->listing(1,$uid,$record['uid'],null)['items'] === [] && !$fileSource->revoked,
+        'Удаляется только ссылка на файл, не сам файл');
+    $receipts->change(1,$uid,$record['uid'],array_replace($receiptCommand,['command_id'=>'auto-refuel-file-2']));
+    $pdo->exec($refuelLinksMigration);
+    checkAuto(count($receipts->listing(1,$uid,$record['uid'],null)['items']) === 1,
+        'Повтор миграции сохраняет ссылку');
     rejectAuto(403,fn () => $links->change(4,$uid,$work['uid'],$attach));
     rejectAuto(404,fn () => $links->listing(1,$personal,$work['uid'],null));
     checkAuto(count($links->listing(1,$uid,$work['uid'],'file')['items']) === 1,'Поиск через Files');
@@ -215,12 +245,13 @@ foreach (['', 'auto_'] as $prefix) {
     checkAuto(array_column($links->listing(4,$uid,$work['uid'],null)['items'],'kind') === ['event']
         && count($links->listing(1,$uid,$work['uid'],null)['items']) === 2,'Права проверяются на обеих сторонах');
     $fileSource->revoked=true;
+    checkAuto($receipts->listing(1,$uid,$record['uid'],null)['items'] === [],'Отзыв права Files скрывает чек заправки');
     checkAuto(array_column($links->listing(1,$uid,$work['uid'],null)['items'],'kind') === ['event'],
         'После отзыва Files не выдаёт имя или адрес чека');
     $links->change(1,$uid,$work['uid'],array_replace($attach,['action'=>'remove','command_id'=>'auto-unlink-file-1']));
     $fileSource->revoked=false;
     checkAuto(count($links->listing(1,$uid,$work['uid'],null)['items']) === 1,'Отвязка удаляет только ссылку');
-    $disabledLinks = new \Modules\Auto\Services\MaintenanceLinkService($db,new \Core\ModuleCapabilityRegistry());
+    $disabledLinks = new \Modules\Auto\Services\JournalLinkService($db,new \Core\ModuleCapabilityRegistry());
     checkAuto($disabledLinks->listing(1,$uid,$work['uid'],null)['items'] === [],'Авто работает без источников');
 
     // Одноразовые сроки проверяются на фиксированном времени без внешнего канала доставки.
@@ -258,7 +289,10 @@ foreach (['', 'auto_'] as $prefix) {
         ['uid'=>str_repeat('7',32),'command_id'=>'auto-maint-archived'])));
     checkAuto(count($maintenance->listing(4,$uid,0)['entries']) === 2, 'Архив не стирает обслуживание');
     rejectAuto(403, fn () => $links->change(1,$uid,$work['uid'],$attach));
+    checkAuto(!$receipts->listing(1,$uid,$record['uid'],null)['can_edit'],'Архив не позволяет редактировать чек');
+    rejectAuto(403,fn () => $receipts->change(1,$uid,$record['uid'],$receiptCommand));
     $run(1,'revoke',9,['user_id'=>4]);
+    rejectAuto(404,fn () => $receipts->listing(4,$uid,$record['uid'],null));
     rejectAuto(404, fn () => $maintenance->listing(4,$uid,0));
     rejectAuto(404, fn () => $links->listing(4,$uid,$work['uid'],null));
     $transfer = new \Modules\Auto\Services\VehicleTransferService($db);
@@ -267,7 +301,8 @@ foreach (['', 'auto_'] as $prefix) {
     $bundle = $transfer->export(1,$uid);
     checkAuto($bundle['vehicle']['archived'] && count($bundle['refuels']) === 3 && count($bundle['maintenance']) === 2
         && !isset($bundle['vehicle']['uid'],$bundle['refuels'][0]['uid'],$bundle['refuels'][0]['actor_user_id'])
-        && !isset($bundle['maintenance'][0]['links']), 'Переносит содержимое и архив, но не права, авторов и внешние ссылки');
+        && !isset($bundle['maintenance'][0]['links'],$bundle['refuels'][0]['links']),
+        'Переносит содержимое и архив, но не права, авторов и внешние ссылки');
     $contents = json_encode($bundle,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
     $plan = $transfer->preview(1,$contents);
     checkAuto($plan['refuels'] === 3 && $plan['maintenance'] === 2 && $plan['sha256'] === hash('sha256',$contents),

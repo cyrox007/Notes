@@ -185,6 +185,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     scope.listen(addFuel.elements.fuel_type, 'change', validUnit);
     async function loadFuel(uid, systemUid = '', append = false) {
         const n = ++fuelSequence;
+        if (!append && selectedEntry?.journal === 'refuel') clearLinks();
         if (!append) forecastSection.hidden = forecastForm.hidden = fuelPreferenceForm.hidden = true;
         if (fuelCar !== uid) {
             fuelCar = uid; fuelSystem.replaceChildren(); fuelRows.replaceChildren();
@@ -237,6 +238,11 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 const trip = row.trip_m != null ? ' · интервал ' + (Number(row.trip_m) / 1000) + ' км' : '';
                 const line = element('li', when + ' · ' + amount + ' · ' + (Number(row.is_full) ? 'до полного' : 'частично')
                     + ' · одометр ' + (Number(row.odometer_m) / 1000) + ' км' + trip + money);
+                if (data.can_view_finance) {
+                    const receipts = element('button','Чеки');
+                    scope.listen(receipts,'click',() => openLinks('refuel',uid,row.uid,'Чеки: заправка от ' + when));
+                    line.append(' ',receipts);
+                }
                 if (row.can_correct_odometer) line.append(' ',odometerCorrectionButton('correct_refuel',row));
                 fuelRows.append(line);
             }
@@ -307,13 +313,26 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         linkResults = find('maintenance-link-results');
     const linkKind = {file:'Файл', event:'Событие календаря'};
     let selectedEntry = null, linkSequence = 0, pendingLink = null;
-    const linkRoute = (uid, entry) => route('maintenanceLinksUrl', uid).replace('ENTRY_UID', entry);
+    const linkRoute = entry => route(entry.journal === 'refuel' ? 'refuelLinksUrl' : 'maintenanceLinksUrl',entry.vehicle)
+        .replace('ENTRY_UID',entry.uid);
+    const isCurrentLink = entry => selectedEntry === entry && selected?.vehicle.uid === entry.vehicle;
     const basePath = root.dataset.maintenanceUrl.split('/api/auto/')[0];
     function clearLinks() {
         selectedEntry = null; linkSequence++;
         linkPanel.hidden = linkSearch.hidden = true;
         linkStatus.textContent = '';
         linkList.replaceChildren(); linkResults.replaceChildren(); linkSearch.reset();
+    }
+    function openLinks(journal, vehicle, uid, title) {
+        if (selected?.vehicle.uid !== vehicle) return;
+        clearLinks();
+        selectedEntry = {journal,vehicle,uid};
+        (journal === 'refuel' ? fuelMore : maintenanceMore).after(linkPanel);
+        linkPanel.hidden = false;
+        const heading = find('maintenance-links-title');
+        heading.textContent = title;
+        heading.focus();
+        void loadLinks(selectedEntry);
     }
     function linkRow(item, action) {
         const row = element('li', linkKind[item.kind] + ' · ');
@@ -327,13 +346,13 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         }
         return row;
     }
-    async function loadLinks(uid, entry, search = null) {
+    async function loadLinks(entry, search = null) {
         const n = ++linkSequence;
         const params = search ? '?' + new URLSearchParams(search) : '';
         linkStatus.textContent = 'Загружаем связи…';
         try {
-            const data = await request(linkRoute(uid, entry) + params);
-            if (n !== linkSequence || maintenanceCar !== uid || selectedEntry !== entry) return;
+            const data = await request(linkRoute(entry) + params);
+            if (n !== linkSequence || !isCurrentLink(entry)) return;
             linkStatus.textContent = '';
             if (search) {
                 linkResults.replaceChildren(...data.items.map(item => linkRow(item, 'add')));
@@ -355,26 +374,28 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         }
     }
     async function changeLink(action, item) {
-        const uid = maintenanceCar, entry = selectedEntry;
-        if (!uid || !entry || busy || selected?.vehicle.uid !== uid) return;
-        const key = JSON.stringify([uid,entry,action,item.kind,item.uid]);
+        const entry = selectedEntry;
+        if (!entry || busy || !isCurrentLink(entry)) return;
+        const key = JSON.stringify([entry.vehicle,entry.journal,entry.uid,action,item.kind,item.uid]);
         if (pendingLink?.key !== key) pendingLink = {key,body:{action,kind:item.kind,target_uid:item.uid,command_id:id()}};
         busy = true;
         try {
-            await request(linkRoute(uid,entry),pendingLink.body);
+            await request(linkRoute(entry),pendingLink.body);
             pendingLink = null;
-            if (maintenanceCar === uid && selectedEntry === entry) {
+            if (isCurrentLink(entry)) {
                 linkResults.replaceChildren();
-                await loadLinks(uid,entry);
+                await loadLinks(entry);
             }
         } catch (error) {
             if (error.status && error.status < 500) pendingLink = null;
-            if (maintenanceCar === uid && selectedEntry === entry) linkStatus.textContent = error.message;
+            if (isCurrentLink(entry)) linkStatus.textContent = error.message;
         } finally { busy = false; }
     }
     scope.listen(linkSearch, 'submit', event => {
         event.preventDefault();
-        if (maintenanceCar && selectedEntry) void loadLinks(maintenanceCar, selectedEntry, Object.fromEntries(new FormData(linkSearch)));
+        if (selectedEntry && isCurrentLink(selectedEntry)) {
+            void loadLinks(selectedEntry,Object.fromEntries(new FormData(linkSearch)));
+        }
     });
     function clearMaintenance(uid = null) {
         maintenanceCar = uid;
@@ -384,11 +405,11 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         maintenanceRows.replaceChildren();
         maintenanceInfo.textContent = '';
         maintenanceForm.reset();
-        clearLinks();
+        if (selectedEntry?.journal === 'maintenance') clearLinks();
     }
     async function loadMaintenance(uid, append = false) {
         if (maintenanceCar !== uid) clearMaintenance(uid);
-        else if (!append) clearLinks();
+        else if (!append && selectedEntry?.journal === 'maintenance') clearLinks();
         const n = ++maintenanceSequence;
         if (!append) maintenanceInfo.textContent = 'Загружаем записи…';
         try {
@@ -411,13 +432,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 const line = element('li', when + ' · ' + maintenanceLabels[row.kind] + ' · ' + row.title
                     + ' · одометр ' + Number(row.odometer_m) / 1000 + ' км' + money + date + distance + author);
                 const button = element('button', 'Связи');
-                scope.listen(button, 'click', () => {
-                    clearLinks(); selectedEntry = row.uid; linkPanel.hidden = false;
-                    const heading = find('maintenance-links-title');
-                    heading.textContent = 'Связи: ' + row.title;
-                    heading.focus();
-                    void loadLinks(uid,row.uid);
-                });
+                scope.listen(button, 'click', () => openLinks('maintenance',uid,row.uid,'Связи: ' + row.title));
                 line.append(' ',button);
                 if (row.can_correct_odometer) line.append(' ',odometerCorrectionButton('correct_maintenance',row));
                 maintenanceRows.append(line);
@@ -619,6 +634,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         if (!before) {
             clearReport(selected?.vehicle.uid !== uid);
             clearOdometer(selected?.vehicle.uid !== uid);
+            clearLinks();
             transferExport.hidden = true;
         }
         try {

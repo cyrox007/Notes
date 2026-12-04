@@ -12,7 +12,7 @@ use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Services\FuelJournalService;
 use Modules\Auto\Services\MaintenanceJournalService;
-use Modules\Auto\Services\MaintenanceLinkService;
+use Modules\Auto\Services\JournalLinkService;
 use Modules\Auto\Services\VehicleService;
 use Modules\Auto\Services\VehicleReportService;
 use Modules\Auto\Services\VehicleTransferService;
@@ -100,22 +100,42 @@ final class VehicleController extends Controller
 
     public function maintenanceLinks(Request $request, string $uid, string $entry): void
     {
-        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid, $entry): array {
+        $this->journalLinks($request,$uid,$entry,false);
+    }
+
+    public function refuelLinks(Request $request, string $uid, string $entry): void
+    {
+        $this->journalLinks($request,$uid,$entry,true);
+    }
+
+    private function journalLinks(Request $request,string $uid,string $entry,bool $refuel): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid, $entry, $refuel): array {
             $kind = $request->get('kind');
             $query = $request->get('q', '');
             if (($kind !== null && !is_string($kind)) || !is_string($query)) {
                 throw new InvalidArgumentException('Некорректный фильтр связей');
             }
-            return (new MaintenanceLinkService(DatabaseManager::getInstance()))->listing($actor, $uid, $entry, $kind, $query);
+            return (new JournalLinkService(DatabaseManager::getInstance(),refuel:$refuel))->listing($actor, $uid, $entry, $kind, $query);
         });
     }
 
     public function maintenanceLinkCommand(Request $request, string $uid, string $entry): void
     {
-        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid, $entry): array {
+        $this->journalLinkCommand($request,$uid,$entry,false);
+    }
+
+    public function refuelLinkCommand(Request $request, string $uid, string $entry): void
+    {
+        $this->journalLinkCommand($request,$uid,$entry,true);
+    }
+
+    private function journalLinkCommand(Request $request,string $uid,string $entry,bool $refuel): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid, $entry, $refuel): array {
             $body = $request->rawJson();
             if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
-            return (new MaintenanceLinkService(DatabaseManager::getInstance()))->change($actor, $uid, $entry, $body);
+            return (new JournalLinkService(DatabaseManager::getInstance(),refuel:$refuel))->change($actor, $uid, $entry, $body);
         });
     }
 
