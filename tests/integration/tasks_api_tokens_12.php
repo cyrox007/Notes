@@ -6,6 +6,7 @@ $root = dirname(__DIR__, 2);
 require_once $root . '/core/RuntimeAutoloader.php';
 \Core\RuntimeAutoloader::register($root);
 require_once $root . '/core/DatabaseManager.php';
+use Core\ApiTokenTrafficProvider;
 use Core\ModuleCapabilityRegistry;
 use Core\ScopedApiTokenProvider;
 require_once $root . '/modules/tasks/services/TaskApiTokenService.php';
@@ -42,7 +43,12 @@ $registry = new ModuleCapabilityRegistry();
 apiTokenCheck(!$registry->has($capability), 'без Tasks способ проверки ключа недоступен');
 apiTokenCheck(in_array($capability,$manifest['capabilities'],true), 'возможность не объявлена');
 $registry->register($runtime->moduleId(),$capability,$runtime->capabilities()[$capability]);
+$trafficCapability = ApiTokenTrafficProvider::CAPABILITY;
+apiTokenCheck(in_array($trafficCapability, $manifest['capabilities'], true), 'квота и аудит не объявлены');
+$registry->register($runtime->moduleId(), $trafficCapability, $runtime->capabilities()[$trafficCapability]);
 $registry->seal();
+apiTokenCheck($registry->require($trafficCapability, ApiTokenTrafficProvider::class) instanceof ApiTokenTrafficProvider,
+    'квота и аудит недоступны через реестр');
 $provider = $registry->require($capability,ScopedApiTokenProvider::class);
 apiTokenCheck($provider->authenticate('','workspaces.read') === null,
     'провайдер без подключения к БД не должен открывать незаявленные области');

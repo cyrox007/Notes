@@ -11,6 +11,7 @@
   "capabilities": [
     "workspace.tasks",
     "platform.api-token-authentication",
+    "platform.api-token-traffic",
     "workspace.tasks.calendar-links",
     "workspace.tasks.shared-task-links",
     "workspace.tasks.shared-board-links",
