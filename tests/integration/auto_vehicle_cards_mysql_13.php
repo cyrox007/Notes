@@ -35,7 +35,8 @@ $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', getenv('TEST_D
     (int) (getenv('TEST_DB_PORT') ?: 3306), $database);
 $fresh = file_get_contents($root . '/database/auto_schema.sql');
 $migration = file_get_contents($root . '/database/migrations/20261204_auto_vehicle_cards.sql');
-checkAuto($fresh === $migration, 'Расхождение схемы и миграции');
+$refuelsMigration = file_get_contents($root . '/database/migrations/20261204_auto_refuels.sql');
+checkAuto($fresh === $migration . "\n" . $refuelsMigration, 'Расхождение схемы и миграции');
 foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -47,7 +48,7 @@ foreach (['', 'auto_'] as $prefix) {
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,2)");
-    $pdo->exec($prefix === '' ? $fresh : $migration);
+    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration);
     $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
     $db = DatabaseManager::forConnection($pdo);
     $service = new VehicleService($db);
@@ -95,5 +96,42 @@ foreach (['', 'auto_'] as $prefix) {
     rejectAuto(403, fn () => $service->show(4,$uid));
     rejectAuto(404, fn () => $service->show(3,$personal));
     checkAuto(count($service->show(1,$uid)['history']) === 8, 'История сохраняет каждое разрешённое действие ровно один раз');
-    echo 'Авто: карточки, права, отзыв, история, архив и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
+    $fuel = new \Modules\Auto\Services\FuelJournalService($db);
+    $system = str_repeat('c',32);
+    $addSystem = ['action'=>'add_system','uid'=>$system,'command_id'=>'auto-fuel-system-001',
+        'at'=>'2026-12-01T10:00','fuel_type'=>'lpg','fuel_unit'=>'l','title'=>'Пропановый контур'];
+    rejectAuto(403,fn () => $fuel->change(4,$uid,$addSystem));
+    checkAuto($fuel->change(1,$uid,$addSystem)['uid'] === $system
+       && $fuel->change(1,$uid,$addSystem)['replayed'], 'Повтор настройки не создаёт вторую систему');
+    $pdo->exec("UPDATE users SET is_active=1 WHERE id=4");
+    rejectAuto(403,fn () => $fuel->change(4,$uid,array_replace($addSystem,['command_id'=>'auto-fuel-driver-test'])));
+    $record = ['action'=>'refuel','system_uid'=>$system,'distance_basis'=>'fuel_only','reset_confirmed'=>true,
+        'trip_km'=>'80','odometer_km'=>'10000','at'=>'2026-12-01T11:00','quantity'=>'40','cost'=>'950.50',
+        'is_full'=>true,'uid'=>str_repeat('d',32),'command_id'=>'auto-refuel-001'];
+    checkAuto($fuel->change(4,$uid,$record)['uid'] === str_repeat('d',32), 'Водитель добавляет свою заправку');
+    $fill2 = array_replace($record, ['at'=>'2026-12-02T11:00','quantity'=>'10','trip_km'=>'100',
+        'odometer_km'=>'10100','is_full'=>false,'uid'=>str_repeat('e',32),'command_id'=>'auto-refuel-002']);
+    $fill3 = array_replace($record, ['at'=>'2026-12-03T11:00','quantity'=>'28','trip_km'=>'250',
+        'odometer_km'=>'10350','uid'=>str_repeat('f',32),'command_id'=>'auto-refuel-003']);
+    $fuel->change(4,$uid,$fill2);
+    $fuel->change(4,$uid,$fill3);
+    checkAuto($fuel->change(4,$uid,$fill3)['replayed'], 'Повтор заправки возвращает квитанцию');
+    $driver = $fuel->listing(4,$uid,$system);
+    $ownerFuel = $fuel->listing(1,$uid,$system);
+    checkAuto(count($driver['refuels']) === 3 && !array_key_exists('cost_amount',$driver['refuels'][0])
+        && $driver['cycle']['rate_l_100km'] === 10.86 && $driver['cycle']['quality'] === 'measured'
+        && $ownerFuel['refuels'][0]['cost_amount'] !== null, 'LPG и независимое право финансов');
+    rejectAuto(404,fn () => $fuel->listing(2,$uid,$system));
+    rejectAuto(404,fn () => $fuel->listing(1,$personal,$system));
+    $badOdo = array_replace($record,['at'=>'2026-12-04T11:00','odometer_km'=>'10150',
+        'uid'=>str_repeat('0',32),'command_id'=>'auto-refuel-bad-odo']);
+    rejectAuto(409,fn () => $fuel->change(4,$uid,$badOdo));
+    rejectAuto(422,fn () => $fuel->change(1,$uid,array_replace($addSystem,['uid'=>str_repeat('1',32),
+        'fuel_type'=>'cng','command_id'=>'auto-fuel-bad-unit'])));
+    $retire = ['action'=>'retire_system','uid'=>$system,'at'=>'2026-12-04T12:00','command_id'=>'auto-retire-001'];
+    $fuel->change(1,$uid,$retire);
+    checkAuto(count($fuel->listing(4,$uid,$system)['refuels']) === 3, 'Снятие ГБО не стирает историю');
+    rejectAuto(409,fn () => $fuel->change(4,$uid,array_replace($record,['at'=>'2026-12-05T11:00',
+        'uid'=>str_repeat('2',32),'command_id'=>'auto-refuel-closed'])));
+    echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }

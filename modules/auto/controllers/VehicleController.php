@@ -10,6 +10,7 @@ use Core\DatabaseManager;
 use Core\Request;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Auto\Services\FuelJournalService;
 use Modules\Auto\Services\VehicleService;
 use Throwable;
 
@@ -47,6 +48,27 @@ final class VehicleController extends Controller
             $body = $request->rawJson();
             if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
             return $service->command($actor, $uid, $body);
+        });
+    }
+
+    public function fuel(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid): array {
+            $system = $request->get('system');
+            $before = $request->get('before');
+            if ($system !== null && !is_string($system) || $before !== null && !is_string($before)) {
+                throw new InvalidArgumentException('Некорректный фильтр заправок');
+            }
+            return (new FuelJournalService(DatabaseManager::getInstance()))->listing($actor,$uid,$system,$before);
+        });
+    }
+
+    public function fuelCommand(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid): array {
+            $body = $request->rawJson();
+            if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
+            return (new FuelJournalService(DatabaseManager::getInstance()))->change($actor,$uid,$body);
         });
     }
 

@@ -57,4 +57,5 @@ jobs:
         run: |
           set -euo pipefail
           php -r '$db = new mysqli("127.0.0.1", "root", "root"); $db->query("CREATE DATABASE notes_auto_cards_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
+          php tests/integration/auto_fuel_cycle_13.php
           php tests/integration/auto_vehicle_cards_mysql_13.php

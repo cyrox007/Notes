@@ -11,9 +11,9 @@
   "runtime": {"mode":"isolated","entrypoint":"runtime.php"},
   "storage_namespaces": [],
   "database": {
-    "tables": ["auto_vehicles","auto_vehicle_assignments","auto_vehicle_events"],
+    "tables": ["auto_vehicles","auto_vehicle_assignments","auto_vehicle_events","auto_fuel_systems","auto_refuels"],
     "schemas": ["database/auto_schema.sql"],
-    "migrations": ["database/migrations/20261204_auto_vehicle_cards.sql"]
+    "migrations": ["database/migrations/20261204_auto_vehicle_cards.sql","database/migrations/20261204_auto_refuels.sql"]
   },
   "background": {"account_purge_guard":"none","retention_cleanup":"none"}
 }

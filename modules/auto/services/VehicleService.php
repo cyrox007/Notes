@@ -96,6 +96,32 @@ final class VehicleService
         return $result;
     }
 
+    /** Текущие права на журнал, без получения данных топлива или расходов. */
+    public function journalAccess(int $actor, string $uid): array
+    {
+        $this->permissions->requirePermission($actor, 'auto.use');
+        $vehicle = $this->readable($actor)->where('v.uid', '=', $this->uid($uid))->firstRow()
+            ?? throw $this->notFound();
+        $owner = (int) $vehicle['owner_user_id'] === $actor;
+        $assignment = $owner ? null : ($this->assignment((int) $vehicle['id'], $actor) ?? throw $this->notFound());
+        return ['vehicle'=>$this->named($vehicle), 'role'=>$owner ? 'owner' : $assignment['role'],
+            'can_view_finance'=>$owner || (int) ($assignment['can_view_finance'] ?? 0) === 1];
+    }
+
+    /** Запись журнала и отзыв доступа используют ту же блокировку владельца. */
+    public function withJournalWrite(int $actor, string $uid, callable $operation): mixed
+    {
+        $snapshot = $this->journalAccess($actor, $uid);
+        $owner = (int) $snapshot['vehicle']['owner_user_id'];
+        if ($owner < 1) throw new DomainException('У машины нет активного владельца', 409);
+        return (new AccountStateTransaction($this->db))->run([$owner, $actor],
+            function () use ($owner, $actor, $uid, $operation): mixed {
+                $access = $this->journalAccess($actor, $uid);
+                if ((int) $access['vehicle']['owner_user_id'] !== $owner) throw $this->notFound();
+                return $operation($access);
+            });
+    }
+
     public function command(int $actor, string $uid, array $input): array
     {
         $this->permissions->requirePermission($actor, 'auto.use');

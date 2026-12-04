@@ -43,6 +43,106 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         historyCursor = data.next_history_cursor;
         historyMore.hidden = !historyCursor;
     }
+    const fuel = find('fuel'), fuelSystem = find('fuel-system'), fuelRows = find('refuels'),
+        fuelMore = find('refuels-more'), addFuel = find('add-fuel'), retireFuel = find('retire-fuel'), refuel = find('refuel');
+    const fuelNames = {gasoline:'Бензин', lpg:'Пропан (LPG)', cng:'Метан (CNG)'};
+    const fuelUnits = {l:'л', kg:'кг', m3:'м³'};
+    let fuelCar = null, fuelCursor = null, fuelSequence = 0, pendingFuel = null;
+    const validUnit = () => {
+        const cng = addFuel.elements.fuel_type.value === 'cng';
+        for (const option of addFuel.elements.fuel_unit.options) option.hidden = cng === (option.value === 'l');
+        if (addFuel.elements.fuel_unit.selectedOptions[0]?.hidden) addFuel.elements.fuel_unit.value = cng ? 'kg' : 'l';
+    };
+    scope.listen(addFuel.elements.fuel_type, 'change', validUnit);
+    async function loadFuel(uid, systemUid = '', append = false) {
+        const n = ++fuelSequence;
+        if (fuelCar !== uid) {
+            fuelCar = uid; fuelSystem.replaceChildren(); fuelRows.replaceChildren();
+            find('cycle').textContent = ''; find('fuel-info').textContent = '';
+            fuelMore.hidden = true; refuel.hidden = retireFuel.hidden = addFuel.hidden = true;
+        }
+        const params = new URLSearchParams();
+        if (systemUid) params.set('system', systemUid);
+        if (append && fuelCursor) params.set('before', fuelCursor);
+        try {
+            const data = await request(route('fuelUrl', uid) + '?' + params);
+            if (n !== fuelSequence || fuelCar !== uid) return;
+            const canManage = !data.archived && ['owner','manager'].includes(data.role);
+            addFuel.hidden = !canManage;
+            find('fuel-info').textContent = 'Часовой пояс машины: ' + data.time_zone + ' · Валюта: ' + data.currency_code;
+            fuelSystem.replaceChildren(new Option('Выберите контур', ''));
+            for (const item of data.systems) {
+                fuelSystem.add(new Option(item.title + ' · ' + fuelNames[item.fuel_type] + (item.ended_at ? ' · закрыт' : ''), item.uid));
+            }
+            if (!systemUid && data.systems.length) return loadFuel(uid, data.systems[0].uid);
+            const current = data.systems.find(item => item.uid === systemUid);
+            fuelSystem.value = current?.uid || '';
+            refuel.hidden = !current || data.archived;
+            retireFuel.hidden = !current || !canManage || Boolean(current.ended_at);
+            if (!append) fuelRows.replaceChildren();
+            fuelCursor = data.next_cursor;
+            fuelMore.hidden = !fuelCursor;
+            if (!append) {
+                const c = data.cycle;
+                find('cycle').textContent = c?.rate_l_100km != null
+                    ? (c.quality === 'estimate' ? 'Примерно ' : '') + c.rate_l_100km + ' л/100 км · ' + c.reason
+                        + (c.open_cycle ? ' · Текущий цикл ещё открыт' : '')
+                    : (c?.reason || '');
+            }
+            for (const row of data.refuels || []) {
+                const amount = (Number(row.quantity_milli) / 1000) + ' ' + fuelUnits[row.fuel_unit];
+                const when = new Date(row.occurred_at.replace(' ','T') + 'Z').toLocaleString('ru-RU', {timeZone:data.time_zone});
+                const money = row.cost_amount != null ? ' · ' + row.cost_amount + ' ' + row.currency_code : '';
+                const trip = row.trip_m != null ? ' · интервал ' + (Number(row.trip_m) / 1000) + ' км' : '';
+                fuelRows.append(element('li', when + ' · ' + amount + ' · ' + (Number(row.is_full) ? 'до полного' : 'частично')
+                    + ' · одометр ' + (Number(row.odometer_m) / 1000) + ' км' + trip + money));
+            }
+            if (!fuelRows.children.length) fuelRows.append(element('li','Заправок пока нет.'));
+        } catch (error) {
+            if (n !== fuelSequence) return;
+            if ([403,404].includes(error.status)) {
+                fuelRows.replaceChildren(); find('cycle').textContent = ''; fuelSystem.replaceChildren();
+                addFuel.hidden = refuel.hidden = retireFuel.hidden = fuelMore.hidden = true;
+            }
+            throw error;
+        }
+    }
+    async function changeFuel(action, form) {
+        if (busy || !selected || selected.vehicle.uid !== fuelCar) return;
+        const data = Object.fromEntries(new FormData(form));
+        if (action === 'refuel') {
+            data.system_uid = fuelSystem.value;
+            data.is_full = form.elements.is_full.checked;
+            data.reset_confirmed = form.elements.reset_confirmed.checked;
+        }
+        const key = JSON.stringify([fuelCar, fuelSystem.value, action, data]);
+        if (pendingFuel?.key !== key) {
+            pendingFuel = {key,body:{...data,action,uid:action === 'retire_system' ? fuelSystem.value : id(),command_id:id()}};
+        }
+        busy = true;
+        const submitters = [addFuel,refuel,retireFuel].map(form => form.querySelector('[type=submit]'));
+        submitters.forEach(button => { button.disabled = true; });
+        notify('Сохраняем заправки…');
+        try {
+            const saved = await request(route('fuelUrl',fuelCar),pendingFuel.body);
+            pendingFuel = null;
+            form.reset(); validUnit();
+            notify('Журнал сохранён.');
+            await loadFuel(fuelCar,action === 'add_system' ? saved.uid : fuelSystem.value);
+        } catch (error) {
+            if (error.status && error.status < 500) pendingFuel = null;
+            notify(error.message);
+        } finally {
+            busy = false;
+            submitters.forEach(button => { button.disabled = false; });
+        }
+    }
+    scope.listen(fuelSystem, 'change', () => void loadFuel(fuelCar, fuelSystem.value).catch(e=>notify(e.message)));
+    scope.listen(fuelMore, 'click', () => void loadFuel(fuelCar, fuelSystem.value, true).catch(e=>notify(e.message)));
+    for (const [action,form] of [['add_system',addFuel],['retire_system',retireFuel],['refuel',refuel]]) {
+        scope.listen(form, 'submit', event => {event.preventDefault(); void changeFuel(action,form);});
+    }
+    validUnit();
     async function show(uid, before = 0) {
         const n = ++sequence;
         try {
@@ -78,10 +178,12 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 members.append(row);
             }
             renderHistory(data, Boolean(before));
+            if (!before) await loadFuel(uid, fuelCar === uid ? fuelSystem.value : '');
         } catch (error) {
             if (n !== sequence) return;
             if (error.status === 403 || error.status === 404) {
-                selected = null; detail.hidden = true;
+                selected = null; detail.hidden = true; fuelCar = null; fuelSequence++;
+                fuelRows.replaceChildren(); find('cycle').textContent = '';
                 find('title').textContent = ''; find('history').replaceChildren(); find('members').replaceChildren();
             }
             throw error;
