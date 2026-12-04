@@ -34,6 +34,33 @@ fuelCheck(FuelCycle::latest('lpg', [$first,$partial,$replaced])['rate_l_100km'] 
 $postReplacementFull = array_replace($record(5,10450000,10000,true,100000),['odometer_epoch'=>1]);
 fuelCheck(FuelCycle::latest('lpg', [$first,$partial,$replaced,$postReplacementFull])['rate_l_100km'] === 10.0,
     'Новые полные заправки снова образуют измеряемый цикл');
+$secondFull = $record(5,10550000,24000,true,200000);
+$smallTopUp = $record(6,10600000,4000,false,50000);
+$forecastEntries = [$first,$partial,$last,$secondFull,$smallTopUp];
+$f = FuelCycle::forecast('lpg',$forecastEntries,0,40000);
+fuelCheck($f['source'] === 'measured_cycles' && $f['lower_km'] === 316 && $f['upper_km'] === 356
+    && $f['as_of'] === $smallTopUp['occurred_at'] && $f['odometer_from_km'] === 10916,
+    'Запас ограничен двумя измеренными расходами и учитывает доливку только после вычета расхода');
+$manual = ['low'=>9000,'high'=>12000];
+$g = FuelCycle::forecast('lpg',[$secondFull,$smallTopUp],0,40000,$manual);
+fuelCheck($g['source'] === 'manual_rate' && $g['lower_km'] === 316 && $g['upper_km'] === 439,
+    'Оценка из ручного диапазона помечена отдельно');
+$level = ['uid'=>$smallTopUp['uid'],'low'=>10000,'high'=>12000];
+$h = FuelCycle::forecast('lpg',[$smallTopUp],0,40000,$manual,$level);
+fuelCheck($h['lower_km'] === 83 && $h['upper_km'] === 134,
+    'Привязанная к записи ручная оценка остатка может служить начальной точкой');
+foreach ([
+    FuelCycle::forecast('cng',$forecastEntries,0,40000,$manual),
+    FuelCycle::forecast('lpg',$forecastEntries,0,null,$manual),
+    FuelCycle::forecast('lpg',[$secondFull,$smallTopUp],0,40000),
+    FuelCycle::forecast('lpg',$forecastEntries,1,40000,$manual),
+    FuelCycle::forecast('lpg',[$secondFull,array_replace($smallTopUp,['reset_confirmed'=>false])],0,40000,$manual),
+    FuelCycle::forecast('lpg',[$secondFull,array_replace($smallTopUp,['quantity_milli'=>10000])],0,40000,$manual),
+    FuelCycle::forecast('lpg',[$secondFull],0,999999999999,['low'=>1,'high'=>2]),
+] as $unavailable) {
+    fuelCheck($unavailable['lower_km'] === null && $unavailable['upper_km'] === null && $unavailable['reason'] !== '',
+        'При нехватке или несовместимости данных не выдаёт чисел');
+}
 $mix = array_replace($partial,['distance_basis'=>'mostly_fuel','trip_m'=>null,'reset_confirmed'=>false]);
 fuelCheck(FuelCycle::latest('lpg', [$first,$mix,$last])['quality'] === 'estimate', 'Смешанный пробег используется только как оценка');
 $unknown = array_replace($partial,['distance_basis'=>'unknown','trip_m'=>null]);
@@ -151,5 +178,20 @@ foreach ([
     try {$codec::parse(json_encode($mutate($v2),JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR));}
     catch (InvalidArgumentException $expected) {$rejected=true;}
     fuelCheck($rejected,'Файл не принимает подменённую ссылку, автора, исправление или границу замены');
+}
+$v3 = array_replace($v2,['version'=>3,'fuel_forecasts'=>[['ref'=>1,'capacity_milli'=>40000,
+    'rate_low_milli'=>8000,'rate_high_milli'=>12000,'level_refuel'=>1,'level_low_milli'=>10000,'level_high_milli'=>12000]]]);
+fuelCheck($codec::parse(json_encode($v3,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)) === $v3,
+    'Версия 3 переносит настройки с локальной ссылкой');
+foreach ([
+    static function (array $b): array {$b['fuel_forecasts'][0]['level_refuel']=2;return $b;},
+    static function (array $b): array {$b['fuel_forecasts'][0]['level_high_milli']=41000;return $b;},
+    static function (array $b): array {$b['fuel_forecasts'][0]['rate_high_milli']=7000;return $b;},
+    static function (array $b): array {$b['fuel_forecasts'][]=$b['fuel_forecasts'][0];return $b;},
+] as $mutate) {
+    $rejected=false;
+    try {$codec::parse(json_encode($mutate($v3),JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR));}
+    catch (InvalidArgumentException $expected) {$rejected=true;}
+    fuelCheck($rejected,'Файл не принимает неверный диапазон, повторный контур или чужую опору');
 }
 echo "Авто: закрытые циклы, доливки, пробег и точность расхода проверены\n";

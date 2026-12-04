@@ -14,6 +14,7 @@ use DateTimeZone;
 use DomainException;
 use InvalidArgumentException;
 use JsonException;
+use Modules\Auto\Models\FuelForecast;
 use Modules\Auto\Models\FuelSystem;
 use Modules\Auto\Models\MaintenanceEntry;
 use Modules\Auto\Models\MaintenanceReminder;
@@ -34,6 +35,8 @@ final class VehicleTransferService
         'odometer_m','trip_m','distance_basis','is_full','reset_confirmed'];
     private const int MAX_ODOMETER_EVENTS = 500;
     private const array ODOMETER = ['event_type','entry_ref','occurred_at','old_odometer_m','new_odometer_m','reason','created_at'];
+    private const array FORECAST = ['ref','capacity_milli','rate_low_milli','rate_high_milli',
+        'level_refuel','level_low_milli','level_high_milli'];
     private const array MAINTENANCE = ['occurred_at','kind','title','odometer_m','due_on','due_odometer_m','cost_amount','currency_code'];
 
     private readonly VehicleService $vehicles;
@@ -66,7 +69,7 @@ final class VehicleTransferService
                 $configuration[] = ['ref'=>$ref] + array_intersect_key($row,array_flip(self::SYSTEM));
             }
 
-            $fuel = ORM::fromTable($this->db,'auto_refuels','r','r.fuel_system_id','r.uid',
+            $fuel = ORM::fromTable($this->db,'auto_refuels','r','r.fuel_system_id','r.uid','r.id',
                 ...array_map(static fn(string $f): string => 'r.' . $f,array_diff(self::REFUEL,['ref'])))
                 ->joinTable('auto_fuel_systems','s','r.fuel_system_id','s.id')
                 ->where('s.vehicle_id','=',$id)->orderBy('r.occurred_at','ASC')->orderBy('r.id','ASC')->limit(self::MAX_ROWS+1)->rows();
@@ -97,11 +100,41 @@ final class VehicleTransferService
                 $bundle['version'] = 2;
                 $bundle['odometer_events'] = $events;
             }
+            $forecasts = $this->exportForecasts($id,$refs,$fuel);
+            if ($forecasts !== []) {
+                $bundle['version'] = 3;
+                $bundle['odometer_events'] = $events;
+                $bundle['fuel_forecasts'] = $forecasts;
+            }
             if (strlen(json_encode($bundle, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) > self::MAX_BYTES) {
                 throw new InvalidArgumentException('Размер отчёта превышает лимит переноса');
             }
             return $bundle;
         });
+    }
+
+    private function exportForecasts(int $vehicle, array $systems, array $fuel): array
+    {
+        $rows = ORM::fromTable($this->db,'auto_fuel_forecast','f','f.fuel_system_id','f.capacity_milli',
+            'f.rate_low_milli','f.rate_high_milli','f.level_refuel_id','f.level_low_milli','f.level_high_milli')
+            ->joinTable('auto_fuel_systems','s','f.fuel_system_id','s.id')
+            ->where('s.vehicle_id','=',$vehicle)->where('f.capacity_milli','IS NOT',null)
+            ->orderBy('f.fuel_system_id','ASC')->limit(self::MAX_SYSTEMS)->rows();
+        $refs = [];
+        foreach ($fuel as $i=>$entry) $refs[(int)$entry['id']] = [$i+1,(int)$entry['fuel_system_id']];
+        return array_map(static function (array $row) use ($systems,$refs): array {
+            $system = (int)$row['fuel_system_id'];
+            $level = null;
+            if ($row['level_refuel_id'] !== null) {
+                [$level,$targetSystem] = $refs[(int)$row['level_refuel_id']] ?? [null,null];
+                if ($targetSystem !== $system) throw new DomainException('Не найдена заправка для переноса оценки остатка',409);
+            }
+            return ['ref'=>$systems[$system],'capacity_milli'=>(int)$row['capacity_milli'],
+                'rate_low_milli'=>$row['rate_low_milli'] === null ? null : (int)$row['rate_low_milli'],
+                'rate_high_milli'=>$row['rate_high_milli'] === null ? null : (int)$row['rate_high_milli'],'level_refuel'=>$level,
+                'level_low_milli'=>$level === null ? null : (int)$row['level_low_milli'],
+                'level_high_milli'=>$level === null ? null : (int)$row['level_high_milli']];
+        },$rows);
     }
 
     private function exportOdometer(int $vehicle, array $fuel, array $work): array
@@ -168,6 +201,7 @@ final class VehicleTransferService
                 $systemIds[$ref] = (int)$this->db->lastInsertId();
             }
             $uids = ['refuel_corrected'=>[],'maintenance_corrected'=>[]];
+            $refuelIds = [];
             foreach ($data['refuels'] as $i=>$row) {
                 $systemId = $systemIds[$row['ref']];
                 unset($row['ref']);
@@ -175,6 +209,14 @@ final class VehicleTransferService
                 $row['reset_confirmed'] = (int)$row['reset_confirmed'];
                 $entryUid = $uids['refuel_corrected'][$i+1] = self::newUid();
                 $this->write((new Refuel($row + ['uid'=>$entryUid,'fuel_system_id'=>$systemId,'actor_user_id'=>null]))->insert());
+                $refuelIds[$i+1] = (int)$this->db->lastInsertId();
+            }
+            foreach ($data['fuel_forecasts'] ?? [] as $settings) {
+                $ref = $settings['ref'];
+                $level = $settings['level_refuel'];
+                unset($settings['ref'],$settings['level_refuel']);
+                $this->write((new FuelForecast($settings + ['fuel_system_id'=>$systemIds[$ref],
+                    'level_refuel_id'=>$level === null ? null : $refuelIds[$level],'version'=>1]))->insert());
             }
             $maintenanceIds = [];
             foreach ($data['maintenance'] as $i=>$row) {
@@ -224,11 +266,13 @@ final class VehicleTransferService
             throw new InvalidArgumentException('Файл не является корректным JSON');
         }
         $version = $data['version'] ?? null;
-        if (($data['format'] ?? null) !== self::FORMAT || !in_array($version,[1,2],true)) {
+        if (($data['format'] ?? null) !== self::FORMAT || !in_array($version,[1,2,3],true)) {
             throw new InvalidArgumentException('Неизвестная версия файла Авто');
         }
         $fields = ['format','version','vehicle','systems','refuels','maintenance'];
-        self::fields($data,$version === 2 ? [...$fields,'odometer_events'] : $fields);
+        if ($version >= 2) $fields[] = 'odometer_events';
+        if ($version === 3) $fields[] = 'fuel_forecasts';
+        self::fields($data,$fields);
         foreach (array_slice($fields,3) as $list) {
             if (!is_array($data[$list]) || !array_is_list($data[$list])) throw new InvalidArgumentException('Некорректный список');
         }
@@ -290,6 +334,7 @@ final class VehicleTransferService
             $points[] = [$when,$row['odometer_m']];
         }
         $replacements = self::validateOdometerEvents($data);
+        if ($version === 3) self::validateForecasts($data['fuel_forecasts'],$systems,$data['refuels']);
         sort($points);
         $next = 0;
         $prevTime = null;
@@ -316,6 +361,42 @@ final class VehicleTransferService
             $before = $boundary['new_odometer_m'];
         }
         return $data;
+    }
+
+    private static function validateForecasts(mixed $items, array $systems, array $refuels): void
+    {
+        if (!is_array($items) || !array_is_list($items) || $items === [] || count($items) > self::MAX_SYSTEMS) {
+            throw new InvalidArgumentException('Некорректный список настроек прогноза');
+        }
+        $used = [];
+        foreach ($items as $item) {
+            self::fields($item,self::FORECAST);
+            $ref = $item['ref'];
+            if (!is_int($ref) || !in_array($systems[$ref]['fuel_type'] ?? null,['gasoline','lpg'],true) || isset($used[$ref])) {
+                throw new InvalidArgumentException('Прогноз привязан к недопустимому или повторному контуру');
+            }
+            self::measure($item['capacity_milli'],1);
+            $low = $item['rate_low_milli'];
+            $high = $item['rate_high_milli'];
+            if ($low !== null || $high !== null) {
+                self::measure($low,1);
+                self::measure($high,$low+1);
+            }
+            $anchor = $item['level_refuel'];
+            if ($anchor !== null) {
+                if (!is_int($anchor) || $anchor < 1 || ($refuels[$anchor-1]['ref'] ?? null) !== $ref) {
+                    throw new InvalidArgumentException('Опорная заправка прогноза относится к другому контуру');
+                }
+                self::measure($item['level_low_milli']);
+                self::measure($item['level_high_milli'],$item['level_low_milli']);
+                if ($item['level_high_milli'] > $item['capacity_milli']) {
+                    throw new InvalidArgumentException('Остаток больше полезной ёмкости');
+                }
+            } elseif ($item['level_low_milli'] !== null || $item['level_high_milli'] !== null) {
+                throw new InvalidArgumentException('Ручной остаток нельзя перенести без опорной заправки');
+            }
+            $used[$ref] = true;
+        }
     }
 
     private static function validateOdometerEvents(array $data): array
