@@ -15,6 +15,7 @@ use DomainException;
 use InvalidArgumentException;
 use JsonException;
 use Modules\Auto\Models\FuelForecast;
+use Modules\Auto\Models\FuelPreference;
 use Modules\Auto\Models\FuelSystem;
 use Modules\Auto\Models\MaintenanceEntry;
 use Modules\Auto\Models\MaintenanceReminder;
@@ -106,11 +107,30 @@ final class VehicleTransferService
                 $bundle['odometer_events'] = $events;
                 $bundle['fuel_forecasts'] = $forecasts;
             }
+            $preferences = $this->exportPreferences($id,$refs);
+            if ($preferences !== null) {
+                $bundle['version'] = 4;
+                $bundle['odometer_events'] = $events;
+                $bundle['fuel_forecasts'] = $forecasts;
+                $bundle['fuel_preferences'] = $preferences;
+            }
             if (strlen(json_encode($bundle, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) > self::MAX_BYTES) {
                 throw new InvalidArgumentException('Размер отчёта превышает лимит переноса');
             }
             return $bundle;
         });
+    }
+
+    private function exportPreferences(int $vehicle,array $systems): ?array
+    {
+        $row = ORM::fromTable($this->db,'auto_fuel_preferences','p','p.primary_system_id','p.secondary_system_id')
+            ->where('p.vehicle_id','=',$vehicle)->firstRow();
+        if ($row === null || ($row['primary_system_id'] === null && $row['secondary_system_id'] === null)) return null;
+        $reference = static function (mixed $id) use ($systems): ?int {
+            if ($id === null) return null;
+            return $systems[(int)$id] ?? throw new DomainException('Не найден топливный контур для переноса выбора',409);
+        };
+        return ['primary_ref'=>$reference($row['primary_system_id']),'secondary_ref'=>$reference($row['secondary_system_id'])];
     }
 
     private function exportForecasts(int $vehicle, array $systems, array $fuel): array
@@ -200,6 +220,12 @@ final class VehicleTransferService
                 $this->write((new FuelSystem($system + ['uid'=>self::newUid(),'vehicle_id'=>$vehicleId,'actor_user_id'=>null]))->insert());
                 $systemIds[$ref] = (int)$this->db->lastInsertId();
             }
+            if (isset($data['fuel_preferences'])) {
+                $preferences = $data['fuel_preferences'];
+                $this->write((new FuelPreference(['vehicle_id'=>$vehicleId,'version'=>1,
+                    'primary_system_id'=>$preferences['primary_ref'] === null ? null : $systemIds[$preferences['primary_ref']],
+                    'secondary_system_id'=>$preferences['secondary_ref'] === null ? null : $systemIds[$preferences['secondary_ref']]]))->insert());
+            }
             $uids = ['refuel_corrected'=>[],'maintenance_corrected'=>[]];
             $refuelIds = [];
             foreach ($data['refuels'] as $i=>$row) {
@@ -266,14 +292,15 @@ final class VehicleTransferService
             throw new InvalidArgumentException('Файл не является корректным JSON');
         }
         $version = $data['version'] ?? null;
-        if (($data['format'] ?? null) !== self::FORMAT || !in_array($version,[1,2,3],true)) {
+        if (($data['format'] ?? null) !== self::FORMAT || !in_array($version,[1,2,3,4],true)) {
             throw new InvalidArgumentException('Неизвестная версия файла Авто');
         }
         $fields = ['format','version','vehicle','systems','refuels','maintenance'];
         if ($version >= 2) $fields[] = 'odometer_events';
-        if ($version === 3) $fields[] = 'fuel_forecasts';
+        if ($version >= 3) $fields[] = 'fuel_forecasts';
+        if ($version === 4) $fields[] = 'fuel_preferences';
         self::fields($data,$fields);
-        foreach (array_slice($fields,3) as $list) {
+        foreach (array_diff(array_slice($fields,3),['fuel_preferences']) as $list) {
             if (!is_array($data[$list]) || !array_is_list($data[$list])) throw new InvalidArgumentException('Некорректный список');
         }
         self::limits(count($data['systems']),count($data['refuels']),count($data['maintenance']));
@@ -334,7 +361,10 @@ final class VehicleTransferService
             $points[] = [$when,$row['odometer_m']];
         }
         $replacements = self::validateOdometerEvents($data);
-        if ($version === 3) self::validateForecasts($data['fuel_forecasts'],$systems,$data['refuels']);
+        if ($version === 3 || ($version === 4 && $data['fuel_forecasts'] !== [])) {
+            self::validateForecasts($data['fuel_forecasts'],$systems,$data['refuels']);
+        }
+        if ($version === 4) self::validatePreferences($data['fuel_preferences'],$systems);
         sort($points);
         $next = 0;
         $prevTime = null;
@@ -361,6 +391,18 @@ final class VehicleTransferService
             $before = $boundary['new_odometer_m'];
         }
         return $data;
+    }
+
+    private static function validatePreferences(mixed $row,array $systems): void
+    {
+        self::fields($row,['primary_ref','secondary_ref']);
+        $primary = $row['primary_ref'];
+        $secondary = $row['secondary_ref'];
+        if ($primary === $secondary
+            || ($primary !== null && (!is_int($primary) || !isset($systems[$primary])))
+            || ($secondary !== null && (!is_int($secondary) || !isset($systems[$secondary])))) {
+            throw new InvalidArgumentException('Основное и дополнительное топливо должны ссылаться на разные контуры этой машины');
+        }
     }
 
     private static function validateForecasts(mixed $items, array $systems, array $refuels): void

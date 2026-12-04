@@ -10,6 +10,7 @@ use Core\ORM;
 use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Models\FuelForecast;
+use Modules\Auto\Models\FuelPreference;
 use Modules\Auto\Models\FuelSystem;
 use Modules\Auto\Models\Refuel;
 
@@ -42,11 +43,22 @@ final class FuelJournalService
         $vehicle = $access['vehicle'];
         $id = (int) $vehicle['id'];
         $systems = $this->systems($id)->orderBy('s.id','DESC')->limit(100)->rows();
-        $items = array_map(static fn (array $row): array => array_intersect_key($row, array_flip(
-            ['uid','fuel_type','fuel_unit','title','started_at','ended_at']
-        )), $systems);
+        $nowUtc = gmdate('Y-m-d H:i:s');
+        $active = [];
+        $items = [];
+        foreach ($systems as $row) {
+            $available = self::activeAt($row,$nowUtc);
+            $items[] = array_intersect_key($row, array_flip(['uid','fuel_type','fuel_unit','title','started_at','ended_at']))
+                + ['can_prefer'=>$available,'effective_state'=>$available ? 'active'
+                    : ($row['started_at'] > $nowUtc ? 'planned' : 'ended')];
+            if ($available) $active[(int)$row['id']] = $row['uid'];
+        }
+        $preferences = $this->preferenceRow($id);
         $result = ['systems'=>$items,'role'=>$access['role'],'can_view_finance'=>$access['can_view_finance'],
-            'archived'=>(bool) $vehicle['archived'],'time_zone'=>$vehicle['time_zone'],'currency_code'=>$vehicle['currency_code']];
+            'archived'=>(bool) $vehicle['archived'],'time_zone'=>$vehicle['time_zone'],'currency_code'=>$vehicle['currency_code'],
+            'fuel_preference'=>['primary_uid'=>$active[(int)($preferences['primary_system_id'] ?? 0)] ?? null,
+                'secondary_uid'=>$active[(int)($preferences['secondary_system_id'] ?? 0)] ?? null,
+                'version'=>(int)($preferences['version'] ?? 0)]];
         if ($systemUid !== null) {
             $system = $this->systems($id)->where('s.uid','=',JournalInput::uid($systemUid))->firstRow()
                 ?? throw new DomainException('Топливная система не найдена',404);
@@ -98,6 +110,48 @@ final class FuelJournalService
             throw new DomainException('Журнал изменился; обновите данные',409);
         }
         return $result;
+    }
+
+    private static function activeAt(array $row,string $time): bool
+    {
+        return $row['started_at'] <= $time && ($row['ended_at'] === null || $time < $row['ended_at']);
+    }
+
+    private function preferenceRow(int $vehicle): ?array
+    {
+        return ORM::fromTable($this->db,'auto_fuel_preferences','p','p.id','p.primary_system_id','p.secondary_system_id','p.version')
+            ->where('p.vehicle_id','=',$vehicle)->firstRow();
+    }
+
+    private function setPreference(int $vehicle,array $input): int
+    {
+        $version = $input['expected_version'] ?? null;
+        if (!is_int($version) || $version < 0) throw new InvalidArgumentException('Укажите версию выбора топлива');
+        $row = $this->preferenceRow($vehicle);
+        if ((int)($row['version'] ?? 0) !== $version) throw new DomainException('Выбор топлива уже изменился; обновите данные',409);
+        $primary = self::preferenceUid($input,'primary_uid');
+        $secondary = self::preferenceUid($input,'secondary_uid');
+        if ($primary !== null && $primary === $secondary) {
+            throw new InvalidArgumentException('Основное и дополнительное топливо должны быть разными контурами');
+        }
+        $at = gmdate('Y-m-d H:i:s');
+        $resolve = function (?string $uid) use ($vehicle,$at): ?int {
+            if ($uid === null) return null;
+            $system = $this->systems($vehicle)->where('s.uid','=',$uid)->firstRow()
+                ?? throw new DomainException('Топливный контур этой машины не найден',404);
+            if (!self::activeAt($system,$at)) throw new DomainException('Выбрать можно только действующий топливный контур',409);
+            return (int)$system['id'];
+        };
+        $model = new FuelPreference(['vehicle_id'=>$vehicle,'primary_system_id'=>$resolve($primary),
+            'secondary_system_id'=>$resolve($secondary),'version'=>$version+1] + ($row === null ? [] : ['id'=>(int)$row['id']]));
+        $this->write($row === null ? $model->insert() : $model->update());
+        return $version+1;
+    }
+
+    private static function preferenceUid(array $input,string $name): ?string
+    {
+        if (!array_key_exists($name,$input)) throw new InvalidArgumentException('Укажите оба значения выбора топлива');
+        return $input[$name] === null || $input[$name] === '' ? null : JournalInput::uid($input[$name]);
     }
 
     private function forecasts(int $system): ORM
@@ -202,7 +256,7 @@ final class FuelJournalService
     {
         $action = $input['action'] ?? null;
         $command = $input['command_id'] ?? null;
-        if (!in_array($action, ['add_system','retire_system','refuel','set_forecast'], true) || !is_string($command)) {
+        if (!in_array($action, ['add_system','retire_system','refuel','set_forecast','set_preferences'], true) || !is_string($command)) {
             throw new InvalidArgumentException('Некорректная команда журнала');
         }
         $entryUid = JournalInput::uid($input['uid'] ?? null);
@@ -218,8 +272,12 @@ final class FuelJournalService
             $receipt = $this->commands->acquire($this->db,'user:'.$actor,$command,'auto',$action,'vehicle',$vehicleUid,
                 $this->commands->requestHash($input));
             if (!$receipt['owner']) return $this->commands->storedResponse($receipt['record']);
-            if ($action === 'set_forecast') {
-                $version = $this->configureForecast($id,$entryUid,$input);
+            if ($action === 'set_forecast' || $action === 'set_preferences') {
+                if ($action === 'set_preferences' && $entryUid !== $vehicleUid) {
+                    throw new InvalidArgumentException('Команда выбора должна относиться к этой машине');
+                }
+                $version = $action === 'set_forecast' ? $this->configureForecast($id,$entryUid,$input)
+                    : $this->setPreference($id,$input);
                 $result = ['uid'=>$entryUid,'version'=>$version,'replayed'=>false];
                 $this->commands->complete($this->db,(int)$receipt['record']['id'],$receipt['token'],
                     MutationCommandStore::STATUS_APPLIED,$result,$version);

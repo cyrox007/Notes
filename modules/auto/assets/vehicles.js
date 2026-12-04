@@ -124,6 +124,20 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     });
     const fuel = find('fuel'), fuelSystem = find('fuel-system'), fuelRows = find('refuels'),
         fuelMore = find('refuels-more'), addFuel = find('add-fuel'), retireFuel = find('retire-fuel'), refuel = find('refuel');
+    const fuelPreferenceForm = find('fuel-preference');
+    let fuelPreferenceVersion = 0;
+    function renderFuelPreference(systems, preference, canManage) {
+        const choices = systems.filter(item => item.can_prefer);
+        fuelPreferenceForm.hidden = !canManage || choices.length === 0;
+        fuelPreferenceVersion = preference?.version || 0;
+        if (fuelPreferenceForm.hidden) return;
+        for (const [field,current] of [['primary_uid',preference?.primary_uid],['secondary_uid',preference?.secondary_uid]]) {
+            const control = fuelPreferenceForm.elements[field];
+            control.replaceChildren(new Option('Не выбрано',''));
+            for (const item of choices) control.add(new Option(item.title + ' · ' + fuelNames[item.fuel_type],item.uid));
+            control.value = current || '';
+        }
+    }
     const fuelNames = {gasoline:'Бензин', lpg:'Пропан (LPG)', cng:'Метан (CNG)'};
     const fuelUnits = {l:'л', kg:'кг', m3:'м³'};
     const forecastSection = find('forecast'), forecastForm = find('forecast-form'),
@@ -171,7 +185,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     scope.listen(addFuel.elements.fuel_type, 'change', validUnit);
     async function loadFuel(uid, systemUid = '', append = false) {
         const n = ++fuelSequence;
-        if (!append) forecastSection.hidden = forecastForm.hidden = true;
+        if (!append) forecastSection.hidden = forecastForm.hidden = fuelPreferenceForm.hidden = true;
         if (fuelCar !== uid) {
             fuelCar = uid; fuelSystem.replaceChildren(); fuelRows.replaceChildren();
             find('cycle').textContent = ''; find('fuel-info').textContent = '';
@@ -186,11 +200,20 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             const canManage = !data.archived && ['owner','manager'].includes(data.role);
             addFuel.hidden = !canManage;
             find('fuel-info').textContent = 'Часовой пояс машины: ' + data.time_zone + ' · Валюта: ' + data.currency_code;
+            const preference = data.fuel_preference;
+            if (!append) renderFuelPreference(data.systems,preference,canManage);
+            const first = preference?.primary_uid || preference?.secondary_uid;
+            const rank = item => item.uid === preference?.primary_uid ? 0
+                : item.uid === preference?.secondary_uid ? 1 : item.can_prefer ? 2 : 3;
+            const ordered = [...data.systems].sort((a,b) => rank(a)-rank(b));
             fuelSystem.replaceChildren(new Option('Выберите контур', ''));
-            for (const item of data.systems) {
-                fuelSystem.add(new Option(item.title + ' · ' + fuelNames[item.fuel_type] + (item.ended_at ? ' · закрыт' : ''), item.uid));
+            for (const item of ordered) {
+                const state = item.effective_state === 'ended' ? ' · закрыт' : item.effective_state === 'planned' ? ' · запланирован' : '';
+                const label = item.uid === preference?.primary_uid ? ' · основное'
+                    : item.uid === preference?.secondary_uid ? ' · дополнительное' : '';
+                fuelSystem.add(new Option(item.title + ' · ' + fuelNames[item.fuel_type] + label + state,item.uid));
             }
-            if (!systemUid && data.systems.length) return loadFuel(uid, data.systems[0].uid);
+            if (!systemUid && ordered.length) return loadFuel(uid, first || ordered[0].uid);
             const current = data.systems.find(item => item.uid === systemUid);
             fuelSystem.value = current?.uid || '';
             refuel.hidden = !current || data.archived;
@@ -223,7 +246,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             if ([403,404].includes(error.status)) {
                 fuelRows.replaceChildren(); find('cycle').textContent = ''; fuelSystem.replaceChildren();
                 addFuel.hidden = refuel.hidden = retireFuel.hidden = fuelMore.hidden = true;
-                forecastSection.hidden = forecastForm.hidden = true;
+                forecastSection.hidden = forecastForm.hidden = fuelPreferenceForm.hidden = true;
             }
             throw error;
         }
@@ -233,6 +256,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         const requestVehicle = fuelCar, requestSystem = fuelSystem.value;
         const data = Object.fromEntries(new FormData(form));
         if (action === 'set_forecast') data.expected_version = forecastVersion;
+        if (action === 'set_preferences') data.expected_version = fuelPreferenceVersion;
         if (action === 'refuel') {
             data.system_uid = requestSystem;
             data.is_full = form.elements.is_full.checked;
@@ -240,19 +264,22 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         }
         const key = JSON.stringify([requestVehicle,requestSystem,action,data]);
         if (pendingFuel?.key !== key) {
-            pendingFuel = {key,body:{...data,action,uid:['retire_system','set_forecast'].includes(action) ? requestSystem : id(),command_id:id()}};
+            pendingFuel = {key,body:{...data,action,uid:action === 'set_preferences' ? requestVehicle
+                    : ['retire_system','set_forecast'].includes(action) ? requestSystem : id(),command_id:id()}};
         }
         busy = true;
-        const submitters = [addFuel,refuel,retireFuel,forecastForm].map(form => form.querySelector('[type=submit]'));
+        const submitters = [addFuel,refuel,retireFuel,forecastForm,fuelPreferenceForm].map(form => form.querySelector('[type=submit]'));
         submitters.forEach(button => { button.disabled = true; });
-        notify(action === 'set_forecast' ? 'Сохраняем данные прогноза…' : 'Сохраняем заправки…');
+        notify(action === 'set_forecast' ? 'Сохраняем данные прогноза…'
+            : action === 'set_preferences' ? 'Сохраняем выбор топлива…' : 'Сохраняем заправки…');
         try {
             const saved = await request(route('fuelUrl',requestVehicle),pendingFuel.body);
             pendingFuel = null;
             if (selected?.vehicle.uid !== requestVehicle || fuelSystem.value !== requestSystem) return;
             form.reset(); validUnit();
-            notify(action === 'set_forecast' ? 'Данные прогноза сохранены.' : 'Журнал сохранён.');
-            await loadFuel(requestVehicle,action === 'add_system' ? saved.uid : requestSystem);
+            notify(action === 'set_forecast' ? 'Данные прогноза сохранены.'
+                : action === 'set_preferences' ? 'Выбор топлива сохранён.' : 'Журнал сохранён.');
+            await loadFuel(requestVehicle,action === 'add_system' ? saved.uid : action === 'set_preferences' ? '' : requestSystem);
             if (action === 'refuel' && selected?.vehicle.uid === requestVehicle) await loadMaintenance(requestVehicle);
         } catch (error) {
             if (error.status && error.status < 500) pendingFuel = null;
@@ -267,7 +294,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     }
     scope.listen(fuelSystem, 'change', () => void loadFuel(fuelCar, fuelSystem.value).catch(e=>notify(e.message)));
     scope.listen(fuelMore, 'click', () => void loadFuel(fuelCar, fuelSystem.value, true).catch(e=>notify(e.message)));
-    for (const [action,form] of [['add_system',addFuel],['retire_system',retireFuel],['refuel',refuel],['set_forecast',forecastForm]]) {
+    for (const [action,form] of [['add_system',addFuel],['retire_system',retireFuel],['refuel',refuel],['set_forecast',forecastForm],['set_preferences',fuelPreferenceForm]]) {
         scope.listen(form, 'submit', event => {event.preventDefault(); void changeFuel(action,form);});
     }
     validUnit();

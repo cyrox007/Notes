@@ -41,7 +41,8 @@ $maintenanceMigration = file_get_contents($root . '/database/migrations/20261204
 $integrationsMigration = file_get_contents($root . '/database/migrations/20261204_auto_integrations.sql');
 $odometerMigration = file_get_contents($root . '/database/migrations/20261204_auto_odometer.sql');
 $forecastMigration = file_get_contents($root . '/database/migrations/20261204_auto_fuel_forecast.sql');
-checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration, 'Расхождение схемы и миграции');
+$preferenceMigration = file_get_contents($root . '/database/migrations/20261204_auto_fuel_preference.sql');
+checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration . $preferenceMigration, 'Расхождение схемы и миграции');
 foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -53,7 +54,7 @@ foreach (['', 'auto_'] as $prefix) {
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,2)");
-    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration);
+    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration . $odometerMigration . $forecastMigration . $preferenceMigration);
     $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
     $db = DatabaseManager::forConnection($pdo);
     $service = new VehicleService($db);
@@ -378,5 +379,48 @@ foreach (['', 'auto_'] as $prefix) {
     checkAuto($transfer->export(1,$rangeCopy['uid']) === $rangeBundle
         && $fuel->listing(1,$rangeCopy['uid'],$copySystem)['forecast'] === $afterTopUp,
         'Перенос v3 сохраняет тот же рассчитанный диапазон и опорную заправку');
+    // Выбор в двухтопливной машине не переписывает журналы или расход.
+    $gas = str_repeat('b8',16);
+    $future = str_repeat('b9',16);
+    $fuel->change(1,$odoUid,array_replace($systemInput,['uid'=>$gas,'fuel_type'=>'lpg','title'=>'Пропан',
+        'command_id'=>'odo-pref-propane']));
+    $fuel->change(1,$odoUid,array_replace($systemInput,['uid'=>$future,'fuel_type'=>'cng','fuel_unit'=>'kg',
+        'at'=>'2091-01-01T10:00','title'=>'Будущий метан','command_id'=>'odo-pref-future']));
+    $fillGas = array_replace($oldFill,['uid'=>str_repeat('ba',16),'system_uid'=>$gas,'at'=>'2026-12-03T13:00',
+        'odometer_km'=>'1700','quantity'=>'7','command_id'=>'odo-pref-refuel']);
+    $fuel->change(2,$odoUid,$fillGas);
+    $preference = ['action'=>'set_preferences','uid'=>$odoUid,'expected_version'=>0,'command_id'=>'odo-pref-set',
+        'primary_uid'=>$gas,'secondary_uid'=>$odoSystem];
+    rejectAuto(403,fn () => $fuel->change(2,$odoUid,$preference));
+    rejectAuto(404,fn () => $fuel->change(1,$odoUid,array_replace($preference,['primary_uid'=>$system])));
+    rejectAuto(409,fn () => $fuel->change(1,$odoUid,array_replace($preference,['primary_uid'=>$future])));
+    rejectAuto(422,fn () => $fuel->change(1,$odoUid,array_replace($preference,['primary_uid'=>$odoSystem])));
+    checkAuto($fuel->change(1,$odoUid,$preference)['version'] === 1 && $fuel->change(1,$odoUid,$preference)['replayed'],
+        'Выбор контуров версионируется и повторяется без изменений');
+    $driverPreference = $fuel->listing(2,$odoUid,null)['fuel_preference'];
+    checkAuto($driverPreference['primary_uid'] === $gas && $driverPreference['secondary_uid'] === $odoSystem
+        && count($fuel->listing(2,$odoUid,$gas)['refuels']) === 1
+        && $fuel->listing(2,$odoUid,$odoSystem)['forecast'] === $afterTopUp,
+        'Участник видит две отдельные системы и неизменный прогноз бензина');
+    rejectAuto(409, fn () => $fuel->change(1,$odoUid,array_replace($preference,['command_id'=>'odo-pref-stale'])));
+    $fuel->change(1,$odoUid,['action'=>'retire_system','uid'=>$gas,'at'=>'2026-12-04T09:00','command_id'=>'odo-pref-retire']);
+    checkAuto($fuel->listing(1,$odoUid,null)['fuel_preference']['primary_uid'] === null
+        && $fuel->listing(1,$odoUid,null)['fuel_preference']['secondary_uid'] === $odoSystem
+        && count($fuel->listing(1,$odoUid,$gas)['refuels']) === 1,
+        'Снятие ГБО исключает его из текущего выбора, но сохраняет старую запись и бензиновый контур');
+    $pdo->exec($preferenceMigration);
+    $v4 = $transfer->export(1,$odoUid);
+    checkAuto($v4['version'] === 4 && $v4['fuel_preferences'] === ['primary_ref'=>2,'secondary_ref'=>1],
+        'Переносит выбор и историю по локальным номерам контуров');
+    $v4json = json_encode($v4,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+    $prefCopy = $transfer->import(1,$v4json,hash('sha256',$v4json));
+    $copyPref = $fuel->listing(1,$prefCopy['uid'],null)['fuel_preference'];
+    checkAuto($transfer->export(1,$prefCopy['uid']) === $v4 && $copyPref['primary_uid'] === null
+        && $copyPref['secondary_uid'] !== null && $copyPref['secondary_uid'] !== $odoSystem,
+        'Копия сохраняет выбор в собственных контурах, не восстанавливает снятый в активные');
+    $clear = array_replace($preference,['expected_version'=>1,'command_id'=>'odo-pref-clear','primary_uid'=>null,'secondary_uid'=>'']);
+    $fuel->change(1,$odoUid,$clear);
+    checkAuto($fuel->listing(1,$odoUid,null)['fuel_preference']['secondary_uid'] === null
+        && $transfer->export(1,$odoUid)['version'] === 3,'После очистки выбор не требуется для переноса');
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }

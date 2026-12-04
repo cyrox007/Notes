@@ -194,4 +194,14 @@ foreach ([
     catch (InvalidArgumentException $expected) {$rejected=true;}
     fuelCheck($rejected,'Файл не принимает неверный диапазон, повторный контур или чужую опору');
 }
+$v4 = array_replace($v3,['version'=>4,'fuel_preferences'=>['primary_ref'=>1,'secondary_ref'=>null]]);
+fuelCheck($codec::parse(json_encode($v4,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)) === $v4,
+    'Версия 4 принимает выбор отдельного основного контура');
+foreach ([['primary_ref'=>1,'secondary_ref'=>1],['primary_ref'=>1,'secondary_ref'=>2],
+    ['primary_ref'=>'1','secondary_ref'=>null],['primary_ref'=>null,'secondary_ref'=>null]] as $badPreference) {
+    $rejected=false;
+    try {$codec::parse(json_encode(array_replace($v4,['fuel_preferences'=>$badPreference]),JSON_THROW_ON_ERROR));}
+    catch (InvalidArgumentException $expected) {$rejected=true;}
+    fuelCheck($rejected,'Файл не принимает двойное назначение, чужую ссылку или неправильный формат');
+}
 echo "Авто: закрытые циклы, доливки, пробег и точность расхода проверены\n";

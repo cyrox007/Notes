@@ -88,6 +88,15 @@ ob_start();
         <section data-auto-fuel>
             <h3>Заправки</h3>
             <p data-auto-fuel-info></p>
+            <form data-auto-fuel-preference hidden>
+                <fieldset>
+                    <legend>Основное и дополнительное топливо</legend>
+                    <label>Основное <select name="primary_uid"></select></label>
+                    <label>Дополнительное <select name="secondary_uid"></select></label>
+                    <p>Выбор влияет на порядок показа, а не на расчёт расхода. Журналы остаются отдельными.</p>
+                    <button class="ui-button ui-button--secondary" type="submit">Сохранить выбор топлива</button>
+                </fieldset>
+            </form>
             <form data-auto-add-fuel hidden>
                 <fieldset>
                     <legend>Добавить топливную систему</legend>
