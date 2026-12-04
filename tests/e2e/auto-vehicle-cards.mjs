@@ -53,15 +53,20 @@ try {
     await addFuel.getByRole('button',{name:'Добавить систему'}).click();
     const refuel=owner.locator('[data-auto-refuel]');
     await refuel.waitFor();
-    for (const [at,qty,odo,trip,full] of [
-        ['2026-12-01T11:00','40','10000','80',true],
-        ['2026-12-02T11:00','10','10100','100',false],
-        ['2026-12-03T11:00','28','10350','250',true],
+    const distanceBasis = refuel.locator('[name=distance_basis]');
+    assert.equal(await distanceBasis.getAttribute('aria-describedby'), 'auto-distance-basis-help');
+    const help = await refuel.locator('#auto-distance-basis-help').textContent();
+    assert.match(help, /прогреве.*на бензине.*смешанный пробег.*приблизительным/);
+    for (const [at,qty,odo,trip,full,basis,expected] of [
+        ['2026-12-01T11:00','40','10000','80',true,'fuel_only',''],
+        ['2026-12-02T11:00','10','10100','100',false,'fuel_only',''],
+        ['2026-12-03T11:00','28','10350','250',true,'fuel_only','10.86 л/100 км'],
+        ['2026-12-04T11:00','15','10500','',true,'mostly_fuel','Примерно 10 л/100 км'],
     ]) {
         for (const [key,value] of Object.entries({at,quantity:qty,odometer_km:odo,trip_km:trip,cost:'950.50'})) {
             await refuel.locator('[name='+key+']').fill(value);
         }
-        await refuel.locator('[name=distance_basis]').selectOption('fuel_only');
+        await distanceBasis.selectOption(basis);
         await refuel.locator('[name=reset_confirmed]').check();
         if (full) await refuel.locator('[name=is_full]').check();
         try {
@@ -82,12 +87,12 @@ try {
         }
         await refuel.locator('[name=quantity]').waitFor();
         await owner.waitForFunction(()=>document.querySelector('[data-auto-refuel] [name=quantity]').value==='');
+        if (expected) await owner.locator('[data-auto-cycle]').filter({hasText:expected}).waitFor();
     }
-    await owner.locator('[data-auto-cycle]').filter({hasText:'10.86 л/100 км'}).waitFor();
     await owner.locator('[data-auto-refuels]').getByText(/950\.5000/).first().waitFor();
     await driver.reload();
     await driver.locator('[data-auto-list]').getByRole('button',{name:'Тестовый автопарк'}).click();
-    await driver.locator('[data-auto-cycle]').filter({hasText:'10.86 л/100 км'}).waitFor();
+    await driver.locator('[data-auto-cycle]').filter({hasText:'Примерно 10 л/100 км'}).waitFor();
     assert.equal(await driver.locator('[data-auto-refuels]').getByText(/950\.5000/).count(),0);
     const maintenance = driver.locator('[data-auto-maintenance-form]');
     await maintenance.locator('[name=kind]').selectOption('lpg_service');
