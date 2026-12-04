@@ -95,10 +95,17 @@ $registry = ModuleRegistry::discover($root . '/modules', Version::VERSION);
 runtimeCompositionAssert(array_keys($registry->all()) === $expected, 'bundled module set drifted');
 runtimeCompositionAssert($registry->resolveComposition([]) === [], 'core-only composition must remain empty');
 runtimeCompositionAssert($registry->resolveComposition($expected) === $expected, 'full composition drifted');
+$boards = $registry->get('boards');
+runtimeCompositionAssert($boards->runtimeMode() === 'isolated' && $boards->bundled()
+    && !$boards->defaultEnabled() && $boards->licenseFeature() === 'workspace.boards',
+    'boards must remain an isolated, opt-in module with its own entitlement');
 
 $exclude = trim((string) (getenv('MODULE_EXCLUDE') ?: ''));
 if ($exclude === 'core-only') {
     $composition = [];
+} elseif ($exclude === 'boards-only') {
+    $composition = $registry->resolveComposition(['boards']);
+    runtimeCompositionAssert($composition === ['boards'], 'boards pulled in an optional neighboring module');
 } elseif ($exclude === '') {
     $composition = $expected;
 } else {
@@ -209,6 +216,8 @@ $boardsActive = in_array('boards', $composition, true);
 runtimeCompositionAssert(($router->getRoute('boards') !== '') === $boardsActive
     && $capabilities->has('workspace.boards') === $boardsActive, 'boards runtime must follow module lifecycle');
 if ($boardsActive) {
+    runtimeCompositionAssert(isset($routeControllers['Modules\\Boards\\Controllers\\BoardApiController']),
+        'boards API routes were not registered');
     $mutations = array_values(array_filter($routes, static fn (array $route): bool => ($route['name'] ?? '') === 'boards_command'));
     runtimeCompositionAssert(count($mutations) === 1 && $mutations[0]['method'] === 'POST'
         && in_array(\App\Middlewares\ApiLoginRequired::class, $mutations[0]['middlewares'], true)
@@ -216,6 +225,9 @@ if ($boardsActive) {
         'boards commands must require session and CSRF');
     runtimeCompositionAssert(is_file($viewRoots['boards'] . '/index.php')
         && is_file($assetRoots['boards'] . '/boards.js'), 'boards assets/views must be owned by boards');
+} else {
+    runtimeCompositionAssert(!isset($routeControllers['Modules\\Boards\\Controllers\\BoardApiController']),
+        'disabled boards exposed API routes');
 }
 
 $workspacesActive = in_array('workspaces', $composition, true);
