@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "id": "auto",
+  "name": "Авто",
+  "version": "1.3.0-alpha.1",
+  "core": {"min":"1.3.0-alpha.1","max_exclusive":"2.0.0"},
+  "dependencies": [],
+  "capabilities": ["workspace.auto"],
+  "package": {"bundled":true,"default_enabled":false},
+  "license": {"feature":"workspace.auto"},
+  "runtime": {"mode":"isolated","entrypoint":"runtime.php"},
+  "storage_namespaces": [],
+  "database": {
+    "tables": ["auto_vehicles","auto_vehicle_assignments","auto_vehicle_events"],
+    "schemas": ["database/auto_schema.sql"],
+    "migrations": ["database/migrations/20261204_auto_vehicle_cards.sql"]
+  },
+  "background": {"account_purge_guard":"none","retention_cleanup":"none"}
+}

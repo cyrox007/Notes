@@ -54,6 +54,13 @@ $baseUrl = isset($base_url) ? rtrim((string) $base_url, '/') : '';
             </a>
         <?php endif; ?>
 
+        <?php if (!empty($access['auto'])): ?>
+            <a href="<?= $view->e($view->route('auto_vehicles_page')) ?>" class="sidebar__menu-link"<?= $activeRouteName === 'auto_vehicles_page' ? ' aria-current="page"' : '' ?> data-nav-key="auto" title="Авто">
+                <span class="sidebar__menu-icon"><i class="fa fa-car" aria-hidden="true"></i></span>
+                <span class="sidebar__menu-label">Авто</span>
+            </a>
+        <?php endif; ?>
+
         <?php if (!empty($access['calendar'])): ?>
             <a href="<?= $view->e($view->route('calendar')) ?>" class="sidebar__menu-link"<?= $activeRouteName === 'calendar' ? ' aria-current="page"' : '' ?> data-nav-key="calendar" title="Календарь">
                 <span class="sidebar__menu-icon"><i class="fa fa-calendar-o" aria-hidden="true"></i></span>
