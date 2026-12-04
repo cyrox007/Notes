@@ -36,7 +36,8 @@ final class TaskApiTokenController extends Controller
         header('Referrer-Policy: no-referrer');
         $this->render_template('@tasks/api-tokens', [
             'user' => $user,
-            'can_issue_workspace_key' => $this->canIssueWorkspaceKey($userId),
+            'can_issue_workspace_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_WORKSPACES_READ),
+            'can_issue_note_metadata_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_NOTES_METADATA_READ),
         ]);
     }
 
@@ -73,7 +74,7 @@ final class TaskApiTokenController extends Controller
             return;
         }
 
-        if ($scope === TaskApiTokenService::SCOPE_WORKSPACES_READ && !$this->canIssueWorkspaceKey($userId)) {
+        if (!$this->canIssueScope($userId, $scope)) {
             $this->respond(['error' => 'forbidden'], 403);
             return;
         }
@@ -98,11 +99,17 @@ final class TaskApiTokenController extends Controller
         $this->respond($revoked ? ['revoked' => true] : ['error' => 'not_found'], $revoked ? 200 : 404);
     }
 
-    private function canIssueWorkspaceKey(int $userId): bool
+    private function canIssueScope(int $userId, string $scope): bool
     {
-        return ModuleRuntimeLoader::isBooted()
-            && ModuleRuntimeLoader::getInstance()->capabilities()->has('workspace.workspaces')
-            && (new PermissionService())->hasPermission($userId, 'workspaces.use');
+        $modulePolicy = match ($scope) {
+            TaskApiTokenService::SCOPE_WORKSPACES_READ => ['workspace.workspaces', 'workspaces.use'],
+            TaskApiTokenService::SCOPE_NOTES_METADATA_READ => ['workspace.notes.calendar-links', 'notes.use'],
+            default => null, // Штатные области и проверка неизвестных значений остаются в сервисе ключей.
+        };
+
+        return $modulePolicy === null || (ModuleRuntimeLoader::isBooted()
+            && ModuleRuntimeLoader::getInstance()->capabilities()->has($modulePolicy[0])
+            && (new PermissionService())->hasPermission($userId, $modulePolicy[1]));
     }
 
     private function owner(Request $request): ?int

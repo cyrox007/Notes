@@ -98,7 +98,7 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             wsAssert(is_string($body) && preg_match('~^HTTP/\S+ ' . $status . '\b~', $responseHeaders[0] ?? '') === 1,
                 "$method $path: ожидался $status, получен " . ($responseHeaders[0] ?? 'нет ответа'));
             wsAssert(in_array('Content-Type: application/json; charset=utf-8', $responseHeaders, true), 'Ожидался JSON');
-            if ($base === '/api/v1/workspaces') {
+            if (in_array($base, ['/api/v1/workspaces', '/api/v1/notes'], true)) {
                 wsAssert(in_array('Cache-Control: no-store, private', $responseHeaders, true), 'Внешний ответ не кешируется');
             }
             return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
@@ -161,6 +161,36 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $keys->revoke(4, $outsider['id']);
             $keys->revoke(1, $taskKey['id']);
             echo "[OK] Внешний API Workspaces: область ключа, право, членство, квота и отзыв; DBPREFIX=$prefix
+";
+
+            $noteBase = '/api/v1/notes';
+            $noteUidExternal = 'ea' . str_repeat('2', 30);
+            $notePath = '/' . $noteUidExternal;
+            $noteForm = ['name' => 'Интеграция заметок', 'days' => '7',
+                'scope' => ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ];
+            $noteKey = $call(201, 'POST', '/', 1, $noteForm, base: $keyBase, form: true)['created'];
+            $call(401, 'GET', $notePath, actor: 1, base: $noteBase);
+            $call(401, 'GET', $roleWorkspace, bearer: $noteKey['token'], base: $external);
+            $note = $call(200, 'GET', $notePath, bearer: $noteKey['token'], base: $noteBase);
+            wsAssert($note === ['api_version' => 'v1', 'uid' => $noteUidExternal, 'title' => 'Личная заметка'],
+                'Выдача заметки должна содержать только UID и заголовок');
+            $otherNoteKey = $keys->issue(4, 'Ключ другого пользователя', 1, ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ);
+            $call(404, 'GET', $notePath, bearer: $otherNoteKey['token'], base: $noteBase);
+            $keys->revoke(4, $otherNoteKey['id']);
+            $toggleNote = $pdo->prepare('UPDATE notes SET is_deleted=? WHERE uid=?');
+            $toggleNote->execute([1, $noteUidExternal]);
+            try {
+                $call(404, 'GET', $notePath, bearer: $noteKey['token'], base: $noteBase);
+            } finally {
+                $toggleNote->execute([0, $noteUidExternal]);
+            }
+            $auditNotes = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action='notes.metadata.read' ORDER BY id");
+            $auditNotes->execute([$noteKey['id']]);
+            wsAssert(array_map('intval', $auditNotes->fetchAll(PDO::FETCH_COLUMN)) === [200, 404],
+                'Проверки заголовка заметки отражены в журнале с отдельным действием');
+            $keys->revoke(1, $noteKey['id']);
+            $call(401, 'GET', $notePath, bearer: $noteKey['token'], base: $noteBase);
+            echo "[OK] Внешний API личных заметок: только метаданные, ACL, аудит и отзыв; DBPREFIX=$prefix
 ";
 
             $roleTask = $roleWorkspace . '/shared-tasks/' . str_repeat('c', 32);

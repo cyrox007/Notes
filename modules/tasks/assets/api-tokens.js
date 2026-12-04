@@ -19,7 +19,8 @@
     const scopeNames = {
         'tasks.read': 'Только просмотр',
         'tasks.write': 'Просмотр и изменение задач',
-        'workspaces.read': 'Только просмотр рабочих пространств'
+        'workspaces.read': 'Только просмотр рабочих пространств',
+        'notes.metadata.read': 'Только названия личных заметок'
     };
     let busy = false;
 
@@ -148,7 +149,8 @@
         read: 'Просмотр задач',
         create: 'Создание задачи',
         update: 'Изменение задачи',
-        'workspaces.read': 'Просмотр рабочего пространства'
+        'workspaces.read': 'Просмотр рабочего пространства',
+        'notes.metadata.read': 'Просмотр названия личной заметки'
     };
 
     function showAudit(entries) {

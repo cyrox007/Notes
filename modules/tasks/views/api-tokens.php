@@ -19,7 +19,7 @@ ob_start();
     <header class="tasks-keys__heading">
         <div>
             <a href="<?= $view->e($view->route('tasks')) ?>" class="tasks-keys__back">← Вернуться к задачам</a>
-            <h1>Ключи доступа к задачам</h1>
+            <h1>Ключи API</h1>
             <p>Подключайте свои приложения без передачи пароля. Каждый ключ можно отозвать отдельно.</p>
         </div>
     </header>
@@ -39,6 +39,9 @@ ob_start();
                         <option value="tasks.write">Просмотр, создание и изменение задач</option>
                         <?php if (!empty($can_issue_workspace_key)): ?>
                             <option value="workspaces.read">Только просмотр рабочих пространств</option>
+                        <?php endif ?>
+                        <?php if (!empty($can_issue_note_metadata_key)): ?>
+                            <option value="notes.metadata.read">Только названия личных заметок</option>
                         <?php endif ?>
                     </select>
                 </label>

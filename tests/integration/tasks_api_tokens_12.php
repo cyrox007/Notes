@@ -120,6 +120,14 @@ apiTokenCheck($service->revoke(11, $workspace['id'])
     && $service->authenticate($workspaceAuth, $workspaceScope) === null,
     'отзыв ключа Workspaces не применился');
 
+$noteScope = ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ;
+$noteKey = $service->issue(11, 'Личные заметки', 1, $noteScope);
+$noteAuth = 'Bearer ' . $noteKey['token'];
+apiTokenCheck($service->authenticate($noteAuth, $noteScope)['token_id'] === $noteKey['id']
+    && $service->authenticate($noteAuth, $workspaceScope) === null
+    && $service->authenticate($noteAuth, TaskApiTokenService::SCOPE_READ) === null,
+    'область чтения названия заметки изолирована от Workspaces и Tasks');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {
