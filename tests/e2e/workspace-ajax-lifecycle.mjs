@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const { chromium } = createRequire(import.meta.url)('playwright');
@@ -513,7 +513,7 @@ try {
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
         console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
-    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1' || process.env.E2E_VISUAL_BOARDS_ROLES === '1') {
+    } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1' || process.env.E2E_VISUAL_BOARDS_ROLES === '1' || process.env.E2E_VISUAL_BOARDS_EXPORT === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
         const guest = await browser.newPage({viewport:{width:1280,height:800}});
@@ -548,6 +548,7 @@ try {
         const testDiscussions = process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1';
         const testHistory = process.env.E2E_VISUAL_BOARDS_HISTORY === '1';
         const testRoles = process.env.E2E_VISUAL_BOARDS_ROLES === '1';
+        const testExport = process.env.E2E_VISUAL_BOARDS_EXPORT === '1';
         if (testCollab) assert.equal((await guest.request.post(url+'/sync/',{data:{cursor:null,selection:[]}})).status(),403,
             'Синхронизация не должна обходить CSRF');
         let privateHref, sharedHref, textHref;
@@ -619,6 +620,19 @@ try {
             await waitFeedback(page,'Объект сохранён.');
             assert.equal((await guest.request.get(url+'/discussions/')).status(),404);
         }
+        if (testExport) {
+            const form = boards.locator('[data-board-object-form]');
+            await form.locator('[name="existing"]').selectOption('');
+            await form.locator('[name="kind"]').selectOption('frame');
+            await form.locator('[name="region_name"]').fill('Фрейм экспорта');
+            await form.locator('[data-board-object-save]').click();
+            await waitFeedback(page,'Объект сохранён.');
+            await form.locator('[name="existing"]').selectOption('');
+            await form.locator('[name="kind"]').selectOption('sticky');
+            await form.locator('[name="label"]').fill('Схема <версия 1>');
+            await form.locator('[data-board-object-save]').click();
+            await waitFeedback(page,'Объект сохранён.');
+        }
         const invite = boards.locator('[data-board-invite]');
         await invite.locator('[name="subject"]').fill(accountId);
         await invite.locator('[name="role"]').selectOption(testRoles ? 'viewer' : testDiscussions ? 'commenter' : 'editor');
@@ -631,9 +645,10 @@ try {
             const response = await guest.request.get(url);
             const board = await response.json();
             assert.equal(response.status(),200);
-            assert.equal(board.objects.length,4);
-            assert.ok(!board.objects[0].file_ref && !board.objects[0].file,'Имя, адрес или ссылка личного файла раскрыты участнику');
-            assert.ok(board.objects[1].file.preview_href.endsWith('?preview=1'));
+            const attachments = board.objects.filter(o=>['image','file','link'].includes(o.type));
+            assert.equal(attachments.length,4);
+            assert.ok(!attachments[0].file_ref && !attachments[0].file,'Имя, адрес или ссылка личного файла раскрыты участнику');
+            assert.ok(attachments[1].file.preview_href.endsWith('?preview=1'));
             assert.equal(await guestBoards.locator('[data-board-world] img').count(),1);
             const shared = await guest.request.get(sharedHref+'?preview=1');
             assert.equal(shared.status(),200);
@@ -693,7 +708,69 @@ try {
             await page.locator('[data-board-title]').click();
             await ownerWorld.getByText('Решённый вручную вариант',{exact:true}).waitFor();
         }
-        if (testRoles) {
+        if (testExport) {
+            const section = boards.locator('[data-board-export]');
+            const exportForm = section.locator('form');
+            const exportFile = async (format,frame='') => {
+                await exportForm.locator('[name="format"]').selectOption(format);
+                if (format!=='backup') await exportForm.locator('[name="frame"]').selectOption(frame);
+                const pending = page.waitForEvent('download',{timeout:15000});
+                await exportForm.getByRole('button',{name:'Скачать'}).click();
+                const file = await pending;
+                await waitFeedback(page,'Файл экспорта подготовлен.');
+                return readFile(await file.path());
+            };
+            await section.locator('summary').click();
+            const drawing = await (await page.request.get(url)).json();
+            const frame = drawing.objects.find(o=>o.type==='frame');
+            const svg = (await exportFile('svg')).toString();
+            assert.match(svg,/Схема &lt;версия 1&gt;/);
+            assert.ok(!/<foreignObject|<script|https?:\/\/(?!www\.w3\.org)/.test(svg),'В SVG осталась активная разметка или внешняя ссылка');
+            const frameSvg = (await exportFile('svg',frame.uid)).toString();
+            assert.match(frameSvg,/clip-path="url\(#notes-export-frame\)"/);
+            assert.notEqual(svg.match(/viewBox="([^"]+)/)[1],frameSvg.match(/viewBox="([^"]+)/)[1]);
+            if (testFiles) {
+                assert.match(svg,/href="data:image\/png;base64,/,'Доступное растровое превью не встроено');
+                const guestProjection = await (await guest.request.get(url+'/export/?format=svg')).json();
+                assert.ok(!JSON.stringify(guestProjection).includes('Личное изображение'),'Имя личного файла раскрыто экспортом');
+                assert.equal(guestProjection.objects.filter(o=>o.file?.preview_href).length,1);
+            }
+            const png = await exportFile('png',frame.uid);
+            assert.deepEqual(png.subarray(0,8),Buffer.from([137,80,78,71,13,10,26,10]));
+            assert.ok(png.readUInt32BE(16)>0 && png.readUInt32BE(20)>0 && png.length>100);
+            const pdf = await exportFile('pdf');
+            assert.ok(pdf.subarray(0,8).equals(Buffer.from('%PDF-1.4')));
+            const start = Number(pdf.toString('latin1').match(/startxref\n(\d+)/)?.[1]);
+            assert.equal(pdf.toString('ascii',start,start+4),'xref');
+            assert.match(pdf.toString('latin1'),/\/Subtype \/Image/);
+            const backup = await exportFile('backup');
+            const archived = JSON.parse(backup.toString());
+            assert.equal(archived.format,'notes.visual-board');
+            assert.equal(archived.objects.length,drawing.objects.length);
+            assert.equal((await guest.request.get(url+'/export/?format=backup')).status(),403);
+            const form = boards.locator('[data-board-import]');
+            await form.locator('xpath=..').locator('summary').click();
+            await form.locator('input[type="file"]').setInputFiles({name:'notes-board.json',mimeType:'application/json',buffer:backup});
+            await form.getByRole('button',{name:'Проверить копию'}).click();
+            await waitFeedback(page,'Копия проверена. Исходная доска не изменится.');
+            await form.getByRole('button',{name:'Создать личную доску из копии'}).click();
+            await waitFeedback(page,'Личная доска создана из копии.');
+            const ids = await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true})
+                .evaluateAll(rows=>rows.map(row=>row.dataset.uid));
+            assert.equal(ids.length,2);
+            const copyUrl = base + '/api/boards/' + ids.find(id=>id!==uid);
+            const restored = await (await page.request.get(copyUrl)).json();
+            assert.deepEqual(restored.objects,drawing.objects);
+            assert.equal((await guest.request.get(copyUrl+'/export/?format=svg')).status(),404);
+            await boards.locator('[data-board-list] button[data-uid="'+uid+'"]').click();
+            await boards.getByRole('button',{name:'Отозвать доступ'}).click();
+            await waitFeedback(page,'Доступ отозван.');
+            assert.equal((await guest.request.get(url+'/export/?format=svg')).status(),404);
+            assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+            assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
+            assert.deepEqual(errors,[]);
+            console.log('Visual Boards export: real PNG/SVG/PDF downloads, frame, validated backup/import and revoke; Chromium '+browser.version());
+        } else if (testRoles) {
             const panel = guestBoards.locator('[data-board-discussions]');
             const creation = panel.locator('[data-board-thread-create]');
             const source = (await (await page.request.get(url)).json()).objects[0].uid;

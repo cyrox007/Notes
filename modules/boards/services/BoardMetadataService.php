@@ -5,6 +5,7 @@ namespace Modules\Boards\Services;
 
 use App\Services\AccountStateTransaction;
 use App\Services\PermissionService;
+use App\Services\LicenseService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
 use Core\ModuleCapabilityRegistry;
@@ -100,6 +101,69 @@ final class BoardMetadataService
             $board['objects'] = $objects;
         }
         return $board;
+    }
+
+    /** Return a fresh authorized projection; portable backups are owner-only. */
+    public function forExport(int $actor, string $uid, string $format): array
+    {
+        if (!in_array($format,['png','svg','pdf','backup'],true)) throw new InvalidArgumentException('Неизвестный формат экспорта');
+        $board = $this->show($actor,$uid);
+        if ($board['state'] === 'deleted' || $this->readableBoard($actor,$uid)['state'] === 'deleted') {
+            throw new DomainException('Доска не найдена или недоступна',404);
+        }
+        if ($format !== 'backup') return ['title'=>$board['title'],'version'=>$board['version'],'objects'=>$board['objects']];
+        if ($board['access_role'] !== 'owner') throw new DomainException('Недостаточно прав для резервной копии',403);
+        $objects = [];
+        foreach ($board['objects'] as $object) {
+            if (BoardObjectService::isFileType($object['type']) && !isset($object['file_ref'])) {
+                throw new InvalidArgumentException('В доске есть недоступный файл; копия не создана');
+            }
+            unset($object['file']);
+            $objects[] = $object;
+        }
+        $backup = ['format'=>'notes.visual-board','version'=>1,'title'=>$board['title'],
+            'objects'=>$objects,'files_scope'=>$this->filesScope($objects)];
+        $this->limitBackup($backup);
+        return $backup;
+    }
+
+    /** Preview never inserts a board or reserves a target UID. */
+    public function previewImport(int $actor, array $backup): array
+    {
+        $this->authorize($actor);
+        $snapshot = $this->validateBackup($backup);
+        $this->requireFiles($actor,$snapshot['objects']);
+        return ['title'=>$snapshot['title'],'object_count'=>count($snapshot['objects']),
+            'file_count'=>count(array_column($snapshot['objects'],'file_ref')),
+            'expected_hash'=>(new MutationCommandStore())->requestHash($snapshot)];
+    }
+
+    private function filesScope(array $objects): ?string
+    {
+        if (array_column($objects,'file_ref') === []) return null;
+        return hash('sha256','notes.boards.files.v1:' . (new LicenseService($this->db()))->installationId());
+    }
+
+    private function limitBackup(array $backup): void
+    {
+        // Leave headroom for the command envelope in Core Request's default JSON limit.
+        if (strlen(json_encode($backup,JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) > 900000) {
+            throw new InvalidArgumentException('Копия доски превышает допустимый размер');
+        }
+    }
+
+    private function validateBackup(array $backup): array
+    {
+        $this->limitBackup($backup);
+        if (count($backup) !== 5 || array_diff(['format','version','title','objects','files_scope'],array_keys($backup))
+            || $backup['format'] !== 'notes.visual-board' || $backup['version'] !== 1 || !is_string($backup['title'])
+            || !$this->validText($title = trim($backup['title']),160) || $title === '' || !is_array($backup['objects'])) {
+            throw new InvalidArgumentException('Неподдерживаемый или некорректный формат копии доски');
+        }
+        $objects = BoardObjectService::normalizeSnapshot($backup['objects']);
+        $scope = $this->filesScope($objects);
+        if ($scope !== $backup['files_scope']) throw new InvalidArgumentException('Ссылки на файлы из другой установки недоступны');
+        return ['format'=>'notes.visual-board','version'=>1,'title'=>$title,'objects'=>$objects,'files_scope'=>$scope];
     }
 
     /** Short-lived presence. The only persisted state remains the existing command/version path. */
@@ -206,7 +270,7 @@ final class BoardMetadataService
         ?int $expectedVersion = null, ?string $title = null, ?string $copyUid = null,
         ?int $subject = null, ?string $role = null, ?string $invitation = null,
         ?array $object = null, ?string $objectUid = null, ?array $objectBatch = null, ?array $removeUids = null,
-        ?string $thread = null, ?string $anchor = null, ?string $comment = null, ?int $checkpointVersion = null): array
+        ?string $thread = null, ?string $anchor = null, ?string $comment = null, ?int $checkpointVersion = null, ?array $backup = null, ?string $previewHash = null): array
     {
         $this->validUid($uid);
         $accessActions = ['invite','accept','revoke_invitation','revoke_member'];
@@ -214,7 +278,8 @@ final class BoardMetadataService
         $editorAction = $action === 'rename' || $objectAction;
         $discussionAction = in_array($action,BoardDiscussionService::ACTIONS,true);
         $historyAction = in_array($action,['checkpoint_create','checkpoint_copy'],true);
-        if (!in_array($action, ['create','rename','duplicate','archive','restore','delete','object_save','object_remove','object_batch','object_patch','checkpoint_create','checkpoint_copy',...$accessActions,...BoardDiscussionService::ACTIONS], true)
+        $newBoard = in_array($action,['create','import_board'],true);
+        if (!in_array($action, ['create','import_board','rename','duplicate','archive','restore','delete','object_save','object_remove','object_batch','object_patch','checkpoint_create','checkpoint_copy',...$accessActions,...BoardDiscussionService::ACTIONS], true)
             || (($action === 'object_save') !== ($object !== null))
             || (in_array($action, ['object_batch','object_patch'], true) !== ($objectBatch !== null))
             || (($action === 'object_patch') !== ($removeUids !== null))
@@ -227,11 +292,14 @@ final class BoardMetadataService
             || (($action === 'invite') !== ($role !== null))
             || ($role !== null && !in_array($role, BoardAccessService::ROLES, true))
             || (($action === 'accept') !== ($invitation !== null))
-            || ($action === 'create' ? $expectedVersion !== null : ($expectedVersion ?? 0) < 1)
+            || ($newBoard ? $expectedVersion !== null : ($expectedVersion ?? 0) < 1)
             || in_array($action, ['create','rename'], true) !== ($title !== null)
             || in_array($action,['duplicate','checkpoint_copy'],true) !== ($copyUid !== null)
             || (($action === 'checkpoint_copy') !== ($checkpointVersion !== null))
-            || ($checkpointVersion !== null && $checkpointVersion < 1)) throw new InvalidArgumentException('Некорректная команда доски');
+            || ($checkpointVersion !== null && $checkpointVersion < 1)
+            || (($action === 'import_board') !== ($backup !== null))
+            || (($action === 'import_board') !== ($previewHash !== null))
+            || ($previewHash !== null && preg_match('/^[a-f0-9]{64}$/D',$previewHash) !== 1)) throw new InvalidArgumentException('Некорректная команда доски');
         if ($title !== null && (!$this->validText($title = trim($title), 160) || $title === '')) {
             throw new InvalidArgumentException('Название: от 1 до 160 символов');
         }
@@ -250,13 +318,22 @@ final class BoardMetadataService
         if ($anchor !== null) $objects::uid($anchor);
         if ($comment !== null) $comment = BoardDiscussionService::text($comment);
         $commands = new MutationCommandStore();
+        $snapshot = null;
+        if ($backup !== null) {
+            $this->authorize($actor);
+            $snapshot = $this->validateBackup($backup);
+            if (!hash_equals($commands->requestHash($snapshot),$previewHash)) {
+                throw new InvalidArgumentException('Копия изменилась: проверьте её ещё раз');
+            }
+        }
         $hash = $commands->requestHash(['uid'=>$uid,'title'=>$title,'copy_uid'=>$copyUid,'version'=>$expectedVersion]
             + (in_array($action, $accessActions, true) ? ['subject'=>$subject,'role'=>$role,'invitation'=>$invitation] : [])
             + ($objectAction ? ['object'=>$object,'object_uid'=>$objectUid] : [])
             + ($objectBatch === null ? [] : ['objects'=>$objectBatch])
             + ($removeUids === null ? [] : ['remove_uids'=>$removeUids])
             + ($discussionAction ? ['thread'=>$thread,'anchor'=>$anchor,'comment'=>$comment] : [])
-            + ($checkpointVersion === null ? [] : ['checkpoint_version'=>$checkpointVersion]));
+            + ($checkpointVersion === null ? [] : ['checkpoint_version'=>$checkpointVersion])
+            + ($previewHash === null ? [] : ['expected_hash'=>$previewHash]));
         $this->db()->beginTransaction();
         try {
             (new AccountStateTransaction($this->db()))->lockAccounts($subject === null ? [$actor] : [$actor,$subject], false);
@@ -266,7 +343,7 @@ final class BoardMetadataService
             $locked = [];
             foreach ($uids as $targetUid) $locked[$targetUid] = $this->lockedBoard($actor, $targetUid, $targetUid === $uid && ($editorAction || $discussionAction || $action === 'accept'));
             $row = $locked[$uid];
-            if ($action !== 'create' && $row === null) throw new DomainException('Доска не найдена или недоступна', 404);
+            if (!$newBoard && $row === null) throw new DomainException('Доска не найдена или недоступна', 404);
             $copy = $copyUid === null ? null : $locked[$copyUid];
             $member = null;
             if ($row !== null && (int) $row['owner_user_id'] !== $actor) {
@@ -305,7 +382,7 @@ final class BoardMetadataService
                 $out = $commands->storedResponse($receipt['record']);
             } elseif ($action === 'accept' && $inviteRole === null) {
                 throw new DomainException('Доска не найдена или недоступна', 404);
-            } elseif ($row !== null && $action !== 'create' && (int) $row['version'] !== $expectedVersion) {
+            } elseif ($row !== null && !$newBoard && (int) $row['version'] !== $expectedVersion) {
                 $out = ['success'=>false,'error'=>'version_conflict','current_version'=>(int) $row['version']];
                 $commands->complete($this->db(), (int) $receipt['record']['id'], $receipt['token'],
                     MutationCommandStore::STATUS_CONFLICT, $out, (int) $row['version']);
@@ -331,16 +408,18 @@ final class BoardMetadataService
                     }
                     $this->db()->execute('UPDATE visual_boards SET version=version+1 WHERE uid=:uid', [':uid'=>$uid]);
                     $state = 'active';
-                } elseif ($action === 'create' || $action === 'duplicate') {
+                } elseif ($newBoard || $action === 'duplicate') {
                     if ($action === 'duplicate' && $row['lifecycle_state'] !== 'active') {
                         throw new DomainException('Дублировать можно только активную доску', 409);
                     }
-                    if (($action === 'create' && $row !== null) || $copy !== null) {
+                    if (($newBoard && $row !== null) || $copy !== null) {
                         throw new DomainException('Идентификатор доски занят', 409);
                     }
                     $target = $copyUid ?? $uid;
+                    if ($snapshot !== null) $this->requireFiles($actor,$snapshot['objects']);
                     $this->db()->execute('INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(:uid,:owner,:title)',
-                        [':uid'=>$target, ':owner'=>$actor, ':title'=>$title ?? $row['title']]);
+                        [':uid'=>$target, ':owner'=>$actor, ':title'=>$title ?? $snapshot['title'] ?? $row['title']]);
+                    if ($snapshot !== null) $objects->putBatch($uid,$snapshot['objects']);
                     if ($action === 'duplicate') $objects->copy($uid,$target);
                     $version = 1;
                     $state = 'active';
