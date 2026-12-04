@@ -298,8 +298,89 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     }
     scope.listen(maintenanceForm, 'submit', event => { event.preventDefault(); void changeMaintenance(); });
     scope.listen(maintenanceMore, 'click', () => void loadMaintenance(maintenanceCar, true).catch(e => notify(e.message)));
+    const reportForm = find('report-form'), reportResult = find('report-result'), reportStatus = find('report-status');
+    let reportSequence = 0;
+    function clearReport(reset = false) {
+        reportSequence++;
+        reportResult.replaceChildren();
+        reportStatus.textContent = '';
+        if (reset) reportForm.reset();
+    }
+    const reportMoney = (summary, currency) => (
+        summary.known_total == null ? 'суммы не указаны' : summary.known_total + ' ' + currency
+    ) + (summary.missing ? ' · без суммы: ' + summary.missing : '');
+    function reportDate(value, zone) {
+        return new Date(value.replace(' ', 'T') + 'Z').toLocaleString('ru-RU', {timeZone:zone});
+    }
+    async function loadReport() {
+        const uid = selected?.vehicle.uid;
+        if (!uid) return;
+        const n = ++reportSequence;
+        reportResult.replaceChildren();
+        reportStatus.textContent = 'Готовим отчёт…';
+        try {
+            const data = await request(route('reportUrl',uid) + '?' + new URLSearchParams(new FormData(reportForm)));
+            if (n !== reportSequence || selected?.vehicle.uid !== uid) return;
+            reportForm.elements.from.value = data.from;
+            reportForm.elements.to.value = data.to;
+            reportForm.elements.from.max = reportForm.elements.to.max = data.today;
+            reportStatus.textContent = data.from + ' — ' + data.to + ' · ' + data.time_zone;
+            const o = data.odometer;
+            const km = meters => (Number(meters)/1000).toLocaleString('ru-RU', {maximumFractionDigits:3}) + ' км';
+            const vehicleDistance = o.distance_m == null
+                ? (o.consistent ? 'Недостаточно показаний одометра' : 'Показания одометра противоречат друг другу')
+                : km(o.distance_m) + ' между показаниями ' + reportDate(o.first_at,data.time_zone)
+                    + ' и ' + reportDate(o.last_at,data.time_zone);
+            reportResult.append(element('p','Общий пробег: ' + vehicleDistance + '. Показаний: ' + o.samples + '.'));
+            const fuelSummary = element('ul','');
+            for (const fuel of data.fuels) {
+                const c = fuel.cycle, text = fuel.title + ' · ' + fuelNames[fuel.fuel_type] + ' · '
+                    + (fuel.filled_milli == null ? 'несовместимые единицы' : 'заправлено '
+                        + Number(fuel.filled_milli)/1000 + ' ' + fuelUnits[fuel.fuel_unit])
+                    + ' · записей: ' + fuel.refuels;
+                const line = element('li',text);
+                const cycle = c.rate_l_100km == null ? c.reason : (c.quality === 'estimate' ? 'Оценка: ' : 'Измерено: ')
+                    + c.rate_l_100km + ' л/100 км · ' + c.reason
+                    + (c.open_cycle ? ' · текущий цикл не закрыт' : '');
+                line.append(element('p',cycle));
+                if (fuel.expenses && data.finance) {
+                    line.append(element('p','Оплачено: ' + reportMoney(fuel.expenses,data.finance.currency)));
+                    if (fuel.measured_cycle_cost_per_100km != null) {
+                        line.append(element('p','Учтённая стоимость топлива в измеренном цикле: '
+                            + fuel.measured_cycle_cost_per_100km + ' ' + data.finance.currency + '/100 км'));
+                    }
+                }
+                fuelSummary.append(line);
+            }
+            reportResult.append(fuelSummary.children.length ? fuelSummary : element('p','Заправок за период нет.'));
+            if (data.finance) {
+                const f = data.finance;
+                reportResult.append(
+                    element('h4','Учтённые расходы'),
+                    element('p','Всего: ' + reportMoney(f.total,f.currency)),
+                    element('p','Заправки: ' + reportMoney(f.fuel,f.currency)),
+                    element('p','Обслуживание: ' + reportMoney(f.maintenance,f.currency)),
+                    element('p','Учтённые расходы на километр: ' + (f.recorded_cost_per_km == null
+                        ? 'недостаточно показаний или сумм' : f.recorded_cost_per_km + ' ' + f.currency + '/км')
+                        + '. Не полная себестоимость поездок.')
+                );
+                const categories = element('ul','');
+                for (const [kind, amounts] of Object.entries(f.maintenance_by_kind)) {
+                    categories.append(element('li',(maintenanceLabels[kind] || 'Другие расходы') + ': '
+                        + reportMoney(amounts,f.currency)));
+                }
+                if (categories.children.length) reportResult.append(categories);
+            }
+        } catch (error) {
+            if (n !== reportSequence) return;
+            reportResult.replaceChildren();
+            reportStatus.textContent = error.message;
+        }
+    }
+    scope.listen(reportForm,'submit', event => {event.preventDefault(); void loadReport();});
     async function show(uid, before = 0) {
         const n = ++sequence;
+        if (!before) clearReport(selected?.vehicle.uid !== uid);
         try {
             const data = await request(route('showUrl', uid) + '?before=' + before);
             if (n !== sequence) return;
@@ -343,6 +424,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 selected = null; detail.hidden = true; fuelCar = null; fuelSequence++;
                 fuelRows.replaceChildren(); find('cycle').textContent = '';
                 clearMaintenance();
+                clearReport(true);
                 find('title').textContent = ''; find('history').replaceChildren(); find('members').replaceChildren();
             }
             throw error;

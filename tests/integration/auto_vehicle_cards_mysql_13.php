@@ -154,6 +154,22 @@ foreach (['', 'auto_'] as $prefix) {
         'odometer_km'=>'10005','uid'=>str_repeat('6',32),'command_id'=>'auto-maint-v-fuel'])));
     checkAuto(count($maintenance->listing(1,$uid,0)['entries']) === 1
         && count($fuel->listing(1,$uid,$system)['refuels']) === 3, 'Нет дублей расходов и заправок');
+    $report = new \Modules\Auto\Services\VehicleReportService($db);
+    $reportNow = new DateTimeImmutable('2026-12-04T20:00:00Z');
+    $ownerReport = $report->listing(1,$uid,'2026-12-01','2026-12-03',$reportNow);
+    checkAuto($ownerReport['odometer']['distance_m'] === 350000
+        && $ownerReport['finance']['total']['known_total'] === '4052.0000'
+        && $ownerReport['fuels'][0]['measured_cycle_cost_per_100km'] === '543.14',
+        'Отчёт объединяет только текущий автомобиль и ровно один раз учитывает расходы');
+    $driverReport = $report->listing(4,$uid,'2026-12-01','2026-12-03',$reportNow);
+    checkAuto(!isset($driverReport['finance']) && !isset($driverReport['fuels'][0]['expenses'])
+        && $driverReport['fuels'][0]['cycle']['rate_l_100km'] === 10.86,
+        'Водитель видит пробег и расход, а не суммы или коэффициент стоимости');
+    checkAuto($report->listing(1,$personal,'2026-12-01','2026-12-03',$reportNow)['odometer']['samples'] === 0,
+        'Отчёт не смешивает автомобили');
+    rejectAuto(404, fn () => $report->listing(2,$uid,'2026-12-01','2026-12-03',$reportNow));
+    rejectAuto(422, fn () => $report->listing(1,$uid,'2025-12-01','2026-12-03',$reportNow));
+    rejectAuto(422, fn () => $report->listing(1,$uid,'2026-12-03','2026-12-02',$reportNow));
     $sources = new \Core\ModuleCapabilityRegistry();
     $fileSource = new class implements \Core\WorkspaceCalendarLinkTargetProvider {
         public bool $revoked = false;

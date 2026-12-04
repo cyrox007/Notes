@@ -14,6 +14,7 @@ use Modules\Auto\Services\FuelJournalService;
 use Modules\Auto\Services\MaintenanceJournalService;
 use Modules\Auto\Services\MaintenanceLinkService;
 use Modules\Auto\Services\VehicleService;
+use Modules\Auto\Services\VehicleReportService;
 use Throwable;
 
 final class VehicleController extends Controller
@@ -107,6 +108,18 @@ final class VehicleController extends Controller
             $body = $request->rawJson();
             if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
             return (new MaintenanceLinkService(DatabaseManager::getInstance()))->change($actor, $uid, $entry, $body);
+        });
+    }
+
+    public function report(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid): array {
+            $from = $request->get('from');
+            $to = $request->get('to');
+            if (($from !== null && !is_string($from)) || ($to !== null && !is_string($to))) {
+                throw new InvalidArgumentException('Некорректный диапазон отчёта');
+            }
+            return (new VehicleReportService(DatabaseManager::getInstance()))->listing($actor,$uid,$from,$to);
         });
     }
 

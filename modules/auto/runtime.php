@@ -17,6 +17,7 @@ require_once __DIR__ . '/services/MaintenanceJournalService.php';
 require_once __DIR__ . '/services/MaintenanceLinkService.php';
 require_once __DIR__ . '/services/MaintenanceReminderService.php';
 require_once __DIR__ . '/services/VehicleService.php';
+require_once __DIR__ . '/services/VehicleReportService.php';
 require_once __DIR__ . '/controllers/VehicleController.php';
 require_once __DIR__ . '/AutoRuntimeProvider.php';
 return new \Modules\Auto\AutoRuntimeProvider();

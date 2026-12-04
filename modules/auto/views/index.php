@@ -8,6 +8,7 @@ ob_start();
          data-show-url="<?= $view->e($view->route('auto_vehicle_show', ['uid'=>'VEHICLE_UID'])) ?>"
          data-fuel-url="<?= $view->e($view->route('auto_fuel_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-maintenance-url="<?= $view->e($view->route('auto_maintenance_list', ['uid'=>'VEHICLE_UID'])) ?>"
+         data-report-url="<?= $view->e($view->route('auto_vehicle_report', ['uid'=>'VEHICLE_UID'])) ?>"
          data-maintenance-links-url="<?= $view->e($view->route('auto_maintenance_links', ['uid'=>'VEHICLE_UID','entry'=>'ENTRY_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('auto_vehicle_command', ['uid'=>'VEHICLE_UID'])) ?>">
     <header class="module-page-header"><h1>Авто</h1></header>
@@ -127,6 +128,16 @@ ob_start();
                 </form>
                 <ul data-auto-maintenance-link-results></ul>
             </section>
+        </section>
+        <section>
+            <h3>Отчёт по автомобилю</h3>
+            <form data-auto-report-form>
+                <label>С <input name="from" type="date"></label>
+                <label>По <input name="to" type="date"></label>
+                <button class="ui-button ui-button--secondary" type="submit">Показать отчёт</button>
+            </form>
+            <p data-auto-report-status role="status"></p>
+            <div data-auto-report-result></div>
         </section>
         <h3>История машины</h3>
         <ul data-auto-history aria-live="polite"></ul>

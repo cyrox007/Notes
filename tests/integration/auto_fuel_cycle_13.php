@@ -6,6 +6,8 @@ require_once dirname(__DIR__, 2) . '/modules/auto/services/FuelCycle.php';
 require_once dirname(__DIR__, 2) . '/modules/auto/services/JournalInput.php';
 use Modules\Auto\Services\FuelCycle;
 use Modules\Auto\Services\JournalInput;
+require_once dirname(__DIR__, 2) . '/modules/auto/services/VehicleReportService.php';
+use Modules\Auto\Services\VehicleReportService;
 
 function fuelCheck(bool $okay, string $test): void
 {
@@ -50,4 +52,38 @@ foreach ([fn () => JournalInput::date('2027-02-29', 'UTC'), fn () => JournalInpu
     try { $invalid(); } catch (InvalidArgumentException $expected) { $rejected = true; }
     fuelCheck($rejected, 'Несуществующая дата, отрицательная сумма или лишняя точность отклоняются');
 }
+$reportEntries = array_map(static fn(array $entry): array => $entry + [
+    'system_uid'=>'fuel-a','system_title'=>'Газ','fuel_type'=>'lpg','cost_amount'=>'100.0000','currency_code'=>'RUB',
+], [$first,$partial,$last]);
+$workRow = ['kind'=>'repair','occurred_at'=>'2026-12-02 12:00:00','odometer_m'=>10100000,
+    'cost_amount'=>'50.5000','currency_code'=>'RUB'];
+$r = VehicleReportService::summary($reportEntries,[$workRow],true,'RUB');
+fuelCheck($r['odometer']['distance_m'] === 350000 && $r['finance']['total']['known_total'] === '350.5000'
+    && $r['finance']['recorded_cost_per_km'] === '1.00'
+    && $r['fuels'][0]['measured_cycle_cost_per_100km'] === '57.14',
+    'Стоимость первого чека не входит в измеренный цикл; общие расходы считаются один раз');
+$entriesNoCost = $reportEntries;
+$entriesNoCost[1]['cost_amount'] = null;
+$m = VehicleReportService::summary($entriesNoCost,[$workRow],true,'RUB');
+fuelCheck($m['finance']['total']['missing'] === 1 && $m['finance']['total']['known_total'] === '250.5000'
+    && $m['finance']['recorded_cost_per_km'] === null && $m['fuels'][0]['measured_cycle_cost_per_100km'] === null,
+    'Неизвестный платёж не превращается в ноль и не даёт точную цену километра');
+$entriesMixed = $reportEntries;
+$entriesMixed[1]['distance_basis'] = 'mostly_fuel';
+$cng = array_replace($reportEntries[0],['system_uid'=>'fuel-b','fuel_type'=>'cng',
+    'fuel_unit'=>'kg','quantity_milli'=>1000]);
+$restricted = VehicleReportService::summary([...$entriesMixed,$cng],[$workRow],false,'RUB');
+fuelCheck(!isset($restricted['finance']) && !isset($restricted['fuels'][0]['expenses'])
+    && $restricted['fuels'][0]['cycle']['quality'] === 'estimate' && $restricted['fuels'][1]['cycle']['rate_l_100km'] === null
+    && $restricted['fuels'][1]['fuel_unit'] === 'kg' && $restricted['fuels'][1]['filled_milli'] === 1000,
+    'Объёмы CNG отдельны, оценка не становится измерением и не раскрывает стоимость');
+$onlyWork = VehicleReportService::summary([],[$workRow],true,'RUB');
+fuelCheck($onlyWork['odometer']['distance_m'] === null && $onlyWork['finance']['recorded_cost_per_km'] === null,
+    'Одного показания одометра недостаточно');
+$inconsistent = VehicleReportService::summary($reportEntries,[array_replace($workRow,['odometer_m'=>10100001])],true,'RUB');
+fuelCheck(!$inconsistent['odometer']['consistent'] && $inconsistent['finance']['recorded_cost_per_km'] === null,
+    'Разный одометр одной минуты исключает коэффициент');
+$mismatch = VehicleReportService::summary($reportEntries,[array_replace($workRow,['currency_code'=>'USD'])],true,'RUB');
+fuelCheck($mismatch['finance']['total']['known_total'] === '300.0000' && $mismatch['finance']['total']['missing'] === 1,
+    'Неподдержанную валюту не складываем');
 echo "Авто: закрытые циклы, доливки, пробег и точность расхода проверены\n";
