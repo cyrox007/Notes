@@ -12,7 +12,10 @@ use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
 use Core\Router;
+use Core\ScopedApiRead;
+use Core\ScopedApiTokenProvider;
 use InvalidArgumentException;
+use Modules\Notes\NotesCalendarLinkProvider;
 use RuntimeException;
 
 final class NoteController extends Controller
@@ -23,6 +26,15 @@ final class NoteController extends Controller
         'created_note' => 'notes.created_note',
         'updated_note' => 'notes.updated_note',
     ];
+
+    /** Только заголовок личной заметки, без расшифровки и связей. */
+    public function readMetadataExternal(Request $request, string $uid): void
+    {
+        ScopedApiRead::run($request, ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ, static function (int $actor) use ($uid): array {
+            $note = (new NotesCalendarLinkProvider())->resolveCalendarLinkTarget($actor, $uid);
+            return ['uid' => $note['uid'], 'title' => $note['title']];
+        });
+    }
 
     public function index(Request $request): void
     {

@@ -48,6 +48,10 @@ final class NotesRuntimeProvider implements ModuleRuntimeProvider
 
     public function registerRoutes(Router $router): void
     {
+        $router->group('/api/v1/notes')
+            ->add('GET', '/{str:uid}', [NoteController::class, 'readMetadataExternal'], [], 'api_v1_note_metadata')
+            ->endGroup();
+
         $router->group('/notes')
             ->add('GET', '/', [NoteController::class, 'index'], [LoginRequared::class, RequireNotesUse::class], 'notes')
             ->add('POST', '/', [NoteController::class, 'create'], [LoginRequared::class, RequireNotesUse::class, EnforceNoteCreatePolicy::class], 'note_create')
