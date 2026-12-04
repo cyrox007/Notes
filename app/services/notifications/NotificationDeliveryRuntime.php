@@ -21,7 +21,10 @@ require_once __DIR__ . '/CurlWebPushHttpTransport.php';
 require_once __DIR__ . '/WebPushNotificationChannel.php';
 require_once __DIR__ . '/NotificationDeliveryActionLinks.php';
 
+use App\Services\LicenseModuleEntitlementService;
+use App\Services\LicenseService;
 use Core\DatabaseManager;
+use Core\ORM;
 use DateTimeImmutable;
 use DateTimeZone;
 
@@ -46,6 +49,7 @@ final class NotificationDeliveryRuntime
     public function run(string $workerId, int $limit = 20): array
     {
         $this->publishPendingMessenger($limit);
+        $this->publishDueAutoMaintenance($limit);
         return $this->worker()->run($workerId, $limit);
     }
 
@@ -107,6 +111,25 @@ final class NotificationDeliveryRuntime
         } catch (\Throwable) {
             // Отказ источника не прерывает обработку остальных каналов и модулей.
             error_log('Восстановление исходящих событий Messenger отложено');
+        }
+    }
+
+    /** Авто подключается к штатному проходу, без отдельного cron и без обхода лицензии. */
+    private function publishDueAutoMaintenance(int $limit): void
+    {
+        $path = dirname(__DIR__, 3) . '/modules/auto/runtime.php';
+        if (!is_file($path) || $limit < 1 || $limit > 100) return;
+        try {
+            $enabled = ORM::fromTable($this->db,'module_lifecycle','m','m.module_id')
+                ->where('m.module_id','=','auto')->where('m.effective_state','=','enabled')->firstRow();
+            if ($enabled === null || !(new LicenseModuleEntitlementService(new LicenseService($this->db)))->isFeatureEntitled('workspace.auto')) return;
+            require_once $path;
+            require_once __DIR__ . '/NotificationService.php';
+            require_once __DIR__ . '/DatabaseNotificationStore.php';
+            (new \Modules\Auto\Services\MaintenanceReminderService($this->db,
+                new NotificationService(new DatabaseNotificationStore($this->db))))->run($limit);
+        } catch (\Throwable) {
+            error_log('Проверка сроков обслуживания Авто отложена');
         }
     }
 

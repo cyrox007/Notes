@@ -148,6 +148,80 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         maintenanceMore = find('maintenance-more'), maintenanceInfo = find('maintenance-info');
     let maintenanceCar = null, maintenanceCursor = null, maintenanceSequence = 0, pendingMaintenance = null;
     const maintenanceLabels = Object.fromEntries([...maintenanceForm.elements.kind.options].map(o => [o.value, o.textContent]));
+    const linkPanel = find('maintenance-links'), linkStatus = find('maintenance-links-info'),
+        linkList = find('maintenance-links-list'), linkSearch = find('maintenance-link-search'),
+        linkResults = find('maintenance-link-results');
+    const linkKind = {file:'Файл', event:'Событие календаря'};
+    let selectedEntry = null, linkSequence = 0, pendingLink = null;
+    const linkRoute = (uid, entry) => route('maintenanceLinksUrl', uid).replace('ENTRY_UID', entry);
+    const basePath = root.dataset.maintenanceUrl.split('/api/auto/')[0];
+    function clearLinks() {
+        selectedEntry = null; linkSequence++;
+        linkPanel.hidden = linkSearch.hidden = true;
+        linkStatus.textContent = '';
+        linkList.replaceChildren(); linkResults.replaceChildren(); linkSearch.reset();
+    }
+    function linkRow(item, action) {
+        const row = element('li', linkKind[item.kind] + ' · ');
+        const anchor = element('a', item.title);
+        anchor.href = basePath + item.href;
+        row.append(anchor);
+        if (action) {
+            const button = element('button', action === 'add' ? 'Привязать' : 'Убрать связь');
+            scope.listen(button, 'click', () => void changeLink(action, item));
+            row.append(' ', button);
+        }
+        return row;
+    }
+    async function loadLinks(uid, entry, search = null) {
+        const n = ++linkSequence;
+        const params = search ? '?' + new URLSearchParams(search) : '';
+        linkStatus.textContent = 'Загружаем связи…';
+        try {
+            const data = await request(linkRoute(uid, entry) + params);
+            if (n !== linkSequence || maintenanceCar !== uid || selectedEntry !== entry) return;
+            linkStatus.textContent = '';
+            if (search) {
+                linkResults.replaceChildren(...data.items.map(item => linkRow(item, 'add')));
+                if (!linkResults.children.length) linkResults.append(element('li','Доступные результаты не найдены.'));
+                return;
+            }
+            linkList.replaceChildren(...data.items.map(item => linkRow(item,data.can_edit ? 'remove' : null)));
+            if (!linkList.children.length) linkList.append(element('li','Доступных связей пока нет.'));
+            linkSearch.elements.kind.replaceChildren(...data.kinds.map(kind => new Option(linkKind[kind],kind)));
+            linkSearch.hidden = !data.can_edit || !data.kinds.length;
+        } catch (error) {
+            if (n !== linkSequence) return;
+            linkResults.replaceChildren();
+            if ([403,404].includes(error.status)) {
+                linkList.replaceChildren();
+                linkSearch.hidden = true;
+            }
+            linkStatus.textContent = error.message;
+        }
+    }
+    async function changeLink(action, item) {
+        const uid = maintenanceCar, entry = selectedEntry;
+        if (!uid || !entry || busy || selected?.vehicle.uid !== uid) return;
+        const key = JSON.stringify([uid,entry,action,item.kind,item.uid]);
+        if (pendingLink?.key !== key) pendingLink = {key,body:{action,kind:item.kind,target_uid:item.uid,command_id:id()}};
+        busy = true;
+        try {
+            await request(linkRoute(uid,entry),pendingLink.body);
+            pendingLink = null;
+            if (maintenanceCar === uid && selectedEntry === entry) {
+                linkResults.replaceChildren();
+                await loadLinks(uid,entry);
+            }
+        } catch (error) {
+            if (error.status && error.status < 500) pendingLink = null;
+            if (maintenanceCar === uid && selectedEntry === entry) linkStatus.textContent = error.message;
+        } finally { busy = false; }
+    }
+    scope.listen(linkSearch, 'submit', event => {
+        event.preventDefault();
+        if (maintenanceCar && selectedEntry) void loadLinks(maintenanceCar, selectedEntry, Object.fromEntries(new FormData(linkSearch)));
+    });
     function clearMaintenance(uid = null) {
         maintenanceCar = uid;
         maintenanceCursor = null;
@@ -156,9 +230,11 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         maintenanceRows.replaceChildren();
         maintenanceInfo.textContent = '';
         maintenanceForm.reset();
+        clearLinks();
     }
     async function loadMaintenance(uid, append = false) {
         if (maintenanceCar !== uid) clearMaintenance(uid);
+        else if (!append) clearLinks();
         const n = ++maintenanceSequence;
         if (!append) maintenanceInfo.textContent = 'Загружаем записи…';
         try {
@@ -176,8 +252,17 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 const distance = row.due_odometer_m != null
                     ? ' · срок на ' + Number(row.due_odometer_m) / 1000 + ' км' + (row.due_by_distance ? ' (наступил)' : '') : '';
                 const author = row.actor_user_id ? ' · автор #' + row.actor_user_id : '';
-                maintenanceRows.append(element('li', when + ' · ' + maintenanceLabels[row.kind] + ' · ' + row.title
-                    + ' · одометр ' + Number(row.odometer_m) / 1000 + ' км' + money + date + distance + author));
+                const line = element('li', when + ' · ' + maintenanceLabels[row.kind] + ' · ' + row.title
+                    + ' · одометр ' + Number(row.odometer_m) / 1000 + ' км' + money + date + distance + author);
+                const button = element('button', 'Связи');
+                scope.listen(button, 'click', () => {
+                    clearLinks(); selectedEntry = row.uid; linkPanel.hidden = false;
+                    const heading = find('maintenance-links-title');
+                    heading.textContent = 'Связи: ' + row.title;
+                    heading.focus();
+                    void loadLinks(uid,row.uid);
+                });
+                line.append(' ',button); maintenanceRows.append(line);
             }
             if (!maintenanceRows.children.length) maintenanceRows.append(element('li', 'Работ и расходов пока нет.'));
         } catch (error) {
@@ -330,5 +415,9 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     scope.listen(more, 'click', () => void load(true).catch(e => notify(e.message)));
     find('create').querySelector('fieldset').disabled = false;
     notify('Загружаем машины…');
-    void load().then(() => notify('')).catch(e => notify(e.message));
+    const fromReminder = new URLSearchParams(location.search).get('vehicle') || '';
+    void load().then(async () => {
+        if (/^[a-f0-9]{32}$/.test(fromReminder)) await show(fromReminder);
+        notify('');
+    }).catch(e => notify(e.message));
 });

@@ -27,6 +27,10 @@ final class AutoRuntimeProvider implements ModuleRuntimeProvider
             ->add('GET', '/{str:uid}/fuel', [VehicleController::class, 'fuel'], [ApiLoginRequired::class], 'auto_fuel_list')
             ->add('POST', '/{str:uid}/fuel', [VehicleController::class, 'fuelCommand'],
                 [ApiLoginRequired::class, CSRFMiddleware::class], 'auto_fuel_command')
+            ->add('GET', '/{str:uid}/maintenance/{str:entry}/links', [VehicleController::class, 'maintenanceLinks'],
+                [ApiLoginRequired::class], 'auto_maintenance_links')
+            ->add('POST', '/{str:uid}/maintenance/{str:entry}/links', [VehicleController::class, 'maintenanceLinkCommand'],
+                [ApiLoginRequired::class, CSRFMiddleware::class], 'auto_maintenance_link_command')
             ->add('GET', '/{str:uid}/maintenance', [VehicleController::class, 'maintenance'],
                 [ApiLoginRequired::class], 'auto_maintenance_list')
             ->add('POST', '/{str:uid}/maintenance', [VehicleController::class, 'maintenanceCommand'],

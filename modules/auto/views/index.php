@@ -8,6 +8,7 @@ ob_start();
          data-show-url="<?= $view->e($view->route('auto_vehicle_show', ['uid'=>'VEHICLE_UID'])) ?>"
          data-fuel-url="<?= $view->e($view->route('auto_fuel_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-maintenance-url="<?= $view->e($view->route('auto_maintenance_list', ['uid'=>'VEHICLE_UID'])) ?>"
+         data-maintenance-links-url="<?= $view->e($view->route('auto_maintenance_links', ['uid'=>'VEHICLE_UID','entry'=>'ENTRY_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('auto_vehicle_command', ['uid'=>'VEHICLE_UID'])) ?>">
     <header class="module-page-header"><h1>Авто</h1></header>
     <?= $view->csrfInput() ?>
@@ -115,6 +116,17 @@ ob_start();
             </form>
             <ul data-auto-maintenance-rows aria-live="polite"></ul>
             <button type="button" class="ui-button ui-button--secondary" data-auto-maintenance-more hidden>Ещё записи</button>
+            <section data-auto-maintenance-links hidden>
+                <h4 data-auto-maintenance-links-title tabindex="-1">Связи записи</h4>
+                <p data-auto-maintenance-links-info role="status"></p>
+                <ul data-auto-maintenance-links-list></ul>
+                <form data-auto-maintenance-link-search hidden>
+                    <label>Источник <select name="kind"></select></label>
+                    <label>Название <input name="q" maxlength="190"></label>
+                    <button class="ui-button ui-button--secondary" type="submit">Найти</button>
+                </form>
+                <ul data-auto-maintenance-link-results></ul>
+            </section>
         </section>
         <h3>История машины</h3>
         <ul data-auto-history aria-live="polite"></ul>
