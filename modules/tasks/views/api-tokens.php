@@ -36,7 +36,10 @@ ob_start();
                 <label>Разрешения
                     <select name="scope">
                         <option value="tasks.read">Только просмотр задач</option>
-                        <option value="tasks.write">Просмотр, создание и изменение</option>
+                        <option value="tasks.write">Просмотр, создание и изменение задач</option>
+                        <?php if (!empty($can_issue_workspace_key)): ?>
+                            <option value="workspaces.read">Только просмотр рабочих пространств</option>
+                        <?php endif ?>
                     </select>
                 </label>
                 <label>Срок действия
@@ -46,7 +49,7 @@ ob_start();
                         <option value="90">90 дней</option>
                     </select>
                 </label>
-                <p class="tasks-keys__hint">Ключ не может открыть задачи других пользователей. Изменять права существующего ключа нельзя.</p>
+                <p class="tasks-keys__hint">Ключ не открывает данные, недоступные владельцу. Изменять права существующего ключа нельзя.</p>
                 <button type="submit" class="btn-primary">Создать ключ</button>
             </form>
             <section data-token-secret class="tasks-keys__secret" hidden aria-label="Созданный ключ">

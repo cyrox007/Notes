@@ -8,6 +8,7 @@ namespace Core;
 interface ScopedApiTokenProvider
 {
     public const CAPABILITY = 'platform.api-token-authentication';
+    public const SCOPE_WORKSPACES_READ = 'workspaces.read';
 
     /** @return array{user_id:int,scope:string,token_id:int}|null */
     public function authenticate(string $authorization, string $neededScope): ?array;

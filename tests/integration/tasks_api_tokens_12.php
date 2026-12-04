@@ -108,6 +108,17 @@ $db->execute('UPDATE task_api_tokens SET expires_at=:at WHERE id=:id', [
 apiTokenCheck($service->authenticate('Bearer ' . $expired['token']) === null,
     'просроченный ключ работает');
 apiTokenCheck(count($service->listOwned(11)) === 4, 'неполная история личных ключей');
+$workspaceScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_READ;
+$workspace = $service->issue(11, 'Только пространства', 1, $workspaceScope);
+$workspaceAuth = 'Bearer ' . $workspace['token'];
+apiTokenCheck($service->authenticate($workspaceAuth, $workspaceScope)['token_id'] === $workspace['id'],
+    'не принят отдельный ключ Workspaces');
+apiTokenCheck($service->authenticate($workspaceAuth, TaskApiTokenService::SCOPE_READ) === null
+    && $service->authenticate($workspaceAuth, TaskApiTokenService::SCOPE_WRITE) === null,
+    'ключ Workspaces не должен открывать Tasks');
+apiTokenCheck($service->revoke(11, $workspace['id'])
+    && $service->authenticate($workspaceAuth, $workspaceScope) === null,
+    'отзыв ключа Workspaces не применился');
 
 $rejected = 0;
 foreach ([0, 91] as $days) {

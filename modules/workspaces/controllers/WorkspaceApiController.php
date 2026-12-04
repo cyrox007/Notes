@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Modules\Workspaces;
 
+use Core\ApiTokenTrafficProvider;
+use Core\ModuleRuntimeLoader;
 use Core\Request;
+use Core\ScopedApiTokenProvider;
 use DomainException;
 use InvalidArgumentException;
 
@@ -26,6 +29,64 @@ final class WorkspaceApiController
     {
         $this->run(static fn (WorkspaceService $service): array =>
             $service->showWorkspace((int) $request->session('user_id'), $uid));
+    }
+
+    /** Только метаданные пространства, без корзины, участников и связанных ресурсов. */
+    public function readExternal(Request $request, string $uid): void
+    {
+        $authorization = $request->server('HTTP_AUTHORIZATION', '');
+        $authorization = is_string($authorization) ? trim($authorization) : '';
+        if ($authorization === '') {
+            $this->respond(['error' => 'unauthorized'], 401, true);
+            return;
+        }
+
+        $registry = ModuleRuntimeLoader::isBooted() ? ModuleRuntimeLoader::getInstance()->capabilities() : null;
+        if ($registry === null || !$registry->has(ScopedApiTokenProvider::CAPABILITY)
+            || !$registry->has(ApiTokenTrafficProvider::CAPABILITY)) {
+            $this->respond(['error' => 'service_unavailable'], 503, true);
+            return;
+        }
+
+        $scope = ScopedApiTokenProvider::SCOPE_WORKSPACES_READ;
+        $tokens = $registry->require(ScopedApiTokenProvider::CAPABILITY, ScopedApiTokenProvider::class);
+        $principal = $tokens->authenticate($authorization, $scope);
+        if ($principal === null) {
+            $this->respond(['error' => 'invalid_token'], 401, true);
+            return;
+        }
+
+        $traffic = $registry->require(ApiTokenTrafficProvider::CAPABILITY, ApiTokenTrafficProvider::class);
+        $tokenId = $principal['token_id'];
+        $actor = $principal['user_id'];
+        $quota = $traffic->consume($tokenId, $scope);
+        if (!$quota['allowed']) {
+            $traffic->record($tokenId, $actor, $scope, 429);
+            header('Retry-After: ' . $quota['retry_after']);
+            $this->respond(['error' => 'rate_limited', 'message' => 'Превышен лимит обращений'], 429, true);
+            return;
+        }
+
+        try {
+            $access = (new WorkspaceService())->requireWorkspaceAccess($actor, $uid);
+            $result = ['api_version' => 'v1', 'uid' => $access['uid'], 'name' => $access['name'],
+                'version' => $access['version'], 'role' => $access['role'], 'state' => $access['state']];
+            $status = 200;
+        } catch (InvalidArgumentException $error) {
+            $status = 422;
+            $result = ['error' => 'invalid_parameter', 'message' => $error->getMessage()];
+        } catch (DomainException $error) {
+            $status = $error->getCode();
+            $result = ['error' => match ($status) {
+                401 => 'unauthorized',
+                403 => 'forbidden',
+                404 => 'not_found',
+                default => throw $error,
+            }];
+        }
+
+        $traffic->record($tokenId, $actor, $scope, $status);
+        $this->respond($result, $status, true);
     }
 
     public function resourceLinks(Request $request, string $uid): void
@@ -217,9 +278,16 @@ final class WorkspaceApiController
             }];
         }
 
+        $this->respond($result, $status);
+    }
+
+    /** @param array<string,mixed> $result */
+    private function respond(array $result, int $status, bool $external = false): void
+    {
         http_response_code($status);
         header('Content-Type: application/json; charset=utf-8');
-        header('Cache-Control: no-store');
+        header($external ? 'Cache-Control: no-store, private' : 'Cache-Control: no-store');
+        if ($external) header('X-Content-Type-Options: nosniff');
         echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     }
 }
