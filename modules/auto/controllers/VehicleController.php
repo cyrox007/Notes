@@ -12,6 +12,7 @@ use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Services\FuelJournalService;
 use Modules\Auto\Services\MaintenanceJournalService;
+use Modules\Auto\Services\MaintenanceLinkService;
 use Modules\Auto\Services\VehicleService;
 use Throwable;
 
@@ -85,6 +86,27 @@ final class VehicleController extends Controller
             $body = $request->rawJson();
             if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
             return (new MaintenanceJournalService(DatabaseManager::getInstance()))->record($actor, $uid, $body);
+        });
+    }
+
+    public function maintenanceLinks(Request $request, string $uid, string $entry): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid, $entry): array {
+            $kind = $request->get('kind');
+            $query = $request->get('q', '');
+            if (($kind !== null && !is_string($kind)) || !is_string($query)) {
+                throw new InvalidArgumentException('Некорректный фильтр связей');
+            }
+            return (new MaintenanceLinkService(DatabaseManager::getInstance()))->listing($actor, $uid, $entry, $kind, $query);
+        });
+    }
+
+    public function maintenanceLinkCommand(Request $request, string $uid, string $entry): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid, $entry): array {
+            $body = $request->rawJson();
+            if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
+            return (new MaintenanceLinkService(DatabaseManager::getInstance()))->change($actor, $uid, $entry, $body);
         });
     }
 

@@ -1,0 +1,95 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Modules\Auto\Services;
+
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
+use Core\DatabaseManager;
+use Core\ORM;
+use DateTimeImmutable;
+use DateTimeZone;
+use DomainException;
+use Modules\Auto\Models\MaintenanceReminder;
+
+final class MaintenanceReminderService
+{
+    private readonly VehicleService $vehicles;
+
+    public function __construct(private readonly DatabaseManager $db, private readonly NotificationService $notifications)
+    {
+        $this->vehicles = new VehicleService($db);
+    }
+
+    private function dueRows(): ORM
+    {
+        return ORM::fromTable($this->db, 'auto_maintenance_reminders', 'r', 'r.id', 'r.maintenance_id', 'm.uid AS entry_uid',
+            'm.due_on','m.due_odometer_m','v.uid AS vehicle_uid','v.owner_user_id','v.time_zone')
+            ->joinTable('auto_maintenance','m','r.maintenance_id','m.id')
+            ->joinTable('auto_vehicles','v','m.vehicle_id','v.id')
+            ->joinTable('users','u','v.owner_user_id','u.id')
+            ->where('u.is_active','=',1)->where('u.account_status','=','active')
+            ->where('v.archived','=',0)->where('r.sent_at','IS',null);
+    }
+
+    /** Один ограниченный проход даты машины и последнего известного общего одометра. */
+    public function run(int $limit = 20, ?DateTimeImmutable $now = null): int
+    {
+        $limit = max(1,min(100,$limit));
+        $now = ($now ?? new DateTimeImmutable('now'))->setTimezone(new DateTimeZone('UTC'));
+        $dateRows = $this->dueRows()->where('m.due_on','<=',$now->modify('+1 day')->format('Y-m-d'))
+            ->orderBy('m.due_on','ASC')->orderBy('r.id','ASC')->limit($limit * 3)->rows();
+        $distanceRows = $this->dueRows()->where('m.due_odometer_m','IS NOT',null)
+            ->whereGroup(static fn (ORM $group): ORM => $group
+                ->whereExists('auto_maintenance','mp', static fn(ORM $q): ORM => $q
+                    ->whereColumn('mp.vehicle_id','=','m.vehicle_id')->whereColumn('mp.odometer_m','>=','m.due_odometer_m'))
+                ->whereExists('auto_refuels','rf', static fn(ORM $q): ORM => $q
+                    ->joinTable('auto_fuel_systems','sf','rf.fuel_system_id','sf.id')
+                    ->whereColumn('sf.vehicle_id','=','m.vehicle_id')->whereColumn('rf.odometer_m','>=','m.due_odometer_m'), true))
+            ->orderBy('r.id','ASC')->limit($limit * 2)->rows();
+
+        $seen = [];
+        $published = 0;
+        foreach ([...$dateRows,...$distanceRows] as $row) {
+            $id = (int)$row['id'];
+            if (isset($seen[$id])) continue;
+            $seen[$id] = true;
+            if ($this->publishRow($row,$now)) ++$published;
+            if ($published >= $limit) break;
+        }
+        return $published;
+    }
+
+    private function publishRow(array $row, DateTimeImmutable $now): bool
+    {
+        $actor = (int)$row['owner_user_id'];
+        try {
+            return $this->vehicles->withJournalWrite($actor, $row['vehicle_uid'], function (array $access) use ($row,$actor,$now): bool {
+                if ($access['role'] !== 'owner' || (bool)$access['vehicle']['archived']) return false;
+                $current = $this->dueRows()->where('r.id','=', (int)$row['id'])
+                    ->where('v.owner_user_id','=', $actor)->firstRow();
+                if ($current === null) return false;
+                $today = $now->setTimezone(new DateTimeZone($current['time_zone']))->format('Y-m-d');
+                $byDate = $current['due_on'] !== null && $current['due_on'] <= $today;
+                $byDistance = $current['due_odometer_m'] !== null
+                    && (int)$current['due_odometer_m'] <= $this->vehicles->latestKnownOdometer((int)$access['vehicle']['id']);
+                if (!$byDate && !$byDistance) return false;
+                $this->notifications->publish(new NotificationEvent(
+                    name:'auto.maintenance_due', version:1, idempotencyKey:'auto:maintenance:' . $current['entry_uid'],
+                    source:'auto', category:'auto.maintenance', importance:NotificationEvent::IMPORTANCE_NORMAL,
+                    title:'Наступил срок обслуживания автомобиля',
+                    body:'Откройте автомобильный журнал, чтобы проверить срок.',
+                    recipientUserIds:[$actor], targetPath:'/auto/?vehicle=' . $current['vehicle_uid'], occurredAt:$now
+                ));
+                $update = (new MaintenanceReminder(['id'=>(int)$current['id'],
+                    'maintenance_id'=>(int)$current['maintenance_id'],'sent_at'=>$now->format('Y-m-d H:i:s')]))->update();
+                $this->db->execute($update['query'],$update['parameters']);
+                return true;
+            });
+        } catch (DomainException $error) {
+            if (in_array($error->getCode(), [403,404], true)) return false;
+            throw $error;
+        }
+    }
+}

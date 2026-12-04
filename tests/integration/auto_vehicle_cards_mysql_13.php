@@ -33,11 +33,13 @@ $database = getenv('TEST_DB_NAME') ?: '';
 checkAuto(str_contains($database, 'test'), 'Нужна одноразовая база');
 $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', getenv('TEST_DB_HOST') ?: '127.0.0.1',
     (int) (getenv('TEST_DB_PORT') ?: 3306), $database);
+require_once $root . '/app/services/notifications/NotificationService.php';
 $fresh = file_get_contents($root . '/database/auto_schema.sql');
 $migration = file_get_contents($root . '/database/migrations/20261204_auto_vehicle_cards.sql');
 $refuelsMigration = file_get_contents($root . '/database/migrations/20261204_auto_refuels.sql');
 $maintenanceMigration = file_get_contents($root . '/database/migrations/20261204_auto_maintenance.sql');
-checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration, 'Расхождение схемы и миграции');
+$integrationsMigration = file_get_contents($root . '/database/migrations/20261204_auto_integrations.sql');
+checkAuto($fresh === $migration . "\n" . $refuelsMigration . $maintenanceMigration . $integrationsMigration, 'Расхождение схемы и миграции');
 foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
@@ -49,7 +51,7 @@ foreach (['', 'auto_'] as $prefix) {
         CREATE TABLE role_permissions(role_id INT,permission_id INT,UNIQUE KEY(role_id,permission_id));
         INSERT INTO roles VALUES(1,'user'),(2,'guest'); INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
         INSERT INTO user_roles VALUES(1,1),(2,1),(3,1),(4,1),(5,2)");
-    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration);
+    $pdo->exec($prefix === '' ? $fresh : $migration . $refuelsMigration . $maintenanceMigration . $integrationsMigration);
     $pdo->exec(file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
     $db = DatabaseManager::forConnection($pdo);
     $service = new VehicleService($db);
@@ -132,7 +134,7 @@ foreach (['', 'auto_'] as $prefix) {
     $maintenance = new \Modules\Auto\Services\MaintenanceJournalService($db);
     $work = ['uid'=>str_repeat('3',32), 'command_id'=>'auto-maint-001', 'kind'=>'lpg_service',
         'title'=>'Заменён фильтр ГБО', 'at'=>'2026-12-01T12:00', 'odometer_km'=>'10010',
-        'due_odometer_km'=>'10320', 'due_on'=>'2026-12-03', 'cost'=>'1200,5'];
+        'due_odometer_km'=>'10320', 'due_on'=>'2026-12-04', 'cost'=>'1200,5'];
     $pdo->exec($maintenanceMigration);
     rejectAuto(404, fn () => $maintenance->record(2,$uid,$work));
     checkAuto($maintenance->record(4,$uid,$work)['uid'] === $work['uid']
@@ -152,6 +154,81 @@ foreach (['', 'auto_'] as $prefix) {
         'odometer_km'=>'10005','uid'=>str_repeat('6',32),'command_id'=>'auto-maint-v-fuel'])));
     checkAuto(count($maintenance->listing(1,$uid,0)['entries']) === 1
         && count($fuel->listing(1,$uid,$system)['refuels']) === 3, 'Нет дублей расходов и заправок');
+    $sources = new \Core\ModuleCapabilityRegistry();
+    $fileSource = new class implements \Core\WorkspaceCalendarLinkTargetProvider {
+        public bool $revoked = false;
+        public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array {
+            return array_values($this->resolveCalendarLinkTargets($userId, ['fixture-file']));
+        }
+        public function resolveCalendarLinkTarget(int $userId, string $uid): array {
+            return $this->resolveCalendarLinkTargets($userId, [$uid])[$uid]
+                ?? throw new DomainException('Нет доступа к файлу',404);
+        }
+        public function resolveCalendarLinkTargets(int $userId, array $uids): array {
+            if ($this->revoked || $userId !== 1 || !in_array('fixture-file',$uids,true)) return [];
+            return ['fixture-file'=>['uid'=>'fixture-file','title'=>'Закрытый чек','subtitle'=>'','href'=>'/files/get/71/']];
+        }
+    };
+    $eventSource = new class implements \Core\WorkspaceCalendarLinkTargetProvider {
+        public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array {
+            return array_values($this->resolveCalendarLinkTargets($userId, ['fixture-event']));
+        }
+        public function resolveCalendarLinkTarget(int $userId, string $uid): array {
+            return $this->resolveCalendarLinkTargets($userId, [$uid])[$uid]
+                ?? throw new DomainException('Нет доступа к событию',404);
+        }
+        public function resolveCalendarLinkTargets(int $userId, array $uids): array {
+            if (!in_array($userId, [1,4],true) || !in_array('fixture-event',$uids,true)) return [];
+            return ['fixture-event'=>['uid'=>'fixture-event','title'=>'Обслуживание','subtitle'=>'','href'=>'/calendar/']];
+        }
+    };
+    $sources->register('files','workspace.files.resource-links',$fileSource);
+    $sources->register('calendar','workspace.calendar.calendar-links',$eventSource);
+    $links = new \Modules\Auto\Services\MaintenanceLinkService($db,$sources);
+    $attach = ['action'=>'add','kind'=>'file','target_uid'=>'fixture-file','command_id'=>'auto-link-file-1'];
+    rejectAuto(403,fn () => $links->change(4,$uid,$work['uid'],$attach));
+    rejectAuto(404,fn () => $links->listing(1,$personal,$work['uid'],null));
+    checkAuto(count($links->listing(1,$uid,$work['uid'],'file')['items']) === 1,'Поиск через Files');
+    checkAuto(!$links->change(1,$uid,$work['uid'],$attach)['replayed']
+        && $links->change(1,$uid,$work['uid'],$attach)['replayed'],'Повтор не дублирует связь');
+    $links->change(4,$uid,$work['uid'],['action'=>'add','kind'=>'event','target_uid'=>'fixture-event',
+        'command_id'=>'auto-link-event-1']);
+    checkAuto(array_column($links->listing(4,$uid,$work['uid'],null)['items'],'kind') === ['event']
+        && count($links->listing(1,$uid,$work['uid'],null)['items']) === 2,'Права проверяются на обеих сторонах');
+    $fileSource->revoked=true;
+    checkAuto(array_column($links->listing(1,$uid,$work['uid'],null)['items'],'kind') === ['event'],
+        'После отзыва Files не выдаёт имя или адрес чека');
+    $links->change(1,$uid,$work['uid'],array_replace($attach,['action'=>'remove','command_id'=>'auto-unlink-file-1']));
+    $fileSource->revoked=false;
+    checkAuto(count($links->listing(1,$uid,$work['uid'],null)['items']) === 1,'Отвязка удаляет только ссылку');
+    $disabledLinks = new \Modules\Auto\Services\MaintenanceLinkService($db,new \Core\ModuleCapabilityRegistry());
+    checkAuto($disabledLinks->listing(1,$uid,$work['uid'],null)['items'] === [],'Авто работает без источников');
+
+    // Одноразовые сроки проверяются на фиксированном времени без внешнего канала доставки.
+    $later = array_replace($work,['uid'=>str_repeat('8',32),'command_id'=>'auto-maint-date-1','kind'=>'service',
+        'title'=>'Проверка по календарю','due_odometer_km'=>'','due_on'=>'2026-12-05']);
+    $maintenance->record(1,$uid,$later);
+    $store = new class implements \App\Services\Notifications\NotificationStore {
+        public array $events = [];
+        public function persist(\App\Services\Notifications\NotificationEvent $event): array {
+            $this->events[] = $event;
+            return ['event_id'=>count($this->events),'notification_ids'=>[1]];
+        }
+    };
+    $reminder = new \Modules\Auto\Services\MaintenanceReminderService($db,
+        new \App\Services\Notifications\NotificationService($store));
+    $early = new DateTimeImmutable('2026-12-03T18:00:00Z');
+    $near = new DateTimeImmutable('2026-12-04T20:59:00Z');
+    $afterLocalMidnight = new DateTimeImmutable('2026-12-04T21:00:00Z');
+    checkAuto($reminder->run(20,$early) === 1 && count($store->events) === 1,
+        'Пробег перешёл порог раньше календарного срока');
+    $pdo->exec($integrationsMigration);
+    checkAuto($reminder->run(20,$near) === 0 && $reminder->run(20,$afterLocalMidnight) === 1
+        && $reminder->run(20,$afterLocalMidnight) === 0, 'Локальная дата, повтор и миграция не дублируют уведомления');
+    checkAuto($store->events[0]->recipientUserIds === [1] && $store->events[1]->recipientUserIds === [1]
+        && $store->events[0]->targetPath === '/auto/?vehicle='.$uid
+        && \App\Services\Notifications\NotificationEvent::isInAppOnly($store->events[0]->category),
+        'Только владелец, внутренний канал и безопасный переход');
     $retire = ['action'=>'retire_system','uid'=>$system,'at'=>'2026-12-04T12:00','command_id'=>'auto-retire-001'];
     $fuel->change(1,$uid,$retire);
     checkAuto(count($fuel->listing(4,$uid,$system)['refuels']) === 3, 'Снятие ГБО не стирает историю');
@@ -160,8 +237,10 @@ foreach (['', 'auto_'] as $prefix) {
     $run(1,'archive',8);
     rejectAuto(409, fn () => $maintenance->record(4,$uid,array_replace($work,
         ['uid'=>str_repeat('7',32),'command_id'=>'auto-maint-archived'])));
-    checkAuto(count($maintenance->listing(4,$uid,0)['entries']) === 1, 'Архив не стирает обслуживание');
+    checkAuto(count($maintenance->listing(4,$uid,0)['entries']) === 2, 'Архив не стирает обслуживание');
+    rejectAuto(403, fn () => $links->change(1,$uid,$work['uid'],$attach));
     $run(1,'revoke',9,['user_id'=>4]);
     rejectAuto(404, fn () => $maintenance->listing(4,$uid,0));
+    rejectAuto(404, fn () => $links->listing(4,$uid,$work['uid'],null));
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }

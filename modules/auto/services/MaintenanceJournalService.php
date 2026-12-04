@@ -12,6 +12,7 @@ use DateTimeZone;
 use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Models\MaintenanceEntry;
+use Modules\Auto\Models\MaintenanceReminder;
 
 final class MaintenanceJournalService
 {
@@ -32,13 +33,6 @@ final class MaintenanceJournalService
         return ORM::fromTable($this->db, 'auto_maintenance', 'm', ...$columns)->where('m.vehicle_id', '=', $id);
     }
 
-    private function fuelOdometers(int $id, string ...$columns): ORM
-    {
-        return ORM::fromTable($this->db, 'auto_refuels', 'r', ...$columns)
-            ->joinTable('auto_fuel_systems', 's', 'r.fuel_system_id', 's.id')
-            ->where('s.vehicle_id', '=', $id);
-    }
-
     public function listing(int $actor, string $uid, int $before): array
     {
         $access = $this->vehicles->journalAccess($actor, $uid);
@@ -50,9 +44,7 @@ final class MaintenanceJournalService
         $query = $this->entries($id, ...$columns);
         if ($before > 0) $query->where('m.id', '<', $before);
         $rows = $query->orderBy('m.id', 'DESC')->limit(self::LIMIT + 1)->rows();
-        $latestMaintenance = $this->entries($id, 'm.odometer_m')->orderBy('m.odometer_m', 'DESC')->limit(1)->firstRow();
-        $latestFuel = $this->fuelOdometers($id, 'r.odometer_m')->orderBy('r.odometer_m', 'DESC')->limit(1)->firstRow();
-        $odometer = max((int)($latestMaintenance['odometer_m'] ?? 0), (int)($latestFuel['odometer_m'] ?? 0));
+        $odometer = $this->vehicles->latestKnownOdometer($id);
         $today = new DateTimeImmutable('today', new DateTimeZone($vehicle['time_zone']));
         $items = array_map(static function (array $row) use ($odometer, $today): array {
             $entry = array_filter($row, is_string(...), ARRAY_FILTER_USE_KEY);
@@ -107,6 +99,13 @@ final class MaintenanceJournalService
                 'title'=>$title, 'occurred_at'=>$time, 'odometer_m'=>$odometer, 'due_on'=>$dueOn,
                 'due_odometer_m'=>$dueOdometer, 'cost_amount'=>$cost, 'currency_code'=>$vehicle['currency_code']]))->insert();
             $this->db->execute($insert['query'], $insert['parameters']);
+            if ($dueOn !== null || $dueOdometer !== null) {
+                $entry = ORM::fromTable($this->db, 'auto_maintenance', 'm', 'm.id')
+                    ->where('m.uid', '=', $uid)->where('m.vehicle_id', '=', $id)->firstRow();
+                if ($entry === null) throw new DomainException('Не удалось запланировать срок обслуживания', 409);
+                $reminder = (new MaintenanceReminder(['maintenance_id'=>(int)$entry['id']]))->insert();
+                $this->db->execute($reminder['query'], $reminder['parameters']);
+            }
             $result = ['uid'=>$uid, 'replayed'=>false];
             $this->commands->complete($this->db, (int)$receipt['record']['id'], $receipt['token'],
                 MutationCommandStore::STATUS_APPLIED, $result, null);

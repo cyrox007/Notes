@@ -122,6 +122,16 @@ final class VehicleService
             });
     }
 
+    public function latestKnownOdometer(int $vehicle): int
+    {
+        $maintenance = ORM::fromTable($this->db, 'auto_maintenance', 'm', 'm.odometer_m')
+            ->where('m.vehicle_id', '=', $vehicle)->orderBy('m.odometer_m','DESC')->firstRow();
+        $fuel = ORM::fromTable($this->db, 'auto_refuels', 'r', 'r.odometer_m')
+            ->joinTable('auto_fuel_systems', 's', 'r.fuel_system_id', 's.id')
+            ->where('s.vehicle_id', '=', $vehicle)->orderBy('r.odometer_m','DESC')->firstRow();
+        return max((int)($maintenance['odometer_m'] ?? 0), (int)($fuel['odometer_m'] ?? 0));
+    }
+
     /** Проверяется при общей блокировке машины для обоих журналов. */
     public function requireConsistentOdometer(int $vehicle, string $time, int $distance): void
     {
