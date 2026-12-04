@@ -214,8 +214,14 @@ foreach ($routeControllerClasses as $moduleId => $controllerClass) {
 
 $boardsActive = in_array('boards', $composition, true);
 runtimeCompositionAssert(($router->getRoute('boards') !== '') === $boardsActive
-    && $capabilities->has('workspace.boards') === $boardsActive, 'boards runtime must follow module lifecycle');
+    && $capabilities->has('workspace.boards') === $boardsActive
+    && $capabilities->has('workspace.boards.resource-links') === $boardsActive, 'boards runtime must follow module lifecycle');
 if ($boardsActive) {
+    runtimeCompositionAssert(
+        $capabilities->require('workspace.boards.resource-links', \Core\WorkspaceCalendarLinkTargetProvider::class)
+            === $capabilities->require('workspace.boards'),
+        'board links must reuse the isolated Boards service'
+    );
     runtimeCompositionAssert(isset($routeControllers['Modules\\Boards\\Controllers\\BoardApiController']),
         'boards API routes were not registered');
     $mutations = array_values(array_filter($routes, static fn (array $route): bool => ($route['name'] ?? '') === 'boards_command'));

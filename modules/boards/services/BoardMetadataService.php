@@ -10,13 +10,14 @@ use Core\DatabaseManager;
 use Core\MutationCommandStore;
 use Core\ModuleCapabilityRegistry;
 use Core\ModuleRuntimeLoader;
+use Core\ORM;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
 
 /** Метаданные личных визуальных досок, независимые от Tasks. */
-final class BoardMetadataService
+final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider
 {
     private const PAGE_SIZE = 50;
     public function __construct(private ?DatabaseManager $db = null, private ?ModuleCapabilityRegistry $capabilities = null) {}
@@ -47,6 +48,45 @@ final class BoardMetadataService
                 ':member_owner'=>$actor, ':member_state'=>$state, ':member_search'=>$pattern]);
         return ['items'=>array_map(self::publicBoard(...), array_slice($rows, 0, self::PAGE_SIZE)),
             'page'=>$page, 'has_more'=>count($rows) > self::PAGE_SIZE];
+    }
+
+    public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array
+    {
+        $boards = $this->listing($userId,'active',$query)['items'];
+        return array_map(self::linkTarget(...),array_slice($boards,0,max(1,min(self::PAGE_SIZE,$limit))));
+    }
+
+    public function resolveCalendarLinkTarget(int $userId, string $uid): array
+    {
+        return $this->resolveCalendarLinkTargets($userId,[$uid])[$uid]
+            ?? throw new DomainException('Доска не найдена или недоступна',404);
+    }
+
+    public function resolveCalendarLinkTargets(int $userId, array $uids): array
+    {
+        $this->authorize($userId);
+        if (!array_is_list($uids) || count($uids) > 100) throw new InvalidArgumentException('Некорректный набор ссылок на доски');
+        if ($uids === []) return [];
+        foreach ($uids as $uid) {
+            if (!is_string($uid)) throw new InvalidArgumentException('Некорректный UID доски');
+            $this->validUid($uid);
+        }
+        $uids = array_values(array_unique($uids));
+        $query = ORM::fromTable($this->db(),'visual_boards','b','b.uid','b.title','b.lifecycle_state AS state');
+        $rows = BoardAccessService::constrainToReadableBoards($query,$userId)
+            ->whereGroup(static function (ORM $matches) use ($uids): void {
+                foreach ($uids as $uid) $matches->whereOR('b.uid','=',$uid);
+            })->rows();
+        $result = [];
+        foreach ($rows as $row) $result[$row['uid']] = self::linkTarget($row);
+        return $result;
+    }
+
+    private static function linkTarget(array $board): array
+    {
+        return ['uid'=>$board['uid'],'title'=>$board['title'],
+            'subtitle'=>$board['state'] === 'archived' ? 'Архивная доска' : 'Визуальная доска',
+            'href'=>'/boards/?board=' . $board['uid']];
     }
 
     private function readableBoard(int $actor, string $uid): array

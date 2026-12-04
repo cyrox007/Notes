@@ -207,12 +207,8 @@ final class BoardObjectService
 
     public function visible(string $board, int $actor): array
     {
-        $rows = $this->query($board)->joinTable('visual_boards','b','b.uid','o.board_uid')
-            ->where('b.lifecycle_state','<>','deleted')
-            ->whereGroup(static fn (ORM $access) => $access
-                ->where('b.owner_user_id','=',$actor)
-                ->whereExists('visual_board_members','m',static fn (ORM $member) => $member
-                    ->whereColumn('m.board_uid','=','b.uid')->where('m.user_id','=',$actor),true))
+        $query = $this->query($board)->joinTable('visual_boards','b','b.uid','o.board_uid');
+        $rows = BoardAccessService::constrainToReadableBoards($query,$actor)
             ->orderBy('o.id')->limit(self::LIMIT)->rows();
         return array_map(self::decode(...),$rows);
     }

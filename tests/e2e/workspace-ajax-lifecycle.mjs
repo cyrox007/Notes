@@ -859,6 +859,7 @@ try {
                 await invite.getByRole('button',{name:'Пригласить'}).click();
                 await waitFeedback(page,'Приглашение создано.');
                 await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
+                await guestBoards.locator('[data-board-filter] fieldset:enabled').waitFor();
                 await guestBoards.getByRole('button',{name:'Принять приглашение',exact:true}).click();
                 await waitFeedback(guest,'Приглашение принято.');
             };
@@ -879,6 +880,10 @@ try {
             await guestBoards.getByRole('button',{name:'Переименовать'}).click();
             await waitFeedback(guest,'Название сохранено.');
             assert.equal((await (await page.request.get(url)).json()).title,title+' обновлена');
+            const deepLink = base + '/boards/?board=' + uid;
+            await guest.evaluate(href=>window.wspace.navigation.visit(href),deepLink);
+            await guest.waitForURL(u=>u.searchParams.get('board')===uid);
+            await guest.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title+' обновлена');
             assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.deepEqual(errors,[]);
