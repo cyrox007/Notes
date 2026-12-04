@@ -457,5 +457,42 @@ foreach (['', 'auto_'] as $prefix) {
     $fuel->change(1,$odoUid,$clear);
     checkAuto($fuel->listing(1,$odoUid,null)['fuel_preference']['secondary_uid'] === null
         && $transfer->export(1,$odoUid)['version'] === 3,'После очистки выбор не требуется для переноса');
+
+    // Метан в единицах чека и пропан остаются независимыми даже в одном отчёте.
+    $meters = str_repeat('71',16);
+    $kilos = str_repeat('72',16);
+    foreach ([[$meters,'m3','Метан в м³'],[$kilos,'kg','Метан в кг']] as [$cngUid,$unit,$title]) {
+        $fuel->change(1,$odoUid,array_replace($systemInput,['uid'=>$cngUid,'fuel_type'=>'cng',
+            'fuel_unit'=>$unit,'title'=>$title,'command_id'=>'cng-system-'.$unit]));
+    }
+    foreach ([
+        [$meters,'2026-12-03T14:00','12,375','1700','73'],
+        [$kilos,'2026-12-03T15:00','8,125','1700','74'],
+        [$meters,'2026-12-03T16:00','7,625','1750','75'],
+    ] as [$cngUid,$time,$quantity,$odometer,$suffix]) {
+        $refuelCng = array_replace($oldFill,['uid'=>str_repeat($suffix,16),'system_uid'=>$cngUid,
+            'at'=>$time,'odometer_km'=>$odometer,'quantity'=>$quantity,'is_full'=>true,
+            'trip_km'=>'','distance_basis'=>'fuel_only','command_id'=>'cng-refuel-'.$suffix]);
+        checkAuto(!$fuel->change(1,$odoUid,$refuelCng)['replayed'] && $fuel->change(1,$odoUid,$refuelCng)['replayed'],
+            'Повтор команды CNG не дублирует запись');
+    }
+    foreach ([[$meters,'m3',2,20000],[$kilos,'kg',1,8125]] as [$cngUid,$unit,$number,$total]) {
+        $cngJournal = $fuel->listing(1,$odoUid,$cngUid);
+        checkAuto(count($cngJournal['refuels']) === $number
+            && array_unique(array_column($cngJournal['refuels'],'fuel_unit')) === [$unit]
+            && array_sum(array_column($cngJournal['refuels'],'quantity_milli')) === $total
+            && $cngJournal['cycle']['rate_l_100km'] === null && $cngJournal['forecast']['lower_km'] === null,
+            'Журнал сохраняет единицу метана и не рассчитывает расход по формуле LPG');
+    }
+    $byFuel = array_column($report->listing(1,$odoUid,'2026-12-03','2026-12-03',$reportNow)['fuels'],null,'uid');
+    checkAuto($byFuel[$meters]['filled_milli'] === 20000 && $byFuel[$meters]['fuel_unit'] === 'm3'
+        && $byFuel[$kilos]['filled_milli'] === 8125 && $byFuel[$kilos]['fuel_unit'] === 'kg'
+        && $byFuel[$gas]['filled_milli'] === 7000 && $byFuel[$gas]['fuel_unit'] === 'l',
+        'Отчёт не смешивает объёмы метана в м³ и кг с литрами пропана');
+    $cngBundle = $transfer->export(1,$odoUid);
+    $cngJson = json_encode($cngBundle,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+    $cngCopy = $transfer->import(1,$cngJson,hash('sha256',$cngJson));
+    checkAuto($transfer->export(1,$cngCopy['uid']) === $cngBundle,
+        'Перенос сохраняет обе исходные единицы и точное количество');
     echo 'Авто: карточки, права, отзыв, история, архив, журнал заправок и повтор — ' . ($prefix ?: 'без префикса') . PHP_EOL;
 }
