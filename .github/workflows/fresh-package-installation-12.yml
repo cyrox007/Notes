@@ -2,7 +2,7 @@ name: 1.3 — чистая установка модулей
 on:
   pull_request:
     branches: ['1.3']
-    paths: ['database/**', 'modules/**/module.json', 'modules/**/runtime.php', 'core/DatabaseOwnership.php', 'core/SchemaReadiness.php', 'core/InstallerDatabaseService.php', '.github/workflows/hosting-package.yml', 'tests/integration/fresh_package_installation_12.php', 'tests/integration/visual_boards_metadata_mysql_13.php', 'tests/integration/auto_vehicle_cards_mysql_13.php', '.github/workflows/fresh-package-installation-12.yml']
+    paths: ['database/**', 'modules/**/module.json', 'modules/**/runtime.php', 'core/DatabaseOwnership.php', 'core/SchemaReadiness.php', 'core/InstallerDatabaseService.php', '.github/workflows/hosting-package.yml', 'tests/integration/fresh_package_installation_12.php', 'tests/integration/visual_boards_metadata_mysql_13.php', 'tests/integration/auto_vehicle_cards_mysql_13.php', 'tests/integration/auto_fuel_cycle_13.php', '.github/workflows/fresh-package-installation-12.yml']
   workflow_dispatch:
 permissions:
   contents: read
