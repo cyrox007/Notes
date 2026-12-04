@@ -931,6 +931,40 @@ try {
             assert.equal(await management.isVisible(),true);
             assert.equal(await boards.getByRole('button',{name:'Архивировать'}).count(),1);
             await verifyGuest('Просмотр',false,false);
+            const beforeCamera = await revision();
+            for (const board of [boards, guestBoards]) {
+                const canvas = board.locator('[data-board-surface]');
+                const menu = board.locator('[data-board-camera-menu]');
+                const zoom = board.locator('[data-board-zoom-level]');
+                const renderedZoom = () => zoom.evaluate(el => new Promise(resolve => requestAnimationFrame(() => resolve(el.value))));
+                for (const action of ['zoom-in','zoom-out','fit']) {
+                    await board.locator('[data-board-fit]').click();
+                    await board.locator('[data-board-'+action+']').click();
+                    const expected = await renderedZoom();
+                    await board.locator('[data-board-fit]').click();
+                    await canvas.click({button:'right',position:{x:4,y:4}});
+                    await menu.locator('[data-camera-action="'+action+'"]').click();
+                    assert.equal(await renderedZoom(),expected);
+                    assert.equal(await canvas.evaluate(el=>el===document.activeElement),true);
+                }
+                await canvas.press('Shift+F10');
+                await menu.waitFor();
+                await menu.locator('button').first().press('Escape');
+                await menu.waitFor({state:'hidden'});
+                assert.equal(await canvas.evaluate(el=>el===document.activeElement),true);
+                await canvas.evaluate(el=>{
+                    const rect=el.getBoundingClientRect();
+                    el.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,
+                        clientX:Math.min(rect.right,innerWidth)-1,clientY:Math.min(rect.bottom,innerHeight)-1}));
+                });
+                assert.ok(await menu.evaluate(el=>{
+                    const r=el.getBoundingClientRect();
+                    return r.width>0 && r.left>=0 && r.top>=0 && r.right<=innerWidth && r.bottom<=innerHeight;
+                }));
+                await menu.locator('button').first().press('Escape');
+            }
+            assert.equal(await revision(),beforeCamera);
+            await verifyGuest('Просмотр',false,false);
             await revoke();
             await assign('commenter');
             await verifyGuest('Комментарии',false,true);
