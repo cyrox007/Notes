@@ -7,6 +7,7 @@ ob_start();
          data-list-url="<?= $view->e($view->route('auto_vehicles_list')) ?>"
          data-show-url="<?= $view->e($view->route('auto_vehicle_show', ['uid'=>'VEHICLE_UID'])) ?>"
          data-fuel-url="<?= $view->e($view->route('auto_fuel_list', ['uid'=>'VEHICLE_UID'])) ?>"
+         data-maintenance-url="<?= $view->e($view->route('auto_maintenance_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('auto_vehicle_command', ['uid'=>'VEHICLE_UID'])) ?>">
     <header class="module-page-header"><h1>Авто</h1></header>
     <?= $view->csrfInput() ?>
@@ -89,6 +90,31 @@ ob_start();
             <p data-auto-cycle aria-live="polite"></p>
             <ul data-auto-refuels aria-live="polite"></ul>
             <button type="button" class="ui-button ui-button--secondary" data-auto-refuels-more hidden>Ещё заправки</button>
+        </section>
+        <section>
+            <h3>ТО, ремонты и расходы</h3>
+            <p data-auto-maintenance-info aria-live="polite"></p>
+            <form data-auto-maintenance-form hidden>
+                <fieldset>
+                    <legend>Новая запись</legend>
+                    <label>Категория <select name="kind">
+                        <option value="service">ТО</option><option value="repair">Ремонт</option>
+                        <option value="part">Запчасти</option><option value="expense">Другие расходы</option>
+                        <option value="lpg_install">Установка ГБО</option><option value="lpg_tune">Настройка ГБО</option>
+                        <option value="lpg_service">Обслуживание ГБО</option><option value="lpg_repair">Ремонт ГБО</option>
+                        <option value="lpg_inspection">Освидетельствование ГБО</option>
+                    </select></label>
+                    <label>Название <input name="title" maxlength="160" required></label>
+                    <label>Дата и время по машине <input name="at" type="datetime-local" required></label>
+                    <label>Общий одометр, км <input name="odometer_km" inputmode="decimal" required></label>
+                    <label>Стоимость <input name="cost" inputmode="decimal"></label>
+                    <label>Следующий срок по дате <input name="due_on" type="date"></label>
+                    <label>Следующий срок по одометру, км <input name="due_odometer_km" inputmode="decimal"></label>
+                    <button class="ui-button ui-button--primary" type="submit">Записать работу или расход</button>
+                </fieldset>
+            </form>
+            <ul data-auto-maintenance-rows aria-live="polite"></ul>
+            <button type="button" class="ui-button ui-button--secondary" data-auto-maintenance-more hidden>Ещё записи</button>
         </section>
         <h3>История машины</h3>
         <ul data-auto-history aria-live="polite"></ul>

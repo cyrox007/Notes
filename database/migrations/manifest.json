@@ -95,6 +95,7 @@
     "20261204_boards_discussions.sql",
     "20261204_boards_history.sql",
     "20261204_auto_vehicle_cards.sql",
-    "20261204_auto_refuels.sql"
+    "20261204_auto_refuels.sql",
+    "20261204_auto_maintenance.sql"
   ]
 }

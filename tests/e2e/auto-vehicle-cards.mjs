@@ -89,6 +89,24 @@ try {
     await driver.locator('[data-auto-list]').getByRole('button',{name:'Тестовый автопарк'}).click();
     await driver.locator('[data-auto-cycle]').filter({hasText:'10.86 л/100 км'}).waitFor();
     assert.equal(await driver.locator('[data-auto-refuels]').getByText(/950\.5000/).count(),0);
+    const maintenance = driver.locator('[data-auto-maintenance-form]');
+    await maintenance.locator('[name=kind]').selectOption('lpg_service');
+    for (const [key,value] of Object.entries({title:'Фильтр ГБО', at:'2026-12-01T12:00', odometer_km:'10010',
+        due_odometer_km:'10320', due_on:'2026-12-03', cost:'1200.50'})) {
+        await maintenance.locator('[name='+key+']').fill(value);
+    }
+    const [workSaved] = await Promise.all([
+        driver.waitForResponse(r => r.request().method()==='POST'
+            && new URL(r.url()).pathname.replace(/\/$/,'').endsWith('/maintenance')),
+        maintenance.getByRole('button',{name:'Записать работу или расход'}).click(),
+    ]);
+    assert.equal(workSaved.status(),200);
+    const driverEntry = driver.locator('[data-auto-maintenance-rows]').getByText(/Фильтр ГБО/);
+    await driverEntry.waitFor();
+    assert.match(await driverEntry.textContent(), /срок на 10320 км \(наступил\)/);
+    assert.doesNotMatch(await driverEntry.textContent(), /1200\.5000/);
+    await owner.locator('[data-auto-list]').getByRole('button',{name:'Тестовый автопарк'}).click();
+    await owner.locator('[data-auto-maintenance-rows]').getByText(/1200\.5000/).waitFor();
     await owner.getByRole('button', {name:'Архивировать'}).click();
     await owner.getByRole('button', {name:'Вернуть из архива'}).waitFor();
     await owner.locator('[data-auto-members]').getByRole('button', {name:'Отозвать'}).click();

@@ -129,6 +129,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             form.reset(); validUnit();
             notify('Журнал сохранён.');
             await loadFuel(fuelCar,action === 'add_system' ? saved.uid : fuelSystem.value);
+            if (action === 'refuel' && selected?.vehicle.uid === fuelCar) await loadMaintenance(fuelCar);
         } catch (error) {
             if (error.status && error.status < 500) pendingFuel = null;
             notify(error.message);
@@ -143,6 +144,75 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         scope.listen(form, 'submit', event => {event.preventDefault(); void changeFuel(action,form);});
     }
     validUnit();
+    const maintenanceForm = find('maintenance-form'), maintenanceRows = find('maintenance-rows'),
+        maintenanceMore = find('maintenance-more'), maintenanceInfo = find('maintenance-info');
+    let maintenanceCar = null, maintenanceCursor = null, maintenanceSequence = 0, pendingMaintenance = null;
+    const maintenanceLabels = Object.fromEntries([...maintenanceForm.elements.kind.options].map(o => [o.value, o.textContent]));
+    function clearMaintenance(uid = null) {
+        maintenanceCar = uid;
+        maintenanceCursor = null;
+        maintenanceSequence++;
+        maintenanceForm.hidden = maintenanceMore.hidden = true;
+        maintenanceRows.replaceChildren();
+        maintenanceInfo.textContent = '';
+        maintenanceForm.reset();
+    }
+    async function loadMaintenance(uid, append = false) {
+        if (maintenanceCar !== uid) clearMaintenance(uid);
+        const n = ++maintenanceSequence;
+        if (!append) maintenanceInfo.textContent = 'Загружаем записи…';
+        try {
+            const data = await request(route('maintenanceUrl', uid) + '?before=' + (append ? maintenanceCursor || 0 : 0));
+            if (n !== maintenanceSequence || selected?.vehicle.uid !== uid) return;
+            if (!append) maintenanceRows.replaceChildren();
+            maintenanceForm.hidden = data.archived;
+            maintenanceInfo.textContent = 'Часовой пояс машины: ' + data.time_zone;
+            maintenanceCursor = data.next_cursor;
+            maintenanceMore.hidden = !maintenanceCursor;
+            for (const row of data.entries) {
+                const when = new Date(row.occurred_at.replace(' ', 'T') + 'Z').toLocaleString('ru-RU', {timeZone:data.time_zone});
+                const money = row.cost_amount != null ? ' · ' + row.cost_amount + ' ' + row.currency_code : '';
+                const date = row.due_on ? ' · срок ' + row.due_on + (row.due_by_date ? ' (наступил)' : '') : '';
+                const distance = row.due_odometer_m != null
+                    ? ' · срок на ' + Number(row.due_odometer_m) / 1000 + ' км' + (row.due_by_distance ? ' (наступил)' : '') : '';
+                const author = row.actor_user_id ? ' · автор #' + row.actor_user_id : '';
+                maintenanceRows.append(element('li', when + ' · ' + maintenanceLabels[row.kind] + ' · ' + row.title
+                    + ' · одометр ' + Number(row.odometer_m) / 1000 + ' км' + money + date + distance + author));
+            }
+            if (!maintenanceRows.children.length) maintenanceRows.append(element('li', 'Работ и расходов пока нет.'));
+        } catch (error) {
+            if (n !== maintenanceSequence) return;
+            clearMaintenance(uid);
+            maintenanceInfo.textContent = error.message;
+            throw error;
+        }
+    }
+    async function changeMaintenance() {
+        const uid = selected?.vehicle.uid;
+        if (busy || !uid || uid !== maintenanceCar) return;
+        const data = Object.fromEntries(new FormData(maintenanceForm)), key = JSON.stringify([uid, data]);
+        if (pendingMaintenance?.key !== key) pendingMaintenance = {key, body:{...data, uid:id(), command_id:id()}};
+        const button = maintenanceForm.querySelector('[type=submit]');
+        busy = button.disabled = true;
+        notify('Сохраняем работу или расход…');
+        try {
+            await request(route('maintenanceUrl', uid), pendingMaintenance.body);
+            pendingMaintenance = null;
+            if (selected?.vehicle.uid === uid) {
+                maintenanceForm.reset();
+                await loadMaintenance(uid);
+            }
+            notify('Запись сохранена.');
+        } catch (error) {
+            if (error.status && error.status < 500) pendingMaintenance = null;
+            if ([403,404].includes(error.status) && selected?.vehicle.uid === uid) clearMaintenance(uid);
+            notify(error.message);
+        } finally {
+            busy = button.disabled = false;
+        }
+    }
+    scope.listen(maintenanceForm, 'submit', event => { event.preventDefault(); void changeMaintenance(); });
+    scope.listen(maintenanceMore, 'click', () => void loadMaintenance(maintenanceCar, true).catch(e => notify(e.message)));
     async function show(uid, before = 0) {
         const n = ++sequence;
         try {
@@ -178,12 +248,16 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                 members.append(row);
             }
             renderHistory(data, Boolean(before));
-            if (!before) await loadFuel(uid, fuelCar === uid ? fuelSystem.value : '');
+            if (!before) await Promise.all([
+                loadFuel(uid, fuelCar === uid ? fuelSystem.value : ''),
+                loadMaintenance(uid),
+            ]);
         } catch (error) {
             if (n !== sequence) return;
             if (error.status === 403 || error.status === 404) {
                 selected = null; detail.hidden = true; fuelCar = null; fuelSequence++;
                 fuelRows.replaceChildren(); find('cycle').textContent = '';
+                clearMaintenance();
                 find('title').textContent = ''; find('history').replaceChildren(); find('members').replaceChildren();
             }
             throw error;

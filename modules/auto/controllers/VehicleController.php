@@ -11,6 +11,7 @@ use Core\Request;
 use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Services\FuelJournalService;
+use Modules\Auto\Services\MaintenanceJournalService;
 use Modules\Auto\Services\VehicleService;
 use Throwable;
 
@@ -69,6 +70,21 @@ final class VehicleController extends Controller
             $body = $request->rawJson();
             if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
             return (new FuelJournalService(DatabaseManager::getInstance()))->change($actor,$uid,$body);
+        });
+    }
+
+    public function maintenance(Request $request, string $uid): void
+    {
+        $this->respond($request, fn (VehicleService $unused, int $actor): array =>
+            (new MaintenanceJournalService(DatabaseManager::getInstance()))->listing($actor, $uid, $this->cursor($request)));
+    }
+
+    public function maintenanceCommand(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (VehicleService $unused, int $actor) use ($request, $uid): array {
+            $body = $request->rawJson();
+            if (!is_array($body) || array_is_list($body)) throw new InvalidArgumentException('Нужна команда JSON');
+            return (new MaintenanceJournalService(DatabaseManager::getInstance()))->record($actor, $uid, $body);
         });
     }
 
