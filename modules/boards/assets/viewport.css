@@ -212,3 +212,7 @@
 }
 [data-board-discussions] { margin-block: 1rem; }
 [data-board-discussions] summary { cursor: pointer; }
+
+[data-board-camera-menu]{inset:auto;margin:0;padding:.4rem;border:1px solid var(--ui-border);border-radius:var(--control-radius);background:var(--ui-surface);color:var(--ui-text)}
+[data-board-camera-menu]:not(:popover-open){display:none}
+[data-board-camera-menu] button{display:block;width:100%}

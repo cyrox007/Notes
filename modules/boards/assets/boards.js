@@ -1129,8 +1129,33 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             }
         },{passive:false});
 
+        const cameraMenu = find('camera-menu');
+        function openCameraMenu(event, keyboard) {
+            if (!cameraMenu?.showPopover || presentation || gesture || event.target.closest('a')) return;
+            event.preventDefault();
+            const rect = surface.getBoundingClientRect();
+            surface.focus({preventScroll:true});
+            cameraMenu.showPopover();
+            const x = keyboard ? rect.left : event.clientX;
+            const y = keyboard ? rect.top : event.clientY;
+            cameraMenu.style.left = Math.max(0, Math.min(x, document.documentElement.clientWidth - cameraMenu.offsetWidth)) + 'px';
+            cameraMenu.style.top = Math.max(0, Math.min(y, document.documentElement.clientHeight - cameraMenu.offsetHeight)) + 'px';
+            cameraMenu.querySelector('button').focus();
+        }
+        scope.listen(surface,'contextmenu',event => openCameraMenu(event, false));
+        scope.listen(cameraMenu,'click',event => {
+            const action = event.target.closest('[data-camera-action]');
+            if (!action) return;
+            cameraMenu.hidePopover();
+            find(action.dataset.cameraAction).click();
+            surface.focus({preventScroll:true});
+        });
         scope.listen(surface,'keydown',(event) => {
             if (event.target !== surface || event.altKey) return;
+            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                openCameraMenu(event, true);
+                return;
+            }
             if (event.ctrlKey || event.metaKey) {
                 if (!presentation && ['z','y','я','н'].includes(event.key.toLowerCase())) {
                     event.preventDefault();
