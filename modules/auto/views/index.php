@@ -6,6 +6,7 @@ ob_start();
 <section class="ui-form" data-auto-vehicles
          data-list-url="<?= $view->e($view->route('auto_vehicles_list')) ?>"
          data-show-url="<?= $view->e($view->route('auto_vehicle_show', ['uid'=>'VEHICLE_UID'])) ?>"
+         data-fuel-url="<?= $view->e($view->route('auto_fuel_list', ['uid'=>'VEHICLE_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('auto_vehicle_command', ['uid'=>'VEHICLE_UID'])) ?>">
     <header class="module-page-header"><h1>Авто</h1></header>
     <?= $view->csrfInput() ?>
@@ -45,6 +46,49 @@ ob_start();
                 <button type="submit" class="ui-button ui-button--primary">Назначить</button>
             </form>
             <ul data-auto-members></ul>
+        </section>
+        <section data-auto-fuel>
+            <h3>Заправки</h3>
+            <p data-auto-fuel-info></p>
+            <form data-auto-add-fuel hidden>
+                <fieldset>
+                    <legend>Добавить топливную систему</legend>
+                    <label>Название <input name="title" maxlength="80" required></label>
+                    <label>Топливо <select name="fuel_type">
+                        <option value="gasoline">Бензин</option><option value="lpg">Пропан (LPG)</option><option value="cng">Метан (CNG)</option>
+                    </select></label>
+                    <label>Единица <select name="fuel_unit"><option value="l">л</option><option value="kg">кг</option><option value="m3">м³</option></select></label>
+                    <label>Начало использования <input name="at" type="datetime-local" required></label>
+                    <button class="ui-button ui-button--secondary" type="submit">Добавить систему</button>
+                </fieldset>
+            </form>
+            <label>Топливная система <select data-auto-fuel-system></select></label>
+            <form data-auto-retire-fuel hidden>
+                <label>Дата снятия <input name="at" type="datetime-local" required></label>
+                <button class="ui-button ui-button--secondary" type="submit">Закрыть контур</button>
+            </form>
+            <form data-auto-refuel hidden>
+                <fieldset>
+                    <legend>Новая заправка</legend>
+                    <label>Дата и время <input name="at" type="datetime-local" required></label>
+                    <label>Количество <input name="quantity" inputmode="decimal" required></label>
+                    <label>Стоимость <input name="cost" inputmode="decimal"></label>
+                    <label>Общий одометр, км <input name="odometer_km" inputmode="decimal" required></label>
+                    <label>Пробег на топливе или показание счётчика до сброса, км <input name="trip_km" inputmode="decimal"></label>
+                    <label>Основание <select name="distance_basis">
+                        <option value="unknown">Не знаю</option>
+                        <option value="fuel_only">Участок целиком на этом топливе</option>
+                        <option value="known_fuel">Отдельно известны километры на этом топливе</option>
+                        <option value="mostly_fuel">Преимущественно на этом топливе, смешанный пробег</option>
+                    </select></label>
+                    <label><input name="reset_confirmed" type="checkbox"> Счётчик был сброшен после предыдущей заправки этого контура</label>
+                    <label><input name="is_full" type="checkbox"> Заправка до полного</label>
+                    <button class="ui-button ui-button--primary" type="submit">Записать заправку</button>
+                </fieldset>
+            </form>
+            <p data-auto-cycle aria-live="polite"></p>
+            <ul data-auto-refuels aria-live="polite"></ul>
+            <button type="button" class="ui-button ui-button--secondary" data-auto-refuels-more hidden>Ещё заправки</button>
         </section>
         <h3>История машины</h3>
         <ul data-auto-history aria-live="polite"></ul>

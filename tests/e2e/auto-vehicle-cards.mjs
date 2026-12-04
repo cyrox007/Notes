@@ -46,6 +46,49 @@ try {
     await driver.locator('[data-auto-list]').getByRole('button', {name:'Тестовый автопарк'}).click();
     await driver.locator('[data-auto-role]').filter({hasText:'Водитель'}).waitFor();
     assert.equal(await driver.locator('[data-auto-access]').isVisible(), false);
+    const addFuel=owner.locator('[data-auto-add-fuel]');
+    await addFuel.locator('[name=title]').fill('Пропановый контур');
+    await addFuel.locator('[name=fuel_type]').selectOption('lpg');
+    await addFuel.locator('[name=at]').fill('2026-12-01T10:00');
+    await addFuel.getByRole('button',{name:'Добавить систему'}).click();
+    const refuel=owner.locator('[data-auto-refuel]');
+    await refuel.waitFor();
+    for (const [at,qty,odo,trip,full] of [
+        ['2026-12-01T11:00','40','10000','80',true],
+        ['2026-12-02T11:00','10','10100','100',false],
+        ['2026-12-03T11:00','28','10350','250',true],
+    ]) {
+        for (const [key,value] of Object.entries({at,quantity:qty,odometer_km:odo,trip_km:trip,cost:'950.50'})) {
+            await refuel.locator('[name='+key+']').fill(value);
+        }
+        await refuel.locator('[name=distance_basis]').selectOption('fuel_only');
+        await refuel.locator('[name=reset_confirmed]').check();
+        if (full) await refuel.locator('[name=is_full]').check();
+        try {
+            const [response] = await Promise.all([
+                owner.waitForResponse(r => r.request().method()==='POST'
+                    && new URL(r.url()).pathname.replace(/\/$/,'').endsWith('/fuel'), {timeout:8000}),
+                refuel.getByRole('button',{name:'Записать заправку'}).click({timeout:8000}),
+            ]);
+            assert.equal(response.status(),200);
+        } catch (error) {
+            const state = await refuel.evaluate(f => ({
+                invalid:[...f.elements].filter(el=>el.validity&&!el.validity.valid).map(el=>el.name),
+                at:f.elements.at.value, button:f.querySelector('button').disabled,
+                feedback:document.querySelector('[data-auto-feedback]').textContent,
+                selected:document.querySelector('[data-auto-fuel-system]').value.length,
+            }));
+            throw new Error('Заправка '+at+' не сохранена: '+JSON.stringify(state)+' '+error.message);
+        }
+        await refuel.locator('[name=quantity]').waitFor();
+        await owner.waitForFunction(()=>document.querySelector('[data-auto-refuel] [name=quantity]').value==='');
+    }
+    await owner.locator('[data-auto-cycle]').filter({hasText:'10.86 л/100 км'}).waitFor();
+    await owner.locator('[data-auto-refuels]').getByText(/950\.5000/).first().waitFor();
+    await driver.reload();
+    await driver.locator('[data-auto-list]').getByRole('button',{name:'Тестовый автопарк'}).click();
+    await driver.locator('[data-auto-cycle]').filter({hasText:'10.86 л/100 км'}).waitFor();
+    assert.equal(await driver.locator('[data-auto-refuels]').getByText(/950\.5000/).count(),0);
     await owner.getByRole('button', {name:'Архивировать'}).click();
     await owner.getByRole('button', {name:'Вернуть из архива'}).waitFor();
     await owner.locator('[data-auto-members]').getByRole('button', {name:'Отозвать'}).click();
@@ -55,7 +98,7 @@ try {
     await owner.locator('[data-auto-history]').getByText(/Машина восстановлена/).waitFor();
     assert.equal((await driver.request.get(origin + '/api/auto/' + card.uid)).status(), 404);
     assert.equal(await owner.evaluate(() => window.__autoSameDocument), true);
-    console.log('Авто: карточка, мобильный водитель, архив и отзыв без перезагрузки подтверждены');
+    console.log('Авто: карточка, LPG-цикл, финансовая видимость, мобильный водитель, архив и отзыв без перезагрузки подтверждены');
 } finally {
     await browser.close();
 }
