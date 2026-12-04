@@ -13,6 +13,16 @@ final class BoardAccessService
 
     public function __construct(private DatabaseManager $db) {}
 
+    /** Shared read rule for board queries whose visual_boards alias is b. */
+    public static function constrainToReadableBoards(ORM $query, int $actor): ORM
+    {
+        return $query->where('b.lifecycle_state','<>','deleted')
+            ->whereGroup(static fn (ORM $access) => $access
+                ->where('b.owner_user_id','=',$actor)
+                ->whereExists('visual_board_members','m',static fn (ORM $member) => $member
+                    ->whereColumn('m.board_uid','=','b.uid')->where('m.user_id','=',$actor),true));
+    }
+
     public function member(string $board, int $user, bool $lock = false): ?string
     {
         if ($lock) {

@@ -16,7 +16,11 @@ final class BoardsRuntimeProvider implements ModuleRuntimeProvider
 {
     public function moduleId(): string { return 'boards'; }
     public function boot(): void {}
-    public function capabilities(): array { return ['workspace.boards' => new BoardMetadataService()]; }
+    public function capabilities(): array
+    {
+        $boards = new BoardMetadataService();
+        return ['workspace.boards'=>$boards,'workspace.boards.resource-links'=>$boards];
+    }
 
     public function registerRoutes(Router $router): void
     {
