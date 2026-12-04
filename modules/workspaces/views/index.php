@@ -98,6 +98,7 @@ ob_start();
                             <option value="task">Личная задача</option>
                             <option value="shared_task">Задача общей доски</option>
                             <option value="task_board">Общая доска Tasks</option>
+                            <option value="visual_board">Визуальная доска</option>
                             <option value="note">Заметка</option>
                             <option value="event">Событие календаря</option>
                         </select>

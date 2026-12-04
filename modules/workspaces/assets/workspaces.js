@@ -215,7 +215,8 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
     }
 
     function resourceUidFromInput(type, input) {
-        if (targetUid.test(input)) return input;
+        const uidPattern = type === 'visual_board' ? /^[a-f0-9]{32}$/ : targetUid;
+        if (uidPattern.test(input)) return input;
         if (!input.startsWith('/') && !/^https?:\/\//i.test(input)) return null;
         try {
             const url = new URL(input, window.location.origin);
@@ -230,11 +231,14 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
                 uid = url.searchParams.get('event');
             } else if (type === 'task' && path === window.wspace.path('/tasks')) {
                 uid = url.searchParams.get('task');
+            } else if (type === 'visual_board' && path === window.wspace.path('/boards')
+                && url.searchParams.getAll('board').length === 1) {
+                uid = url.searchParams.get('board');
             } else if (path === window.wspace.path('/tasks/boards')) {
                 if (type === 'shared_task') uid = url.searchParams.get('task');
                 if (type === 'task_board' && !url.searchParams.has('task')) uid = url.searchParams.get('board');
             }
-            return typeof uid === 'string' && targetUid.test(uid) ? uid : null;
+            return typeof uid === 'string' && uidPattern.test(uid) ? uid : null;
         } catch { return null; }
     }
 

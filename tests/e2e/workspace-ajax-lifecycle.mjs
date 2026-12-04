@@ -1101,6 +1101,89 @@ try {
         console.log((testCollab ? 'Visual Boards collaboration: two sessions, presence, cursor, selection, stale command and revocation; Chromium '
             : 'Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; Chromium ') + browser.version());
         }
+    } else if (process.env.E2E_WORKSPACE_VISUAL_BOARDS === '1') {
+        await visit('boards');
+        const title = 'Связанная визуальная доска ' + stamp;
+        const editor = page.locator('[data-visual-boards]');
+        await editor.locator('[data-board-create] [name="title"]').fill(title);
+        await editor.locator('[data-board-create] [name="title"]').press('Enter');
+        const source = editor.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+        await source.waitFor();
+        const boardUid = await source.getAttribute('data-uid');
+        const boardApi = base+'/api/boards/'+boardUid;
+        const focus = base+'/boards/?board='+boardUid;
+        const cookieCsrf = async view => view.locator('input[name="csrf_token"]').first().inputValue();
+        const ownerCsrf = await cookieCsrf(editor);
+        const command = () => 'workspace-board-'+stamp+'-'+Math.random().toString(16).slice(2);
+        const json = async (browserPage,url,status,method='get',data=null,csrf=null) => {
+            const response = await browserPage.request[method](url,{
+                ...(data===null?{}:{data}),...(csrf?{headers:{'X-CSRF-Token':csrf}}:{}),
+            });
+            assert.equal(response.status(),status,await response.text());
+            return response.json();
+        };
+        await visit('workspaces');
+        const workspace = page.locator('[data-workspaces]');
+        const form = workspace.locator('[data-workspace-link-form]');
+        const link = workspace.locator('[data-workspace-link-items]').getByRole('link',{name:'Визуальная доска: '+title});
+        const create = workspace.locator('[data-workspace-create]');
+        await create.locator('[name="name"]').fill('Пространство с визуальной доской '+stamp);
+        await create.getByRole('button',{name:'Создать'}).click();
+        await form.waitFor();
+        const workspaceUid = await workspace.locator('[data-workspace-uid]').textContent();
+        const workspaceApi = base+'/api/workspaces/'+workspaceUid;
+        await form.locator('[name="type"]').selectOption('visual_board');
+        await form.locator('[name="target"]').fill(focus);
+        await form.getByRole('button',{name:'Связать'}).click();
+        await link.waitFor();
+        assert.equal(await link.getAttribute('href'),new URL(focus).pathname+'?board='+boardUid);
+        await link.click();
+        await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
+        assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
+
+        const guest = await browser.newPage({viewport:{width:1280,height:800}});
+        await guest.goto(base+'/auth/login/');
+        await guest.locator('#login').fill(process.env.E2E_BOARDS_GUEST);
+        await guest.locator('#password').fill(process.env.E2E_BOARDS_GUEST_PASSWORD);
+        await Promise.all([guest.waitForURL(u=>!u.pathname.includes('/auth/login/')),guest.getByRole('button',{name:'Войти',exact:true}).click()]);
+        await guest.locator('.sidebar__menu [data-nav-key="boards"]').click();
+        const guestBoard = guest.locator('[data-visual-boards]');
+        const guestCsrf = await cookieCsrf(guestBoard);
+        const guestId = Number(await guestBoard.getAttribute('data-viewer-id'));
+        const links = async()=>json(guest,workspaceApi+'/links/',200);
+        const membership = async role => {
+            const {version} = await json(page,workspaceApi+'/',200);
+            return json(page,workspaceApi+'/members/'+guestId+'/',200,'patch',
+                {role,expected_version:version,command_id:command()},ownerCsrf);
+        };
+        const boardAction = async (action,subject,role) => {
+            const {version} = await json(page,boardApi+'/',200);
+            return json(page,boardApi+'/',200,'post',
+                {action,subject,...(role?{role}:{}),expected_version:version,command_id:command()},ownerCsrf);
+        };
+        const grantBoard = async () => {
+            const {version} = await boardAction('invite',guestId,'viewer');
+            const {items} = await json(guest,base+'/api/boards/invitations/list/',200);
+            const offer = items.find(row=>row.uid===boardUid);
+            assert.ok(offer);
+            await json(guest,boardApi+'/',200,'post',
+                {action:'accept',invitation:offer.invite_uid,expected_version:version,command_id:command()},guestCsrf);
+        };
+        await membership('viewer');
+        assert.deepEqual((await links()).items,[]);
+        await json(guest,boardApi+'/',404);
+        await grantBoard();
+        assert.deepEqual((await links()).items.map(r=>[r.type,r.uid,r.href]),[['visual_board',boardUid,'/boards/?board='+boardUid]]);
+        await boardAction('revoke_member',guestId);
+        assert.deepEqual((await links()).items,[]);
+        await json(guest,boardApi+'/',404);
+        await grantBoard();
+        assert.equal((await links()).items[0].uid,boardUid);
+        await membership(null);
+        await json(guest,workspaceApi+'/links/',404);
+        assert.equal((await json(guest,boardApi+'/',200)).title,title,'Отзыв пространства не должен менять членство Boards');
+        assert.deepEqual(errors,[]);
+        console.log('Workspaces visual boards: AJAX deep link, independent rights, source revoke and restore, workspace revoke; Chromium '+browser.version());
     } else if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
         const noteUid = process.env.E2E_LINK_NOTE_UID;
         const fileUid = process.env.E2E_LINK_FILE_UID;
