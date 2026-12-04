@@ -160,5 +160,49 @@ wpAssert(substr_count($provider, 'CSRFMiddleware::class') >= 3,
 wpAssert(substr_count($controller, "'work_permits.manage'") >= 2,
     'Управление требует отдельного права, а не только права просмотра');
 
+
+require_once $root . '/core/ORM.php';
+require_once $root . '/core/ReferenceImport.php';
+require_once $root . '/modules/work-permits/services/WorkPermitReferenceImportService.php';
+$import = new \Modules\WorkPermits\Services\WorkPermitReferenceImportService($db);
+$file = "\xEF\xBB\xBF# Справочник\r\n"
+    . "employees;Импорт РЭС;Сотрудник;Цех;III\r\n"
+    . "facilities;Импорт РЭС;\"Узел; 17\"\r\n"
+    . "departments;Импорт РЭС;Цех\r\n"
+    . "organizations; Импорт РЭС ;Europe/Moscow\r\n";
+$preview = $import->preview($file);
+wpAssert($preview['total'] === 4 && $preview['errors'] === [], 'Предпросмотр импорта учитывает BOM, CRLF и зависимости');
+wpAssert($refs->findForImport('organizations', 'Импорт РЭС') === null, 'Предпросмотр не создаёт записей');
+wpAssert($import->apply($file, $preview['hash'], $userB) === ['created' => 4, 'existing' => 0, 'total' => 4],
+    'Импорт создал все четыре типа одной транзакцией');
+wpAssert($import->apply($file, $preview['hash'], $userB) === ['created' => 0, 'existing' => 4, 'total' => 4],
+    'Повтор импорта не создаёт дубли');
+wpAssert($import->preview("employees;Импорт РЭС;Сотрудник;Цех;V")['errors'] !== [],
+    'Импорт не перезаписывает существующего сотрудника');
+wpAssert($import->preview("employees;АО Сети-2;Сотрудник;Цех;V")['errors'] !== [],
+    'Импорт не связывает сотрудника с подразделением другой организации');
+wpAssert($import->preview("employees;Импорт РЭС;Сотрудник;Цех;III\nemployees;Импорт РЭС;сотрудник;;V")['errors'] !== [],
+    'Нормализованный естественный ключ выявляет дубли с разными атрибутами');
+wpAssert($import->preview("employees;Импорт РЭС;Сотрудник без группы;;")['errors'] === [],
+    'Пустые необязательные поля поддерживаются');
+
+$mysqli->query("CREATE TRIGGER fixture_import_failure BEFORE INSERT ON work_permit_employees FOR EACH ROW
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic rollback fixture'");
+$failedFile = "organizations;Организация отката;UTC\ndepartments;Организация отката;Цех\n"
+    . "employees;Организация отката;Проверка отката;Цех;II";
+$baselineHistory = (int) $db->fetchValue('SELECT COUNT(*) FROM work_permit_reference_history');
+$failed = false;
+try {
+    $import->apply($failedFile, hash('sha256', $failedFile), $userB);
+} catch (PDOException) {
+    $failed = true;
+} finally {
+    $mysqli->query('DROP TRIGGER fixture_import_failure');
+}
+wpAssert($failed && !$db->inTransaction() && $refs->findForImport('organizations', 'Организация отката') === null,
+    'Ошибка после первых записей откатывает весь файл');
+wpAssert($baselineHistory === (int) $db->fetchValue('SELECT COUNT(*) FROM work_permit_reference_history'),
+    'Ошибка в середине файла откатывает и историю записей');
+
 DatabaseManager::resetInstance();
 echo "Проверены четыре справочника, версии, архив, история, ссылки черновика и пагинация\n";

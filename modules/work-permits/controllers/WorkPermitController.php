@@ -479,6 +479,33 @@ final class WorkPermitController extends Controller
         });
     }
 
+    public function previewReferenceImport(Request $request): void
+    {
+        $this->handle($request, function (int $actor) use ($request): array {
+            (new PermissionService())->requirePermission($actor, 'work_permits.manage');
+            $service = new \Modules\WorkPermits\Services\WorkPermitReferenceImportService(DatabaseManager::getInstance());
+            return ['preview' => $service->preview(\Core\ReferenceImport::uploadedText($request))];
+        });
+    }
+
+    public function applyReferenceImport(Request $request): void
+    {
+        $this->handle($request, function (int $actor) use ($request): array {
+            (new PermissionService())->requirePermission($actor, 'work_permits.manage');
+            $hash = $request->rawPost('expected_hash');
+            if (!is_string($hash)) {
+                throw new InvalidArgumentException('Предварительный просмотр обязателен');
+            }
+            $service = new \Modules\WorkPermits\Services\WorkPermitReferenceImportService(DatabaseManager::getInstance());
+            $result = $service->apply(\Core\ReferenceImport::uploadedText($request), $hash, $actor);
+            if ($result['created'] > 0) {
+                UserActionLog::emit($actor, 'work_permits.references.imported', 'work-permits',
+                    'http', 'success', 200, $result);
+            }
+            return ['import' => $result];
+        });
+    }
+
     public function createReference(Request $request, string $kind): void
     {
         $this->handle($request, function (int $actor) use ($request, $kind): array {

@@ -61,6 +61,8 @@ final class WorkPermitsRuntimeProvider implements ModuleRuntimeProvider
             ->add('POST', '/templates', [WorkPermitController::class, 'createTemplate'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_template_create')
             ->add('POST', '/templates/{int:id}/change', [WorkPermitController::class, 'changeTemplate'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_template_change')
             ->add('GET', '/references/{str:kind}', [WorkPermitController::class, 'references'], [ApiLoginRequired::class], 'work_permits_references')
+            ->add('POST', '/reference-import/preview', [WorkPermitController::class, 'previewReferenceImport'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_reference_import_preview')
+            ->add('POST', '/reference-import/apply', [WorkPermitController::class, 'applyReferenceImport'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_reference_import_apply')
             ->add('POST', '/references/{str:kind}', [WorkPermitController::class, 'createReference'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_reference_create')
             ->add('POST', '/references/{str:kind}/{int:id}/change', [WorkPermitController::class, 'changeReference'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_reference_change')
             ->endGroup();

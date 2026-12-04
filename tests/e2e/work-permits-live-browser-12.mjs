@@ -161,6 +161,36 @@ try {
     assert.equal(await first.locator('[data-wp-admin]').isVisible(), true);
     assert.equal(await first.locator('[data-wp-personal]').isVisible(), false);
 
+    await first.locator('[data-wp-admin] > summary').click();
+    const importForm = first.locator('[data-wp-reference-import]');
+    const applyImport = importForm.locator('[data-wp-import-apply]');
+    await first.evaluate(() => { window.__workPermitsImportDocument = true; });
+    async function importFixture(content) {
+        await importForm.locator('input[type=file]').setInputFiles({
+            name: 'references.txt', mimeType: 'text/plain', buffer: Buffer.from(content),
+        });
+        await importForm.getByRole('button', { name: 'Предпросмотр' }).click();
+    }
+    await importFixture('departments;Несуществующая организация;Проверка');
+    await importForm.locator('[data-wp-import-preview]').getByText(/Организация не найдена/).waitFor();
+    assert.equal(await applyImport.isDisabled(), true);
+    const importFile = '\uFEFFdepartments;Северные электросети;Проверка импорта\r\n';
+    await importFixture(importFile);
+    await importForm.locator('[data-wp-import-preview]').getByText(/Проверка импорта/).waitFor();
+    const imported = async () => {
+        const response = first.waitForResponse(r => r.url().endsWith('/reference-import/apply'));
+        await applyImport.click();
+        return (await (await response).json()).import;
+    };
+    assert.deepEqual(await imported(), { created: 1, existing: 0, total: 1 });
+    await first.locator('[data-wp-feedback]').filter({hasText: /Создано: 1/}).waitFor();
+    await importFixture(importFile);
+    await importForm.locator('[data-wp-import-preview]').getByText(/Проверка импорта/).waitFor();
+    assert.deepEqual(await imported(), { created: 0, existing: 1, total: 1 });
+    assert.equal(await first.evaluate(() => window.__workPermitsImportDocument), true, 'Импорт перегрузил страницу');
+    check(await http(worker, 'POST', '/reference-import/preview', {}), 'Импорт требует права управления', 403);
+    check(await http(worker, 'POST', '/reference-import/apply', {}), 'Применение импорта требует права управления', 403);
+
     const documentsPage = await first.goto(base + '/work-permits/documents', {
         waitUntil: 'domcontentloaded',
     });

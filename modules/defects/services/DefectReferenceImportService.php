@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Modules\Defects\Services;
 
 use Core\DatabaseManager;
+use Core\ReferenceImport;
 use InvalidArgumentException;
-use Throwable;
 
 /**
  * Импорт только справочников модуля. Результат сначала просматривается,
@@ -14,8 +14,9 @@ use Throwable;
  */
 final class DefectReferenceImportService
 {
-    private const int MAX_BYTES = 524288;
-    private const int MAX_ROWS = 200;
+    private const array FIELD_LIMITS = [
+        'area' => [160], 'service' => [160], 'category' => [160, 160], 'object' => [160, 160, 160],
+    ];
 
     public function __construct(private readonly DatabaseManager $database)
     {
@@ -24,113 +25,23 @@ final class DefectReferenceImportService
     /** @return array{hash:string,total:int,rows:list<array<string,mixed>>,errors:list<string>} */
     public function preview(string $contents): array
     {
-        [$rows, $errors] = $this->parse($contents);
-        if ($errors === []) {
-            $errors = $this->validateParents($rows);
-        }
-
-        return [
-            'hash' => hash('sha256', $contents),
-            'total' => count($rows),
-            'rows' => $rows,
-            'errors' => $errors,
-        ];
+        return (new ReferenceImport($this->database))->preview(
+            $contents, self::FIELD_LIMITS, $this->validateParents(...),
+        );
     }
 
     /** @return array{created:int,existing:int,total:int} */
     public function apply(string $contents, string $expectedHash, ?int $actorId = null): array
     {
-        if (preg_match('/^[0-9a-f]{64}$/D', $expectedHash) !== 1
-            || !hash_equals($expectedHash, hash('sha256', $contents))) {
-            throw new InvalidArgumentException('Файл изменился после предварительного просмотра');
-        }
-
-        $preview = $this->preview($contents);
-        if ($preview['errors'] !== []) {
-            throw new InvalidArgumentException(implode('; ', array_slice($preview['errors'], 0, 3)));
-        }
-
-        $priority = ['area' => 0, 'service' => 1, 'category' => 2, 'object' => 3];
-        $rows = $preview['rows'];
-        usort($rows, static fn (array $a, array $b): int =>
-            ($priority[$a['type']] <=> $priority[$b['type']]) ?: ($a['line'] <=> $b['line']));
-
-        $created = 0;
-        $existing = 0;
         $references = new DefectReferenceService($this->database);
-
-        $this->database->beginTransaction();
-        try {
-            foreach ($rows as $row) {
-                $old = $this->findExisting($row);
-                if ($old !== null) {
-                    $existing++;
-                    continue;
-                }
-
-                $this->createRow($references, $row, $actorId);
-                $created++;
-            }
-            $this->database->endTransaction();
-        } catch (Throwable $error) {
-            $this->database->endTransaction(false);
-            throw $error;
-        }
-
-        return ['created' => $created, 'existing' => $existing, 'total' => count($rows)];
-    }
-
-    /** @return array{0:list<array<string,mixed>>,1:list<string>} */
-    private function parse(string $contents): array
-    {
-        if ($contents === '' || strlen($contents) > self::MAX_BYTES
-            || str_contains($contents, "\0") || !mb_check_encoding($contents, 'UTF-8')) {
-            throw new InvalidArgumentException('Нужен текстовый файл UTF-8 размером не более 512 КиБ');
-        }
-
-        $contents = preg_replace('/^\xEF\xBB\xBF/', '', $contents) ?? $contents;
-        $lines = preg_split('/\r\n|\n|\r/', $contents) ?: [];
-        $rows = [];
-        $errors = [];
-        $seen = [];
-
-        foreach ($lines as $number => $line) {
-            if (trim($line) === '' || str_starts_with(ltrim($line), '#')) {
-                continue;
-            }
-            if (strlen($line) > 512) {
-                $errors[] = 'Строка ' . ($number + 1) . ': превышена длина';
-                continue;
-            }
-
-            $columns = array_map('trim', str_getcsv($line, ';', '"', ''));
-            $type = strtolower($columns[0] ?? '');
-            $length = ['area' => 2, 'service' => 2, 'category' => 3, 'object' => 4][$type] ?? 0;
-            if ($length === 0 || count($columns) !== $length
-                || count(array_filter($columns, static fn (string $value): bool =>
-                    $value === '' || mb_strlen($value) > 160)) !== 0) {
-                $errors[] = 'Строка ' . ($number + 1) . ': неверный тип, количество полей или длина';
-                continue;
-            }
-
-            $key = mb_strtolower(implode('|', $columns));
-            if (isset($seen[$key])) {
-                $errors[] = 'Строка ' . ($number + 1) . ': повтор записи';
-                continue;
-            }
-            $seen[$key] = true;
-            $rows[] = ['line' => $number + 1, 'type' => $type, 'fields' => array_slice($columns, 1)];
-
-            if (count($rows) > self::MAX_ROWS) {
-                throw new InvalidArgumentException('Импорт ограничен 200 записями за одну операцию');
-            }
-        }
-
-        if ($rows === [] && $errors === []) {
-            $errors[] = 'Файл не содержит записей';
-        }
-
-        return [$rows, $errors];
+        return (new ReferenceImport($this->database))->apply(
+            $contents,
+            $expectedHash,
+            $this->preview(...),
+            ['area' => 0, 'service' => 1, 'category' => 2, 'object' => 3],
+            fn (array $row): bool => $this->findExisting($row) !== null,
+            fn (array $row) => $this->createRow($references, $row, $actorId),
+        );
     }
 
     /** @param list<array<string,mixed>> $rows @return list<string> */

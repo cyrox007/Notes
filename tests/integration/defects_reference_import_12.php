@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 $root = dirname(__DIR__, 2);
 require_once $root . '/core/DatabaseManager.php';
+require_once $root . '/core/ReferenceImport.php';
 require_once $root . '/modules/defects/services/DefectHistoryService.php';
 require_once $root . '/modules/defects/services/DefectReferenceService.php';
 require_once $root . '/modules/defects/services/DefectReferenceImportService.php';

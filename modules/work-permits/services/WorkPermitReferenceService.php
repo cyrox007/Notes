@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Modules\WorkPermits\Services;
 
 use Core\DatabaseManager;
+use Core\ORM;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
@@ -112,7 +113,10 @@ final class WorkPermitReferenceService
             $params[':electrical_group'] = $group;
         }
         $placeholders = array_map(static fn (string $column): string => ':' . $column, $cols);
-        $this->db->beginTransaction();
+        $ownTransaction = !$this->db->inTransaction();
+        if ($ownTransaction) {
+            $this->db->beginTransaction();
+        }
         try {
             $this->db->execute(
                 'INSERT INTO ' . $table . ' (' . implode(',', $cols) . ') VALUES (' . implode(',', $placeholders) . ')',
@@ -120,10 +124,14 @@ final class WorkPermitReferenceService
             );
             $id = (int) $this->db->lastInsertId();
             $this->record($kind, $id, $actor, 'created', 1);
-            $this->db->endTransaction();
+            if ($ownTransaction) {
+                $this->db->endTransaction();
+            }
             return ['id' => $id, 'version' => 1];
         } catch (Throwable $e) {
-            $this->db->endTransaction(false);
+            if ($ownTransaction) {
+                $this->db->endTransaction(false);
+            }
             throw $e;
         }
     }
@@ -237,6 +245,36 @@ final class WorkPermitReferenceService
             'department_id' => $deptId,
             'facility_id' => $facilityId,
         ];
+    }
+
+    /** Естественный ключ импорта совпадает с уникальным ключом справочника. */
+    public function findForImport(string $kind, string $name, ?int $org = null): ?array
+    {
+        $columns = match ($kind) {
+            'organizations' => ['id', 'is_archived', 'time_zone'],
+            'employees' => ['id', 'is_archived', 'department_id', 'electrical_group'],
+            default => ['id', 'is_archived'],
+        };
+        $query = ORM::fromTable($this->db, $this->table($kind), 'ref', ...$columns)->where('name', '=', $name);
+        if ($kind !== 'organizations') {
+            if ($org === null) {
+                return null;
+            }
+            $query->where('organization_id', '=', $org);
+        }
+        return $query->firstRow();
+    }
+
+    /** Проверяет тот же ввод, что и обычное создание, без записи или чтения чужого модуля. */
+    public function validateImportValues(string $kind, string $name, string $extra): void
+    {
+        $this->table($kind);
+        $this->validatedName($name, $kind);
+        if ($kind === 'organizations') {
+            WorkPermitLocalDay::validate($extra);
+        } elseif ($kind === 'employees') {
+            $this->group($extra);
+        }
     }
 
     /** @return array<string,mixed> */

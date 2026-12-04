@@ -8,6 +8,7 @@ foreach ([
     'services/WorkPermitPdfRenderer.php',
     'services/WorkPermitLocalDay.php',
     'services/WorkPermitReferenceService.php',
+    'services/WorkPermitReferenceImportService.php',
     'services/WorkPermitCrewService.php',
     'services/WorkPermitTemplateService.php',
     'services/WorkPermitDraftEditService.php',

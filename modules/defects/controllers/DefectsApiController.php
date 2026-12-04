@@ -244,7 +244,7 @@ final class DefectsApiController extends Controller
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
-            return ['preview' => $this->importService()->preview($this->uploadedText($request))];
+            return ['preview' => $this->importService()->preview(\Core\ReferenceImport::uploadedText($request))];
         }, heavy: true);
     }
 
@@ -259,7 +259,7 @@ final class DefectsApiController extends Controller
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
-            $result = $this->importService()->apply($this->uploadedText($request), $hash, $userId);
+            $result = $this->importService()->apply(\Core\ReferenceImport::uploadedText($request), $hash, $userId);
             if ($result['created'] > 0) {
                 $this->audit($userId, 'defects.references.imported', $result);
             }
@@ -275,7 +275,7 @@ final class DefectsApiController extends Controller
                 session_write_close();
             }
             return ['job_id' => HeavyJobQueue::forInstallation()->enqueueImport(
-                $actor, 'import-' . $action, $this->uploadedText($request), is_string($hash) ? $hash : null
+                $actor, 'import-' . $action, \Core\ReferenceImport::uploadedText($request), is_string($hash) ? $hash : null
             )];
         }, 202);
     }
@@ -288,27 +288,6 @@ final class DefectsApiController extends Controller
             }
             return HeavyJobQueue::forInstallation()->status($actor, $id, group: 'import');
         });
-    }
-
-    private function uploadedText(Request $request): string
-    {
-        $file = $request->file('file');
-        if (!is_array($file)) {
-            throw new InvalidArgumentException('Файл справочников не загружен');
-        }
-        $path = $file['tmp_name'] ?? null;
-        if (!is_string($path) || !is_uploaded_file($path) || is_link($path)) {
-            throw new InvalidArgumentException('Недопустимый загруженный файл');
-        }
-        $size = filesize($path);
-        if (!is_int($size) || $size < 1 || $size > 524288) {
-            throw new InvalidArgumentException('Файл должен быть не больше 512 КиБ');
-        }
-        $data = file_get_contents($path);
-        if (!is_string($data)) {
-            throw new InvalidArgumentException('Не удалось прочитать файл');
-        }
-        return $data;
     }
 
     private function importService(): DefectReferenceImportService
