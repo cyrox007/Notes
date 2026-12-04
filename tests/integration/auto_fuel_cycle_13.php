@@ -71,7 +71,29 @@ $gasoline = FuelCycle::latest('gasoline',[$first,$record(2,10500000,45000,true,n
 fuelCheck($gasoline['quality'] === 'measured' && $gasoline['rate_l_100km'] === 9.0, 'Бензиновая машина считает по общему одометру');
 $gasMix = FuelCycle::latest('gasoline',[$first,$record(2,10500000,15000,true,150000,'known_fuel')]);
 fuelCheck($gasMix['rate_l_100km'] === 10.0, 'При известных бензиновых километрах не делить на общий пробег');
-fuelCheck(FuelCycle::latest('cng',[$first,$last])['rate_l_100km'] === null, 'Метан не пользуется формулой LPG');
+fuelCheck(FuelCycle::latest('cng',[$first,$last])['quality'] === 'unknown', 'Литры не считаются метаном');
+foreach (['kg','m3'] as $unit) {
+    $cngFirst = array_replace($first,['fuel_unit'=>$unit]);
+    $cngPartial = array_replace($partial,['fuel_unit'=>$unit,'distance_basis'=>'known_fuel','trip_m'=>80000]);
+    $cngLast = array_replace($last,['fuel_unit'=>$unit,'trip_m'=>null,'reset_confirmed'=>false]);
+    $measured = FuelCycle::latest('cng',[$cngFirst,$cngPartial,$cngLast]);
+    fuelCheck($measured['quality'] === 'measured' && $measured['rate_per_100km'] === 11.52
+        && $measured['rate_unit'] === $unit && $measured['rate_l_100km'] === null
+        && $measured['distance_m'] === 330000 && $measured['fuel_milli'] === 38000,
+        'Метан: известные километры, доливка и исходная единица без пересчёта');
+    foreach ([
+        array_replace($cngPartial,['fuel_unit'=>$unit === 'kg' ? 'm3' : 'kg']),
+        array_replace($cngPartial,['distance_basis'=>'mostly_fuel']),
+        array_replace($cngPartial,['trip_m'=>null]),
+        array_replace($cngPartial,['trip_m'=>150000]),
+    ] as $bad) {
+        $unmeasured = FuelCycle::latest('cng',[$cngFirst,$bad,$cngLast]);
+        fuelCheck($unmeasured['quality'] === 'unknown' && ($unmeasured['rate_per_100km'] ?? null) === null,
+            'Метан: смешанные единицы или неизвестное расстояние не дают расход');
+    }
+    fuelCheck(FuelCycle::latest('cng',[$cngFirst,$cngPartial])['quality'] === 'unknown',
+        'Метан: доливка не закрывает цикл');
+}
 $bad = array_replace($last,['fuel_unit'=>'kg']);
 fuelCheck(FuelCycle::latest('lpg',[$first,$bad])['rate_l_100km'] === null, 'Смешанные единицы не суммируются');
 fuelCheck(JournalInput::milli('450,025') === 450025 && JournalInput::cost('1200,5') === '1200.5',

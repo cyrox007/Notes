@@ -140,6 +140,9 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     }
     const fuelNames = {gasoline:'Бензин', lpg:'Пропан (LPG)', cng:'Метан (CNG)'};
     const fuelUnits = {l:'л', kg:'кг', m3:'м³'};
+    const cycleRate = cycle => cycle?.rate_per_100km != null && fuelUnits[cycle.rate_unit]
+        ? cycle.rate_per_100km + ' ' + fuelUnits[cycle.rate_unit] + '/100 км'
+        : (cycle?.rate_l_100km != null ? cycle.rate_l_100km + ' л/100 км' : null);
     const forecastSection = find('forecast'), forecastForm = find('forecast-form'),
         forecastSummary = find('forecast-summary'), forecastReference = forecastForm.elements.refuel_uid;
     const litres = value => value == null ? '' : String(Number(value)/1000);
@@ -225,8 +228,9 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             if (!append) {
                 renderForecast(data,canManage);
                 const c = data.cycle;
-                find('cycle').textContent = c?.rate_l_100km != null
-                    ? (c.quality === 'estimate' ? 'Примерно ' : '') + c.rate_l_100km + ' л/100 км · ' + c.reason
+                const rate = cycleRate(c);
+                find('cycle').textContent = rate != null
+                    ? (c.quality === 'estimate' ? 'Примерно ' : '') + rate + ' · ' + c.reason
                         + (c.open_cycle ? ' · Текущий цикл ещё открыт' : '')
                     : (c?.reason || '');
             }
@@ -513,8 +517,9 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
                         + Number(fuel.filled_milli)/1000 + ' ' + fuelUnits[fuel.fuel_unit])
                     + ' · записей: ' + fuel.refuels;
                 const line = element('li',text);
-                const cycle = c.rate_l_100km == null ? c.reason : (c.quality === 'estimate' ? 'Оценка: ' : 'Измерено: ')
-                    + c.rate_l_100km + ' л/100 км · ' + c.reason
+                const rate = cycleRate(c);
+                const cycle = rate == null ? c.reason : (c.quality === 'estimate' ? 'Оценка: ' : 'Измерено: ')
+                    + rate + ' · ' + c.reason
                     + (c.open_cycle ? ' · текущий цикл не закрыт' : '');
                 line.append(element('p',cycle));
                 if (fuel.expenses && data.finance) {
