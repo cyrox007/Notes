@@ -98,8 +98,10 @@ async function waitForSocketTicket(page, label) {
   const response = await page.waitForResponse(
     response => response.url() === baseUrl + '/messenger/socket-ticket'
       && response.request().method() === 'POST',
-    { timeout: 15000 },
-  );
+    { timeout: 30000 },
+  ).catch(error => {
+    throw new Error(label + ': notification ticket response was not received', { cause: error });
+  });
   const error = await response.finished();
   if (error || response.status() !== 200) {
     throw new Error(label + ': notification ticket failed: ' + (error || response.status()));

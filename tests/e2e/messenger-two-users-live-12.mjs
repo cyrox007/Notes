@@ -46,6 +46,19 @@ async function displayed(page, text) {
         .first().waitFor({ timeout: 30000 });
 }
 
+async function reloadAndVerifyHistory(selected, messages) {
+    // Match the database browser test: reload each real session and wait for
+    // app state, not for incidental assets across two concurrent reloads.
+    for (const [index, page] of pages.entries()) {
+        await page.evaluate(() => { window.messengerHistoryBeforeReload = true; });
+        const response = await page.reload({waitUntil:'domcontentloaded',timeout:30000});
+        assert.equal(response?.status(),200,'Не удалось повторно открыть страницу диалога');
+        assert.equal(new URL(page.url()).searchParams.get('dialog'),selected[index],'После перезагрузки открыт другой диалог');
+        assert.equal(await page.evaluate(() => window.messengerHistoryBeforeReload),undefined,'Документ не перезагрузился');
+        for (const message of messages) await displayed(page,message);
+    }
+}
+
 try {
     const [alice, bob] = pages;
     await Promise.all([
@@ -124,11 +137,7 @@ try {
     if (textOnly) {
         const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
         assert.ok(selected[0] && selected[0] === selected[1], 'Открыт другой диалог');
-        await Promise.all([alice.reload(), bob.reload()]);
-        for (const page of pages) {
-            await displayed(page, first);
-            await displayed(page, second);
-        }
+        await reloadAndVerifyHistory(selected,[first,second]);
         assert.deepEqual(errors, [], 'Ошибка JavaScript в штатном браузере');
         console.log('Messenger: ' + brand + ' ' + browser.version() + '; две сессии, двусторонняя доставка, история после перезагрузки — OK');
     } else {
