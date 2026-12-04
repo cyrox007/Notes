@@ -378,6 +378,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
     {
         $this->validateUid($uid);
         if ($resourceUid === '' || strlen($resourceUid) > 64 || preg_match('/[\x00-\x1F\x7F]/', $resourceUid)
+            || ($type === 'visual_board' && preg_match('/^[a-f0-9]{32}$/D', $resourceUid) !== 1)
             || $expectedVersion < 1) throw new InvalidArgumentException('Некорректная связь');
         $capability = $this->resourceCapabilityName($type);
         $db = $this->db();
@@ -538,6 +539,7 @@ final class WorkspaceService implements WorkspaceAccessProvider
             'task' => 'workspace.tasks.calendar-links', 'note' => 'workspace.notes.calendar-links',
             'shared_task' => 'workspace.tasks.shared-task-links',
             'task_board' => 'workspace.tasks.shared-board-links',
+            'visual_board' => 'workspace.boards.resource-links',
             'file' => 'workspace.files.resource-links', 'event' => 'workspace.calendar.calendar-links',
             default => throw new InvalidArgumentException('Тип ресурса пока не поддерживается'),
         };

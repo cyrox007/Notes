@@ -16,7 +16,7 @@ if (PHP_SAPI === 'cli-server') {
     $router = \Core\Router::getInstance();
     if (!defined('SITEPATH')) define('SITEPATH', $root);
     $registry = \Core\ModuleRegistry::discover($root . '/modules', \Core\Version::VERSION);
-    \Core\ModuleRuntimeLoader::boot($registry, getenv('WORKSPACE_HTTP_WORK_ROLES') === '1' ? ['tasks', 'files', 'notes', 'calendar'] : ['profile'])->registerRoutes($router);
+    \Core\ModuleRuntimeLoader::boot($registry, getenv('WORKSPACE_HTTP_WORK_ROLES') === '1' ? ['tasks', 'files', 'notes', 'calendar', 'boards'] : ['profile'])->registerRoutes($router);
     $router->add('GET', '/auth/login', [\App\Controllers\ProfileController::class, 'index'], [], 'authpage');
     $router->add('GET', '/module-assets', [\Core\ModuleAssetController::class, 'serve'], [], 'module_asset');
     (require $root . '/modules/workspaces/runtime.php')->registerRoutes($router);
@@ -125,6 +125,7 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $noteUid = 'ea' . str_repeat('2', 30);
             $eventUid = 'a1111111-1111-4111-8111-111111111111';
             $boardUid = str_repeat('8', 32);
+            $visualBoard = str_repeat('9', 32);
             $call(401, 'GET', $links);
             $call(404, 'GET', $links, 5);
             $call(422, 'GET', $links . '?page=-1', 1);
@@ -142,6 +143,13 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             wsAssert($call(200, 'PATCH', $links, 1, $file)['version'] === ++$version
                 && $call(200, 'PATCH', $links, 1, $file)['replayed'] === true, 'Повтор привязки файла безопасен');
             $call(409, 'PATCH', $links, 1, array_replace($file, ['expected_version'=>1,'command_id'=>'http-links-stale']));
+            $boardLink = ['type'=>'visual_board','resource_uid'=>$visualBoard,'attach'=>true,
+                'expected_version'=>$version,'command_id'=>'http-links-visual-board'];
+            $call(422,'PATCH',$links,1,array_replace($boardLink,['resource_uid'=>str_repeat('A',32)]));
+            $call(404,'PATCH',$links,1,array_replace($boardLink,['resource_uid'=>str_repeat('7',32)]));
+            $call(403,'PATCH',$links,4,$boardLink);
+            wsAssert($call(200,'PATCH',$links,1,$boardLink)['version']===++$version
+                && $call(200,'PATCH',$links,1,$boardLink)['replayed']===true,'Повтор ссылки на визуальную доску изменил состояние');
             foreach (['note'=>$noteUid,'event'=>$eventUid,'task'=>str_repeat('b',32),'task_board'=>$boardUid] as $type => $target) {
                 $call(200, 'PATCH', $links, 1, ['type'=>$type,'resource_uid'=>$target,'attach'=>true,
                     'expected_version'=>$version++,'command_id'=>'http-links-' . $type]);
@@ -150,16 +158,28 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 VALUES (?,?,?)");
             for ($n=1; $n<=1055; ++$n) $addFixtureLink->execute([substr($roleWorkspace,1),'file','missing-resource-' . $n]);
             $ownerPage = $call(200, 'GET', $links, 1);
-            wsAssert(count($ownerPage['items']) === 6 && !$ownerPage['has_more'],
+            wsAssert(count($ownerPage['items']) === 7 && !$ownerPage['has_more'],
                 'Более 1000 скрытых записей не обрывают страницу и не дают ложного продолжения');
             $ownerLinks = array_column($ownerPage['items'], 'href', 'type');
             wsAssert($ownerLinks['file'] === '/files/get/2/' && $ownerLinks['note'] === '/notes/' . $noteUid . '/edit'
                 && $ownerLinks['event'] === '/calendar/?event=' . $eventUid
                 && $ownerLinks['task'] === '/tasks/?task=' . str_repeat('b', 32)
-                && $ownerLinks['task_board'] === '/tasks/boards/?board=' . $boardUid,
+                && $ownerLinks['task_board'] === '/tasks/boards/?board=' . $boardUid
+                && $ownerLinks['visual_board'] === '/boards/?board=' . $visualBoard,
                 'Точные внутренние пути не включают BASE_PATH или идентификаторы вне href');
             $visible = array_column($call(200, 'GET', $links, 4)['items'], 'type');
             wsAssert($visible === ['shared_task','task_board'], 'Привязка не выдаёт права на чужие личные ресурсы');
+            $grant=$pdo->prepare("INSERT INTO visual_board_members(board_uid,user_id,role,invite_uid) VALUES(?,4,'viewer',REPEAT('b',32))");
+            $revoke=$pdo->prepare("DELETE FROM visual_board_members WHERE board_uid=? AND user_id=4");
+            $grant->execute([$visualBoard]);
+            wsAssert(array_column($call(200,'GET',$links,4)['items'],'type')===['shared_task','task_board','visual_board'],
+                'Существующее членство Boards не открыло ссылку пространства');
+            $revoke->execute([$visualBoard]);
+            wsAssert(array_column($call(200,'GET',$links,4)['items'],'type')===$visible,
+                'Отзыв права Boards не скрыл название и UID источника');
+            $grant->execute([$visualBoard]);
+            wsAssert(in_array('visual_board',array_column($call(200,'GET',$links,4)['items'],'type'),true),
+                'Возврат права источника не показал сохранённую связь');
             $addFixtureNote = $pdo->prepare("INSERT INTO notes VALUES (?, ?, 1, 'Заметка страницы', NOW(), 0)");
             for ($n=2; $n<=52; ++$n) {
                 $fixtureUid = 'extra-notes-' . $n;
@@ -169,7 +189,7 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $pageOne = $call(200, 'GET', $links, 1);
             $pageTwo = $call(200, 'GET', $links . '?page=2', 1);
             wsAssert(count($pageOne['items']) === 50 && $pageOne['has_more']
-                && count($pageTwo['items']) === 7 && !$pageTwo['has_more']
+                && count($pageTwo['items']) === 8 && !$pageTwo['has_more']
                 && !array_intersect(array_column($pageOne['items'],'uid'),array_column($pageTwo['items'],'uid')),
                 'Вторая страница содержит только оставшиеся видимые ссылки');
             $pdo->exec("DELETE FROM project_workspace_links WHERE resource_uid LIKE 'extra-notes-%'");
@@ -184,7 +204,21 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             wsAssert(!in_array('file', array_column($call(200, 'GET', $links, 1)['items'], 'type'), true)
                 && (int) $pdo->query('SELECT COUNT(*) FROM user_files WHERE id=2')->fetchColumn() === 1,
                 'Снятие связи не удалило исходный файл и не восстановило связь');
-            echo "[OK] HTTP: реальные связи Files/Tasks/Notes/Calendar, доска Tasks, права, отзыв, CSRF и повтор; DBPREFIX=$prefix\n";
+            $state=$pdo->prepare('UPDATE visual_boards SET lifecycle_state=? WHERE uid=?');
+            $state->execute(['deleted',$visualBoard]);
+            wsAssert(!in_array('visual_board',array_column($call(200,'GET',$links,1)['items'],'type'),true),
+                'Корзина Boards не скрыла цель даже от владельца');
+            $state->execute(['active',$visualBoard]);
+            wsAssert(in_array('visual_board',array_column($call(200,'GET',$links,1)['items'],'type'),true),
+                'Возврат из корзины не показал сохранённую связь');
+            $state->execute(['deleted',$visualBoard]);
+            $call(200,'PATCH',$links,1,array_replace($boardLink,['attach'=>false,'expected_version'=>$version,
+                'command_id'=>'http-links-visual-board-detach']));
+            $state->execute(['active',$visualBoard]);
+            wsAssert(!in_array('visual_board',array_column($call(200,'GET',$links,1)['items'],'type'),true)
+                && (int)$pdo->query("SELECT COUNT(*) FROM visual_boards WHERE uid=REPEAT('9',32)")->fetchColumn()===1,
+                'Снятие недоступной ссылки не должно изменять исходную доску или возвращать связь');
+            echo "[OK] HTTP: реальные связи Files/Tasks/Notes/Calendar/Boards, отзыв и возврат, CSRF и повтор; DBPREFIX=$prefix\n";
             return;
         }
 
@@ -1184,11 +1218,13 @@ foreach (['', 'test_'] as $prefix) {
             INSERT INTO permissions(code,module_id,description) VALUES
                 ('files.use','files','Проверка'),('notes.use','notes','Проверка'),('calendar.use','calendar','Проверка');
             INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code IN ('files.use','notes.use','calendar.use')");
+        $pdo->exec((string)file_get_contents($root.'/database/boards_schema.sql'));
+        $pdo->exec("INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(REPEAT('9',32),1,'Исходная визуальная доска')");
         wsHttp($name, $user, $pass, $prefix, $pdo, true);
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['calendar_event_reminder_offsets','calendar_events','notes','user_files','project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['calendar_event_reminder_offsets','calendar_events','notes','user_files','visual_board_checkpoints','visual_board_events','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }
