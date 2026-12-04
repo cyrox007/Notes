@@ -378,31 +378,68 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             drawCursors();
         }
 
-        function renderObjects(objects = items) {
+        // The export renderer shares shape geometry but emits only inert SVG elements.
+        function exportLabel(x,y,width,height,content,options={}) {
+            const node = svg('svg',{x,y,width,height,overflow:'hidden'});
+            const {color='#172033',bold=false,italic=false} = options;
+            const size = 14, lineHeight = 17, pad = 5;
+            const text = svg('text',{fill:color,'font-size':size,'font-family':'sans-serif',
+                'font-weight':bold ? 'bold' : 'normal','font-style':italic ? 'italic' : 'normal'});
+            const measure = document.createElement('canvas').getContext('2d');
+            measure.font = (italic ? 'italic ' : '') + (bold ? 'bold ' : '') + size + 'px sans-serif';
+            let count = 0;
+            const add = line => text.append(svg('tspan',{x:pad,y:size+pad+lineHeight*count++},line.trimEnd()));
+            for (const paragraph of String(content).split('\n')) {
+                if (lineHeight*count+size+pad > height) break;
+                let pending = '';
+                for (const ch of paragraph) {
+                    if (pending && measure.measureText(pending+ch).width > width-2*pad) {
+                        add(pending);
+                        pending = '';
+                        if (lineHeight*count+size+pad > height) break;
+                    }
+                    pending += ch;
+                }
+                if (lineHeight*count+size+pad <= height) add(pending);
+            }
+            node.append(text);
+            return node;
+        }
+
+        function renderObjects(objects = items, output = null, images = new Map()) {
+            const exporting = output !== null;
             const indexed = new Map(objects.map(o => [o.uid,o]));
             const nodes = [];
             for (const o of ordered(objects).sort((a,b)=>Number(isRegion(b))-Number(isRegion(a)))) {
-                if (presentation && isRegion(o)) continue;
-                const group = svg('g',{'data-board-object-uid':o.uid});
-                group.toggleAttribute('data-board-object-selected',!presentation && selection.has(o.uid));
-                group.toggleAttribute('data-board-object-locked',o.locked === true);
+                if (!exporting && presentation && isRegion(o)) continue;
+                const group = svg('g',exporting ? {} : {'data-board-object-uid':o.uid});
+                if (!exporting) {
+                    group.toggleAttribute('data-board-object-selected',!presentation && selection.has(o.uid));
+                    group.toggleAttribute('data-board-object-locked',o.locked === true);
+                }
                 const title = o.text || o.caption || o.file?.title;
                 group.append(svg('title',{},labels[o.type] + (title ? ': ' + title : '')));
                 const stroke = strokes[o.color];
                 if (hasBox(o) && o.rotation) group.setAttribute('transform',boxRotation(o));
                 if (isRegion(o)) {
                     const {x,y,width,height} = o;
-                    group.setAttribute('data-board-region-kind',o.type);
+                    if (!exporting) group.setAttribute('data-board-region-kind',o.type);
                     group.append(svg('rect',{x,y,width,height,rx:4,fill:'none',stroke,
                         'stroke-width':o.type==='frame' ? 3 : 2,'stroke-dasharray':o.type==='area' ? '8 6' : 'none',
                         'pointer-events':'stroke',class:'board-object__outline'}));
-                    group.append(svg('text',{x:x+6,y:y-8,fill:'currentColor',class:'board-region__label'},o.text));
+                    group.append(svg('text',{x:x+6,y:y-8,fill:exporting ? '#172033' : 'currentColor',class:'board-region__label'},o.text));
                 } else if (fileType(o.type)) {
-                    renderFile(group,o,stroke);
+                    if (!exporting) renderFile(group,o,stroke);
+                    else {
+                        const {x,y,width,height} = o, data = images.get(o.uid);
+                        group.append(svg('rect',{x,y,width,height,rx:4,fill:'#f8fafc',stroke,'stroke-width':1.5}));
+                        if (data) group.append(svg('image',{x,y,width,height,href:data}));
+                        else group.append(exportLabel(x,y,width,height,o.file?.title || 'Файл недоступен'));
+                    }
                 } else if (isBlock(o)) {
                     const {x,y,width:w,height:h} = o;
                     const props = {class:'board-object__outline',fill:o.type === 'text' ? 'transparent' : palette[o.color],
-                        stroke:o.type === 'text' && (presentation || !selection.has(o.uid)) ? 'transparent' : stroke,'stroke-width':1.5};
+                        stroke:o.type === 'text' && (exporting || presentation || !selection.has(o.uid)) ? 'transparent' : stroke,'stroke-width':1.5};
                     if (o.type === 'ellipse') group.append(svg('ellipse',{...props,cx:x+w/2,cy:y+h/2,rx:w/2,ry:h/2}));
                     else if (o.type === 'diamond') group.append(svg('polygon',{...props,points:[[x+w/2,y],[x+w,y+h/2],[x+w/2,y+h],[x,y+h/2]].map(p=>p.join(',')).join(' ')}));
                     else if (o.type === 'data') group.append(svg('polygon',{...props,points:polyline([[x+w*.2,y],[x+w,y],[x+w*.8,y+h],[x,y+h]])}));
@@ -412,9 +449,16 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                         const narrow = ['diamond','ellipse','data','terminator','topic'].includes(o.type);
                         const text = svg('foreignObject',{x:x+(narrow?w/5:0),y:y+(narrow?h/5:0),
                             width:narrow?w*.6:w,height:narrow?h*.6:h,'pointer-events':'none'});
+                        const color = o.type === 'text' ? stroke : o.color === 'ink' ? '#fff' : '#172033';
+                        if (exporting) {
+                            group.append(exportLabel(x+(narrow?w/5:0),y+(narrow?h/5:0),narrow?w*.6:w,narrow?h*.6:h,
+                                o.text,{color,bold:o.bold,italic:o.italic}));
+                            nodes.push(group);
+                            continue;
+                        }
                         const label = document.createElement('div');
                         label.className = 'board-object__label';
-                        label.style.color = o.type === 'text' ? stroke : o.color === 'ink' ? '#fff' : '#172033';
+                        label.style.color = color;
                         label.style.fontWeight = o.bold ? 'bold' : 'normal';
                         label.style.fontStyle = o.italic ? 'italic' : 'normal';
                         label.textContent = o.text;
@@ -448,6 +492,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 }
                 nodes.push(group);
             }
+            if (exporting) { output.replaceChildren(...nodes); return; }
             world.replaceChildren(...nodes);
             markPeers();
             if (presentation) world.setAttribute('clip-path','url(#visualBoardPresentationClip)');
@@ -1113,6 +1158,70 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         view.selection = () => [...selection];
         view.safeToRefresh = () => !presentation && !gesture && !placing && !pointers.size
             && !form.contains(document.activeElement) && !edit.contains(document.activeElement);
+        view.exportSvg = async (objects,frameUid = '') => {
+            const frame = frameUid && objects.find(o=>o.uid===frameUid && o.type==='frame');
+            if (frameUid && !frame) throw new Error('Фрейм больше не найден.');
+            const drawable = objects.filter(o=>o.type!=='connector');
+            const extent = bounds(frame ? [frame] : drawable);
+            const left = drawable.length ? Math.floor(extent.left)-(frame ? 0 : 32) : 0;
+            const top = drawable.length ? Math.floor(extent.top)-(frame ? 0 : 32) : 0;
+            const w = drawable.length ? Math.max(1,Math.ceil(extent.right)-left+(frame ? 0 : 32)) : 640;
+            const h = drawable.length ? Math.max(1,Math.ceil(extent.bottom)-top+(frame ? 0 : 32)) : 400;
+            const scale = Math.min(1,4096/w,4096/h,Math.sqrt(8_000_000/(w*h)));
+            const width = Math.max(1,Math.floor(w*scale)), height = Math.max(1,Math.floor(h*scale));
+            const picture = svg('svg',{width,height,viewBox:[left,top,w,h].join(' ')});
+            picture.append(svg('rect',{x:left,y:top,width:w,height:h,fill:'#fff'}));
+            const layer = svg('g');
+            if (frame) {
+                const clip = svg('clipPath',{id:'notes-export-frame'});
+                const rect = svg('rect',{x:frame.x,y:frame.y,width:frame.width,height:frame.height});
+                if (frame.rotation) rect.setAttribute('transform',boxRotation(frame));
+                clip.append(rect);
+                picture.append(clip);
+                layer.setAttribute('clip-path','url(#notes-export-frame)');
+            }
+            const images = new Map();
+            let budget = 8_000_000;
+            const previews = objects.filter(o=>{
+                if (o.type!=='image' || !fileUrl(o.file?.preview_href)) return false;
+                if (!frame) return true;
+                const box = bounds([o]);
+                return box.right>=left && box.left<=left+w && box.bottom>=top && box.top<=top+h;
+            });
+            // Keep each render bounded. Oversized/unavailable previews fall back to their file cards.
+            const deadline = Date.now()+12000;
+            for (const o of previews.slice(0,20)) {
+                const remaining = deadline-Date.now();
+                if (budget<=0 || remaining<=0 || scope.disposed) break;
+                let bitmap;
+                const signal = AbortSignal.timeout(Math.min(5000,remaining));
+                try {
+                    const response = await scope.fetch(fileUrl(o.file.preview_href),
+                        {method:'GET',credentials:'same-origin',redirect:'error',signal});
+                    const type = (response.headers.get('content-type') || '').split(';')[0];
+                    const size = Number(response.headers.get('content-length'));
+                    if (!response.ok || !/^image\/(?:png|jpeg|gif|webp)$/.test(type)
+                        || !Number.isSafeInteger(size) || size<=0 || size>8_000_000) {
+                        await response.body?.cancel();
+                        continue;
+                    }
+                    const bytes = await response.blob();
+                    if (bytes.size>8_000_000) continue;
+                    bitmap = await createImageBitmap(bytes);
+                    const raster = document.createElement('canvas');
+                    const resize = Math.min(1,1024/bitmap.width,1024/bitmap.height);
+                    raster.width = Math.max(1,Math.round(bitmap.width*resize));
+                    raster.height = Math.max(1,Math.round(bitmap.height*resize));
+                    raster.getContext('2d').drawImage(bitmap,0,0,raster.width,raster.height);
+                    const data = raster.toDataURL('image/png');
+                    if (data.length<=budget) { images.set(o.uid,data); budget-=data.length; }
+                } catch { /* Do not replace authorization failures with external requests. */ }
+                finally { bitmap?.close(); }
+            }
+            renderObjects(objects,layer,images);
+            picture.append(layer);
+            return {markup:new XMLSerializer().serializeToString(picture),width,height};
+        };
         view.showPeers = showPeers;
         return view;
     }
@@ -1178,6 +1287,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         viewBoard(board, objectUid);
         setDiscussionControls();
         setVersionControls();
+        setExportControls();
         if (!keepCurrent) {
             if (history.board !== board.uid || history.version !== board.version) resetHistory(board);
             setCanvasStatus('Все изменения сохранены','saved');
@@ -1735,14 +1845,132 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         if (selected && checkpoint) mutate('checkpoint_copy',selected,null,{checkpoint_version:Number(checkpoint.dataset.checkpoint)});
     });
 
+    const exportForm = find('export-form');
+    const importForm = find('import');
+    const importApply = find('import-apply');
+    const importSummary = find('import-summary');
+    let readyImport = null;
+
+    function setExportControls() {
+        const owner = selected.access_role === 'owner';
+        find('export').hidden = selected.state === 'deleted';
+        find('backup-option').disabled = !owner;
+        if (!owner && exportForm.elements.format.value==='backup') exportForm.elements.format.value='png';
+        const frame = exportForm.elements.frame, picked = frame.value;
+        frame.replaceChildren(new Option('Вся доска',''),...(selected.objects || [])
+            .filter(o=>o.type==='frame').map(o=>new Option(o.text,o.uid)));
+        frame.value = Array.from(frame.options).some(option=>option.value===picked) ? picked : '';
+        frame.closest('label').hidden = exportForm.elements.format.value==='backup';
+    }
+
+    function downloadBoard(blob, extension) {
+        if (scope.disposed) return;
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'notes-board.' + extension;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(()=>URL.revokeObjectURL(url),2000);
+    }
+
+    async function renderRaster(markup,width,height,type) {
+        const image = new Image();
+        const url = URL.createObjectURL(new Blob([markup],{type:'image/svg+xml'}));
+        try {
+            image.src = url;
+            await image.decode();
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const context = canvas.getContext('2d',{alpha:false});
+            context.fillStyle = '#fff';
+            context.fillRect(0,0,width,height);
+            context.drawImage(image,0,0,width,height);
+            return await new Promise((resolve,reject)=>canvas.toBlob(
+                blob=>blob ? resolve(blob) : reject(new Error('Не удалось создать изображение.')),type,.9));
+        } finally { URL.revokeObjectURL(url); }
+    }
+
+    // One static PDF page containing only our own JPEG raster, no imported PDF syntax or user-provided strings.
+    function rasterPdf(jpeg,width,height) {
+        const header = '%PDF-1.4\n';
+        const operations = `q ${width} 0 0 ${height} 0 0 cm /Im0 Do Q\n`;
+        const objects = [
+            ['<< /Type /Catalog /Pages 2 0 R >>'],
+            ['<< /Type /Pages /Kids [3 0 R] /Count 1 >>'],
+            [`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>`],
+            [`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.size} >>\nstream\n`,jpeg,'\nendstream'],
+            [`<< /Length ${operations.length} >>\nstream\n`,operations,'endstream'],
+        ];
+        const parts = [header];
+        const positions = ['0000000000 65535 f \n'];
+        let offset = header.length;
+        objects.forEach((value,i)=>{
+            positions.push(String(offset).padStart(10,'0')+' 00000 n \n');
+            const body = [String(i+1)+' 0 obj\n',...value,'\nendobj\n'];
+            for (const part of body) { parts.push(part); offset += typeof part==='string' ? part.length : part.size; }
+        });
+        parts.push('xref\n0 6\n',...positions,'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'+offset+'\n%%EOF\n');
+        return new Blob(parts,{type:'application/pdf'});
+    }
+
+    scope.listen(exportForm.elements.format,'change',setExportControls);
+    scope.listen(exportForm,'submit',event=>{
+        event.preventDefault();
+        if (!selected || selected.state==='deleted') return;
+        const board = selected;
+        const format = exportForm.elements.format.value;
+        const frameUid = exportForm.elements.frame.value;
+        run(async ()=>{
+            const data = await request(root.dataset.exportUrl.replace('BOARD_UID',board.uid)+'?format='+format);
+            if (format==='backup') downloadBoard(new Blob([JSON.stringify(data)],{type:'application/json'}),'json');
+            else {
+                const {markup,width,height} = await viewBoard.exportSvg(data.objects,frameUid);
+                if (format==='svg') downloadBoard(new Blob([markup],{type:'image/svg+xml'}),'svg');
+                else {
+                    const image = await renderRaster(markup,width,height,format==='png' ? 'image/png' : 'image/jpeg');
+                    downloadBoard(format==='pdf' ? rasterPdf(image,width,height) : image,format);
+                }
+            }
+            return 'Файл экспорта подготовлен.';
+        });
+    });
+
+    function clearImport() {
+        readyImport = null;
+        importApply.hidden = true;
+        importSummary.textContent = '';
+    }
+    scope.listen(importForm.elements.file,'change',clearImport);
+    scope.listen(importForm,'submit',event=>{
+        event.preventDefault();
+        clearImport();
+        const file = importForm.elements.file.files[0];
+        if (!file) return;
+        run(async ()=>{
+            if (file.size>900000) return 'Копия доски превышает допустимый размер.';
+            let backup;
+            try { backup = JSON.parse(await file.text()); } catch { return 'Файл не является копией Notes в формате JSON.'; }
+            const result = await request(root.dataset.importPreviewUrl,{backup},true);
+            if (importForm.elements.file.files[0] !== file || scope.disposed) return;
+            readyImport = {backup,expected_hash:result.expected_hash};
+            importSummary.textContent = result.title+' · объектов: '+result.object_count+' · ссылок на файлы: '+result.file_count;
+            importApply.hidden = false;
+            return 'Копия проверена. Исходная доска не изменится.';
+        });
+    });
+    scope.listen(importApply,'click',()=>{ if (readyImport) mutate('import_board',null,null,readyImport); });
+
     function mutate(action, board, title = null, fields = {}, retained = null) {
         if (action.startsWith('object_')) { queueCanvas(action,board,fields,retained); return; }
         if (!canLeaveCanvas()) return;
-        if (hasDiscussionDraft() && (['create','duplicate','checkpoint_copy','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
+        if (hasDiscussionDraft() && (['create','import_board','duplicate','checkpoint_copy','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
             threadStatus.textContent = 'Отправьте или очистите черновик комментария перед этим действием.';
             return;
         }
-        if (conflict && (['create','duplicate','checkpoint_copy','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
+        if (conflict && (['create','import_board','duplicate','checkpoint_copy','accept','archive','delete'].includes(action) || board?.uid !== selected?.uid)) {
             setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения','unsaved');
             return;
         }
@@ -1773,6 +2001,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             }
             pending = null;
             if (action === 'create') create.reset();
+            if (action === 'import_board') { importForm.reset(); clearImport(); }
             if (action === 'invite') inviteForm.reset();
             if (action === 'checkpoint_create') {
                 if (history.board === board.uid && history.version === board.version) history.version = result.version;
@@ -1786,7 +2015,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             filter.elements.q.value = '';
             await loadList();
             await show(result.uid);
-            return ({create:'Доска создана.',rename:'Название сохранено.',duplicate:'Копия создана.',checkpoint_copy:'Личная копия открыта. Оригинал не изменён.',
+            return ({create:'Доска создана.',import_board:'Личная доска создана из копии.',rename:'Название сохранено.',duplicate:'Копия создана.',checkpoint_copy:'Личная копия открыта. Оригинал не изменён.',
                 invite:'Приглашение создано.',accept:'Приглашение принято.',revoke_member:'Доступ отозван.',
                 revoke_invitation:'Приглашение отозвано.',archive:'Доска в архиве.',restore:'Доска восстановлена.',delete:'Доска в корзине.'})[action];
         });

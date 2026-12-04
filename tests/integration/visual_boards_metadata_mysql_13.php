@@ -48,6 +48,8 @@ foreach (['', 'boards_'] as $prefix) {
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
         [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
     $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',deletion_requested_at DATETIME DEFAULT NULL,anonymized_at DATETIME DEFAULT NULL);
+        CREATE TABLE system_settings(setting_key VARCHAR(64) PRIMARY KEY,setting_value TEXT NOT NULL);
+        INSERT INTO system_settings VALUES('installation_id','bead0000-0000-4000-8000-000000000022');
         CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32));
         CREATE TABLE permissions(id INT AUTO_INCREMENT PRIMARY KEY,code VARCHAR(96) UNIQUE,module_id VARCHAR(64),description TEXT);
         CREATE TABLE user_roles(user_id INT,role_id INT);
@@ -252,6 +254,20 @@ foreach (['', 'boards_'] as $prefix) {
         $editor = array_slice($files->show(2,$uid)['objects'],3);
         checkBoard($owned[0]['file']['title'] === 'Личное изображение' && !isset($editor[0]['file_ref']) && !isset($editor[0]['file'])
             && $editor[1]['file']['title'] === 'Общий файл','Доска раскрыла недоступный файл или потеряла общий');
+        $fileBackup = $files->forExport(1,$uid,'backup');
+        checkBoard(is_string($fileBackup['files_scope']) && $files->previewImport(1,$fileBackup)['file_count'] === 2
+            && !isset($fileBackup['objects'][3]['file'])
+            && !str_contains(json_encode($fileBackup,JSON_THROW_ON_ERROR),'files/get/6'),
+            'Копия не проверила ссылки или раскрыла URL закрытого файла');
+        rejectBoard(403,fn () => $files->forExport(2,$uid,'backup'));
+        checkBoard(!isset($files->forExport(2,$uid,'png')['objects'][3]['file_ref']), 'Графический экспорт раскрыл закрытую ссылку');
+        rejectBoard(422,fn () => $files->previewImport(2,$fileBackup));
+        $unavailableImport = str_repeat('7',32);
+        rejectBoard(422,fn () => $service->change(1,$unavailableImport,'import_board','boards-copy-recheck-files',
+            backup:$fileBackup,previewHash:$files->previewImport(1,$fileBackup)['expected_hash']));
+        rejectBoard(404,fn () => $service->show(1,$unavailableImport));
+
+        rejectBoard(422,fn () => $files->previewImport(1,array_replace($fileBackup,['files_scope'=>str_repeat('f',64)])));
         $filePoint = $files->change(1,$uid,'checkpoint_create','boards-history-file-point',$boardVersion())['version'];
         $uncreated = str_repeat('7',32);
         rejectBoard(422, fn () => $service->change(1,$uid,'checkpoint_copy','boards-history-file-denied',$filePoint,
@@ -426,19 +442,36 @@ foreach (['', 'boards_'] as $prefix) {
             'Смена роли не применилась или редактор получил управление');
         $guest->change(2,$uid,'rename','role-editor-rename',$editorVersion,'Обновлено редактором');
         checkBoard($service->show(1,$uid)['title'] === 'Обновлено редактором','Редактор не смог изменить доску');
+        $service->change(1,$uid,'object_batch','boards-export-shape-graph',$boardVersion(),objectBatch:[$a,$wire]);
+        $export = $service->forExport(1,$uid,'backup');
+        $preview = $service->previewImport(1,$export);
+        $imported = str_repeat('6',32);
+        rejectBoard(404, fn () => $service->show(1,$imported));
+        rejectBoard(422, fn () => $service->change(1,$imported,'import_board','boards-copy-wrong-hash',
+            backup:array_replace($export,['title'=>'Изменено после проверки']),previewHash:$preview['expected_hash']));
+        rejectBoard(422, fn () => $service->previewImport(1,array_replace($export,['objects'=>[$wire]])));
+        rejectBoard(422, fn () => $service->previewImport(1,array_replace($export,['version'=>2])));
+        $import = fn () => $service->change(1,$imported,'import_board','boards-copy-import-once',backup:$export,previewHash:$preview['expected_hash']);
+        $sourceBeforeImport = $service->show(1,$uid);
+        checkBoard($preview['object_count'] === 3 && $import()['uid'] === $imported && $import()['replayed']
+            && $service->show(1,$imported)['objects'] === $export['objects']
+            && $service->show(1,$imported)['members'] === []
+            && $service->show(1,$uid) === $sourceBeforeImport,
+            'Импорт не сохранил холст, изменил источник или повторил создание');
+        rejectBoard(404,fn () => $guest->forExport(2,$imported,'svg'));
         $service->change(1,$uid,'delete','object-trash-board',$boardVersion());
         checkBoard(!isset($service->show(1,$uid)['objects']), 'Корзина раскрыла холст');
         rejectBoard(404, fn () => $guest->show(2,$uid));
         $pdo->exec("UPDATE users SET is_active=0,account_status='deactivated' WHERE id=1");
         rejectBoard(403, $add);
-        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 5, 'Деактивация уничтожила доску');
+        checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=1') === 6, 'Деактивация уничтожила доску');
         $pdo->exec('DELETE FROM notifications WHERE recipient_user_id=2');
         $pdo->exec('DELETE FROM users WHERE id=2');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_board_presence WHERE user_id=2') === 0, 'Каскад не удалил присутствие');
         checkBoard((int) $db->fetchValue('SELECT COUNT(*) FROM visual_boards WHERE owner_user_id=2') === 0, 'Каскад физического purge не сработал');
         echo '[OK] Личные/общие визуальные доски, приглашения, отзыв, изоляция, версии и политика аккаунта; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['notification_sms_quota','notification_action_tokens','notification_receipt_attestations','notification_push_subscriptions','notification_runtime_state','notification_delivery_attempts','notification_delivery_jobs','notification_channel_configs','notification_subscriptions','notifications','notification_events','visual_board_events','visual_board_checkpoints','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['notification_sms_quota','notification_action_tokens','notification_receipt_attestations','notification_push_subscriptions','notification_runtime_state','notification_delivery_attempts','notification_delivery_jobs','notification_channel_configs','notification_subscriptions','notifications','notification_events','visual_board_events','visual_board_checkpoints','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','mutation_commands','role_permissions','user_roles','permissions','roles','users','system_settings'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Modules\Boards\Controllers;
 
 use Core\Request;
+use Core\UserActionLog;
 use DomainException;
 use InvalidArgumentException;
 use Modules\Boards\Services\BoardMetadataService;
@@ -76,6 +77,29 @@ final class BoardApiController
         });
     }
 
+    public function export(Request $request, string $uid): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request,$uid): array {
+            $format = $request->get('format',null);
+            if (!is_string($format)) throw new InvalidArgumentException('Требуется формат экспорта');
+            $result = $service->forExport($actor,$uid,$format);
+            UserActionLog::emit($actor,'boards.export.requested','boards','http','success',200,
+                ['board_uid'=>$uid,'format'=>$format]);
+            return $result;
+        });
+    }
+
+    public function previewImport(Request $request): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request): array {
+            $data = $request->rawJson();
+            if (!is_array($data) || array_keys($data) !== ['backup'] || !is_array($data['backup'])) {
+                throw new InvalidArgumentException('Требуется файл копии доски');
+            }
+            return $service->previewImport($actor,$data['backup']);
+        });
+    }
+
     public function command(Request $request, string $uid): void
     {
         $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request, $uid): array {
@@ -86,6 +110,7 @@ final class BoardApiController
             $action = $body['action'];
             $expected = match ($action) {
                 'create' => ['title'],
+                'import_board' => ['backup','expected_hash'],
                 'rename' => ['expected_version','title'],
                 'object_save' => ['expected_version','object'],
                 'object_batch' => ['expected_version','objects'],
@@ -107,6 +132,8 @@ final class BoardApiController
             if (count($body) !== count($keys) || array_diff($keys, array_keys($body))
                 || (in_array('expected_version', $expected, true) && !is_int($body['expected_version']))
                 || (in_array('title', $expected, true) && !is_string($body['title']))
+                || (in_array('backup', $expected, true) && !is_array($body['backup']))
+                || (in_array('expected_hash', $expected, true) && !is_string($body['expected_hash']))
                 || (in_array('copy_uid', $expected, true) && !is_string($body['copy_uid']))
                 || (in_array('checkpoint_version', $expected, true) && !is_int($body['checkpoint_version']))
                 || (in_array('subject', $expected, true) && !is_int($body['subject']))
@@ -125,7 +152,7 @@ final class BoardApiController
                 $body['expected_version'] ?? null, $body['title'] ?? null, $body['copy_uid'] ?? null,
                 $body['subject'] ?? null, $body['role'] ?? null, $body['invitation'] ?? null,
                 $body['object'] ?? null, $body['object_uid'] ?? null, $body['objects'] ?? null, $body['remove_uids'] ?? null,
-                $body['thread_uid'] ?? null,$body['anchor_uid'] ?? null,$body['comment'] ?? null,$body['checkpoint_version'] ?? null);
+                $body['thread_uid'] ?? null,$body['anchor_uid'] ?? null,$body['comment'] ?? null,$body['checkpoint_version'] ?? null,$body['backup'] ?? null,$body['expected_hash'] ?? null);
         });
     }
 

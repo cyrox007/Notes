@@ -9,6 +9,8 @@ ob_start();
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
          data-discussions-url="<?= $view->e($view->route('boards_discussions', ['uid'=>'BOARD_UID'])) ?>"
          data-history-url="<?= $view->e($view->route('boards_history', ['uid'=>'BOARD_UID'])) ?>"
+         data-export-url="<?= $view->e($view->route('boards_export', ['uid'=>'BOARD_UID'])) ?>"
+         data-import-preview-url="<?= $view->e($view->route('boards_import_preview')) ?>"
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
          data-sync-url="<?= $view->e($view->route('boards_sync', ['uid'=>'BOARD_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('boards_command', ['uid'=>'BOARD_UID'])) ?>">
@@ -23,6 +25,17 @@ ob_start();
             <button type="submit" class="ui-button ui-button--primary">Создать</button>
         </fieldset>
     </form>
+    <details>
+        <summary>Импорт копии доски</summary>
+        <form data-board-import>
+            <fieldset disabled>
+                <label>Файл копии <input name="file" type="file" accept=".json,application/json" required></label>
+                <button type="submit" class="ui-button ui-button--secondary">Проверить копию</button>
+                <p data-board-import-summary role="status" aria-live="polite"></p>
+                <button type="button" class="ui-button ui-button--primary" data-board-import-apply hidden>Создать личную доску из копии</button>
+            </fieldset>
+        </form>
+    </details>
     <form data-board-filter>
         <fieldset disabled>
             <legend>Личные и общие доски</legend>
@@ -229,6 +242,21 @@ ob_start();
                     </fieldset>
                 </form>
             </section>
+        </details>
+        <details data-board-export hidden>
+            <summary>Экспорт доски</summary>
+            <form data-board-export-form>
+                <fieldset disabled>
+                    <label>Область <select name="frame"><option value="">Вся доска</option></select></label>
+                    <label>Формат
+                        <select name="format">
+                            <option value="png">PNG</option><option value="svg">SVG</option><option value="pdf">PDF</option>
+                            <option value="backup" data-board-backup-option>Копия Notes (JSON)</option>
+                        </select>
+                    </label>
+                    <button class="ui-button ui-button--secondary" type="submit">Скачать</button>
+                </fieldset>
+            </form>
         </details>
         <details data-board-versions hidden>
             <summary>История изменений</summary>

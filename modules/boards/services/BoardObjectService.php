@@ -134,6 +134,20 @@ final class BoardObjectService
         return array_values($objects);
     }
 
+    /** Validate a self-contained snapshot against the same connector rules as writes. */
+    public static function normalizeSnapshot(array $input): array
+    {
+        $objects = $input === [] ? [] : self::normalizeBatch($input);
+        $types = array_column($objects,'type','uid');
+        foreach ($objects as $object) {
+            if ($object['type'] === 'connector' && (!in_array($types[$object['from']] ?? null,self::BLOCKS,true)
+                || !in_array($types[$object['to']] ?? null,self::BLOCKS,true))) {
+                throw new InvalidArgumentException('В копии соединитель ссылается на отсутствующую фигуру');
+            }
+        }
+        return $objects;
+    }
+
     public function putBatch(string $board, array $objects): void
     {
         foreach ($objects as $object) if ($object['type'] !== 'connector') $this->put($board,$object);
