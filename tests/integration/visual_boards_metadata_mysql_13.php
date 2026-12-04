@@ -277,6 +277,72 @@ foreach (['', 'boards_'] as $prefix) {
             'Точка обошла проверку прав на файл или изменила доску при отказе');
         $files->change(1,$uid,'object_remove','file-detach-image',$boardVersion(),objectUid:$image['uid']);
         $files->change(1,$uid,'object_remove','file-detach-link',$boardVersion(),objectUid:$link['uid']);
+        $sources = [];
+        foreach ([
+            'note'=>['notes','calendar-links','/notes/linked-note/edit'],
+            'task'=>['tasks','calendar-links','/tasks/'],
+            'event'=>['calendar','calendar-links','/calendar/'],
+        ] as $kind=>[$module,$capability,$href]) {
+            $sources[$kind] = new class('linked-'.$kind,$href) implements Core\WorkspaceCalendarLinkTargetProvider {
+                public bool $enabled = true;
+                public function __construct(private string $uid, public string $href) {}
+                public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array
+                { return array_values($this->resolveCalendarLinkTargets($userId,[$this->uid])); }
+                public function resolveCalendarLinkTarget(int $userId, string $uid): array
+                { return $this->resolveCalendarLinkTargets($userId,[$uid])[$uid] ?? throw new DomainException('Недоступен',404); }
+                public function resolveCalendarLinkTargets(int $userId, array $uids): array
+                {
+                    if ($userId !== 1 || !$this->enabled || !in_array($this->uid,$uids,true)) return [];
+                    return [$this->uid=>['uid'=>$this->uid,'title'=>'Только владелец: '.$this->uid,'subtitle'=>'Служебное',
+                        'href'=>$this->href,'internal'=>'Не экспортировать']];
+                }
+            };
+            $registry->register($module,'workspace.'.$module.'.'.$capability,$sources[$kind]);
+        }
+        $cards = [];
+        foreach (['note'=>'linked-note','task'=>'linked-task','event'=>'linked-event','file'=>'global:17'] as $kind=>$source) {
+            $cards[] = ['uid'=>hash('md5','board-card-'.$kind),'type'=>'resource','color'=>'blue','x'=>10,'y'=>12,
+                'width'=>240,'height'=>76,'resource_kind'=>$kind,'resource_uid'=>$source];
+        }
+        checkBoard($files->resourceTargets(2,'note','')['items'] === []
+            && $service->resourceTargets(1,'note','')['items'] === [],'Поиск показал закрытую цель или отключённый модуль');
+        checkBoard($files->resourceTargets(1,'task','')['items'][0]['href'] === '/tasks/?task=linked-task'
+            && $files->resourceTargets(1,'event','')['items'][0]['href'] === '/calendar/?event=linked-event',
+            'Карточки задачи и события потеряли навигацию к исходному объекту');
+        rejectBoard(422,fn () => $files->resourceTargets(1,'unknown',''));
+        rejectBoard(422,fn () => $files->change(2,$uid,'object_save','resource-editor-denied',$boardVersion(),object:$cards[0]));
+        rejectBoard(422,fn () => $files->change(1,$uid,'object_save','resource-client-label',$boardVersion(),object:$cards[0]+['title'=>'Подмена']));
+        $sources['note']->href = '//outside.invalid/';
+        rejectBoard(422,fn () => $files->change(1,$uid,'object_save','resource-route-denied',$boardVersion(),object:$cards[0]));
+        $sources['note']->href = '/notes/linked-note/edit';
+        $files->change(1,$uid,'object_batch','resource-add-cards',$boardVersion(),objectBatch:$cards);
+        $ownerCards = array_slice($files->show(1,$uid)['objects'],3);
+        $guestCards = array_slice($files->forExport(2,$uid,'svg')['objects'],3);
+        checkBoard(count($ownerCards) === 4 && $ownerCards[0]['resource']['title'] === 'Только владелец: linked-note'
+            && !isset($ownerCards[0]['resource']['internal']) && $guestCards[3]['resource']['title'] === 'Общий файл',
+            'Доступные карточки не разрешены или раскрыли метаданные вне контракта');
+        foreach (array_slice($guestCards,0,3) as $card) {
+            checkBoard($card['type'] === 'resource' && !isset($card['resource'],$card['resource_kind'],$card['resource_uid']),
+                'Закрытая карточка раскрыла исходный объект');
+        }
+        $resourceBackup = $files->forExport(1,$uid,'backup');
+        $resourcePreview = $files->previewImport(1,$resourceBackup);
+        checkBoard($resourcePreview['resource_count'] === 4 && is_string($resourceBackup['files_scope'])
+            && !isset($resourceBackup['objects'][3]['resource']), 'Копия сохранила проекцию вместо ссылки');
+        $cardPoint = $files->change(1,$uid,'checkpoint_create','resource-checkpoint',$boardVersion())['version'];
+        $sources['note']->enabled = false;
+        checkBoard(!isset($files->show(1,$uid)['objects'][3]['resource_uid']) && $boardVersion() === $cardPoint,
+            'Отзыв прав на исходник не скрыл карточку без команды доски');
+        rejectBoard(422,fn () => $files->forExport(1,$uid,'backup'));
+        rejectBoard(422,fn () => $files->previewImport(1,$resourceBackup));
+        rejectBoard(422,fn () => $files->change(1,$uncreated,'import_board','resource-recheck-import',
+            backup:$resourceBackup,previewHash:$resourcePreview['expected_hash']));
+        rejectBoard(422,fn () => $files->change(1,$uid,'checkpoint_copy','resource-recheck-history',$cardPoint,
+            copyUid:$uncreated,checkpointVersion:$cardPoint));
+        rejectBoard(404,fn () => $files->show(1,$uncreated));
+        foreach ($cards as $i=>$card) {
+            $files->change(1,$uid,'object_remove','resource-remove-'.$i,$boardVersion(),objectUid:$card['uid']);
+        }
         $terminator = array_replace($a,['uid'=>str_repeat('a',32),'type'=>'terminator','text'=>'Старт']);
         $dataNode = array_replace($a,['uid'=>str_repeat('b',32),'type'=>'data','text'=>'Ввод данных']);
         $topic = array_replace($a,['uid'=>str_repeat('c',32),'type'=>'topic','text'=>'Тема']);
@@ -352,7 +418,7 @@ foreach (['', 'boards_'] as $prefix) {
         $point = $makePoint()['version'];
         $pdo->exec($historyMigration);
         checkBoard($point === $pointBase + 1 && $makePoint()['replayed']
-            && array_column($service->history(1,$uid,null)['checkpoints'],'version') === [$point,$filePoint],
+            && array_column($service->history(1,$uid,null)['checkpoints'],'version') === [$point,$cardPoint,$filePoint],
             'Точка восстановления потеряна при повторе команды или миграции');
         $audited = $guest->history(2,$uid,null);
         checkBoard($audited['checkpoints'] === [] && array_keys($audited['items'][0]) === ['version','author_id','action','created_at']

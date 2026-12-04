@@ -45,6 +45,16 @@ final class BoardApiController
         $this->respond($request, static fn (BoardMetadataService $service, int $actor): array => $service->show($actor, $uid));
     }
 
+    public function resourceTargets(Request $request): void
+    {
+        $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request): array {
+            $kind = $request->get('kind',null);
+            $query = $request->get('q','');
+            if (!is_string($kind) || !is_string($query)) throw new InvalidArgumentException('Некорректный поиск ресурса');
+            return $service->resourceTargets($actor,$kind,$query);
+        });
+    }
+
     public function sync(Request $request, string $uid): void
     {
         $this->respond($request, static function (BoardMetadataService $service, int $actor) use ($request,$uid): array {

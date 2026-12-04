@@ -27,6 +27,7 @@ final class BoardsRuntimeProvider implements ModuleRuntimeProvider
             ->add('GET', '/', [BoardApiController::class, 'index'], [ApiLoginRequired::class], 'boards_list')
             ->add('GET', '/invitations/list', [BoardApiController::class, 'invitations'], [ApiLoginRequired::class], 'boards_invitations')
             ->add('GET', '/file-targets', [BoardApiController::class, 'fileTargets'], [ApiLoginRequired::class], 'boards_file_targets')
+            ->add('GET', '/resource-targets', [BoardApiController::class, 'resourceTargets'], [ApiLoginRequired::class], 'boards_resource_targets')
             ->add('GET', '/{str:uid}/discussions', [BoardApiController::class, 'discussions'], [ApiLoginRequired::class], 'boards_discussions')
             ->add('GET', '/{str:uid}/history', [BoardApiController::class, 'history'], [ApiLoginRequired::class], 'boards_history')
             ->add('GET', '/{str:uid}/export', [BoardApiController::class, 'export'], [ApiLoginRequired::class], 'boards_export')

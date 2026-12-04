@@ -6,6 +6,7 @@ ob_start();
 <section class="ui-form" data-visual-boards data-viewer-id="<?= (int) $viewer_id ?>"
          data-invitations-url="<?= $view->e($view->route('boards_invitations')) ?>"
          data-file-targets-url="<?= $view->e($view->route('boards_file_targets')) ?>"
+         data-resource-targets-url="<?= $view->e($view->route('boards_resource_targets')) ?>"
          data-list-url="<?= $view->e($view->route('boards_list')) ?>"
          data-discussions-url="<?= $view->e($view->route('boards_discussions', ['uid'=>'BOARD_UID'])) ?>"
          data-history-url="<?= $view->e($view->route('boards_history', ['uid'=>'BOARD_UID'])) ?>"
@@ -119,6 +120,7 @@ ob_start();
                             <option value="diamond">Ромб</option><option value="line">Линия</option>
                             <option value="terminator">Начало / конец</option><option value="data">Ввод / вывод</option><option value="topic">Тема карты</option>
                             <option value="arrow">Стрелка</option><option value="image">Изображение из Files</option><option value="file">Вложение из Files</option><option value="link">Ссылка на файл</option>
+                            <option value="resource">Карточка ресурса</option>
                             <option value="frame">Фрейм</option><option value="area">Область</option><option value="stroke">Карандаш</option><option value="connector">Соединитель</option>
                         </select>
                     </label>
@@ -142,6 +144,16 @@ ob_start();
                             <input name="file_reference" type="text" maxlength="240" autocomplete="off">
                         </label>
                         <p>Права файлов сохраняются. Доступ к доске сам по себе не открывает вложения.</p>
+                    </div>
+                    <div data-board-object-resource hidden>
+                        <label>Модуль <select name="resource_kind">
+                            <option value="note">Заметки</option><option value="task">Задачи</option>
+                            <option value="file">Файлы</option><option value="event">Календарь</option>
+                        </select></label>
+                        <label>Название <input name="resource_query" type="search" maxlength="190"></label>
+                        <button type="button" class="ui-button ui-button--secondary" data-board-resource-search>Найти ресурс</button>
+                        <label>Результаты <select name="resource_choice"><option value="">Выберите ресурс</option></select></label>
+                        <p>Карточку видят участники доски. Название и ссылка доступны только тем, у кого есть права на исходный объект.</p>
                     </div>
                     <label data-board-object-region-name hidden>Название <input name="region_name" maxlength="160" type="text"></label>
                     <span data-board-object-anchors hidden>

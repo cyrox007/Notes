@@ -88,7 +88,14 @@ final class BoardMetadataService
         if ($board['state'] !== 'deleted') {
             $objects = (new BoardObjectService($this->db()))->visible($uid,$actor);
             $targets = $this->resolveFiles($actor,$objects);
+            $resources = $this->resolveResources($actor,$objects);
             foreach ($objects as &$object) {
+                if ($object['type'] === 'resource') {
+                    $target = $resources[$object['resource_kind']][$object['resource_uid']] ?? null;
+                    if ($target !== null) $object['resource'] = $target;
+                    else unset($object['resource_kind'],$object['resource_uid']);
+                    continue;
+                }
                 if (!BoardObjectService::isFileType($object['type'])) continue;
                 if (isset($targets[$object['file_ref']])) {
                     $target = $targets[$object['file_ref']];
@@ -99,6 +106,13 @@ final class BoardMetadataService
             }
             unset($object);
             $board['objects'] = $objects;
+        }
+        if (!empty($targets) || !empty($resources)) {
+            // Providers may run multiple queries; do not emit their results after a board access change.
+            $current = $this->readableBoard($actor,$uid);
+            if ($current['state'] !== $board['state'] || $current['access_role'] !== $board['access_role']) {
+                throw new DomainException('Доска не найдена или недоступна',404);
+            }
         }
         return $board;
     }
@@ -115,10 +129,11 @@ final class BoardMetadataService
         if ($board['access_role'] !== 'owner') throw new DomainException('Недостаточно прав для резервной копии',403);
         $objects = [];
         foreach ($board['objects'] as $object) {
-            if (BoardObjectService::isFileType($object['type']) && !isset($object['file_ref'])) {
-                throw new InvalidArgumentException('В доске есть недоступный файл; копия не создана');
+            if ((BoardObjectService::isFileType($object['type']) && !isset($object['file_ref']))
+                || ($object['type'] === 'resource' && !isset($object['resource_uid']))) {
+                throw new InvalidArgumentException('В доске есть недоступный ресурс; копия не создана');
             }
-            unset($object['file']);
+            unset($object['file'],$object['resource']);
             $objects[] = $object;
         }
         $backup = ['format'=>'notes.visual-board','version'=>1,'title'=>$board['title'],
@@ -133,14 +148,16 @@ final class BoardMetadataService
         $this->authorize($actor);
         $snapshot = $this->validateBackup($backup);
         $this->requireFiles($actor,$snapshot['objects']);
+        $this->requireResources($actor,$snapshot['objects']);
         return ['title'=>$snapshot['title'],'object_count'=>count($snapshot['objects']),
             'file_count'=>count(array_column($snapshot['objects'],'file_ref')),
+            'resource_count'=>count(array_column($snapshot['objects'],'resource_uid')),
             'expected_hash'=>(new MutationCommandStore())->requestHash($snapshot)];
     }
 
     private function filesScope(array $objects): ?string
     {
-        if (array_column($objects,'file_ref') === []) return null;
+        if (array_column($objects,'file_ref') === [] && array_column($objects,'resource_uid') === []) return null;
         return hash('sha256','notes.boards.files.v1:' . (new LicenseService($this->db()))->installationId());
     }
 
@@ -162,7 +179,7 @@ final class BoardMetadataService
         }
         $objects = BoardObjectService::normalizeSnapshot($backup['objects']);
         $scope = $this->filesScope($objects);
-        if ($scope !== $backup['files_scope']) throw new InvalidArgumentException('Ссылки на файлы из другой установки недоступны');
+        if ($scope !== $backup['files_scope']) throw new InvalidArgumentException('Ссылки на ресурсы из другой установки недоступны');
         return ['format'=>'notes.visual-board','version'=>1,'title'=>$title,'objects'=>$objects,'files_scope'=>$scope];
     }
 
@@ -226,10 +243,92 @@ final class BoardMetadataService
 
     private function fileProvider(): ?WorkspaceCalendarLinkTargetProvider
     {
+        return $this->resourceProvider('file');
+    }
+
+    private function resourceProvider(string $kind): ?WorkspaceCalendarLinkTargetProvider
+    {
         $registry = $this->capabilities;
         if ($registry === null && ModuleRuntimeLoader::isBooted()) $registry = ModuleRuntimeLoader::getInstance()->capabilities();
-        $name = 'workspace.files.board-links';
+        $name = match ($kind) {
+            'file' => 'workspace.files.board-links',
+            'note' => 'workspace.notes.calendar-links',
+            'task' => 'workspace.tasks.calendar-links',
+            'event' => 'workspace.calendar.calendar-links',
+            default => throw new InvalidArgumentException('Неизвестный вид ресурса'),
+        };
         return $registry !== null && $registry->has($name) ? $registry->require($name,WorkspaceCalendarLinkTargetProvider::class) : null;
+    }
+
+    public function resourceTargets(int $actor, string $kind, string $query): array
+    {
+        $this->authorize($actor);
+        if (!$this->validText($query,190)) throw new InvalidArgumentException('Некорректный поиск ресурса');
+        $provider = $this->resourceProvider($kind);
+        if ($provider === null) return ['items'=>[]];
+        $items = [];
+        foreach ($provider->listCalendarLinkTargets($actor,trim($query),20) as $target) {
+            $item = $this->resourceTarget($kind,$target['uid'],$target);
+            if ($item !== null) $items[] = ['uid'=>$target['uid'],...$item];
+        }
+        return ['items'=>$items];
+    }
+
+    /** Derive focus paths only from a canonical UID returned by the source. */
+    private function resourceTarget(string $kind, string $uid, array $target): ?array
+    {
+        if (($target['uid'] ?? null) !== $uid || !is_string($target['href'] ?? null)
+            || !is_string($target['title'] ?? null)) return null;
+        $href = $target['href'];
+        $expected = match ($kind) {
+            'note' => '/notes/' . rawurlencode($uid) . '/edit',
+            'task' => '/tasks/',
+            'event' => '/calendar/',
+            'file' => preg_match('~^/files/(?:get|spaces/global/download)/[1-9][0-9]*/$~D',$href) ? $href : null,
+        };
+        if ($href !== $expected) return null;
+        $href .= match ($kind) {
+            'task' => '?task=' . rawurlencode($uid),
+            'event' => '?event=' . rawurlencode($uid),
+            default => '',
+        };
+        return ['title'=>$target['title'],'subtitle'=>is_string($target['subtitle'] ?? null) ? $target['subtitle'] : '','href'=>$href];
+    }
+
+    private function resolveResources(int $actor, array $objects): array
+    {
+        $groups = $resolved = [];
+        foreach ($objects as $object) {
+            if ($object['type'] === 'resource') $groups[$object['resource_kind']][] = $object['resource_uid'];
+        }
+        foreach ($groups as $kind => $uids) {
+            $provider = $this->resourceProvider($kind);
+            if ($provider === null) continue;
+            try {
+                foreach (array_chunk(array_values(array_unique($uids)),100) as $batch) {
+                    $targets = $provider->resolveCalendarLinkTargets($actor,$batch);
+                    foreach ($batch as $uid) {
+                        if (!isset($targets[$uid])) continue;
+                        $item = $this->resourceTarget($kind,$uid,$targets[$uid]);
+                        if ($item !== null) $resolved[$kind][$uid] = $item;
+                    }
+                }
+            } catch (DomainException $error) {
+                if (!in_array((int) $error->getCode(),[401,403,404],true)) throw $error;
+                unset($resolved[$kind]);
+            }
+        }
+        return $resolved;
+    }
+
+    private function requireResources(int $actor, array $objects): void
+    {
+        $targets = $this->resolveResources($actor,$objects);
+        foreach ($objects as $object) {
+            if ($object['type'] === 'resource' && !isset($targets[$object['resource_kind']][$object['resource_uid']])) {
+                throw new InvalidArgumentException('Ресурс не найден или недоступен');
+            }
+        }
     }
 
     private function resolveFiles(int $actor, array $objects): array
@@ -399,6 +498,7 @@ final class BoardMetadataService
                         $snapshot = $history->snapshot($uid,$checkpointVersion);
                         // No copy is created if access to any referenced file has since been lost.
                         $this->requireFiles($actor,$snapshot['objects']);
+                        $this->requireResources($actor,$snapshot['objects']);
                         $this->db()->execute('INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(:uid,:owner,:title)',
                             [':uid'=>$copyUid, ':owner'=>$actor, ':title'=>$snapshot['title']]);
                         $objects->putBatch($copyUid,$snapshot['objects']);
@@ -416,7 +516,12 @@ final class BoardMetadataService
                         throw new DomainException('Идентификатор доски занят', 409);
                     }
                     $target = $copyUid ?? $uid;
-                    if ($snapshot !== null) $this->requireFiles($actor,$snapshot['objects']);
+                    if ($snapshot !== null) {
+                        $this->requireFiles($actor,$snapshot['objects']);
+                        $this->requireResources($actor,$snapshot['objects']);
+                    } elseif ($action === 'duplicate') {
+                        $this->requireResources($actor,$objects->visible($uid,$actor));
+                    }
                     $this->db()->execute('INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(:uid,:owner,:title)',
                         [':uid'=>$target, ':owner'=>$actor, ':title'=>$title ?? $snapshot['title'] ?? $row['title']]);
                     if ($snapshot !== null) $objects->putBatch($uid,$snapshot['objects']);
@@ -424,7 +529,9 @@ final class BoardMetadataService
                     $version = 1;
                     $state = 'active';
                 } elseif ($objectAction) {
-                    $this->requireFiles($actor,$objectBatch ?? ($object === null ? [] : [$object]));
+                    $updates = $objectBatch ?? ($object === null ? [] : [$object]);
+                    $this->requireFiles($actor,$updates);
+                    $this->requireResources($actor,$updates);
                     if ($object !== null) $objects->put($uid,$object);
                     elseif ($removeUids !== null) $objects->patch($uid,$objectBatch,$removeUids);
                     elseif ($objectBatch !== null) $objects->putBatch($uid,$objectBatch);
