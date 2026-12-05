@@ -22,6 +22,7 @@ $router->addGlobalMiddleware(EnforceLicenseMutation::class);
 $router->addGlobalMiddleware(EnforceTwoFactorPolicy::class);
 
 $router->add('GET', '/', [MainController::class, 'index'], [LoginRequared::class], 'main');
+$router->add('GET', '/search', [MainController::class, 'search'], [LoginRequared::class], 'workspace_search');
 
 $router->group('/api/notifications')
     ->add('GET', '/', [NotificationController::class, 'index'], [ApiLoginRequired::class], 'notifications_index')

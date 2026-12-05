@@ -26,6 +26,11 @@ $baseUrl = isset($base_url) ? rtrim((string) $base_url, '/') : '';
             <span class="sidebar__menu-label">Главная</span>
         </a>
 
+        <a href="<?= $view->e($view->route('workspace_search')) ?>" class="sidebar__menu-link"<?= $activeRouteName === 'workspace_search' ? ' aria-current="page"' : '' ?> data-nav-key="search" title="Поиск">
+            <span class="sidebar__menu-icon"><i class="fa fa-search" aria-hidden="true"></i></span>
+            <span class="sidebar__menu-label">Поиск</span>
+        </a>
+
         <?php if (!empty($access['notes'])): ?>
             <a href="<?= $view->e($view->route('notes')) ?>" class="sidebar__menu-link"<?= $activeRouteName === 'notes' ? ' aria-current="page"' : '' ?> data-nav-key="notes" title="Заметки">
                 <span class="sidebar__menu-icon"><i class="fa fa-sticky-note-o" aria-hidden="true"></i></span>
