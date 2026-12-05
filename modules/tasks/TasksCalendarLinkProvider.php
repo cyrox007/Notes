@@ -6,11 +6,14 @@ namespace Modules\Tasks;
 
 use App\Services\PermissionService;
 use Core\DatabaseManager;
+use Core\ORM;
+use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
+use Core\WorkspaceSearchProvider;
 use DomainException;
 use InvalidArgumentException;
 
-final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider
+final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
     public function __construct(private ?DatabaseManager $db = null)
     {
@@ -72,6 +75,57 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             }
         }
         return $targets;
+    }
+
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        $query = trim($query);
+        if ($query === '' || !mb_check_encoding($query, 'UTF-8')
+            || mb_strlen($query, 'UTF-8') > self::MAX_QUERY_LENGTH
+            || preg_match('/[\x00-\x1f\x7f]/', $query) === 1
+            || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный запрос поиска задач');
+        }
+        $this->requireAccess($actor);
+        $uids = array_column($this->searchMetadata($actor, 't.uid')
+            ->whereContainsLiteral('t.title', $query)->orderBy('t.id', 'DESC')->limit($limit)->rows(), 'uid');
+        return array_values(array_filter($uids, self::isFocusedUid(...)));
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный пакет поиска задач');
+        }
+        $this->requireAccess($actor);
+        if ($uids === []) return [];
+        foreach ($uids as $uid) {
+            if (!self::isFocusedUid($uid)) throw new InvalidArgumentException('Некорректный идентификатор задачи');
+        }
+        $uids = array_fill_keys($uids, true);
+        $rows = $this->searchMetadata($actor, 't.uid', 't.title')->whereGroup(
+            static function (ORM $matches) use ($uids): void {
+                foreach (array_keys($uids) as $uid) $matches->whereOR('t.uid', '=', (string) $uid);
+            }
+        )->limit(self::MAX_CANDIDATES)->rows();
+        $result = [];
+        foreach ($rows as $row) {
+            if (!isset($uids[$row['uid']])) continue;
+            $result[$row['uid']] = ['uid' => $row['uid'], 'title' => $row['title'],
+                'href' => RouteTemplate::normalize('/tasks') . '?task=' . rawurlencode($row['uid'])];
+        }
+        return $result;
+    }
+
+    private function searchMetadata(int $actor, string ...$columns): ORM
+    {
+        return ORM::fromTable($this->database(), 'tasks', 't', ...$columns)
+            ->where('t.user_id', '=', $actor)->where('t.is_deleted', '=', 0)->where('t.archived_at', 'IS', null);
+    }
+
+    private static function isFocusedUid(mixed $uid): bool
+    {
+        return is_string($uid) && preg_match('/^[a-f0-9]{32}$/D', $uid) === 1;
     }
 
     private function requireAccess(int $userId): void

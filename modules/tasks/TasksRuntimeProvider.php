@@ -52,6 +52,7 @@ final class TasksRuntimeProvider implements ModuleRuntimeProvider
             ScopedApiTokenProvider::CAPABILITY => new TaskApiTokenService(),
             ApiTokenTrafficProvider::CAPABILITY => new TaskApiTrafficService(),
             'workspace.tasks.calendar-links' => $this->calendarLinks,
+            'workspace.search.tasks' => $this->calendarLinks,
             'workspace.tasks.shared-task-links' => new SharedTaskLinkProvider(),
             'workspace.tasks.shared-board-links' => new SharedTaskLinkProvider(boardTarget: true),
             'workspace.tasks.shared-task-roles' => new SharedTaskLinkProvider(includeWorkRoles: true),

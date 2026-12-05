@@ -1393,6 +1393,23 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert($noteSearch->resolveSearchResults(1, [$literal]) === [], 'Удалённый кандидат не возвращается');
         $pdo->exec("DELETE FROM notes WHERE id BETWEEN 92 AND 95");
         echo "[OK] Поиск личных заголовков и повторная проверка; DBPREFIX=" . $prefix . PHP_EOL;
+        $pdo->exec("ALTER TABLE tasks ADD archived_at DATETIME NULL");
+        $taskSearch = new \Modules\Tasks\TasksCalendarLinkProvider(DatabaseManager::forConnection($pdo));
+        $pdo->exec("INSERT INTO tasks (id,uid,user_id,title,status,priority,due_date,is_deleted,updated_at,archived_at) VALUES
+            (92,'{$literal}',1,'Задача %_ моя','pending','low',NULL,0,NOW(),NULL),
+            (93,'{$foreign}',2,'Задача %_ чужая','pending','low',NULL,0,NOW(),NULL),
+            (94,'{$deleted}',1,'Задача %_ удалена','pending','low',NULL,1,NOW(),NULL),
+            (95,'{$wildcard}',1,'Задача %_ архив','pending','low',NULL,0,NOW(),NOW()),
+            (96,REPEAT('f',32),1,'Задача XX похожая','pending','low',NULL,0,NOW(),NULL)");
+        wsAssert($taskSearch->searchCandidateIds(1, '%_', 50) === [$literal],
+            'Буквальный поиск личного не видит чужие, удалённые, архивные или шаблонные совпадения');
+        wsAssert($taskSearch->resolveSearchResults(1, [$literal, $foreign, $deleted, $wildcard]) === [
+            $literal => ['uid' => $literal, 'title' => 'Задача %_ моя', 'href' => '/tasks/?task=' . $literal],
+        ], 'Свежая проекция личной задачи должна содержать только заголовок и прямой переход');
+        $pdo->exec("UPDATE tasks SET archived_at=NOW() WHERE uid='{$literal}'");
+        wsAssert($taskSearch->resolveSearchResults(1, [$literal]) === [], 'Архивированный кандидат не выдаётся');
+        $pdo->exec("DELETE FROM tasks WHERE id BETWEEN 92 AND 96");
+        echo "[OK] Поиск личных задач и повторная проверка; DBPREFIX=" . $prefix . PHP_EOL;
         $pdo->exec((string)file_get_contents($root.'/database/boards_schema.sql'));
         $pdo->exec("INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(REPEAT('9',32),1,'Исходная визуальная доска')");
         foreach (['20261022_tasks_api_tokens.sql', '20261022_tasks_api_rate_audit.sql'] as $migration) {
