@@ -10,6 +10,17 @@ function notificationWorkerAssert(bool $condition, string $message): void
 }
 
 $root = dirname(__DIR__, 2);
+require_once $root . '/core/CliRuntime.php';
+\Core\CliRuntime::registerAutoloader($root);
+foreach ([
+    \App\Services\Notifications\SystemNotificationRuntime::class,
+    \App\Services\Notifications\NotificationActionTokenStore::class,
+    \App\Services\Notifications\NotificationDeliveryRuntime::class,
+    \App\Services\Notifications\NotificationWorkerScheduleHealth::class,
+] as $class) {
+    notificationWorkerAssert(class_exists($class), 'CLI не загружает класс уведомлений: ' . $class);
+}
+
 $workerPath = $root . '/bin/notifications_worker.php';
 $source = file_get_contents($workerPath);
 $runtimeSource = file_get_contents($root . '/app/services/notifications/NotificationDeliveryRuntime.php');
