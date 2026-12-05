@@ -6,6 +6,8 @@ $root = dirname(__DIR__, 2);
 require_once $root . '/core/RuntimeAutoloader.php';
 \Core\RuntimeAutoloader::register($root);
 require_once $root . '/modules/auto/runtime.php';
+require_once $root . '/modules/files/FilesCalendarLinkProvider.php';
+require_once $root . '/modules/files/services/FileShareService.php';
 
 use Core\DatabaseManager;
 use Core\PrefixPDO;
@@ -193,6 +195,26 @@ foreach (['', 'auto_'] as $prefix) {
     rejectAuto(404, fn () => $report->listing(2,$uid,'2026-12-01','2026-12-03',$reportNow));
     rejectAuto(422, fn () => $report->listing(1,$uid,'2025-12-01','2026-12-03',$reportNow));
     rejectAuto(422, fn () => $report->listing(1,$uid,'2026-12-03','2026-12-02',$reportNow));
+    // The test double below cannot catch a mismatch between real Files search and resolution.
+    $pdo->exec(file_get_contents($root . '/database/file_manager_schema.sql'));
+    $pdo->exec("INSERT INTO permissions(code,module_id,description) VALUES('files.use','files','Тест');
+        INSERT INTO role_permissions(role_id,permission_id) SELECT 1,id FROM permissions WHERE code='files.use';
+        INSERT INTO user_files(id,uid,user_id,name,type,path,extension,is_deleted) VALUES
+        (71,'real-receipt-owner',1,'Чек контрольный','file','/fixture/receipt.txt','txt',0),
+        (72,'real-receipt-other',4,'Чек контрольный чужой','file','/fixture/foreign.txt','txt',0),
+        (73,'real-receipt-deleted',1,'Чек контрольный удалённый','file','/fixture/deleted.txt','txt',1)");
+    $realFiles = new \Modules\Files\FilesCalendarLinkProvider($db, exactFileHref:true);
+    $genericFiles = new \Modules\Files\FilesCalendarLinkProvider($db);
+    $realSources = new \Core\ModuleCapabilityRegistry();
+    $realSources->register('files','workspace.files.resource-links',$realFiles);
+    $realAutoReceipts = new \Modules\Auto\Services\JournalLinkService($db,$realSources,refuel:true);
+    $searchReceipt = $realAutoReceipts->listing(1,$uid,$record['uid'],'file','Чек контрольный')['items'];
+    checkAuto(count($searchReceipt) === 1 && $searchReceipt[0]['uid'] === 'real-receipt-owner'
+        && $searchReceipt[0]['href'] === '/files/get/71/',
+        'Поиск чека через настоящий Files должен вернуть прямую ссылку только на свой действующий файл');
+    checkAuto($genericFiles->listCalendarLinkTargets(1,'Чек контрольный')[0]['href'] === '/files/',
+        'Общий контракт поиска файлов не меняется');
+
     $sources = new \Core\ModuleCapabilityRegistry();
     $fileSource = new class implements \Core\WorkspaceCalendarLinkTargetProvider {
         public bool $revoked = false;

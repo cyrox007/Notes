@@ -45,7 +45,7 @@ final class FilesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             . ' ORDER BY updated_at DESC, id DESC LIMIT ' . $limit,
             $params
         );
-        if ($this->boardAttachments) {
+        if ($this->exactFileHref || $this->boardAttachments) {
             return array_values($this->resolveCalendarLinkTargets($userId, array_column($rows, 'uid')));
         }
         return array_values(array_map(fn (array $row): array => $this->target($row), $rows));
