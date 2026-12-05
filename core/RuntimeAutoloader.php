@@ -14,6 +14,7 @@ final class RuntimeAutoloader
         'App\\Controllers\\' => 'app/controllers',
         'App\\Middlewares\\' => 'app/middlewares',
         'App\\Models\\' => 'app/models',
+        'App\\Services\\Notifications\\' => 'app/services/notifications',
         'App\\Services\\' => 'app/services',
     ];
 
