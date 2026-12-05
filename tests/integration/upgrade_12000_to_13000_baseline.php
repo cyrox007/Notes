@@ -553,6 +553,9 @@ for ($i = 0; $i < 2; $i++) {
 // Репетиция проекции только на одноразовых данных: миграция сама ничего не индексирует.
 require_once $root . '/core/DatabaseManager.php';
 require_once $root . '/core/ORM.php';
+require_once $root . '/core/RuntimeAutoloader.php';
+Core\RuntimeAutoloader::register($root);
+require $root . '/modules/calendar/runtime.php';
 $pdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
 $indexDb = Core\DatabaseManager::forConnection($pdo);
 $projectionBaseline = snapshotDatabase($raw, ignoreAutoIncrement: true);
@@ -571,22 +574,46 @@ try {
         VALUES ('00000000-0000-4000-8000-000000001341', :owner, 'Отменённое', 'Не копировать', 'Не копировать', '2026-11-30 10:00:00', 'cancelled'),
                ('00000000-0000-4000-8000-000000001342', :other, 'Чужое', 'Не копировать', 'Не копировать', '2026-11-30 10:00:00', 'active')",
         [':owner' => $owner, ':other' => $other]);
-    $rows = Core\ORM::fromTable($indexDb, 'calendar_events', 'e', 'e.uid', 'e.title')
-        ->where('e.owner_user_id', '=', $owner)->where('e.status', '=', 'active')->limit(50)->rows();
-    checkUpgrade($rows === [['uid' => $activeUid, 'title' => 'Событие']], 'Неверная область проекции календаря');
-    $indexDb->execute('INSERT INTO workspace_search_metadata
-        (owner_user_id, module_id, generation, resource_uid, title, source_fingerprint)
-        VALUES (:owner, :module, 1, :uid, :title, :fingerprint)', [
-        ':owner' => $owner, ':module' => 'calendar', ':uid' => $rows[0]['uid'], ':title' => $rows[0]['title'],
-        ':fingerprint' => hash('sha256', $rows[0]['uid'] . ':' . $rows[0]['title'], true),
-    ]);
-    $candidates = static fn (int $actor): array => Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid')
-        ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')->where('i.generation', '=', 1)
-        ->whereContainsLiteral('i.title', 'быт')->limit(50)->rows();
+    $calendar = new Modules\Calendar\CalendarCapability();
+    try {
+        Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i')->deleteMatchingRows();
+        checkUpgrade(false, 'ORM разрешил удаление без ограничения');
+    } catch (LogicException) {
+        // Явная область обязательна даже внутри транзакции.
+    }
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $other, $activeUid, 1) === 'unchanged',
+        'Чужое событие попало в проекцию');
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $owner, '00000000-0000-4000-8000-000000001341', 1) === 'unchanged',
+        'Отменённое событие попало в проекцию');
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 1) === 'written'
+        && $calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 1) === 'unchanged',
+        'Пробный повтор неидемпотентен');
+    $candidates = static fn (int $actor, string $query = 'быт'): array =>
+        Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid')
+            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')->where('i.generation', '=', 1)
+            ->whereContainsLiteral('i.title', $query)->limit(50)->rows();
     checkUpgrade($candidates($owner) === [['resource_uid' => $activeUid]] && $candidates($other) === [],
         'Кандидаты индекса выходят за пределы владельца');
+    $indexDb->execute('UPDATE calendar_events SET title = :title WHERE uid = :uid',
+        [':title' => 'Новый %_ заголовок', ':uid' => $activeUid]);
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 1) === 'written'
+        && $candidates($owner) === [] && $candidates($owner, '%_') === [['resource_uid' => $activeUid]],
+        'Проекция не обновила переименованное событие');
+    $indexDb->execute("UPDATE calendar_events SET status = 'cancelled' WHERE uid = :uid", [':uid' => $activeUid]);
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 1) === 'removed'
+        && $calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 1) === 'unchanged'
+        && $candidates($owner, '%_') === [], 'Повтор отмены не очистил проекцию');
+    $indexDb->execute("UPDATE calendar_events SET status = 'active' WHERE uid = :uid", [':uid' => $activeUid]);
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 1) === 'written', 'Проекция не восстановилась');
+    $indexDb->execute('UPDATE users SET is_active = 0 WHERE id = :id', [':id' => $owner]);
+    try {
+        $calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 2);
+        checkUpgrade(false, 'Неактивный пользователь не должен изменять проекцию');
+    } catch (DomainException $error) {
+        checkUpgrade($error->getCode() === 403, 'Отзыв права проверен некорректно');
+    }
     $indexDb->execute('DELETE FROM users WHERE id = :id', [':id' => $owner]);
-    checkUpgrade($candidates($owner) === [], 'Удаление владельца не удалило строки индекса');
+    checkUpgrade($candidates($owner, '%_') === [], 'Удаление владельца не удалило строки индекса');
 } finally {
     $indexDb->endTransaction(false);
 }
