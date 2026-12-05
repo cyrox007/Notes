@@ -168,6 +168,13 @@ foreach (['', 'boards_'] as $prefix) {
         $guestSearch = $guest->searchCandidateIds(2,'Новый план',2);
         checkBoard($guestSearch === [$uid] && isset($guest->resolveSearchResults(2,$guestSearch)[$uid]),
             'Активная общая доска не найдена');
+        $combinedRegistry = new Core\ModuleCapabilityRegistry();
+        $combinedRegistry->register('boards',$searchCapability,$guest);
+        $combinedRegistry->seal();
+        $combinedSearch = new Core\WorkspaceSearchService($combinedRegistry);
+        checkBoard($combinedSearch->search(2,'Новый план','boards') === ['items'=>[
+            ['module'=>'boards','uid'=>$uid,'title'=>'Новый план','href'=>'/boards/?board='.$uid],
+        ],'has_more'=>false,'partial'=>false], 'Общий сервис не показал доступную доску');
         rejectBoard(403, fn () => $guest->change(2,$uid,'rename','denied-viewer-edit',9,'Нет'));
         rejectBoard(404, fn () => $guest->change(2,$uid,'revoke_member','denied-viewer-access',9,subject:1));
         $ack = $guest->sync(2,$uid,[40,-50],[]);
@@ -191,6 +198,8 @@ foreach (['', 'boards_'] as $prefix) {
             'Отзыв доступа не убрал цель и её заголовок');
         checkBoard($guest->resolveSearchResults(2,$guestSearch) === []
             && $guest->searchCandidateIds(2,'Новый план',2) === [], 'Старый кандидат раскрыл название после отзыва');
+        checkBoard($combinedSearch->search(2,'Новый план','boards') === ['items'=>[],'has_more'=>false,'partial'=>false],
+            'Общий сервис раскрыл доску после отзыва');
         rejectBoard(404, fn () => $guest->sync(2,$uid,null,[]));
         checkBoard($service->sync(1,$uid,null,[])['peers'] === [],'Курсор остался виден после отзыва');
         rejectBoard(404, $accept);

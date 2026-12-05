@@ -61,7 +61,9 @@ jobs:
           php tests/integration/license_status_single_read_12.php
 
       - name: Verify module registry, isolated runtime and capability contracts
-        run: php tests/integration/module_registry_contract.php
+        run: |
+          php tests/integration/module_registry_contract.php
+          php tests/integration/workspace_search_service_13.php
 
       - name: Проверить лицензионные разрешения модулей
         run: php tests/integration/module_entitlement_contract.php
