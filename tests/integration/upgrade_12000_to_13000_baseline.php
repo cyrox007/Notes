@@ -705,6 +705,86 @@ try {
 }
 checkUpgrade(snapshotDatabase($raw, ignoreAutoIncrement: true) === $projectionBaseline,
     'Репетиция наполнения не была полностью отменена');
+// Реальный CRUD на одноразовых владельцах, без включения выдачи по индексу.
+$draftEnv = 'WORKSPACE_CALENDAR_INDEX_DRAFT_GENERATION';
+$oldDraft = getenv($draftEnv);
+$lifecycleOwner = $lifecycleOther = 0;
+$testTrigger = $prefix . 'calendar_index_reject_probe';
+$triggerCreated = false;
+try {
+    $makeOwner = static function (string $suffix) use ($indexDb): int {
+        $indexDb->execute('INSERT INTO users (uid, username, email, password_hash) VALUES (:uid, :name, :email, :password)', [
+            ':uid' => '00000000-0000-4000-8000-00000000135' . $suffix,
+            ':name' => 'calendar_index_lifecycle_' . $suffix,
+            ':email' => 'calendar_index_lifecycle_' . $suffix . '@example.test',
+            ':password' => 'fixture',
+        ]);
+        return (int) $indexDb->lastInsertId();
+    };
+    $lifecycleOwner = $makeOwner('1');
+    $lifecycleOther = $makeOwner('2');
+    $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
+    $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',
+        'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
+    $draft = static fn (int $owner, int $gen): array =>
+        Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title')
+            ->where('i.owner_user_id', '=', $owner)->where('i.generation', '=', $gen)->rows();
+    putenv($draftEnv);
+    $oldEvent = $events->createForUser($lifecycleOwner, $payload);
+    checkUpgrade($draft($lifecycleOwner, 7) === [], 'Выключенный пилот создал проекцию');
+    $events->cancelForUser($lifecycleOwner, $oldEvent['uid']);
+    putenv($draftEnv . '=7');
+    $event = $events->createForUser($lifecycleOwner, $payload);
+    $uid = $event['uid'];
+    checkUpgrade($draft($lifecycleOwner, 7) === [['resource_uid' => $uid, 'title' => $payload['title']]]
+        && $calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 7) === 'matched',
+        'Создание события не обновило черновик');
+    $indexDb->beginTransaction();
+    try {
+        $calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $uid, 8);
+        $indexDb->endTransaction(true);
+    } catch (Throwable $e) {
+        $indexDb->endTransaction(false);
+        throw $e;
+    }
+    try {
+        $events->updateForUser($lifecycleOther, $uid, array_replace($payload, ['title' => 'Чужое']));
+        checkUpgrade(false, 'Допустили изменение чужого события');
+    } catch (DomainException $error) {
+        checkUpgrade($error->getCode() === 404 && $draft($lifecycleOther, 7) === [], 'Изменили чужой черновик');
+    }
+    $new = array_replace($payload, ['title' => 'Новое название']);
+    $events->updateForUser($lifecycleOwner, $uid, $new);
+    checkUpgrade($draft($lifecycleOwner, 7) === [['resource_uid' => $uid, 'title' => $new['title']]]
+        && $draft($lifecycleOwner, 8) === [['resource_uid' => $uid, 'title' => $payload['title']]],
+        'Переименование не сохранило изоляцию поколений');
+
+    $raw->query("CREATE TRIGGER `{$testTrigger}` BEFORE INSERT ON `{$prefix}workspace_search_metadata`
+        FOR EACH ROW BEGIN IF NEW.title = 'index rollback probe' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'index rollback probe'; END IF; END");
+    $triggerCreated = true;
+    try {
+        $events->updateForUser($lifecycleOwner, $uid, array_replace($payload, ['title' => 'index rollback probe']));
+        checkUpgrade(false, 'Тестовый отказ индекса не прервал запись события');
+    } catch (PDOException $error) {
+        checkUpgrade((string) $error->getCode() === '45000', 'Не подтверждён контролируемый отказ черновика');
+    }
+    checkUpgrade($events->detailForUser($lifecycleOwner, $uid)['title'] === $new['title']
+        && $draft($lifecycleOwner, 7) === [['resource_uid' => $uid, 'title' => $new['title']]],
+        'Откат не восстановил событие и проекцию вместе');
+    $events->cancelForUser($lifecycleOwner, $uid);
+    checkUpgrade($draft($lifecycleOwner, 7) === []
+        && $calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 7) === 'matched',
+        'Отмена не убрала событие из настроенного черновика');
+} finally {
+    if ($triggerCreated) $raw->query("DROP TRIGGER `{$testTrigger}`");
+    foreach ([$lifecycleOwner, $lifecycleOther] as $userId) {
+        if ($userId > 0) $indexDb->execute('DELETE FROM users WHERE id = :id', [':id' => $userId]);
+    }
+    putenv($oldDraft === false ? $draftEnv : $draftEnv . '=' . $oldDraft);
+}
+checkUpgrade(snapshotDatabase($raw, ignoreAutoIncrement: true) === $projectionBaseline
+    && $triggersByName($readTriggers($raw)) === $verifiedTriggers, 'Пилот оставил тестовые данные или триггер');
 echo 'Подтверждены неизменность ' . count($names) . ' SQL-файлов, ' . count($sourceOwnership->moduleIds())
     . ' модулей, проверка копии, подготовка журнала и повтор без изменения '
     . count($tracked) . ' таблиц и файла; DBPREFIX=' . ($prefix === '' ? 'пустой' : $prefix) . PHP_EOL;
