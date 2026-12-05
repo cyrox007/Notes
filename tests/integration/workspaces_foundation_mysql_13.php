@@ -64,12 +64,14 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 'auth|b:1;user_id|' . serialize($actor) . '_csrf_token|' . serialize($token));
         }
         $log = $dir . '/server.log';
+        $serviceLog = $dir . '/service-events.jsonl';
         $process = proc_open([PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=1', '-d', 'session.save_path=' . $dir, '-d', 'session.name=PHPSESSID',
             '-d', 'session.serialize_handler=php', '-S', $address, __FILE__],
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
             $pipes, dirname(__DIR__, 2), array_replace(getenv(), [
                 'WORKSPACE_HTTP_TEST' => '1', 'WORKSPACE_HTTP_WORK_ROLES' => $workRoles ? '1' : '0', 'BASE_PATH' => '/notes-test/', 'DBDRIVER' => 'mysql',
                 'DBNAME' => $name, 'DBUSER' => $user, 'DBPASS' => $pass, 'DBPREFIX' => $prefix,
+                'SERVICE_LOG_PATH' => $serviceLog,
                 'DBHOST' => getenv('TEST_DB_HOST') ?: '127.0.0.1', 'DBPORT' => getenv('TEST_DB_PORT') ?: '3306',
             ]));
         wsAssert(is_resource($process), 'Не удалось запустить HTTP-сервер');
@@ -156,6 +158,30 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $audit->execute([$reader['id']]);
             wsAssert(array_map('intval', $audit->fetchAll(PDO::FETCH_COLUMN)) === [200, 403, 429],
                 'В журнале только обращения ключа с отдельным действием Workspaces');
+            // Изолированная БД стенда: проверяем отказ каждого звена API и восстановление.
+            $diagnosticKey = $keys->issue(1, 'Ключ для проверки отказа БД', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
+            foreach (['task_api_tokens', 'task_api_rate_buckets', 'task_api_access_log'] as $table) {
+                $active = $prefix . $table;
+                $offline = $active . '_offline';
+                $pdo->exec("RENAME TABLE `$active` TO `$offline`");
+                try {
+                    $failure = $call(503, 'GET', $roleWorkspace, bearer: $diagnosticKey['token'], base: $external);
+                    wsAssert($failure === ['error' => 'service_unavailable'],
+                        'При отказе БД не возвращаются данные или подробности исключения');
+                } finally {
+                    $pdo->exec("RENAME TABLE `$offline` TO `$active`");
+                }
+            }
+            $faultLog = (string) file_get_contents($serviceLog);
+            $faults = array_filter(array_map(
+                static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR),
+                explode("\n", trim($faultLog))
+            ), static fn (array $entry): bool => $entry['event'] === 'api.scoped_read.database_unavailable');
+            wsAssert(count($faults) === 3 && !str_contains($faultLog, $diagnosticKey['token'])
+                && !str_contains($faultLog, 'SQLSTATE'), 'Журнал отказов должен быть доступен без ключей и SQL-деталей');
+            $call(200, 'GET', $roleWorkspace, bearer: $diagnosticKey['token'], base: $external);
+            $keys->revoke(1, $diagnosticKey['id']);
+
             $keys->revoke(1, $reader['id']);
             $call(401, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
             $keys->revoke(4, $outsider['id']);

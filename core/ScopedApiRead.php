@@ -6,12 +6,24 @@ namespace Core;
 
 use DomainException;
 use InvalidArgumentException;
+use PDOException;
 
 /** Bearer, квота и журнал общие; переданный модуль сам проверяет доступ к своему объекту. */
 final class ScopedApiRead
 {
     /** @param callable(int):array<string,mixed> $read */
     public static function run(Request $request, string $scope, callable $read): void
+    {
+        try {
+            self::readWithProviders($request, $scope, $read);
+        } catch (PDOException) {
+            ServiceLog::emit('api.scoped_read.database_unavailable', 'error', 'scoped-api-read', ['scope' => $scope]);
+            self::respond(['error' => 'service_unavailable'], 503);
+        }
+    }
+
+    /** @param callable(int):array<string,mixed> $read */
+    private static function readWithProviders(Request $request, string $scope, callable $read): void
     {
         $authorization = $request->server('HTTP_AUTHORIZATION', '');
         $authorization = is_string($authorization) ? trim($authorization) : '';
