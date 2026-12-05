@@ -9,6 +9,7 @@ $fileItems = isset($files) && is_array($files) ? $files : [];
 $currentFolder = isset($current_folder) && is_array($current_folder) ? $current_folder : null;
 $page = max(1, (int) ($filesPage ?? 1));
 $hasNext = !empty($filesHasNextPage);
+$focused = !empty($filesFocused);
 $folderHref = $currentFolder === null ? $view->route('files') : $view->route('files_folder', ['folderId' => (int) $currentFolder['id']]);
 $crumbs = isset($breadcrumb) && is_array($breadcrumb) ? $breadcrumb : [];
 $canShareFiles = !empty($can_share_files);
@@ -104,6 +105,11 @@ ob_start();
         </div>
 
         <div class="file-manager__actions">
+            <?php if ($focused): ?>
+                <a class="file-manager__btn file-manager__btn--secondary" href="<?= $view->e($folderHref) ?>">
+                    <?= $currentFolder === null ? 'Все мои файлы' : 'К папке' ?>
+                </a>
+            <?php else: ?>
             <button id="btn-create-folder" type="button" class="file-manager__btn file-manager__btn--primary">
                 <i class="fa fa-folder-o" aria-hidden="true"></i> Новая папка
             </button>
@@ -114,6 +120,7 @@ ob_start();
                 <i class="fa fa-link" aria-hidden="true"></i> Общий доступ
             </a>
             <input type="file" id="file-input" hidden multiple>
+            <?php endif; ?>
         </div>
     </div>
 
@@ -140,8 +147,8 @@ ob_start();
         <?php if ($fileItems === []): ?>
             <div class="file-manager__empty">
                 <i class="fa fa-folder-open-o" aria-hidden="true"></i>
-                <strong><?= $page > 1 ? 'На этой странице файлов нет' : 'Папка пуста' ?></strong>
-                <p>Создайте папку или загрузите файл, чтобы начать.</p>
+                <strong><?= $focused ? 'Файл не найден или недоступен' : ($page > 1 ? 'На этой странице файлов нет' : 'Папка пуста') ?></strong>
+                <?php if (!$focused): ?><p>Создайте папку или загрузите файл, чтобы начать.</p><?php endif; ?>
             </div>
         <?php else: ?>
             <div class="file-manager__list-heading" aria-hidden="true"><span>Имя</span><span>Размер / тип</span><span>Действия</span></div>

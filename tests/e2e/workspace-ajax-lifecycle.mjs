@@ -1405,6 +1405,26 @@ try {
     const fileId = await fileItem.getAttribute('data-id');
     assert.ok(fileId, 'У загруженного файла отсутствует идентификатор');
     const fileUrl = base + '/files/get/' + encodeURIComponent(fileId) + '/';
+    const fileUid = await fileItem.getAttribute('data-uid');
+    assert.ok(fileUid, 'У загруженного файла отсутствует UID');
+    await visit('search');
+    await search.getByRole('searchbox').fill(`ajax-${stamp}`);
+    await search.locator('[name="module"]').selectOption('files');
+    await action(() => search.getByRole('button',{name:'Найти'}).click());
+    const ownFile = search.locator('[data-search-result]').filter({hasText:fileName});
+    await ownFile.waitFor();
+    const cardUrl = base + '/files/?file=' + encodeURIComponent(fileUid);
+    assert.equal(new URL(await ownFile.getAttribute('href'),base).href,cardUrl);
+    const autoFetch = [];
+    const record = request => { if (request.url() === fileUrl) autoFetch.push(request.url()); };
+    page.on('request', record);
+    try {
+        await action(() => ownFile.click());
+        await page.waitForURL(cardUrl);
+        await fileItem.waitFor();
+        assert.equal(await page.locator('.file-manager__item').count(),1);
+        assert.deepEqual(autoFetch,[], 'Переход из поиска автоматически прочитал содержимое файла');
+    } finally { page.off('request', record); }
     const downloaded = await page.evaluate(async url => {
         const response = await fetch(url, { credentials: 'same-origin' });
         return { status: response.status, text: await response.text(),

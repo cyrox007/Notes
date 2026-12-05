@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace App\Services;
 
 use Core\DatabaseManager;
+use Core\ORM;
+use Core\RouteTemplate;
+use Core\WorkspaceSearchProvider;
 use DomainException;
 use InvalidArgumentException;
 use RuntimeException;
@@ -310,8 +313,125 @@ final class FileShareService
         return $row;
     }
 
+    private static function isSearchUid(mixed $uid): bool
+    {
+        return is_string($uid) && preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/D', $uid) === 1;
+    }
+
+    private function activePersonalFiles(int $userId, string ...$columns): ORM
+    {
+        return ORM::fromTable($this->db(), 'user_files', 'f', ...$columns)
+            ->where('f.user_id', '=', $userId)->where('f.is_deleted', '=', 0)
+            ->where('f.type', '<>', 'folder')->where('f.uid', 'IS NOT', null);
+    }
+
+    public function searchCandidateIds(int $userId, string $query, int $limit): array
+    {
+        $query = trim($query);
+        if ($query === '' || !mb_check_encoding($query, 'UTF-8')
+            || mb_strlen($query, 'UTF-8') > WorkspaceSearchProvider::MAX_QUERY_LENGTH
+            || preg_match('/[\x00-\x1f\x7f]/', $query) === 1
+            || $limit < 1 || $limit > WorkspaceSearchProvider::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный запрос поиска файлов');
+        }
+        $this->requireFilesUse($userId);
+        $rows = $this->activePersonalFiles($userId, 'f.uid', 'f.id', 'f.parent_id', 'f.user_id')
+            ->whereContainsLiteral('f.name', $query)->orderBy('f.id', 'DESC')->limit($limit)->rows();
+        return array_column($this->authorizedSearchItems($userId, $rows), 'uid');
+    }
+
+    public function resolveSearchResults(int $userId, array $uids): array
+    {
+        if (!array_is_list($uids) || count($uids) > WorkspaceSearchProvider::MAX_CANDIDATES
+            || array_filter($uids, static fn (mixed $uid): bool => !self::isSearchUid($uid)) !== []) {
+            throw new InvalidArgumentException('Некорректный пакет поиска файлов');
+        }
+        $this->requireFilesUse($userId);
+        if ($uids === []) return [];
+        $wanted = array_fill_keys($uids, true);
+        $rows = $this->activePersonalFiles($userId, 'f.uid', 'f.id', 'f.parent_id', 'f.user_id', 'f.name', 'f.extension')
+            ->whereGroup(static function (ORM $matches) use ($wanted): void {
+                foreach (array_keys($wanted) as $uid) $matches->whereOR('f.uid', '=', (string) $uid);
+            })->limit(WorkspaceSearchProvider::MAX_CANDIDATES)->rows();
+        $result = [];
+        foreach ($this->authorizedSearchItems($userId, $rows) as $row) {
+            $uid = $row['uid'];
+            if (!isset($wanted[$uid])) continue;
+            $result[$uid] = ['uid' => $uid, 'title' => self::displayFileName($row),
+                'href' => RouteTemplate::normalize('/files') . '?file=' . rawurlencode($uid)];
+        }
+        return $result;
+    }
+
+    private static function displayFileName(array $row): string
+    {
+        $extension = (string) ($row['extension'] ?? '');
+        return (string) $row['name'] . ($extension !== '' ? '.' . $extension : '');
+    }
+
+    /** @return array<string,mixed>|null */
+    public function personalFileCard(int $userId, mixed $uid): ?array
+    {
+        $this->requireFilesUse($userId);
+        if (!self::isSearchUid($uid)) return null;
+        $row = $this->activePersonalFiles($userId, 'f.id', 'f.uid', 'f.user_id', 'f.parent_id',
+            'f.name', 'f.type', 'f.mime_type', 'f.size', 'f.extension')->where('f.uid', '=', $uid)->firstRow();
+        if ($row === null || $row['uid'] !== $uid) return null;
+        try {
+            $this->assertActiveAncestors($row);
+        } catch (DomainException) {
+            return null;
+        }
+        return $row;
+    }
+
+    /**
+     * Загружает родительские папки одним запросом на уровень, не по запросу на результат.
+     * Права и ограничение глубины проверяются тем же методом, что у обычного открытия.
+     */
+    private function authorizedSearchItems(int $userId, array $rows): array
+    {
+        $parents = [];
+        $frontier = array_column($rows, 'parent_id');
+        for ($depth = 0; $depth < 100; $depth++) {
+            $needed = [];
+            foreach ($frontier as $id) {
+                $id = (int) $id;
+                if ($id > 0 && !array_key_exists($id, $parents)) $needed[$id] = true;
+            }
+            if ($needed === []) break;
+            foreach ($needed as $id => $_) $parents[$id] = null;
+            $found = ORM::fromTable($this->db(), 'user_files', 'p', 'p.id', 'p.parent_id')
+                ->where('p.user_id', '=', $userId)->where('p.type', '=', 'folder')->where('p.is_deleted', '=', 0)
+                ->whereGroup(static function (ORM $matches) use ($needed): void {
+                    foreach (array_keys($needed) as $id) $matches->whereOR('p.id', '=', $id);
+                })->rows();
+            $frontier = [];
+            foreach ($found as $parent) {
+                $parents[(int) $parent['id']] = $parent;
+                $frontier[] = $parent['parent_id'];
+            }
+        }
+        $result = [];
+        foreach ($rows as $item) {
+            if (!self::isSearchUid($item['uid'])) continue;
+            try {
+                $this->assertAncestorChain($item, $parents);
+                $result[] = $item;
+            } catch (DomainException) {
+                continue;
+            }
+        }
+        return $result;
+    }
+
     /** Проверяет цепочку от объекта до корня личного хранилища. */
     public function assertActiveAncestors(array $item): void
+    {
+        $this->assertAncestorChain($item);
+    }
+
+    private function assertAncestorChain(array $item, ?array $parents = null): void
     {
         $parentId = (int) ($item['parent_id'] ?? 0);
         $seen = [(int) $item['id'] => true];
@@ -321,7 +441,7 @@ final class FileShareService
                 throw new DomainException('Объект недоступен', 404);
             }
             $seen[$parentId] = true;
-            $parent = $this->db()->fetchOne(
+            $parent = $parents !== null ? ($parents[$parentId] ?? null) : $this->db()->fetchOne(
                 "SELECT parent_id FROM user_files WHERE id=:id AND user_id=:owner AND type='folder' AND is_deleted=0 LIMIT 1",
                 [':id' => $parentId, ':owner' => (int) $item['user_id']]
             );
