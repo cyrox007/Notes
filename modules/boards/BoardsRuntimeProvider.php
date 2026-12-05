@@ -9,6 +9,7 @@ use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
+use Core\WorkspaceSearchProvider;
 use Modules\Boards\Controllers\BoardApiController;
 use Modules\Boards\Controllers\BoardPageController;
 use Modules\Boards\Services\BoardMetadataService;
@@ -20,7 +21,8 @@ final class BoardsRuntimeProvider implements ModuleRuntimeProvider
     public function capabilities(): array
     {
         $boards = new BoardMetadataService();
-        return ['workspace.boards'=>$boards,'workspace.boards.resource-links'=>$boards];
+        return ['workspace.boards'=>$boards,'workspace.boards.resource-links'=>$boards,
+            WorkspaceSearchProvider::CAPABILITY_PREFIX . 'boards' => $boards];
     }
 
     public function registerRoutes(Router $router): void

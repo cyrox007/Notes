@@ -85,6 +85,28 @@ foreach (['', 'boards_'] as $prefix) {
         checkBoard($batch === [$uid=>$target] && Core\ORM::getQueryStats() === $beforeQuery + 1,
             'Пакет целей добавил запросы на каждую доску или раскрыл закрытую цель');
         rejectBoard(404,fn () => $service->resolveCalendarLinkTarget(2,$uid));
+        $searchCapability = Core\WorkspaceSearchProvider::CAPABILITY_PREFIX . 'boards';
+        $manifest = json_decode(file_get_contents($root . '/modules/boards/module.json'), true, flags: JSON_THROW_ON_ERROR);
+        require_once $root . '/modules/boards/BoardsRuntimeProvider.php';
+        $provider = (new Modules\Boards\BoardsRuntimeProvider())->capabilities()[$searchCapability];
+        $searchRegistry = new Core\ModuleCapabilityRegistry();
+        checkBoard(in_array($searchCapability,$manifest['capabilities'],true)
+            && $provider instanceof Core\WorkspaceSearchProvider, 'Поиск не объявлен в контракте модуля');
+        $searchRegistry->register('boards',$searchCapability,$provider);
+        $searchRegistry->seal();
+        checkBoard($searchRegistry->require($searchCapability,Core\WorkspaceSearchProvider::class) === $provider,
+            'Поставщик не доступен через платформенный реестр');
+        checkBoard($service->searchCandidateIds(1,'%',1) === [$uid]
+            && $service->searchCandidateIds(2,'План 100%',10) === [], 'Нарушена буквальность или приватность поиска');
+        checkBoard($service->resolveSearchResults(1,[$uid,$other,$uid]) === [
+            $uid=>['uid'=>$uid,'title'=>'План 100%','href'=>'/boards/?board='.$uid],
+        ], 'Поиск вернул постороннюю доску, дубликат или лишнее поле');
+        rejectBoard(403,fn () => $service->searchCandidateIds(3,'План',1));
+        rejectBoard(422,fn () => $service->searchCandidateIds(1,' ',1));
+        rejectBoard(422,fn () => $service->searchCandidateIds(1,str_repeat('x',101),1));
+        rejectBoard(422,fn () => $service->searchCandidateIds(1,'План',51));
+        rejectBoard(422,fn () => $service->resolveSearchResults(1,array_fill(0,51,$uid)));
+
         rejectBoard(403,fn () => $service->listCalendarLinkTargets(3));
         rejectBoard(403,fn () => $service->resolveCalendarLinkTargets(3,[$uid]));
         rejectBoard(422,fn () => $service->resolveCalendarLinkTargets(1,array_fill(0,101,$uid)));
@@ -103,6 +125,8 @@ foreach (['', 'boards_'] as $prefix) {
             ['uid'=>$copy,'title'=>'Новый план','subtitle'=>'Визуальная доска','href'=>'/boards/?board='.$copy],
         ] && $service->resolveCalendarLinkTarget(1,$uid)['subtitle'] === 'Архивная доска',
             'Поиск включает архив или ломает ранее сохранённую ссылку');
+        checkBoard($service->searchCandidateIds(1,'Новый план',1) === [$copy]
+            && $service->resolveSearchResults(1,[$uid]) === [], 'Архив не должен возвращаться через старого кандидата');
         rejectBoard(409, fn() => $service->change(1,$uid,'rename','boards-archive-read-only',3,'Нет'));
         rejectBoard(409, fn() => $service->change(1,$uid,'duplicate','boards-archive-duplicate',3,copyUid:str_repeat('d',32)));
         $delete = fn() => $service->change(1,$uid,'delete','boards-delete-001',3);
@@ -141,6 +165,9 @@ foreach (['', 'boards_'] as $prefix) {
         checkBoard($guest->resolveCalendarLinkTarget(2,$uid)['href'] === '/boards/?board='.$uid
             && array_column($guest->listCalendarLinkTargets(2,'Новый план'),'uid') === [$uid],
             'Принятое приглашение не открыло ссылку на доску');
+        $guestSearch = $guest->searchCandidateIds(2,'Новый план',2);
+        checkBoard($guestSearch === [$uid] && isset($guest->resolveSearchResults(2,$guestSearch)[$uid]),
+            'Активная общая доска не найдена');
         rejectBoard(403, fn () => $guest->change(2,$uid,'rename','denied-viewer-edit',9,'Нет'));
         rejectBoard(404, fn () => $guest->change(2,$uid,'revoke_member','denied-viewer-access',9,subject:1));
         $ack = $guest->sync(2,$uid,[40,-50],[]);
@@ -162,6 +189,8 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'revoke_member','share-revoke-viewer',9,subject:2);
         checkBoard($guest->resolveCalendarLinkTargets(2,[$uid]) === [] && $guest->listCalendarLinkTargets(2,'Новый план') === [],
             'Отзыв доступа не убрал цель и её заголовок');
+        checkBoard($guest->resolveSearchResults(2,$guestSearch) === []
+            && $guest->searchCandidateIds(2,'Новый план',2) === [], 'Старый кандидат раскрыл название после отзыва');
         rejectBoard(404, fn () => $guest->sync(2,$uid,null,[]));
         checkBoard($service->sync(1,$uid,null,[])['peers'] === [],'Курсор остался виден после отзыва');
         rejectBoard(404, $accept);
@@ -551,6 +580,7 @@ foreach (['', 'boards_'] as $prefix) {
         $service->change(1,$uid,'delete','object-trash-board',$boardVersion());
         checkBoard(!isset($service->show(1,$uid)['objects']), 'Корзина раскрыла холст');
         rejectBoard(404, fn () => $service->resolveCalendarLinkTarget(1,$uid));
+        checkBoard($service->resolveSearchResults(1,[$uid]) === [], 'Корзина раскрыла старого кандидата');
         rejectBoard(404, fn () => $guest->show(2,$uid));
         $pdo->exec("UPDATE users SET is_active=0,account_status='deactivated' WHERE id=1");
         rejectBoard(403, $add);

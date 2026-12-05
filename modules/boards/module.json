@@ -5,7 +5,7 @@
   "version": "1.3.0-alpha.1",
   "core": {"min": "1.3.0-alpha.1", "max_exclusive": "2.0.0"},
   "dependencies": [],
-  "capabilities": ["workspace.boards", "workspace.boards.resource-links"],
+  "capabilities": ["workspace.boards", "workspace.boards.resource-links", "workspace.search.boards"],
   "package": {"bundled": true, "default_enabled": false},
   "license": {"feature": "workspace.boards"},
   "runtime": {"mode": "isolated", "entrypoint": "runtime.php"},
