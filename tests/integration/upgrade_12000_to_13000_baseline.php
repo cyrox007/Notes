@@ -559,6 +559,13 @@ require $root . '/modules/calendar/runtime.php';
 $pdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
 $indexDb = Core\DatabaseManager::forConnection($pdo);
 $projectionBaseline = snapshotDatabase($raw, ignoreAutoIncrement: true);
+$calendar = new Modules\Calendar\CalendarCapability();
+try {
+    $calendar->seedSearchMetadataRange($indexDb, 1, 2, 0, 1);
+    checkUpgrade(false, 'Заполнение допустили вне транзакции');
+} catch (LogicException) {
+    // Даже пустой диапазон требует транзакцию вызывающего кода.
+}
 $indexDb->beginTransaction();
 try {
     $fixture = $indexDb->fetchOne('SELECT id FROM users WHERE username = :username', [':username' => 'upgrade_13']);
@@ -574,7 +581,6 @@ try {
         VALUES ('00000000-0000-4000-8000-000000001341', :owner, 'Отменённое', 'Не копировать', 'Не копировать', '2026-11-30 10:00:00', 'cancelled'),
                ('00000000-0000-4000-8000-000000001342', :other, 'Чужое', 'Не копировать', 'Не копировать', '2026-11-30 10:00:00', 'active')",
         [':owner' => $owner, ':other' => $other]);
-    $calendar = new Modules\Calendar\CalendarCapability();
     try {
         Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i')->deleteMatchingRows();
         checkUpgrade(false, 'ORM разрешил удаление без ограничения');
@@ -605,12 +611,54 @@ try {
         && $candidates($owner, '%_') === [], 'Повтор отмены не очистил проекцию');
     $indexDb->execute("UPDATE calendar_events SET status = 'active' WHERE uid = :uid", [':uid' => $activeUid]);
     checkUpgrade($calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 1) === 'written', 'Проекция не восстановилась');
+    $firstId = (int) $indexDb->fetchOne('SELECT id FROM calendar_events WHERE uid = :uid',
+        [':uid' => $activeUid])['id'];
+    $secondUid = '00000000-0000-4000-8000-000000001343';
+    $indexDb->execute("INSERT INTO calendar_events
+        (uid, owner_user_id, title, description, location, starts_at_utc, status)
+        VALUES (:uid, :owner, 'Второе окно', 'Закрыто', 'Закрыто', '2026-12-01 10:00:00', 'active')",
+        [':uid' => $secondUid, ':owner' => $owner]);
+    $secondId = (int) $indexDb->lastInsertId();
+    foreach ([[0, 51], [1, 1], [-1, 1]] as [$after, $through]) {
+        try {
+            $calendar->seedSearchMetadataRange($indexDb, $owner, 2, $after, $through);
+            checkUpgrade(false, 'Допустили неверные границы заполнения');
+        } catch (InvalidArgumentException) {
+            // Ограничиваем ширину диапазона, а не только число возвращённых строк.
+        }
+    }
+    $batchUids = static function (int $actor) use ($indexDb): array {
+        return array_column(Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid')
+            ->where('i.owner_user_id', '=', $actor)->where('i.generation', '=', 2)
+            ->orderBy('i.resource_uid', 'ASC')->rows(), 'resource_uid');
+    };
+    checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId - 1, $firstId)
+            === ['written' => 1, 'removed' => 0, 'unchanged' => 0]
+        && $batchUids($owner) === [$activeUid], 'Первое окно пропустило границу или включило следующее');
+    checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId, $secondId)
+            === ['written' => 1, 'removed' => 0, 'unchanged' => 1]
+        && $batchUids($owner) === [$activeUid, $secondUid] && $batchUids($other) === [],
+        'Второе окно пропустило событие или включило отменённое/чужое');
+    checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId, $secondId)
+            === ['written' => 0, 'removed' => 0, 'unchanged' => 2],
+        'Повтор второго окна изменил проекцию');
+    $indexDb->execute("UPDATE calendar_events SET status = 'cancelled' WHERE uid = :uid", [':uid' => $secondUid]);
+    checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId, $secondId)
+            === ['written' => 0, 'removed' => 1, 'unchanged' => 1]
+        && $batchUids($owner) === [$activeUid] && $candidates($owner, '%_') === [['resource_uid' => $activeUid]],
+        'Повтор после отмены не очистил только черновое поколение');
     $indexDb->execute('UPDATE users SET is_active = 0 WHERE id = :id', [':id' => $owner]);
     try {
         $calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 2);
         checkUpgrade(false, 'Неактивный пользователь не должен изменять проекцию');
     } catch (DomainException $error) {
         checkUpgrade($error->getCode() === 403, 'Отзыв права проверен некорректно');
+    }
+    try {
+        $calendar->seedSearchMetadataRange($indexDb, $owner, 2, $secondId, $secondId + 1);
+        checkUpgrade(false, 'Допустили пользователя без права к пустому окну');
+    } catch (DomainException $error) {
+        checkUpgrade($error->getCode() === 403, 'Заполнение не проверило доступ');
     }
     $indexDb->execute('DELETE FROM users WHERE id = :id', [':id' => $owner]);
     checkUpgrade($candidates($owner, '%_') === [], 'Удаление владельца не удалило строки индекса');

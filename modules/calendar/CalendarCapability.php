@@ -18,6 +18,8 @@ use Modules\Calendar\Services\CalendarReminderScheduler;
 
 final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
+    private const SEARCH_SEED_WINDOW = 50;
+
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
         private ?CalendarReminderPublisher $publisher = null,
@@ -152,6 +154,44 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new InvalidArgumentException('Некорректный ключ проекции события');
         }
         $this->requireAccess($actor, $db);
+        return $this->writeSearchMetadata($db, $actor, $uid, $generation);
+    }
+
+    /**
+     * Заполнить диапазон ID (after, through] в новом, не опубликованном поколении.
+     * Вызывающий код управляет транзакцией и границами прохода. Это не снимок:
+     * после прохода изменения источника нужно сверить отдельно до публикации.
+     * @return array{written:int,removed:int,unchanged:int}
+     */
+    public function seedSearchMetadataRange(
+        DatabaseManager $db,
+        int $actor,
+        int $generation,
+        int $after,
+        int $through
+    ): array {
+        if ($generation < 1 || $after < 0 || $through <= $after || $through - $after > self::SEARCH_SEED_WINDOW) {
+            throw new InvalidArgumentException('Некорректный диапазон проекции событий');
+        }
+        if (!$db->inTransaction()) {
+            throw new \LogicException('An active transaction is required');
+        }
+        $this->requireAccess($actor, $db);
+        $rows = ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
+            ->where('e.owner_user_id', '=', $actor)->where('e.id', '>', $after)
+            ->where('e.id', '<=', $through)->orderBy('e.id', 'ASC')->limit(self::SEARCH_SEED_WINDOW)->rows();
+        $result = ['written' => 0, 'removed' => 0, 'unchanged' => 0];
+        foreach ($rows as $row) {
+            $uid = $row['uid'];
+            if (!self::isEventUid($uid)) continue;
+            $result[$this->writeSearchMetadata($db, $actor, $uid, $generation)]++;
+        }
+        return $result;
+    }
+
+    /** @return 'written'|'removed'|'unchanged' */
+    private function writeSearchMetadata(DatabaseManager $db, int $actor, string $uid, int $generation): string
+    {
         $source = ORM::fromTable($db, 'calendar_events', 'e', 'e.title', 'e.status')
             ->where('e.owner_user_id', '=', $actor)->where('e.uid', '=', $uid)->firstRowForUpdate();
         $projection = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.title', 'i.source_fingerprint')
