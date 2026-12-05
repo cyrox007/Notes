@@ -7,15 +7,31 @@ namespace Modules\Auto;
 use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
+use Core\DatabaseManager;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
+use Core\WorkspaceSearchProvider;
 use Modules\Auto\Controllers\VehicleController;
+use Modules\Auto\Services\VehicleService;
 
-final class AutoRuntimeProvider implements ModuleRuntimeProvider
+final class AutoRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSearchProvider
 {
     public function moduleId(): string { return 'auto'; }
     public function boot(): void {}
-    public function capabilities(): array { return ['workspace.auto' => $this]; }
+    public function capabilities(): array
+    {
+        return ['workspace.auto' => $this, self::CAPABILITY_PREFIX . 'auto' => $this];
+    }
+
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        return (new VehicleService(DatabaseManager::getInstance()))->searchCandidateIds($actor, $query, $limit);
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        return (new VehicleService(DatabaseManager::getInstance()))->resolveSearchResults($actor, $uids);
+    }
 
     public function registerRoutes(Router $router): void
     {

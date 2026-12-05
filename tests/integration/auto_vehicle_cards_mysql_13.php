@@ -74,6 +74,12 @@ foreach (['', 'auto_'] as $prefix) {
     $service->command(1,$personal,array_replace($add,['command_id'=>'auto-create-002','usage_mode'=>'personal','title'=>'Личная']));
     $pdo->exec($migration);
     checkAuto(count($service->listing(1,false)['items']) === 2, 'Повтор миграции и несколько машин');
+    checkAuto($service->searchCandidateIds(1,'автопарк',50) === [$uid]
+        && $service->searchCandidateIds(2,'автопарк',50) === []
+        && $service->resolveSearchResults(2,[$uid]) === [], 'Поиск ограничен текущими правами на машину');
+    rejectAuto(403, fn () => $service->searchCandidateIds(5,'автопарк',50));
+    rejectAuto(422, fn () => $service->searchCandidateIds(1,'автопарк',51));
+    rejectAuto(422, fn () => $service->resolveSearchResults(1,[123]));
     rejectAuto(404, fn () => $service->show(2,$uid));
     rejectAuto(403, fn () => $service->show(5,$uid));
     rejectAuto(403, fn () => $run(1,'assign',1,['user_id'=>5,'role'=>'driver']));
@@ -81,17 +87,32 @@ foreach (['', 'auto_'] as $prefix) {
     checkAuto($service->show(2,$uid)['role'] === 'driver' && !isset($service->show(2,$uid)['assignments'])
         && array_column($service->listing(2,false)['items'],'uid') === [$uid],
         'Водитель видит только назначенную машину');
+    checkAuto($service->searchCandidateIds(2,'автопарк',1) === [$uid]
+        && $service->resolveSearchResults(2,[$uid,$personal]) === [$uid => [
+            'uid'=>$uid, 'title'=>'Автопарк №1', 'href'=>'/auto/?vehicle='.$uid,
+        ]], 'Поиск отдаёт только название доступной машины и точную ссылку');
+    $driverCandidates = $service->searchCandidateIds(2,'автопарк',50);
     rejectAuto(403, fn () => $run(2,'rename',2,['title'=>'Вмешательство']));
     rejectAuto(409, fn () => $run(1,'archive',1));
     checkAuto($run(1,'assign',2,['user_id'=>3,'role'=>'manager','can_view_finance'=>true])['version'] === 3,
         'Управляющий назначен отдельно от водителя');
-    checkAuto($run(3,'rename',3,['title'=>'Автопарк обновлён'])['version'] === 4, 'Управляющий правит карточку');
+    checkAuto($run(3,'rename',3,['title'=>'Автопарк обновлён %_'])['version'] === 4, 'Управляющий правит карточку');
+    checkAuto($service->searchCandidateIds(2,'%_',50) === [$uid]
+        && $service->searchCandidateIds(1,'%A',50) === []
+        && $service->resolveSearchResults(2,$driverCandidates)[$uid]['title'] === 'Автопарк обновлён %_',
+        'Символы поиска буквальные, название перечитывается');
     checkAuto($run(1,'archive',4)['version'] === 5 && $service->listing(2,false)['items'] === []
         && $service->show(2,$uid)['vehicle']['archived'], 'Архив сохраняет чтение для текущих участников');
+    checkAuto($service->searchCandidateIds(2,'автопарк',50) === []
+        && $service->resolveSearchResults(2,$driverCandidates) === [], 'Архив не попадает в общий поиск');
+
     rejectAuto(409, fn () => $run(3,'rename',5,['title'=>'Архив']));
     checkAuto($run(1,'revoke',5,['user_id'=>2])['version'] === 6, 'Отзыв возможен в архиве');
     rejectAuto(404, fn () => $service->show(2,$uid));
     checkAuto($run(1,'restore',6)['version'] === 7, 'Восстановление не сбрасывает историю');
+    checkAuto($service->resolveSearchResults(2,$driverCandidates) === []
+        && $service->searchCandidateIds(1,'автопарк',50) === [$uid], 'Отозванное назначение не оживает при восстановлении');
+
     rejectAuto(404, fn () => $service->show(2,$uid));
     rejectAuto(403, fn () => $run(3,'assign',7,['user_id'=>4,'role'=>'manager']));
     checkAuto($run(3,'assign',7,['user_id'=>4,'role'=>'driver'])['version'] === 8, 'Управляющий назначает только водителя');
