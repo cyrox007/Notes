@@ -623,10 +623,23 @@ try {
             '--output=' . $credentials]);
         $dataset = ['tools/performance/prepare-dataset.php', '--max-users=3', '--prefix=' . $fixture, '--large-registries=ci'];
         runPlanCommand($root, $dataset);
+        // Keep a nonempty Auto plan without expanding the shared fixture.
+        $fixtureDb = \Core\DatabaseManager::forConnection(new \Core\PrefixPDO(
+            $dsn, $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]));
+        $autoOwners = $fixtureDb->fetchAll('SELECT id FROM users WHERE LEFT(username,11)=:prefix ORDER BY id',
+            ['prefix' => $fixture]);
+        $fixtureDb->execute("INSERT INTO auto_vehicles(uid,owner_user_id,title,usage_mode,time_zone,currency_code)
+            VALUES (:uid,:owner,'Синтетическое Авто','fleet','Europe/Moscow','RUB')",
+            ['uid' => str_repeat('a',32), 'owner' => (int) $autoOwners[0]['id']]);
+        $vehicle = (int) $fixtureDb->fetchValue('SELECT id FROM auto_vehicles WHERE uid=:uid', ['uid' => str_repeat('a',32)]);
+        $fixtureDb->execute("INSERT INTO auto_vehicle_assignments(vehicle_id,user_id,role) VALUES (:vehicle,:user,'driver')",
+            ['vehicle' => $vehicle, 'user' => (int) $autoOwners[1]['id']]);
         $command = ['tools/performance/sample-metrics.php', '--explain-cases', '--fixture-prefix=' . $fixture];
         $first = json_decode(runPlanCommand($root, $command), true, 64, JSON_THROW_ON_ERROR);
         checkPlans($first['valid'] && count($first['cases']) === count(QueryPlans::catalog($root)), 'Не выполнены все пробы');
         checkPlans($first['dbprefix_enabled'] === ($prefix !== ''), 'Не совпадает DBPREFIX отчёта');
+        checkPlans($first['table_rows']['auto_vehicles'] === 1 && $first['table_rows']['auto_vehicle_assignments'] === 1,
+            'SQL-план Авто не получил синтетическую машину и назначение');
         foreach ($first['cases'] as $id => $case) {
             checkPlans($case['status'] === 'ok' && $case['estimated'] !== [] && $case['actual'] !== [], 'Неполный план ' . $id);
             checkPlans(in_array(true, array_column($case['actual'], 'executed'), true), 'Нет фактического выполнения ' . $id);
