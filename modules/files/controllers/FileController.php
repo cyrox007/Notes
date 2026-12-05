@@ -33,22 +33,29 @@ class FileController extends Controller
             return;
         }
 
-        $page = ListQuery::pageNumber($request->get('page', 1));
-        [$files, $hasNext] = $this->listingPage((int) $user->id, null, $page);
+        $actor = (int) $user->id;
+        $file = $request->get('file');
+        $focused = $file !== null;
+        $folder = null;
+        $breadcrumb = [['name' => 'Главная', 'id' => 0]];
+        if ($focused) {
+            $item = (new FileShareService())->personalFileCard($actor, $file);
+            $files = $item === null ? [] : [$item];
+            $page = 1;
+            $hasNext = false;
+            if ($item === null) {
+                http_response_code(404);
+            } elseif ((int) $item['parent_id'] > 0) {
+                $parentId = (int) $item['parent_id'];
+                $folder = ['id' => $parentId];
+                $breadcrumb = $this->buildBreadcrumb($parentId, $actor);
+            }
+        } else {
+            $page = ListQuery::pageNumber($request->get('page', 1));
+            [$files, $hasNext] = $this->listingPage($actor, null, $page);
+        }
 
-        $uploadLimits = $this->uploadLimitContext();
-        $this->render_template('@files/index', [
-            'user' => $user,
-            'files' => $files,
-            'filesPage' => $page,
-            'filesHasNextPage' => $hasNext,
-            'current_folder' => null,
-            'breadcrumb' => [['name' => 'Главная', 'id' => 0]],
-            'can_share_files' => $this->canShareFiles((int) $user->id),
-            'global_files_available' => $this->canViewGlobalFiles((int) $user->id),
-            'max_upload_bytes' => $uploadLimits['configured_bytes'],
-            'effective_upload_bytes' => $uploadLimits['effective_known_file_bytes'],
-        ]);
+        $this->renderListing($user, $files, $page, $hasNext, $folder, $breadcrumb, $focused);
     }
 
     public function folder(Request $request, int $folderId): void
@@ -81,14 +88,22 @@ class FileController extends Controller
         $page = ListQuery::pageNumber($request->get('page', 1));
         [$files, $hasNext] = $this->listingPage((int) $user->id, $folderId, $page);
 
+        $this->renderListing($user, $files, $page, $hasNext, $folder, $this->buildBreadcrumb($folderId, (int) $user->id));
+    }
+
+    private function renderListing(
+        object $user, array $files, int $page, bool $hasNext, array|object|null $folder,
+        array $breadcrumb, bool $focused = false
+    ): void {
         $uploadLimits = $this->uploadLimitContext();
         $this->render_template('@files/index', [
             'user' => $user,
             'files' => $files,
             'filesPage' => $page,
             'filesHasNextPage' => $hasNext,
+            'filesFocused' => $focused,
             'current_folder' => $folder,
-            'breadcrumb' => $this->buildBreadcrumb($folderId, (int) $user->id),
+            'breadcrumb' => $breadcrumb,
             'can_share_files' => $this->canShareFiles((int) $user->id),
             'global_files_available' => $this->canViewGlobalFiles((int) $user->id),
             'max_upload_bytes' => $uploadLimits['configured_bytes'],

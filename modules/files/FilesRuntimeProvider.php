@@ -22,8 +22,10 @@ use App\Middlewares\StorageQuotaLimit;
 use App\Middlewares\UploadRateLimit;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
+use Core\WorkspaceSearchProvider;
+use App\Services\FileShareService;
 
-final class FilesRuntimeProvider implements ModuleRuntimeProvider
+final class FilesRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSearchProvider
 {
     private FilesCapability $capability;
     private FilesCalendarLinkProvider $calendarLinks;
@@ -48,11 +50,22 @@ final class FilesRuntimeProvider implements ModuleRuntimeProvider
     public function capabilities(): array
     {
         return [
+            'workspace.search.files' => $this,
             'workspace.files' => $this->capability,
             'workspace.files.calendar-links' => $this->calendarLinks,
             'workspace.files.resource-links' => new FilesCalendarLinkProvider(exactFileHref: true),
             'workspace.files.board-links' => new FilesCalendarLinkProvider(exactFileHref: true, boardAttachments: true),
         ];
+    }
+
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        return (new FileShareService())->searchCandidateIds($actor, $query, $limit);
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        return (new FileShareService())->resolveSearchResults($actor, $uids);
     }
 
     public function registerRoutes(Router $router): void

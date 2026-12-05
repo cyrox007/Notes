@@ -10,6 +10,7 @@
   "dependencies": [],
   "capabilities": [
     "workspace.files",
+    "workspace.search.files",
     "workspace.files.calendar-links",
     "workspace.files.resource-links",
     "workspace.files.board-links"

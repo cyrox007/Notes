@@ -863,8 +863,8 @@
       "source": "modules/auto/services/VehicleService.php",
       "method": "listing",
       "source_methods": {
-        "vehicles": "d9b4cc33",
-        "readable": "a57fd986",
+        "vehicles": "dd6e0ff2",
+        "readable": "81fe6567",
         "listing": "ca9690d5"
       },
       "expressions": [],
