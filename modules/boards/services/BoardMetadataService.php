@@ -12,12 +12,13 @@ use Core\ModuleCapabilityRegistry;
 use Core\ModuleRuntimeLoader;
 use Core\ORM;
 use Core\WorkspaceCalendarLinkTargetProvider;
+use Core\WorkspaceSearchProvider;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
 
 /** Метаданные личных визуальных досок, независимые от Tasks. */
-final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider
+final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
     private const PAGE_SIZE = 50;
     public function __construct(private ?DatabaseManager $db = null, private ?ModuleCapabilityRegistry $capabilities = null) {}
@@ -62,7 +63,34 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider
             ?? throw new DomainException('Доска не найдена или недоступна',404);
     }
 
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        $query = trim($query);
+        if ($query === '' || !$this->validText($query, self::MAX_QUERY_LENGTH)
+            || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный запрос поиска досок');
+        }
+
+        return array_column($this->listCalendarLinkTargets($actor, $query, $limit), 'uid');
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        if (count($uids) > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Слишком много кандидатов поиска');
+        }
+
+        return array_map(static fn (array $board): array => [
+            'uid' => $board['uid'], 'title' => $board['title'], 'href' => $board['href'],
+        ], $this->resolveLinkTargets($actor, $uids, activeOnly: true));
+    }
+
     public function resolveCalendarLinkTargets(int $userId, array $uids): array
+    {
+        return $this->resolveLinkTargets($userId, $uids);
+    }
+
+    private function resolveLinkTargets(int $userId, array $uids, bool $activeOnly = false): array
     {
         $this->authorize($userId);
         if (!array_is_list($uids) || count($uids) > 100) throw new InvalidArgumentException('Некорректный набор ссылок на доски');
@@ -73,8 +101,9 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider
         }
         $uids = array_values(array_unique($uids));
         $query = ORM::fromTable($this->db(),'visual_boards','b','b.uid','b.title','b.lifecycle_state AS state');
-        $rows = BoardAccessService::constrainToReadableBoards($query,$userId)
-            ->whereGroup(static function (ORM $matches) use ($uids): void {
+        BoardAccessService::constrainToReadableBoards($query,$userId);
+        if ($activeOnly) $query->where('b.lifecycle_state', '=', 'active');
+        $rows = $query->whereGroup(static function (ORM $matches) use ($uids): void {
                 foreach ($uids as $uid) $matches->whereOR('b.uid','=',$uid);
             })->rows();
         $result = [];
