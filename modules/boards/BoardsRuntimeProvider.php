@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Modules\Boards;
 
+use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
@@ -27,6 +28,8 @@ final class BoardsRuntimeProvider implements ModuleRuntimeProvider
         $router->group('/boards')
             ->add('GET', '/', [BoardPageController::class, 'index'], [LoginRequared::class], 'boards')
             ->endGroup();
+        $router->add('GET', '/api/v1/boards/{str:uid}', [BoardApiController::class, 'readExternal'],
+            [ApiCredentialRateLimit::class], 'boards_external_metadata');
         $router->group('/api/boards')
             ->add('GET', '/', [BoardApiController::class, 'index'], [ApiLoginRequired::class], 'boards_list')
             ->add('GET', '/invitations/list', [BoardApiController::class, 'invitations'], [ApiLoginRequired::class], 'boards_invitations')

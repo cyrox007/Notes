@@ -20,7 +20,8 @@
         'tasks.read': 'Только просмотр',
         'tasks.write': 'Просмотр и изменение задач',
         'workspaces.read': 'Только просмотр рабочих пространств',
-        'notes.metadata.read': 'Только названия личных заметок'
+        'notes.metadata.read': 'Только названия личных заметок',
+        'boards.metadata.read': 'Только названия визуальных досок'
     };
     let busy = false;
 
@@ -150,7 +151,8 @@
         create: 'Создание задачи',
         update: 'Изменение задачи',
         'workspaces.read': 'Просмотр рабочего пространства',
-        'notes.metadata.read': 'Просмотр названия личной заметки'
+        'notes.metadata.read': 'Просмотр названия личной заметки',
+        'boards.metadata.read': 'Просмотр названия визуальной доски'
     };
 
     function showAudit(entries) {

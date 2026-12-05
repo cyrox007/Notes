@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace Modules\Boards\Controllers;
 
 use Core\Request;
+use Core\ScopedApiRead;
+use Core\ScopedApiTokenProvider;
 use Core\UserActionLog;
 use DomainException;
 use InvalidArgumentException;
@@ -43,6 +45,14 @@ final class BoardApiController
     public function show(Request $request, string $uid): void
     {
         $this->respond($request, static fn (BoardMetadataService $service, int $actor): array => $service->show($actor, $uid));
+    }
+
+    public function readExternal(Request $request, string $uid): void
+    {
+        ScopedApiRead::run($request, ScopedApiTokenProvider::SCOPE_BOARDS_METADATA_READ, static function (int $actor) use ($uid): array {
+            $board = (new BoardMetadataService())->resolveCalendarLinkTarget($actor, $uid);
+            return ['uid' => $board['uid'], 'title' => $board['title']];
+        });
     }
 
     public function resourceTargets(Request $request): void

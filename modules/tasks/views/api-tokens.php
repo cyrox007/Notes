@@ -43,6 +43,9 @@ ob_start();
                         <?php if (!empty($can_issue_note_metadata_key)): ?>
                             <option value="notes.metadata.read">Только названия личных заметок</option>
                         <?php endif ?>
+                        <?php if (!empty($can_issue_board_metadata_key)): ?>
+                            <option value="boards.metadata.read">Только названия визуальных досок</option>
+                        <?php endif ?>
                     </select>
                 </label>
                 <label>Срок действия
