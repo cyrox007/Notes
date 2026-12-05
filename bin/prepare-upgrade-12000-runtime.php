@@ -280,7 +280,10 @@ PHP;
             $ownership = str_replace($tableAnchor, $tableAnchor . "\n" . $quotaOwnership, $ownership);
         }
         if (in_array('20261205_workspace_search_metadata.sql', $pendingCore, true)) {
-            $tableAnchor = '        $coreTables = self::CORE_TABLES;';
+            $tableAnchor = <<<'PHP'
+            $coreTables[] = 'mutation_commands';
+        }
+PHP;
             if (substr_count($ownership, $tableAnchor) !== 1) {
                 throw new RuntimeException('Исходный список таблиц ядра r2 не подтверждён.');
             }
@@ -289,7 +292,7 @@ PHP;
             $coreTables[] = 'workspace_search_metadata';
         }
 PHP;
-            $ownership = str_replace($tableAnchor, $tableAnchor . "\n" . $indexOwnership, $ownership);
+            $ownership = str_replace($tableAnchor, $tableAnchor . "\n\n" . $indexOwnership, $ownership);
         }
         $files['DatabaseOwnership.php'] = $ownership;
     }
