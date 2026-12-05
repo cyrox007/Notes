@@ -2,6 +2,7 @@
 declare(strict_types=1);
 namespace Modules\Workspaces;
 
+use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
@@ -23,7 +24,7 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
             ->endGroup();
 
         $router->group('/api/v1/workspaces')
-            ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'readExternal'], [], 'api_v1_workspace_read')
+            ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'readExternal'], [ApiCredentialRateLimit::class], 'api_v1_workspace_read')
             ->endGroup();
 
         $router->group('/api/workspaces')

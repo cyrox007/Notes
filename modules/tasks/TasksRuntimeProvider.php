@@ -13,6 +13,7 @@ use App\Controllers\TaskBoardApiController;
 use App\Controllers\TaskDayOrderController;
 use App\Controllers\TaskMutationController;
 use App\Controllers\TaskRelationController;
+use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\EnforceTaskCreatePolicy;
 use App\Middlewares\LoginRequared;
@@ -62,21 +63,21 @@ final class TasksRuntimeProvider implements ModuleRuntimeProvider
         $router->add('GET', '/tasks/assignment-queue', [TaskAssigneeQueueController::class, 'index'], [LoginRequared::class, RequireTasksUse::class], 'tasks_assignee_queue');
         $router->add('POST', '/tasks/assignment-queue/timezone', [TaskAssigneeQueueController::class, 'timezone'], [LoginRequared::class, RequireTasksUse::class, CSRFMiddleware::class], 'tasks_assignee_timezone');
         $router->group('/api/v1/task-boards')
-            ->add('GET', '/', [TaskBoardApiController::class, 'boards'], [], 'api_v1_task_boards_index')
-            ->add('GET', '/{str:boardUid}/tasks', [TaskBoardApiController::class, 'tasks'], [], 'api_v1_task_boards_tasks')
-            ->add('POST', '/{str:boardUid}/tasks', [TaskBoardApiController::class, 'create'], [], 'api_v1_task_boards_create')
-            ->add('PUT', '/{str:boardUid}/members/{int:userId}', [TaskBoardApiController::class, 'changeMember'], [], 'api_v1_task_board_member_change')
+            ->add('GET', '/', [TaskBoardApiController::class, 'boards'], [ApiCredentialRateLimit::class], 'api_v1_task_boards_index')
+            ->add('GET', '/{str:boardUid}/tasks', [TaskBoardApiController::class, 'tasks'], [ApiCredentialRateLimit::class], 'api_v1_task_boards_tasks')
+            ->add('POST', '/{str:boardUid}/tasks', [TaskBoardApiController::class, 'create'], [ApiCredentialRateLimit::class], 'api_v1_task_boards_create')
+            ->add('PUT', '/{str:boardUid}/members/{int:userId}', [TaskBoardApiController::class, 'changeMember'], [ApiCredentialRateLimit::class], 'api_v1_task_board_member_change')
             ->endGroup();
 
         $router->group('/api/v1/task-board-items')
-            ->add('PATCH', '/{str:taskUid}', [TaskBoardApiController::class, 'update'], [], 'api_v1_task_board_items_update')
-            ->add('POST', '/{str:taskUid}/accept', [TaskBoardApiController::class, 'accept'], [], 'api_v1_task_board_items_accept')
+            ->add('PATCH', '/{str:taskUid}', [TaskBoardApiController::class, 'update'], [ApiCredentialRateLimit::class], 'api_v1_task_board_items_update')
+            ->add('POST', '/{str:taskUid}/accept', [TaskBoardApiController::class, 'accept'], [ApiCredentialRateLimit::class], 'api_v1_task_board_items_accept')
             ->endGroup();
 
         $router->group('/api/v1/tasks')
-            ->add('GET', '/', [TaskReadApiController::class, 'index'], [], 'api_v1_tasks_index')
-            ->add('POST', '/', [TaskWriteApiController::class, 'create'], [], 'api_v1_tasks_create')
-            ->add('PATCH', '/{str:uid}', [TaskWriteApiController::class, 'update'], [], 'api_v1_tasks_update')
+            ->add('GET', '/', [TaskReadApiController::class, 'index'], [ApiCredentialRateLimit::class], 'api_v1_tasks_index')
+            ->add('POST', '/', [TaskWriteApiController::class, 'create'], [ApiCredentialRateLimit::class], 'api_v1_tasks_create')
+            ->add('PATCH', '/{str:uid}', [TaskWriteApiController::class, 'update'], [ApiCredentialRateLimit::class], 'api_v1_tasks_update')
             ->endGroup();
 
         $router->group('/tasks/api-tokens')
