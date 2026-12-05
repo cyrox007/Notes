@@ -138,4 +138,27 @@ foreach ([0, 91] as $days) {
 }
 apiTokenCheck($rejected === 2, 'не ограничен срок существования ключа');
 
+// Проверяем диагностику с включёнными аргументами даже при отказе хранилища.
+$diagnosticDb = DatabaseManager::forConnection(new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+]));
+$diagnosticService = new TaskApiTokenService($diagnosticDb);
+$ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+try {
+    $diagnosticService->authenticate('Bearer ' . $write['token'], TaskApiTokenService::SCOPE_WRITE);
+    throw new RuntimeException('Ожидалось исключение при недоступном хранилище');
+} catch (PDOException $error) {
+    $authenticateFrame = null;
+    foreach ($error->getTrace() as $frame) {
+        if (($frame['class'] ?? null) === TaskApiTokenService::class && $frame['function'] === 'authenticate') {
+            $authenticateFrame = $frame;
+            break;
+        }
+    }
+    apiTokenCheck(($authenticateFrame['args'][0] ?? null) instanceof SensitiveParameterValue,
+        'Authorization присутствует в диагностической трассировке без маскировки');
+} finally {
+    if ($ignoreArgs !== false) ini_set('zend.exception_ignore_args', $ignoreArgs);
+}
+
 echo "Ключи API Tasks: выпуск, секрет, область, изоляция, отзыв и срок действия проверены\n";
