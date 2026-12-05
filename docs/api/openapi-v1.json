@@ -105,6 +105,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -181,6 +184,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -273,6 +279,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -338,6 +347,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -434,6 +446,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -525,6 +540,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -629,6 +647,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -723,6 +744,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -803,6 +827,9 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2058,7 +2085,7 @@
         }
       },
       "RateLimit": {
-        "description": "Превышена минутная квота ключа.",
+        "description": "Превышен входной лимит на IP либо минутная квота действующего ключа.",
         "content": {
           "application/json": {
             "schema": {
@@ -2080,7 +2107,7 @@
         }
       },
       "Unavailable": {
-        "description": "Провайдер токенов или квоты недоступен.",
+        "description": "Хранилище входного лимита, провайдер ключей либо квот временно недоступны.",
         "content": {
           "application/json": {
             "schema": {
