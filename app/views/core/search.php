@@ -6,7 +6,7 @@ declare(strict_types=1);
 $access = $workspaceAccess ?? [];
 $baseUrl = $base_url ?? '';
 $searchUrl = $view->route('workspace_search');
-$labels = ['boards' => 'Визуальные доски'];
+$labels = ['boards' => 'Визуальные доски', 'notes' => 'Личные заметки'];
 $pageHref = static fn(int $page): string => $searchUrl . '?' . http_build_query([
     'q' => $search_query, 'module' => $search_module, 'sort' => $search_sort, 'page' => $page,
 ], '', '&', PHP_QUERY_RFC3986);
@@ -18,7 +18,7 @@ ob_start();
         <h1 id="workspace-search-title">Поиск в Workspace</h1>
     </div>
     <section class="workspace-home__overview" aria-label="Поиск и результаты">
-        <p>Пока поиск работает по названиям доступных визуальных досок.</p>
+        <p>Поиск по названиям доступных досок и ваших личных заметок. Текст заметок не ищется.</p>
         <form class="list-findability" role="search" action="<?= $view->e($searchUrl) ?>" method="get">
             <label class="list-findability__search">
                 <span>Поисковый запрос</span>
@@ -29,9 +29,11 @@ ob_start();
                 Раздел
                 <select name="module">
                     <option value="">Все подключённые</option>
-                    <?php if (!empty($access['boards'])): ?>
-                        <option value="boards"<?= $search_module === 'boards' ? ' selected' : '' ?>>Визуальные доски</option>
-                    <?php endif; ?>
+                    <?php foreach ($labels as $moduleId => $label): ?>
+                        <?php if (!empty($access[$moduleId])): ?>
+                            <option value="<?= $view->e($moduleId) ?>"<?= $search_module === $moduleId ? ' selected' : '' ?>><?= $view->e($label) ?></option>
+                        <?php endif; ?>
+                    <?php endforeach; ?>
                 </select>
             </label>
             <label>

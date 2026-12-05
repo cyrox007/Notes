@@ -10,7 +10,8 @@
   "dependencies": [],
   "capabilities": [
     "workspace.notes",
-    "workspace.notes.calendar-links"
+    "workspace.notes.calendar-links",
+    "workspace.search.notes"
   ],
   "package": {
     "bundled": true,

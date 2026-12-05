@@ -129,6 +129,15 @@ abstract class ORM {
             . ' ' . self::quoteColumn($right), false);
     }
 
+    /** Буквальная подстрока с collation колонки; пользовательские % и _ не являются шаблоном. */
+    public function whereContainsLiteral(string $column, string $value): static {
+        $this->structuredDatabase();
+        $quoted = self::quoteColumn($column);
+        $placeholder = ':orm_' . count($this->params);
+        $this->params[$placeholder] = $value;
+        return $this->appendPredicate('LOCATE(' . $placeholder . ', ' . $quoted . ') > 0', false);
+    }
+
     /** @param callable(self):void $conditions */
     public function whereGroup(callable $conditions, bool $or = false): static {
         $db = $this->structuredDatabase();

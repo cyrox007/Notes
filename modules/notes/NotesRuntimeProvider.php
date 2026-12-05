@@ -44,6 +44,7 @@ final class NotesRuntimeProvider implements ModuleRuntimeProvider
         return [
             'workspace.notes' => $this->capability,
             'workspace.notes.calendar-links' => $this->calendarLinks,
+            'workspace.search.notes' => $this->calendarLinks,
         ];
     }
 
