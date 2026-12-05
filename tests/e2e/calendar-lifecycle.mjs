@@ -102,6 +102,17 @@ async function waitForEditorEvent(page, editor, uid, expectedTitle = '') {
   );
 }
 
+async function searchCalendar(page, term) {
+  const menu = page.locator('.navbar__menu-button');
+  if (await menu.isVisible() && await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
+  await page.locator('.sidebar__menu [data-nav-key="search"]').click();
+  const search = page.locator('[data-workspace-search]');
+  await search.getByRole('searchbox').fill(term);
+  await search.locator('[name="module"]').selectOption('calendar');
+  await search.getByRole('button', { name: 'Найти' }).click();
+  return search;
+}
+
 try {
   const aliceContext = await browser.newContext({ locale: 'ru-RU', timezoneId: 'Europe/Stockholm' });
   const alicePage = await aliceContext.newPage();
@@ -112,7 +123,7 @@ try {
   await openCalendar(alicePage);
 
   const stamp = Date.now();
-  const title = `Calendar lifecycle ${stamp}`;
+  const title = `Calendar lifecycle %_ ${stamp}`;
   const updatedTitle = `${title} — изменено`;
   const description = `Описание браузерного сценария ${stamp}`;
   const updatedDescription = `${description}; сохранено повторно`;
@@ -217,6 +228,27 @@ try {
   await editor.locator('[data-calendar-close]').last().click();
   await editor.waitFor({ state: 'hidden', timeout: 5000 });
 
+  stage('поиск названия и переход в редактор без перезагрузки');
+  await alicePage.evaluate(() => { window.calendarSearchMarker = 42; });
+  let search = await searchCalendar(alicePage, updatedDescription);
+  await search.locator('[data-search-empty]').waitFor();
+  search = await searchCalendar(alicePage, '%_ ' + stamp);
+  const match = search.locator('[data-search-result]').filter({ hasText: updatedTitle });
+  await match.waitFor({ state: 'visible', timeout: 10000 });
+  if (await search.locator('[data-search-result]').count() !== 1
+      || await match.getAttribute('href') !== `${basePath}/calendar/?event=${eventUid}`
+      || (await search.textContent()).includes(updatedDescription)
+      || (await search.textContent()).includes(updatedLocation)) {
+    throw new Error('В выдаче поиска некорректная ссылка, дубли или лишние поля события');
+  }
+  await match.click();
+  await waitForEditorEvent(alicePage, editor, eventUid, updatedTitle);
+  if (await alicePage.evaluate(() => window.calendarSearchMarker) !== 42) {
+    throw new Error('Переход из поиска перезагрузил документ');
+  }
+  await editor.locator('[data-calendar-close]').last().click();
+  await editor.waitFor({ state: 'hidden', timeout: 5000 });
+
   stage('проверка изоляции второго пользователя');
   const bobContext = await browser.newContext({ locale: 'ru-RU', timezoneId: 'Europe/Stockholm' });
   const bobPage = await bobContext.newPage();
@@ -236,6 +268,11 @@ try {
   if (foreignRead.status !== 404 || foreignRead.body?.code !== 'calendar_not_found') {
     throw new Error(`Чтение чужого события завершилось неожиданно: ${JSON.stringify(foreignRead)}`);
   }
+  search = await searchCalendar(bobPage, '%_ ' + stamp);
+  await search.locator('[data-search-empty]').waitFor();
+  if (await search.locator('[data-search-result]').count()) {
+    throw new Error('Поиск раскрыл второму пользователю чужое событие');
+  }
   await bobContext.close();
 
   stage('удаление события и проверка сохранённого результата');
@@ -253,6 +290,12 @@ try {
   await openCalendar(alicePage);
   if (await alicePage.getByText(updatedTitle, { exact: true }).count()) {
     throw new Error('Удалённое событие осталось видимым после перезагрузки');
+  }
+
+  search = await searchCalendar(alicePage, '%_ ' + stamp);
+  await search.locator('[data-search-empty]').waitFor();
+  if (await search.locator('[data-search-result]').count()) {
+    throw new Error('Отменённое событие осталось в выдаче поиска');
   }
 
   if (pageErrors.length) throw pageErrors[0];

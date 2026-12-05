@@ -4,12 +4,19 @@ declare(strict_types=1);
 
 namespace Modules\Calendar;
 
+use App\Services\PermissionService;
+use Core\DatabaseManager;
+use Core\ORM;
+use Core\RouteTemplate;
+use Core\WorkspaceCalendarLinkTargetProvider;
+use Core\WorkspaceSearchProvider;
 use DateTimeImmutable;
+use InvalidArgumentException;
 use Modules\Calendar\Services\CalendarReminderPlanner;
 use Modules\Calendar\Services\CalendarReminderPublisher;
 use Modules\Calendar\Services\CalendarReminderScheduler;
 
-final class CalendarCapability implements \Core\WorkspaceCalendarLinkTargetProvider
+final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
@@ -68,8 +75,8 @@ final class CalendarCapability implements \Core\WorkspaceCalendarLinkTargetProvi
 
     public function listCalendarLinkTargets(int $userId, string $query = '', int $limit = 20): array
     {
-        (new \App\Services\PermissionService())->requirePermission($userId, 'calendar.use');
-        $rows = \Core\DatabaseManager::getInstance()->fetchAll(
+        $this->requireAccess($userId);
+        $rows = DatabaseManager::getInstance()->fetchAll(
             "SELECT uid FROM calendar_events WHERE owner_user_id=:user AND status='active' AND title LIKE :query ORDER BY id DESC LIMIT " . max(1,min(50,$limit)),
             [':user' => $userId, ':query' => '%' . $query . '%']);
         return array_values($this->resolveCalendarLinkTargets($userId, array_column($rows,'uid')));
@@ -77,7 +84,7 @@ final class CalendarCapability implements \Core\WorkspaceCalendarLinkTargetProvi
 
     public function resolveCalendarLinkTarget(int $userId, string $uid): array
     {
-        (new \App\Services\PermissionService())->requirePermission($userId, 'calendar.use');
+        $this->requireAccess($userId);
         $event = (new \Modules\Calendar\Services\CalendarEventService())->detailForUser($userId,$uid);
         return ['uid' => $uid, 'title' => (string)$event['title'], 'subtitle' => '', 'href' => '/calendar/'];
     }
@@ -91,6 +98,64 @@ final class CalendarCapability implements \Core\WorkspaceCalendarLinkTargetProvi
             catch (\DomainException) { /* Недоступная цель отсутствует. */ }
         }
         return $result;
+    }
+
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        $query = trim($query);
+        if ($query === '' || !mb_check_encoding($query, 'UTF-8')
+            || mb_strlen($query, 'UTF-8') > self::MAX_QUERY_LENGTH
+            || preg_match('/[\x00-\x1f\x7f]/', $query) === 1
+            || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный запрос поиска событий');
+        }
+        $this->requireAccess($actor);
+        $rows = $this->searchMetadata($actor, 'e.uid')->whereContainsLiteral('e.title', $query)
+            ->orderBy('e.id', 'DESC')->limit($limit)->rows();
+        return array_values(array_filter(array_column($rows, 'uid'), self::isEventUid(...)));
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный пакет поиска событий');
+        }
+        $this->requireAccess($actor);
+        if ($uids === []) return [];
+        foreach ($uids as $uid) {
+            if (!self::isEventUid($uid)) throw new InvalidArgumentException('Некорректный идентификатор события');
+        }
+        $wanted = array_fill_keys($uids, true);
+        $rows = $this->searchMetadata($actor, 'e.uid', 'e.title')->whereGroup(
+            static function (ORM $matches) use ($wanted): void {
+                foreach (array_keys($wanted) as $uid) $matches->whereOR('e.uid', '=', $uid);
+            }
+        )->limit(self::MAX_CANDIDATES)->rows();
+        $result = [];
+        foreach ($rows as $row) {
+            $uid = $row['uid'];
+            if (!isset($wanted[$uid])) continue;
+            $result[$uid] = ['uid' => $uid, 'title' => $row['title'],
+                'href' => RouteTemplate::normalize('/calendar') . '?event=' . rawurlencode($uid)];
+        }
+        return $result;
+    }
+
+    private function searchMetadata(int $actor, string ...$columns): ORM
+    {
+        // Та же область, что и у detailForUser; не читаем описание, место или повторы.
+        return ORM::fromTable(DatabaseManager::getInstance(), 'calendar_events', 'e', ...$columns)
+            ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active');
+    }
+
+    private static function isEventUid(mixed $uid): bool
+    {
+        return is_string($uid) && preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D', $uid) === 1;
+    }
+
+    private function requireAccess(int $actor): void
+    {
+        (new PermissionService())->requirePermission($actor, 'calendar.use');
     }
 
     private function publisher(): CalendarReminderPublisher

@@ -6,7 +6,7 @@ declare(strict_types=1);
 $access = $workspaceAccess ?? [];
 $baseUrl = $base_url ?? '';
 $searchUrl = $view->route('workspace_search');
-$labels = ['boards' => 'Визуальные доски', 'notes' => 'Личные заметки', 'tasks' => 'Личные задачи'];
+$labels = ['boards' => 'Визуальные доски', 'notes' => 'Личные заметки', 'tasks' => 'Личные задачи', 'calendar' => 'Личные события календаря'];
 $pageHref = static fn(int $page): string => $searchUrl . '?' . http_build_query([
     'q' => $search_query, 'module' => $search_module, 'sort' => $search_sort, 'page' => $page,
 ], '', '&', PHP_QUERY_RFC3986);
@@ -18,7 +18,7 @@ ob_start();
         <h1 id="workspace-search-title">Поиск в Workspace</h1>
     </div>
     <section class="workspace-home__overview" aria-label="Поиск и результаты">
-        <p>Поиск по названиям доступных досок, личных заметок и задач. Текст заметок и описания задач не ищутся.</p>
+        <p>Поиск по названиям доступных досок, личных заметок, задач и событий календаря. Текст заметок и описания задач и событий не ищутся.</p>
         <form class="list-findability" role="search" action="<?= $view->e($searchUrl) ?>" method="get">
             <label class="list-findability__search">
                 <span>Поисковый запрос</span>
