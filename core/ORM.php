@@ -179,6 +179,58 @@ abstract class ORM {
         return $db->fetchAll($this->buildQuery(), $this->params);
     }
 
+    /** Одна строка с блокировкой; транзакцией управляет вызывающая сторона. */
+    public function firstRowForUpdate(): ?array {
+        $db = $this->structuredTransaction();
+        if ($this->whereConditions === [] || $this->joins !== [] || $this->groupBy !== null || $this->offset !== null) {
+            throw new LogicException('A locking read requires a filtered single-table query');
+        }
+        $query = clone $this;
+        $query->limit = 1;
+        self::$queryCounter++;
+        return $db->fetchOne($query->buildQuery() . ' FOR UPDATE', $query->params);
+    }
+
+    /** @param non-empty-array<string,scalar|null> $values */
+    public static function insertRow(DatabaseManager $db, string $table, #[\SensitiveParameter] array $values): int {
+        if (!$db->getPdo()->inTransaction() || $values === []) {
+            throw new LogicException('A structured insert requires values and an active transaction');
+        }
+        $columns = [];
+        $params = [];
+        foreach ($values as $column => $value) {
+            if (!is_string($column) || (!is_scalar($value) && $value !== null)) {
+                throw new InvalidArgumentException('Invalid ORM insert field');
+            }
+            $columns[] = self::quoteIdentifier($column);
+            $params[':orm_' . count($params)] = $value;
+        }
+        self::$queryCounter++;
+        return (int) $db->execute('INSERT INTO ' . self::quoteIdentifier($table)
+            . ' (' . implode(', ', $columns) . ') VALUES (' . implode(', ', array_keys($params)) . ')', $params);
+    }
+
+    /** Удаление по явному условию. Выражения и параметры те же, что у выборки. */
+    public function deleteMatchingRows(): int {
+        $db = $this->structuredTransaction();
+        if ($this->whereConditions === [] || $this->joins !== [] || $this->groupBy !== null
+            || $this->orderBy !== null || $this->limit !== null || $this->offset !== null) {
+            throw new LogicException('A structured delete requires a filtered single-table query');
+        }
+        $alias = self::quoteIdentifier($this->tableAlias);
+        self::$queryCounter++;
+        return (int) $db->execute('DELETE ' . $alias . ' FROM ' . self::quoteIdentifier($this->_tablename)
+            . ' AS ' . $alias . ' ' . implode(' ', $this->whereConditions), $this->params);
+    }
+
+    private function structuredTransaction(): DatabaseManager {
+        $db = $this->structuredDatabase();
+        if (!$db->getPdo()->inTransaction()) {
+            throw new LogicException('An active transaction is required');
+        }
+        return $db;
+    }
+
     private function rejectStructuredWrite(): void {
         if ($this->selectDatabase !== null) {
             throw new LogicException('ORM::fromTable supports SELECT only');

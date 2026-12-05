@@ -141,6 +141,43 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         return $result;
     }
 
+    /**
+     * Обновить одну запись отдельной проекции в транзакции вызывающего кода.
+     * Не подключается к CRUD, HTTP/выдаче, очереди или расписанию.
+     * @return 'written'|'removed'|'unchanged'
+     */
+    public function refreshSearchMetadata(DatabaseManager $db, int $actor, string $uid, int $generation): string
+    {
+        if (!self::isEventUid($uid) || $generation < 1) {
+            throw new InvalidArgumentException('Некорректный ключ проекции события');
+        }
+        $this->requireAccess($actor, $db);
+        $source = ORM::fromTable($db, 'calendar_events', 'e', 'e.title', 'e.status')
+            ->where('e.owner_user_id', '=', $actor)->where('e.uid', '=', $uid)->firstRowForUpdate();
+        $projection = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.title', 'i.source_fingerprint')
+            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
+            ->where('i.generation', '=', $generation)->where('i.resource_uid', '=', $uid);
+        $current = $projection->firstRowForUpdate();
+        if ($source === null || $source['status'] !== 'active') {
+            if ($current === null) return 'unchanged';
+            $projection->deleteMatchingRows();
+            return 'removed';
+        }
+        $title = $source['title'];
+        $fingerprint = hash('sha256', $uid . ':' . $title, true);
+        if ($current !== null && $current['title'] === $title
+            && hash_equals($current['source_fingerprint'], $fingerprint)) {
+            return 'unchanged';
+        }
+
+        if ($current !== null) $projection->deleteMatchingRows();
+        ORM::insertRow($db, 'workspace_search_metadata', [
+            'owner_user_id' => $actor, 'module_id' => 'calendar', 'generation' => $generation,
+            'resource_uid' => $uid, 'title' => $title, 'source_fingerprint' => $fingerprint,
+        ]);
+        return 'written';
+    }
+
     private function searchMetadata(int $actor, string ...$columns): ORM
     {
         // Та же область, что и у detailForUser; не читаем описание, место или повторы.
@@ -153,9 +190,9 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         return is_string($uid) && preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D', $uid) === 1;
     }
 
-    private function requireAccess(int $actor): void
+    private function requireAccess(int $actor, ?DatabaseManager $db = null): void
     {
-        (new PermissionService())->requirePermission($actor, 'calendar.use');
+        (new PermissionService($db))->requirePermission($actor, 'calendar.use');
     }
 
     private function publisher(): CalendarReminderPublisher
