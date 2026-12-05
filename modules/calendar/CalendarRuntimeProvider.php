@@ -44,7 +44,8 @@ final class CalendarRuntimeProvider implements ModuleRuntimeProvider
     /** @return array<string,object> */
     public function capabilities(): array
     {
-        return ['workspace.calendar' => $this->capability, 'workspace.calendar.calendar-links' => $this->capability];
+        return ['workspace.calendar' => $this->capability, 'workspace.calendar.calendar-links' => $this->capability,
+            'workspace.search.calendar' => $this->capability];
     }
 
     public function registerRoutes(Router $router): void
