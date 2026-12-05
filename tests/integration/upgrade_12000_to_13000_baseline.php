@@ -642,11 +642,43 @@ try {
     checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId, $secondId)
             === ['written' => 0, 'removed' => 0, 'unchanged' => 2],
         'Повтор второго окна изменил проекцию');
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched'
+        && $calendar->verifySearchMetadataDraft($indexDb, $owner, 1) === 'different'
+        && $calendar->verifySearchMetadataDraft($indexDb, $other, 2) === 'different',
+        'Сверка пропустила отсутствие записи в другом поколении или области');
+    $indexDb->execute('UPDATE calendar_events SET title = :title WHERE uid = :uid',
+        [':title' => 'второе окно', ':uid' => $secondUid]);
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'different',
+        'Сверка не увидела изменение регистра заголовка');
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $owner, $secondUid, 2) === 'written'
+        && $calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched',
+        'Сверка не приняла обновлённый заголовок');
+    $indexDb->execute('UPDATE workspace_search_metadata SET source_fingerprint = :bad WHERE resource_uid = :uid AND generation = 2',
+        [':bad' => str_repeat('0', 32), ':uid' => $secondUid]);
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'different',
+        'Сверка пропустила неправильный отпечаток');
     $indexDb->execute("UPDATE calendar_events SET status = 'cancelled' WHERE uid = :uid", [':uid' => $secondUid]);
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'different',
+        'Сверка пропустила отменённую запись в черновике');
     checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId, $secondId)
             === ['written' => 0, 'removed' => 1, 'unchanged' => 1]
         && $batchUids($owner) === [$activeUid] && $candidates($owner, '%_') === [['resource_uid' => $activeUid]],
         'Повтор после отмены не очистил только черновое поколение');
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched',
+        'После очистки черновик не сошёлся');
+    $indexDb->execute('DELETE FROM calendar_events WHERE uid = :uid', [':uid' => $activeUid]);
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'different'
+        && $calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 2) === 'removed'
+        && $calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched',
+        'Сверка двух пустых наборов или удалённой цели не сработала');
+    $values = [];
+    for ($i = 1; $i <= 501; $i++) {
+        $uid = sprintf('00000000-0000-4000-8000-%012d', 2000 + $i);
+        $values[] = "('$uid', " . $owner . ", 'Много событий', '2026-12-01 10:00:00', 'active')";
+    }
+    $indexDb->execute('INSERT INTO calendar_events (uid,owner_user_id,title,starts_at_utc,status) VALUES ' . implode(',', $values));
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'too_large',
+        'Сверка приняла результат сверх ограничения');
     $indexDb->execute('UPDATE users SET is_active = 0 WHERE id = :id', [':id' => $owner]);
     try {
         $calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 2);
@@ -659,6 +691,12 @@ try {
         checkUpgrade(false, 'Допустили пользователя без права к пустому окну');
     } catch (DomainException $error) {
         checkUpgrade($error->getCode() === 403, 'Заполнение не проверило доступ');
+    }
+    try {
+        $calendar->verifySearchMetadataDraft($indexDb, $owner, 2);
+        checkUpgrade(false, 'Сверку допустили после отзыва права');
+    } catch (DomainException $error) {
+        checkUpgrade($error->getCode() === 403, 'Сверка не проверила доступ');
     }
     $indexDb->execute('DELETE FROM users WHERE id = :id', [':id' => $owner]);
     checkUpgrade($candidates($owner, '%_') === [], 'Удаление владельца не удалило строки индекса');

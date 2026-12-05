@@ -179,6 +179,29 @@ abstract class ORM {
         return $db->fetchAll($this->buildQuery(), $this->params);
     }
 
+    /**
+     * Две ограниченные выборки в одном statement, без удаления дубликатов.
+     * @param list<string> $columns
+     * @param callable(self):void $conditions
+     */
+    public function boundedUnionRows(string $table, string $alias, array $columns, callable $conditions): array {
+        $db = $this->structuredDatabase();
+        $other = self::fromTable($db, $table, $alias, ...$columns);
+        $other->params = $this->params;
+        $conditions($other);
+        if ($this->columns === [] || count($this->columns) !== count($other->columns)
+            || $this->whereConditions === [] || $other->whereConditions === []
+            || ($this->limit ?? 0) < 1 || ($other->limit ?? 0) < 1) {
+            throw new LogicException('A bounded union requires two filtered, limited selections of equal width');
+        }
+        foreach (array_merge($this->columns, $other->columns) as $column) {
+            if (str_contains($column, '*')) throw new LogicException('A bounded union requires explicit columns');
+        }
+        self::$queryCounter++;
+        return $db->fetchAll('SELECT * FROM (' . $this->buildQuery() . ') AS orm_first'
+            . ' UNION ALL SELECT * FROM (' . $other->buildQuery() . ') AS orm_second', $other->params);
+    }
+
     /** Одна строка с блокировкой; транзакцией управляет вызывающая сторона. */
     public function firstRowForUpdate(): ?array {
         $db = $this->structuredTransaction();

@@ -19,6 +19,7 @@ use Modules\Calendar\Services\CalendarReminderScheduler;
 final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
     private const SEARCH_SEED_WINDOW = 50;
+    private const SEARCH_VERIFY_LIMIT = 500;
 
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
@@ -189,6 +190,50 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         return $result;
     }
 
+    /**
+     * Сверить черновик с активными событиями в одном снимке чтения InnoDB.
+     * Результат не публикует поколение и ничего не обещает о более поздней записи.
+     * @return 'matched'|'different'|'too_large'
+     */
+    public function verifySearchMetadataDraft(DatabaseManager $db, int $actor, int $generation): string
+    {
+        if ($generation < 1) {
+            throw new InvalidArgumentException('Некорректное поколение проекции событий');
+        }
+        $this->requireAccess($actor, $db);
+        $limit = self::SEARCH_VERIFY_LIMIT + 1;
+        $rows = ORM::fromTable($db, 'calendar_events', 'e',
+            'e.uid AS uid', 'e.title AS title', 'e.status AS source_kind', 'e.uid AS fingerprint')
+            ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')->limit($limit)
+            ->boundedUnionRows('workspace_search_metadata', 'i',
+                ['i.resource_uid', 'i.title', 'i.module_id', 'i.source_fingerprint'],
+                static function (ORM $draft) use ($actor, $generation, $limit): void {
+                    $draft->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
+                        ->where('i.generation', '=', $generation)->limit($limit);
+                });
+        $active = $indexed = [];
+        foreach ($rows as $row) {
+            $uid = $row['uid'];
+            if ($row['source_kind'] === 'active') {
+                $active[$uid] = [$row['title'], self::searchFingerprint($uid, $row['title'])];
+            } else {
+                // UNION может расширить BINARY(32) до ширины ветки с UID и дополнить нулями.
+                $indexed[$uid] = [$row['title'], substr($row['fingerprint'], 0, 32)];
+            }
+        }
+        if (count($active) > self::SEARCH_VERIFY_LIMIT || count($indexed) > self::SEARCH_VERIFY_LIMIT) {
+            return 'too_large';
+        }
+        ksort($active, SORT_STRING);
+        ksort($indexed, SORT_STRING);
+        return $active === $indexed ? 'matched' : 'different';
+    }
+
+    private static function searchFingerprint(string $uid, string $title): string
+    {
+        return hash('sha256', $uid . ':' . $title, true);
+    }
+
     /** @return 'written'|'removed'|'unchanged' */
     private function writeSearchMetadata(DatabaseManager $db, int $actor, string $uid, int $generation): string
     {
@@ -204,7 +249,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             return 'removed';
         }
         $title = $source['title'];
-        $fingerprint = hash('sha256', $uid . ':' . $title, true);
+        $fingerprint = self::searchFingerprint($uid, $title);
         if ($current !== null && $current['title'] === $title
             && hash_equals($current['source_fingerprint'], $fingerprint)) {
             return 'unchanged';
