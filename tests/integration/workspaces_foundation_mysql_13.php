@@ -1373,6 +1373,26 @@ foreach (['', 'test_'] as $prefix) {
             INSERT INTO permissions(code,module_id,description) VALUES
                 ('files.use','files','Проверка'),('notes.use','notes','Проверка'),('calendar.use','calendar','Проверка');
             INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code IN ('files.use','notes.use','calendar.use')");
+        require_once $root . '/modules/notes/NotesCalendarLinkProvider.php';
+        $noteSearch = new \Modules\Notes\NotesCalendarLinkProvider(DatabaseManager::forConnection($pdo));
+        $literal = str_repeat('b', 32);
+        $foreign = str_repeat('c', 32);
+        $deleted = str_repeat('d', 32);
+        $wildcard = str_repeat('e', 32);
+        $pdo->exec("INSERT INTO notes VALUES
+            (92,'{$literal}',1,'Поиск %_ личное',NOW(),0),
+            (93,'{$foreign}',2,'Поиск %_ чужое',NOW(),0),
+            (94,'{$deleted}',1,'Поиск %_ удалено',NOW(),1),
+            (95,'{$wildcard}',1,'Поиск XX похожее',NOW(),0)");
+        wsAssert($noteSearch->searchCandidateIds(1, '%_', 50) === [$literal],
+            'Буквальный поиск заметок не должен видеть чужие, удалённые или шаблонные совпадения');
+        wsAssert($noteSearch->resolveSearchResults(1, [$literal, $foreign, $deleted]) === [
+            $literal => ['uid' => $literal, 'title' => 'Поиск %_ личное', 'href' => '/notes/' . $literal . '/edit'],
+        ], 'Свежая проекция должна содержать только разрешённый заголовок и ссылку');
+        $pdo->exec("UPDATE notes SET is_deleted=1 WHERE uid='{$literal}'");
+        wsAssert($noteSearch->resolveSearchResults(1, [$literal]) === [], 'Удалённый кандидат не возвращается');
+        $pdo->exec("DELETE FROM notes WHERE id BETWEEN 92 AND 95");
+        echo "[OK] Поиск личных заголовков и повторная проверка; DBPREFIX=" . $prefix . PHP_EOL;
         $pdo->exec((string)file_get_contents($root.'/database/boards_schema.sql'));
         $pdo->exec("INSERT INTO visual_boards(uid,owner_user_id,title) VALUES(REPEAT('9',32),1,'Исходная визуальная доска')");
         foreach (['20261022_tasks_api_tokens.sql', '20261022_tasks_api_rate_audit.sql'] as $migration) {

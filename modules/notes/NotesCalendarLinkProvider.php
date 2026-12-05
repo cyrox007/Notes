@@ -6,11 +6,13 @@ namespace Modules\Notes;
 
 use App\Services\PermissionService;
 use Core\DatabaseManager;
+use Core\ORM;
 use Core\WorkspaceCalendarLinkTargetProvider;
+use Core\WorkspaceSearchProvider;
 use DomainException;
 use InvalidArgumentException;
 
-final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider
+final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
     public function __construct(private ?DatabaseManager $db = null)
     {
@@ -72,6 +74,54 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             }
         }
         return $targets;
+    }
+
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        $query = trim($query);
+        if ($query === '' || !mb_check_encoding($query, 'UTF-8')
+            || mb_strlen($query, 'UTF-8') > self::MAX_QUERY_LENGTH
+            || preg_match('/[\x00-\x1f\x7f]/', $query) === 1
+            || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный запрос поиска заметок');
+        }
+        $this->requireAccess($actor);
+        return array_column($this->searchMetadata($actor, 'n.uid')->whereContainsLiteral('n.notename', $query)
+            ->orderBy('n.id', 'DESC')->limit($limit)->rows(), 'uid');
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный пакет поиска заметок');
+        }
+        $this->requireAccess($actor);
+        if ($uids === []) return [];
+        foreach ($uids as $uid) {
+            if (!is_string($uid)) throw new InvalidArgumentException('Некорректный идентификатор заметки');
+            $this->normalizeUid($uid);
+        }
+        $uids = array_fill_keys($uids, true);
+        $rows = $this->searchMetadata($actor, 'n.uid', 'n.notename')->whereGroup(
+            static function (ORM $matches) use ($uids): void {
+                foreach (array_keys($uids) as $uid) $matches->whereOR('n.uid', '=', (string) $uid);
+            }
+        )->limit(self::MAX_CANDIDATES)->rows();
+        $result = [];
+        foreach ($rows as $row) {
+            // Search candidates are canonical current UIDs, not arbitrary Calendar links.
+            if (!isset($uids[$row['uid']])) continue;
+            $target = $this->target($row);
+            unset($target['subtitle']);
+            $result[$target['uid']] = $target;
+        }
+        return $result;
+    }
+
+    private function searchMetadata(int $actor, string ...$columns): ORM
+    {
+        return ORM::fromTable($this->database(), 'notes', 'n', ...$columns)
+            ->where('n.user_id', '=', $actor)->where('n.is_deleted', '=', 0);
     }
 
     private function requireAccess(int $userId): void
