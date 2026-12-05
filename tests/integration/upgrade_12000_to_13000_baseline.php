@@ -65,7 +65,7 @@ function runPreparation(string $root, string $source, string $reference, bool $a
 }
 
 /** Снимок маленькой одноразовой базы: структура и все строки, без вывода содержимого. */
-function snapshotDatabase(mysqli $raw, array $newColumns = [], array $newIndexes = []): array
+function snapshotDatabase(mysqli $raw, array $newColumns = [], array $newIndexes = [], bool $ignoreAutoIncrement = false): array
 {
     $snapshot = [];
     $tables = $raw->query('SHOW TABLES');
@@ -117,6 +117,10 @@ function snapshotDatabase(mysqli $raw, array $newColumns = [], array $newIndexes
         }
         // После удаления последнего добавленного индекса может остаться запятая.
         $definition = preg_replace('/,\n(\) ENGINE=)/', "\n$1", implode("\n", $ddl));
+        if ($ignoreAutoIncrement) {
+            // Отменённые INSERT законно расходуют номер, но не сохраняют строки.
+            $definition = preg_replace('/ AUTO_INCREMENT=\d+/', '', $definition);
+        }
         $result = $raw->query('SELECT * FROM ' . chr(96) . $name . chr(96));
         $rows = [];
         while ($record = $result->fetch_assoc()) {
@@ -252,6 +256,7 @@ $newMigrations = [
     '20261107_messenger_e2ee_dialog_mode.sql',
     '20261108_messenger_e2ee_membership_epochs.sql',
     '20261108_auth_session_epoch.sql',
+    '20261205_workspace_search_metadata.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -261,6 +266,7 @@ $newTables = [
     'messenger_e2ee_mailbox',
     'messenger_e2ee_events',
     'messenger_e2ee_attachments',
+    'workspace_search_metadata',
 ];
 $newTriggers = [
     'messenger_reject_plain_e2ee_message',
@@ -274,7 +280,11 @@ sort($targetTables, SORT_STRING);
 checkUpgrade([...$names, ...$newMigrations] === $targetManifest->names(), 'Неизвестные новые SQL-миграции');
 checkUpgrade([...$sourceSelected, ...$newMigrations] === $targetOwnership->migrationNamesInCanonicalOrder($targetManifest->names()), 'Изменился состав миграций модулей');
 checkUpgrade($expectedTables === $targetTables, 'Неизвестные изменения состава таблиц');
-checkUpgrade($sourceOwnership->schemaFiles() === $targetOwnership->schemaFiles(), 'Изменился состав файлов схемы');
+$searchIndexSchema = 'database/migrations/20261205_workspace_search_metadata.sql';
+$targetSchemas = $targetOwnership->schemaFiles();
+checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema])) === $sourceOwnership->schemaFiles(),
+    'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
     checkUpgrade(hash_equals(hash('sha256', $sourceManifest->readMigration($name)), hash('sha256', $targetManifest->readMigration($name))), 'Изменена историческая миграция: ' . $name);
@@ -310,7 +320,8 @@ foreach ($sourceOwnership->schemaFiles() as $file) {
         $addedSql = substr($targetSchema, strlen($sourceSchema));
         preg_match_all('/^CREATE TABLE IF NOT EXISTS `([a-z0-9_]+)`/m', $addedSql, $addedTables);
         preg_match_all('/^CREATE TRIGGER `([a-z0-9_]+)`/m', $addedSql, $addedTriggers);
-        $expectedTailTables = $file === 'database/notifications_schema.sql' ? [$newTables[0]] : array_slice($newTables, 1);
+        $expectedTailTables = $file === 'database/notifications_schema.sql' ? ['notification_sms_quota']
+            : array_values(array_filter($newTables, static fn (string $table): bool => str_starts_with($table, 'messenger_')));
         $expectedTailTriggers = $file === 'database/notifications_schema.sql' ? [] : $newTriggers;
         sort($addedTables[1]); sort($expectedTailTables);
         sort($addedTriggers[1]); sort($expectedTailTriggers);
@@ -539,6 +550,48 @@ for ($i = 0; $i < 2; $i++) {
     checkUpgrade(snapshotDatabase($raw) === $afterMigration && $triggersByName($readTriggers($raw)) === $verifiedTriggers, 'Повтор изменил структуру или данные');
     checkUpgrade(hash_file('sha256', $filePath) === $fileHash, 'Изменился контрольный файл');
 }
+// Репетиция проекции только на одноразовых данных: миграция сама ничего не индексирует.
+require_once $root . '/core/DatabaseManager.php';
+require_once $root . '/core/ORM.php';
+$pdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
+$indexDb = Core\DatabaseManager::forConnection($pdo);
+$projectionBaseline = snapshotDatabase($raw, ignoreAutoIncrement: true);
+$indexDb->beginTransaction();
+try {
+    $fixture = $indexDb->fetchOne('SELECT id FROM users WHERE username = :username', [':username' => 'upgrade_13']);
+    $owner = (int) ($fixture['id'] ?? 0);
+    $activeUid = '00000000-0000-4000-8000-000000001301';
+    checkUpgrade($owner > 0, 'Нет владельца стендового события');
+
+    $indexDb->execute("INSERT INTO users (uid,username,email,password_hash) VALUES
+        ('00000000-0000-4000-8000-000000001340','index_13_other','index13@example.test','fixture')");
+    $other = (int) $indexDb->lastInsertId();
+    $indexDb->execute("INSERT INTO calendar_events
+        (uid, owner_user_id, title, description, location, starts_at_utc, status)
+        VALUES ('00000000-0000-4000-8000-000000001341', :owner, 'Отменённое', 'Не копировать', 'Не копировать', '2026-11-30 10:00:00', 'cancelled'),
+               ('00000000-0000-4000-8000-000000001342', :other, 'Чужое', 'Не копировать', 'Не копировать', '2026-11-30 10:00:00', 'active')",
+        [':owner' => $owner, ':other' => $other]);
+    $rows = Core\ORM::fromTable($indexDb, 'calendar_events', 'e', 'e.uid', 'e.title')
+        ->where('e.owner_user_id', '=', $owner)->where('e.status', '=', 'active')->limit(50)->rows();
+    checkUpgrade($rows === [['uid' => $activeUid, 'title' => 'Событие']], 'Неверная область проекции календаря');
+    $indexDb->execute('INSERT INTO workspace_search_metadata
+        (owner_user_id, module_id, generation, resource_uid, title, source_fingerprint)
+        VALUES (:owner, :module, 1, :uid, :title, :fingerprint)', [
+        ':owner' => $owner, ':module' => 'calendar', ':uid' => $rows[0]['uid'], ':title' => $rows[0]['title'],
+        ':fingerprint' => hash('sha256', $rows[0]['uid'] . ':' . $rows[0]['title'], true),
+    ]);
+    $candidates = static fn (int $actor): array => Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid')
+        ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')->where('i.generation', '=', 1)
+        ->whereContainsLiteral('i.title', 'быт')->limit(50)->rows();
+    checkUpgrade($candidates($owner) === [['resource_uid' => $activeUid]] && $candidates($other) === [],
+        'Кандидаты индекса выходят за пределы владельца');
+    $indexDb->execute('DELETE FROM users WHERE id = :id', [':id' => $owner]);
+    checkUpgrade($candidates($owner) === [], 'Удаление владельца не удалило строки индекса');
+} finally {
+    $indexDb->endTransaction(false);
+}
+checkUpgrade(snapshotDatabase($raw, ignoreAutoIncrement: true) === $projectionBaseline,
+    'Репетиция наполнения не была полностью отменена');
 echo 'Подтверждены неизменность ' . count($names) . ' SQL-файлов, ' . count($sourceOwnership->moduleIds())
     . ' модулей, проверка копии, подготовка журнала и повтор без изменения '
     . count($tracked) . ' таблиц и файла; DBPREFIX=' . ($prefix === '' ? 'пустой' : $prefix) . PHP_EOL;

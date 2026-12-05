@@ -59,6 +59,11 @@ ownershipAssert(in_array('notification_sms_quota', $full->tables(), true)
 ownershipAssert(in_array('mutation_commands', $full->tables(), true), '1.2 owns mutation_commands');
 ownershipAssert(in_array('database/notifications_schema.sql', $full->schemaFiles(), true), '1.1 fresh install includes notifications');
 ownershipAssert(in_array('database/migrations/20261017_mutation_commands.sql', $full->migrationFiles(), true), '1.2 includes mutation command migration');
+$searchIndexSchema = 'database/migrations/20261205_workspace_search_metadata.sql';
+ownershipAssert(in_array('workspace_search_metadata', $full->tables(), true)
+    && in_array($searchIndexSchema, $full->schemaFiles(), true)
+    && in_array($searchIndexSchema, $full->migrationFiles(), true),
+    'search metadata uses one canonical definition for install and upgrade');
 ownershipAssert(in_array('system_settings', $full->tables(), true), 'core owns system_settings');
 ownershipAssert(in_array('dialogs', $full->tables(), true), 'Messenger tables are included in full package');
 ownershipAssert(in_array('notes', $full->tables(), true), 'Notes tables are included in full package');
@@ -79,6 +84,9 @@ try {
         'user_roles', 'role_module_policies', 'module_lifecycle', 'user_action_log',
     ], 'core-only package requires only platform tables');
     ownershipAssert(!in_array('mutation_commands', $coreOnly->tables(), true), 'older package without 1.2 manifest must not require mutation_commands');
+    ownershipAssert(!in_array('workspace_search_metadata', $coreOnly->tables(), true)
+        && !in_array($searchIndexSchema, $coreOnly->schemaFiles(), true),
+        'older packages do not require a future search index');
     ownershipAssert(!in_array('dialogs', $coreOnly->tables(), true), 'core-only does not require Messenger tables');
     ownershipAssert(!in_array('user_storage_quotas', $coreOnly->tables(), true), 'core-only does not require Files quota');
     mkdir($coreFixture . '/core');
