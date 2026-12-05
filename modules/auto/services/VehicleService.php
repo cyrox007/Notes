@@ -9,6 +9,8 @@ use App\Services\PermissionService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
 use Core\ORM;
+use Core\RouteTemplate;
+use Core\WorkspaceSearchProvider;
 use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
@@ -37,20 +39,58 @@ final class VehicleService
         $this->commands = new MutationCommandStore();
     }
 
-    private function vehicles(): ORM
+    private function vehicles(string ...$columns): ORM
     {
-        return ORM::fromTable($this->db, 'auto_vehicles', 'v', ...self::COLUMNS);
+        return ORM::fromTable($this->db, 'auto_vehicles', 'v', ...($columns === [] ? self::COLUMNS : $columns));
     }
 
-    private function readable(int $actor): ORM
+    private function readable(int $actor, string ...$columns): ORM
     {
-        return $this->vehicles()->whereGroup(static fn (ORM $access) => $access
+        return $this->vehicles(...$columns)->whereGroup(static fn (ORM $access) => $access
             ->where('v.owner_user_id', '=', $actor)->whereExists(
                 'auto_vehicle_assignments', 'a', static fn (ORM $assignment) => $assignment
                     ->whereColumn('a.vehicle_id', '=', 'v.id')
                     ->where('a.user_id', '=', $actor)->where('a.active_marker', '=', 1),
                 true,
             ));
+    }
+
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        $query = trim($query);
+        if ($query === '' || !mb_check_encoding($query, 'UTF-8')
+            || mb_strlen($query, 'UTF-8') > WorkspaceSearchProvider::MAX_QUERY_LENGTH
+            || preg_match('/[\x00-\x1f\x7f]/', $query) === 1
+            || $limit < 1 || $limit > WorkspaceSearchProvider::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный запрос поиска машин');
+        }
+        $this->permissions->requirePermission($actor, 'auto.use');
+        $rows = $this->readable($actor, 'v.uid')->where('v.archived', '=', 0)
+            ->whereContainsLiteral('v.title', $query)->orderBy('v.id', 'DESC')->limit($limit)->rows();
+        return array_values(array_filter(array_column($rows, 'uid'), self::isVehicleUid(...)));
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        if (!array_is_list($uids) || count($uids) > WorkspaceSearchProvider::MAX_CANDIDATES
+            || array_filter($uids, static fn (mixed $uid): bool => !self::isVehicleUid($uid)) !== []) {
+            throw new InvalidArgumentException('Некорректный пакет поиска машин');
+        }
+        $this->permissions->requirePermission($actor, 'auto.use');
+        if ($uids === []) return [];
+        $wanted = array_fill_keys($uids, true);
+        $rows = $this->readable($actor, 'v.uid', 'v.title')->where('v.archived', '=', 0)
+            ->whereGroup(static function (ORM $matches) use ($wanted): void {
+                foreach (array_keys($wanted) as $uid) $matches->whereOR('v.uid', '=', (string) $uid);
+            })->limit(WorkspaceSearchProvider::MAX_CANDIDATES)->rows();
+        $result = [];
+        foreach ($rows as $row) {
+            $uid = $row['uid'];
+            if (!isset($wanted[$uid])) continue;
+            $result[$uid] = ['uid' => $uid, 'title' => $row['title'],
+                'href' => RouteTemplate::normalize('/auto') . '?vehicle=' . rawurlencode($uid)];
+        }
+        return $result;
     }
 
     public function listing(int $actor, bool $archived, int $before = 0): array
@@ -496,9 +536,14 @@ final class VehicleService
             'archived'=>(bool) $row['archived'],'version'=>(int) $row['version']];
     }
 
+    private static function isVehicleUid(mixed $uid): bool
+    {
+        return is_string($uid) && preg_match('/^[0-9a-f]{32}$/D', $uid) === 1;
+    }
+
     private function uid(string $uid): string
     {
-        if (!preg_match('/^[0-9a-f]{32}$/D', $uid)) throw $this->notFound();
+        if (!self::isVehicleUid($uid)) throw $this->notFound();
         return $uid;
     }
 

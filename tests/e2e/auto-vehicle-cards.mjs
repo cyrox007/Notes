@@ -37,13 +37,25 @@ try {
     await owner.locator('[data-auto-title]').filter({hasText:'Тестовый автопарк'}).waitFor();
     assert.equal((await driver.request.get(origin + '/api/auto/' + card.uid)).status(), 404);
 
+    const carSearch = '/search/?' + new URLSearchParams({q:'Тестовый автопарк',module:'auto'});
+    await driver.goto(origin + carSearch);
+    await driver.locator('[data-search-empty]').waitFor();
     const assign = owner.locator('[data-auto-assign]');
     await assign.locator('[name=user_id]').fill(process.env.E2E_DRIVER_ID);
     await assign.locator('[name=role]').selectOption('driver');
     await assign.getByRole('button', {name:'Назначить'}).click();
     await owner.locator('[data-auto-members]').getByRole('button', {name:'Отозвать'}).waitFor();
-    await driver.reload();
-    await driver.locator('[data-auto-list]').getByRole('button', {name:'Тестовый автопарк'}).click();
+    await driver.goto(origin + carSearch);
+    const search = driver.locator('[data-workspace-search]');
+    assert.equal(await search.locator('[name=module]').inputValue(), 'auto');
+    const exact = search.locator('[data-search-result]').filter({hasText:'Тестовый автопарк'});
+    await exact.waitFor();
+    assert.equal(await exact.getAttribute('href'), '/workspace/auto/?vehicle=' + card.uid);
+    await driver.evaluate(() => { window.__autoSearchSameDocument = true; });
+    await exact.click();
+    await driver.locator('[data-auto-title]').filter({hasText:'Тестовый автопарк'}).waitFor();
+    assert.equal(await driver.evaluate(() => window.__autoSearchSameDocument), true);
+
     await driver.locator('[data-auto-role]').filter({hasText:'Водитель'}).waitFor();
     assert.equal(await driver.locator('[data-auto-access]').isVisible(), false);
     const addFuel=owner.locator('[data-auto-add-fuel]');
@@ -120,6 +132,10 @@ try {
     await owner.getByRole('button', {name:'Вернуть из архива'}).click();
     await owner.locator('[data-auto-history]').getByText(/Машина восстановлена/).waitFor();
     assert.equal((await driver.request.get(origin + '/api/auto/' + card.uid)).status(), 404);
+    await driver.goto(origin + carSearch);
+    await driver.locator('[data-search-empty]').waitFor();
+    await driver.goto(origin + '/auto/?vehicle=' + card.uid);
+    await driver.locator('[data-auto-feedback]').filter({hasText:/не найдена|недоступна/}).waitFor();
     assert.equal(await owner.evaluate(() => window.__autoSameDocument), true);
     console.log('Авто: карточка, LPG-цикл, финансовая видимость, мобильный водитель, архив и отзыв без перезагрузки подтверждены');
 } finally {

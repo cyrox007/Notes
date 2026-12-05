@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+require_once dirname(__DIR__, 2) . '/core/WorkspaceSearchProvider.php';
 require_once __DIR__ . '/models/Vehicle.php';
 require_once __DIR__ . '/models/VehicleAssignment.php';
 require_once __DIR__ . '/models/VehicleEvent.php';
