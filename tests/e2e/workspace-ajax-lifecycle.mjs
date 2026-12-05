@@ -1188,6 +1188,7 @@ try {
         const keyPage = await guest.context().newPage();
         await keyPage.goto(base+'/tasks/api-tokens/manage/');
         const keyForm = keyPage.locator('[data-token-create]');
+        await keyPage.getByText('Список подключений обновлён',{exact:true}).waitFor();
         await keyForm.locator('[name="name"]').fill('Стенд: название визуальной доски');
         await keyForm.locator('[name="scope"]').selectOption('boards.metadata.read');
         const issued = keyPage.waitForResponse(resp => resp.request().method()==='POST'
