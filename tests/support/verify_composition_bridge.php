@@ -58,6 +58,7 @@ try {
         '20261107_messenger_e2ee_dialog_mode.sql',
         '20261108_messenger_e2ee_membership_epochs.sql',
         '20261108_auth_session_epoch.sql',
+        '20261205_workspace_search_metadata.sql',
         $migration,
     ];
     $actualPending = array_column($positive['pending_migrations'], 'name');

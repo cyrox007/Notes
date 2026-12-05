@@ -254,6 +254,7 @@ try {
         '20261201_users_active_directory_index.sql',
         '20261201_notification_sms_quota.sql',
         '20261108_auth_session_epoch.sql',
+        '20261205_workspace_search_metadata.sql',
     ];
     $pendingCore = array_intersect($knownCoreAdditions, (new Core\MigrationManifest($candidate))->names());
     if ($pendingCore !== []) {
@@ -277,6 +278,18 @@ try {
                     ? ['notification_sms_quota'] : []),
 PHP;
             $ownership = str_replace($tableAnchor, $tableAnchor . "\n" . $quotaOwnership, $ownership);
+        }
+        if (in_array('20261205_workspace_search_metadata.sql', $pendingCore, true)) {
+            $tableAnchor = '        $coreTables = self::CORE_TABLES;';
+            if (substr_count($ownership, $tableAnchor) !== 1) {
+                throw new RuntimeException('Исходный список таблиц ядра r2 не подтверждён.');
+            }
+            $indexOwnership = <<<'PHP'
+        if (in_array('database/migrations/20261205_workspace_search_metadata.sql', $this->packageCoreMigrations, true)) {
+            $coreTables[] = 'workspace_search_metadata';
+        }
+PHP;
+            $ownership = str_replace($tableAnchor, $tableAnchor . "\n" . $indexOwnership, $ownership);
         }
         $files['DatabaseOwnership.php'] = $ownership;
     }
