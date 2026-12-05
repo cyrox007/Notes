@@ -25,10 +25,10 @@ $manifest = json_decode(calendarReminderRead($manifestPath), true, 32, JSON_THRO
 calendarReminderAssert(($manifest['id'] ?? null) === 'calendar', 'Manifest должен объявлять модуль calendar');
 calendarReminderAssert(($manifest['runtime']['mode'] ?? null) === 'isolated', 'Calendar должен быть изолированным модулем');
 calendarReminderAssert(($manifest['runtime']['entrypoint'] ?? null) === 'runtime.php', 'Calendar должен иметь собственный runtime');
-$expectedCapabilities = ['workspace.calendar', 'workspace.calendar.calendar-links'];
+$expectedCapabilities = ['workspace.calendar', 'workspace.calendar.calendar-links', 'workspace.search.calendar'];
 calendarReminderAssert(
     ($manifest['capabilities'] ?? []) === $expectedCapabilities,
-    'Calendar должен объявлять только напоминания и цели для связей'
+    'Calendar должен объявлять напоминания, цели для связей и поиск событий'
 );
 require_once $root . '/core/RuntimeAutoloader.php';
 \Core\RuntimeAutoloader::register($root);
@@ -46,6 +46,10 @@ calendarReminderAssert(
 calendarReminderAssert(
     $runtimeCapabilities['workspace.calendar.calendar-links'] instanceof \Core\WorkspaceCalendarLinkTargetProvider,
     'Runtime должен предоставлять типизированный контракт целей для связей'
+);
+calendarReminderAssert(
+    $runtimeCapabilities['workspace.search.calendar'] instanceof \Core\WorkspaceSearchProvider,
+    'Runtime должен предоставлять типизированный контракт поиска событий'
 );
 calendarReminderAssert(($manifest['license']['feature'] ?? null) === 'workspace.calendar', 'Calendar должен иметь отдельное лицензионное разрешение');
 calendarReminderAssert(
