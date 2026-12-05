@@ -79,7 +79,7 @@ final class TaskApiTokenService implements ScopedApiTokenProvider
     /**
      * @return array{user_id:int,scope:string,token_id:int}|null
      */
-    public function authenticate(string $authorization, string $neededScope = self::SCOPE_READ): ?array
+    public function authenticate(#[\SensitiveParameter] string $authorization, string $neededScope = self::SCOPE_READ): ?array
     {
         if (!in_array($neededScope, [self::SCOPE_READ, self::SCOPE_WRITE, self::SCOPE_WORKSPACES_READ, self::SCOPE_NOTES_METADATA_READ], true)
             || preg_match('/^Bearer (ntk1_[0-9a-f]{64})$/D', $authorization, $matches) !== 1) {
