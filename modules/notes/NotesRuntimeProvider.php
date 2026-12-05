@@ -7,6 +7,7 @@ namespace Modules\Notes;
 use App\Controllers\NoteAttachmentController;
 use App\Controllers\NoteController;
 use App\Controllers\NoteShareController;
+use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\EnforceNoteAttachmentPolicy;
 use App\Middlewares\EnforceNoteCreatePolicy;
 use App\Middlewares\EnforceNoteSharePolicy;
@@ -49,7 +50,7 @@ final class NotesRuntimeProvider implements ModuleRuntimeProvider
     public function registerRoutes(Router $router): void
     {
         $router->group('/api/v1/notes')
-            ->add('GET', '/{str:uid}', [NoteController::class, 'readMetadataExternal'], [], 'api_v1_note_metadata')
+            ->add('GET', '/{str:uid}', [NoteController::class, 'readMetadataExternal'], [ApiCredentialRateLimit::class], 'api_v1_note_metadata')
             ->endGroup();
 
         $router->group('/notes')

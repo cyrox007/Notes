@@ -161,4 +161,85 @@ try {
     if ($ignoreArgs !== false) ini_set('zend.exception_ignore_args', $ignoreArgs);
 }
 
-echo "Ключи API Tasks: выпуск, секрет, область, изоляция, отзыв и срок действия проверены\n";
+// HTTP-вход проверяется до провайдера ключей и не использует путь или секрет.
+$rateRoot = sys_get_temp_dir() . '/notes-api-rate-test-' . bin2hex(random_bytes(8));
+$rateEnvironment = [];
+foreach ([
+    'RATE_LIMIT_STORAGE_PATH' => $rateRoot,
+    'PRIVATE_STORAGE_PATH' => $rateRoot,
+    'SERVICE_LOG_PATH' => $rateRoot . '/logs/service-events.jsonl',
+    'API_V1_CREDENTIAL_ATTEMPTS_PER_MINUTE' => '2',
+    'TRUSTED_PROXY_IPS' => '192.0.2.20',
+] as $name => $value) {
+    $rateEnvironment[$name] = getenv($name);
+    putenv($name . '=' . $value);
+}
+$savedServer = $_SERVER;
+$rateMiddleware = new \App\Middlewares\ApiCredentialRateLimit();
+$checkRate = static function (array $server) use ($rateMiddleware): array {
+    $_SERVER = $server;
+    http_response_code(200);
+    ob_start();
+    $allowed = $rateMiddleware->handle(new \Core\Request());
+    return [$allowed, http_response_code(), ob_get_clean()];
+};
+try {
+    $client = ['REMOTE_ADDR' => '192.0.2.21', 'HTTP_AUTHORIZATION' => 'Bearer synthetic-test-value'];
+    apiTokenCheck($checkRate($client + ['REQUEST_URI' => '/api/v1/tasks']) === [true, 200, ''],
+        'первый запрос не прошёл');
+    apiTokenCheck($checkRate($client + ['REQUEST_URI' => '/api/v1/workspaces/demo',
+        'HTTP_X_REAL_IP' => '192.0.2.50']) === [true, 200, ''], 'второй запрос не прошёл');
+    apiTokenCheck($checkRate(array_replace($client, ['REQUEST_URI' => '/api/v1/notes/demo',
+        'HTTP_AUTHORIZATION' => 'Bearer another-synthetic-value', 'HTTP_X_FORWARDED_FOR' => '192.0.2.51']))
+        === [false, 429, '{"error":"rate_limited"}'], 'путь, значение ключа или неподтверждённый прокси меняют бюджет');
+    apiTokenCheck($checkRate(['REMOTE_ADDR' => '192.0.2.21']) === [true, 200, ''],
+        'без ключа изменился прежний путь');
+    apiTokenCheck($checkRate(array_replace($client, ['REMOTE_ADDR' => '192.0.2.20',
+        'HTTP_X_REAL_IP' => '192.0.2.21'])) === [false, 429, '{"error":"rate_limited"}'],
+        'доверенный прокси получил другой бюджет для того же клиента');
+    apiTokenCheck($checkRate(array_replace($client, ['REMOTE_ADDR' => '192.0.2.20',
+        'HTTP_X_REAL_IP' => '192.0.2.22'])) === [true, 200, ''],
+        'чужой клиент получил исчерпанный бюджет');
+
+    $filePath = $rateRoot . '/not-a-directory';
+    file_put_contents($filePath, '');
+    putenv('RATE_LIMIT_STORAGE_PATH=' . $filePath);
+    apiTokenCheck($checkRate($client) === [false, 503, '{"error":"service_unavailable"}'],
+        'сбой хранилища не останавливает проверку ключа безопасным ответом');
+    $rateLog = file_get_contents($rateRoot . '/logs/service-events.jsonl');
+    apiTokenCheck(is_string($rateLog) && str_contains($rateLog, 'api.credential_rate_limiter_unavailable')
+        && !str_contains($rateLog, 'synthetic-test-value') && !str_contains($rateLog, $filePath),
+        'сервисный журнал отсутствует или содержит ключ/путь');
+
+    $routes = 0;
+    foreach ([
+        '/modules/tasks/TasksRuntimeProvider.php',
+        '/modules/notes/NotesRuntimeProvider.php',
+        '/modules/workspaces/WorkspaceRuntimeProvider.php',
+    ] as $provider) {
+        foreach (file($root . $provider) ?: [] as $line) {
+            if (preg_match("/'api_v1_[a-z_]+\\'/", $line) !== 1) {
+                continue;
+            }
+            $routes++;
+            apiTokenCheck(str_contains($line, '[ApiCredentialRateLimit::class]'),
+                'маршрут внешнего API отсутствует в общем лимитере');
+        }
+    }
+    apiTokenCheck($routes === 11, 'не все действующие операции внешнего API учтены');
+} finally {
+    $_SERVER = $savedServer;
+    foreach ($rateEnvironment as $name => $value) {
+        putenv($value === false ? $name : $name . '=' . $value);
+    }
+    if (is_dir($rateRoot)) {
+        $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(
+            $rateRoot, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+        foreach ($entries as $entry) {
+            $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        }
+        rmdir($rateRoot);
+    }
+}
+
+echo "Ключи API Tasks: выпуск, секрет, область, изоляция, отзыв, срок действия и предварительный лимит проверены\n";
