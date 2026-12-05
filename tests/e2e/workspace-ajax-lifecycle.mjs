@@ -1137,7 +1137,7 @@ try {
         }
     } else if (process.env.E2E_WORKSPACE_VISUAL_BOARDS === '1') {
         await visit('boards');
-        const title = 'Связанная визуальная доска ' + stamp;
+        const title = 'Связанная доска <тест> & ' + stamp;
         const editor = page.locator('[data-visual-boards]');
         await editor.locator('[data-board-create] [name="title"]').fill(title);
         await editor.locator('[data-board-create] [name="title"]').press('Enter');
@@ -1227,17 +1227,60 @@ try {
             await json(guest,boardApi+'/',200,'post',
                 {action:'accept',invitation:offer.invite_uid,expected_version:version,command_id:command()},guestCsrf);
         };
+        const searchSelector = '[data-workspace-search]';
+        const guestMarker = await guest.evaluate(() => (window.ajaxDocumentMarker = crypto.randomUUID()));
+        const searchForBoard = async (browserPage, visible) => {
+            const menu = browserPage.locator('.navbar__menu-button');
+            if (await menu.isVisible() && (await menu.getAttribute('aria-expanded')) !== 'true') await menu.click();
+            await browserPage.locator('.sidebar__menu [data-nav-key="search"]').click();
+            const search = browserPage.locator(searchSelector);
+            await search.waitFor();
+            await search.getByRole('searchbox').fill(title);
+            await search.locator('[name="module"]').selectOption('boards');
+            await search.locator('[name="sort"]').selectOption('title');
+            const pending = browserPage.waitForResponse(resp => new URL(resp.url()).searchParams.get('q') === title
+                && resp.request().resourceType() === 'fetch');
+            await search.getByRole('button',{name:'Найти'}).click();
+            const response = await pending;
+            assert.equal(response.status(),200);
+            assert.match(response.headers()['cache-control'] || '',/no-store/);
+            if (visible) {
+                const found = search.locator('[data-search-result]').filter({hasText:title});
+                await found.waitFor();
+                assert.equal(await found.getAttribute('href'),new URL(focus).pathname+'?board='+boardUid);
+                await found.click();
+                await browserPage.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
+            } else {
+                await search.locator('[data-search-empty]').waitFor();
+                assert.equal(await search.locator('[data-search-result]').count(),0);
+            }
+            assert.equal(await browserPage.evaluate(()=>window.ajaxDocumentMarker),browserPage===page?marker:guestMarker);
+        };
+        const anon = await browser.newContext();
+        const privateSearch = await anon.request.get(base+'/search/?q='+encodeURIComponent(title),{maxRedirects:0});
+        assert.ok([302,303].includes(privateSearch.status()));
+        assert.ok(!(await privateSearch.text()).includes(boardUid));
+        await anon.close();
+        const invalidSearch = await guest.request.get(base+'/search/?q%5B%5D=bad');
+        assert.equal(invalidSearch.status(),422);
+        await page.setViewportSize({width:390,height:844});
+        await page.waitForFunction(() => document.querySelector('.navbar__menu-button')?.getAttribute('aria-expanded') === 'false');
+        await searchForBoard(page,true);
+
         await membership('viewer');
         assert.deepEqual((await links()).items,[]);
         await json(guest,boardApi+'/',404);
+        await searchForBoard(guest,false);
         await grantBoard();
         assert.deepEqual((await links()).items.map(r=>[r.type,r.uid,r.href]),[['visual_board',boardUid,'/boards/?board='+boardUid]]);
         assert.deepEqual(await read(200),{api_version:'v1',uid:boardUid,title},'API должен отдать только название и UID');
         assert.equal((await read(401,base+'/api/v1/tasks/')).error,'invalid_token');
+        await searchForBoard(guest,true);
         await boardAction('revoke_member',guestId);
         assert.equal((await read(404)).error,'not_found','Отзыв права должен действовать на уже выданный ключ');
         assert.deepEqual((await links()).items,[]);
         await json(guest,boardApi+'/',404);
+        await searchForBoard(guest,false);
         await grantBoard();
         assert.equal((await links()).items[0].uid,boardUid);
         await membership(null);
@@ -1253,7 +1296,7 @@ try {
         assert.equal((await read(401)).error,'invalid_token');
         await keyPage.close();
         assert.deepEqual(errors,[]);
-        console.log('Workspaces visual boards: AJAX deep link, independent rights, source revoke and restore, workspace revoke; Chromium '+browser.version());
+        console.log('Workspaces visual boards: AJAX deep link, search before/after invite and revoke, independent rights, source restore, workspace revoke; Chromium '+browser.version());
     } else if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {
         const noteUid = process.env.E2E_LINK_NOTE_UID;
         const fileUid = process.env.E2E_LINK_FILE_UID;
@@ -1310,6 +1353,12 @@ try {
         assert.deepEqual(errors, []);
         console.log('Workspaces resource links AJAX OK; Chromium ' + browser.version());
     } else {
+    await visit('search');
+    const search = page.locator('[data-workspace-search]');
+    await search.getByRole('searchbox').fill('Нет такой доски ' + stamp);
+    await action(() => search.getByRole('button',{name:'Найти'}).click());
+    await search.locator('[data-search-empty]').waitFor();
+    assert.equal(await search.locator('[data-search-result]').count(),0);
     await visit('tasks');
     await page.locator('#open-create-task').click();
     await page.locator('#title').fill(`AJAX task ${stamp}`);
