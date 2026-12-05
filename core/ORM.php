@@ -233,7 +233,7 @@ abstract class ORM {
 
     private function rejectStructuredWrite(): void {
         if ($this->selectDatabase !== null) {
-            throw new LogicException('Legacy model writes cannot use ORM::fromTable');
+            throw new LogicException('ORM::fromTable supports SELECT only');
         }
     }
 
