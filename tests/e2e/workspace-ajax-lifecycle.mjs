@@ -1175,7 +1175,8 @@ try {
         await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
         assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
 
-        const guest = await browser.newPage({viewport:{width:1280,height:800}});
+        const guestContext = await browser.newContext({viewport:{width:1280,height:800}});
+        const guest = await guestContext.newPage();
         await guest.goto(base+'/auth/login/');
         await guest.locator('#login').fill(process.env.E2E_BOARDS_GUEST);
         await guest.locator('#password').fill(process.env.E2E_BOARDS_GUEST_PASSWORD);
@@ -1184,6 +1185,28 @@ try {
         const guestBoard = guest.locator('[data-visual-boards]');
         const guestCsrf = await cookieCsrf(guestBoard);
         const guestId = Number(await guestBoard.getAttribute('data-viewer-id'));
+        const keyPage = await guest.context().newPage();
+        await keyPage.goto(base+'/tasks/api-tokens/manage/');
+        const keyForm = keyPage.locator('[data-token-create]');
+        await keyForm.locator('[name="name"]').fill('Стенд: название визуальной доски');
+        await keyForm.locator('[name="scope"]').selectOption('boards.metadata.read');
+        const issued = keyPage.waitForResponse(resp => resp.request().method()==='POST'
+            && new URL(resp.url()).pathname.replace(/\/$/,'').endsWith('/tasks/api-tokens'));
+        await keyForm.locator('button[type="submit"]').click();
+        const keyResponse = await issued;
+        assert.equal(keyResponse.status(),201);
+        const {created} = await keyResponse.json();
+        assert.equal(created.scope,'boards.metadata.read');
+        const boardExternal = base+'/api/v1/boards/'+boardUid;
+        const auth = {headers:{Authorization:'Bearer '+created.token}};
+        const read = async (status, url=boardExternal) => {
+            const response = await fetch(url,auth);
+            assert.equal(response.status,status);
+            assert.match(response.headers.get('cache-control') || '',/no-store/);
+            return response.json();
+        };
+        assert.equal((await guest.request.get(boardExternal)).status(),401,'Сессия не должна заменять ключ');
+        assert.equal((await read(404)).error,'not_found');
         const links = async()=>json(guest,workspaceApi+'/links/',200);
         const membership = async role => {
             const {version} = await json(page,workspaceApi+'/',200);
@@ -1208,7 +1231,10 @@ try {
         await json(guest,boardApi+'/',404);
         await grantBoard();
         assert.deepEqual((await links()).items.map(r=>[r.type,r.uid,r.href]),[['visual_board',boardUid,'/boards/?board='+boardUid]]);
+        assert.deepEqual(await read(200),{api_version:'v1',uid:boardUid,title},'API должен отдать только название и UID');
+        assert.equal((await read(401,base+'/api/v1/tasks/')).error,'invalid_token');
         await boardAction('revoke_member',guestId);
+        assert.equal((await read(404)).error,'not_found','Отзыв права должен действовать на уже выданный ключ');
         assert.deepEqual((await links()).items,[]);
         await json(guest,boardApi+'/',404);
         await grantBoard();
@@ -1216,6 +1242,15 @@ try {
         await membership(null);
         await json(guest,workspaceApi+'/links/',404);
         assert.equal((await json(guest,boardApi+'/',200)).title,title,'Отзыв пространства не должен менять членство Boards');
+        assert.deepEqual(await read(200),{api_version:'v1',uid:boardUid,title});
+        const audit = await json(guest,base+'/tasks/api-tokens/history/',200);
+        assert.ok(audit.items.some(item=>item.action==='boards.metadata.read' && Number(item.status_code)===200));
+        const revoked = await guest.request.post(base+'/tasks/api-tokens/'+created.id+'/revoke/',{
+            headers:{'X-CSRF-Token':guestCsrf},
+        });
+        assert.equal(revoked.status(),200);
+        assert.equal((await read(401)).error,'invalid_token');
+        await keyPage.close();
         assert.deepEqual(errors,[]);
         console.log('Workspaces visual boards: AJAX deep link, independent rights, source revoke and restore, workspace revoke; Chromium '+browser.version());
     } else if (process.env.E2E_WORKSPACE_RESOURCE_LINKS === '1') {

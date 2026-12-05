@@ -28,6 +28,10 @@
     {
       "name": "Notes",
       "description": "Чтение заголовка личной заметки."
+    },
+    {
+      "name": "Boards",
+      "description": "Чтение названия визуальной доски."
     }
   ],
   "paths": {
@@ -870,6 +874,64 @@
                   "version": 2,
                   "role": "viewer",
                   "state": "active"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/boards/{uid}": {
+      "get": {
+        "tags": [
+          "Boards"
+        ],
+        "operationId": "readBoardMetadata",
+        "summary": "Прочитать название визуальной доски",
+        "description": "Область ключа: `boards.metadata.read`. Только Bearer. Нужны `boards.use` и право на неудалённую доску. Холст, участники, ссылки, файлы и история не возвращаются.",
+        "x-token-scope": "boards.metadata.read",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "Идентификатор объекта.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UID и заголовок визуальной доски.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteMetadata"
+                },
+                "example": {
+                  "api_version": "v1",
+                  "uid": "3b62fb3080f445afad3eaf1d3b448007",
+                  "title": "План на неделю"
                 }
               }
             }

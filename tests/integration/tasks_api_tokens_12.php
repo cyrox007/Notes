@@ -128,6 +128,19 @@ apiTokenCheck($service->authenticate($noteAuth, $noteScope)['token_id'] === $not
     && $service->authenticate($noteAuth, TaskApiTokenService::SCOPE_READ) === null,
     'область чтения названия заметки изолирована от Workspaces и Tasks');
 
+$boardScope = ScopedApiTokenProvider::SCOPE_BOARDS_METADATA_READ;
+$boardKey = $service->issue(11, 'Названия досок', 1, $boardScope);
+$boardAuth = 'Bearer ' . $boardKey['token'];
+apiTokenCheck($service->authenticate($boardAuth, $boardScope)['token_id'] === $boardKey['id']
+    && $service->authenticate($noteAuth, $boardScope) === null
+    && $service->authenticate($boardAuth, $noteScope) === null
+    && $service->authenticate($boardAuth, $workspaceScope) === null
+    && $service->authenticate($boardAuth, TaskApiTokenService::SCOPE_READ) === null,
+    'область визуальных досок изолирована от других ключей');
+apiTokenCheck($service->revoke(11, $boardKey['id'])
+    && $service->authenticate($boardAuth, $boardScope) === null,
+    'отзыв ключа визуальных досок не применился');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {

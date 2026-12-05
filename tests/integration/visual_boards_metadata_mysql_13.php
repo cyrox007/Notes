@@ -550,6 +550,7 @@ foreach (['', 'boards_'] as $prefix) {
         rejectBoard(404,fn () => $guest->forExport(2,$imported,'svg'));
         $service->change(1,$uid,'delete','object-trash-board',$boardVersion());
         checkBoard(!isset($service->show(1,$uid)['objects']), 'Корзина раскрыла холст');
+        rejectBoard(404, fn () => $service->resolveCalendarLinkTarget(1,$uid));
         rejectBoard(404, fn () => $guest->show(2,$uid));
         $pdo->exec("UPDATE users SET is_active=0,account_status='deactivated' WHERE id=1");
         rejectBoard(403, $add);
