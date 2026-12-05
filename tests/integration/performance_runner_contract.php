@@ -221,4 +221,36 @@ foreach (['UPDATE users SET is_active=0', 'SELECT 1; DELETE FROM users', 'SELECT
         // Ожидаемый отказ проверки формы.
     }
 }
+require_once $root . '/core/RuntimeAutoloader.php';
+\Core\RuntimeAutoloader::register($root);
+require_once $root . '/modules/auto/runtime.php';
+
+$captured = new class extends \Core\DatabaseManager {
+    public string $sql = '';
+    public array $bindings = [];
+    public function __construct() {}
+    public function fetchValue(string $query, array $params = []): mixed
+    {
+        if (($params[':permission'] ?? null) !== 'auto.use') {
+            throw new RuntimeException('Неожиданное чтение при проверке ORM Авто');
+        }
+        return 1;
+    }
+    public function fetchAll(string $query, array $params = []): array
+    {
+        $this->sql = $query;
+        $this->bindings = $params;
+        return [];
+    }
+};
+(new \Modules\Auto\Services\VehicleService($captured))->listing(53, false);
+$expected = $cases['auto.vehicles.scope'] ?? null;
+$bindings = [];
+foreach ($expected['params'] ?? [] as $key => $value) {
+    $bindings[':' . $key] = $value === 'owner' ? 53 : $value;
+}
+if ($expected === null || $captured->sql !== $expected['sql'] || $captured->bindings !== $bindings) {
+    throw new RuntimeException('ORM-проба Авто расходится с рабочей выборкой');
+}
+
 echo 'Реестр критических выборок: ' . count($cases) . ' форм, исходные методы и отрицательные пробы проверены.' . PHP_EOL;

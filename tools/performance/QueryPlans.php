@@ -53,6 +53,15 @@ final class QueryPlans
                 }
                 $sql .= self::compile($expression, $substitutions);
             }
+            // The Auto list uses the Core ORM rather than a SQL literal. The contract test
+            // captures the production builder without a connection and compares exact SQL/bindings.
+            if (array_key_exists('orm_sql', $case)) {
+                if ($id !== 'auto.vehicles.scope' || $case['expressions'] !== []
+                    || !is_string($case['orm_sql']) || $case['method'] !== 'listing') {
+                    throw new RuntimeException('Неподдерживаемая форма ORM-пробы');
+                }
+                $sql = $case['orm_sql'];
+            }
             self::assertSelect($sql);
             $case['sql'] = $sql;
             $cases[$id] = $case;

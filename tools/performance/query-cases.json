@@ -856,6 +856,31 @@
         "visual_board_members"
       ],
       "scope": "Первая страница метаданных личных и общих активных визуальных досок"
+    },
+    {
+      "id": "auto.vehicles.scope",
+      "module": "auto",
+      "source": "modules/auto/services/VehicleService.php",
+      "method": "listing",
+      "source_methods": {
+        "vehicles": "d9b4cc33",
+        "readable": "a57fd986",
+        "listing": "ca9690d5"
+      },
+      "expressions": [],
+      "substitutions": {},
+      "orm_sql": "SELECT `v`.`id`, `v`.`uid`, `v`.`owner_user_id`, `v`.`title`, `v`.`usage_mode`, `v`.`time_zone`, `v`.`currency_code`, `v`.`archived`, `v`.`version` FROM `auto_vehicles` AS `v` WHERE (`v`.`owner_user_id` = :orm_0 OR EXISTS (SELECT 1 FROM `auto_vehicle_assignments` AS `a` WHERE `a`.`vehicle_id` = `v`.`id` AND `a`.`user_id` = :orm_1 AND `a`.`active_marker` = :orm_2)) AND `v`.`archived` = :orm_3 ORDER BY `v`.`id` DESC LIMIT 41",
+      "params": {
+        "orm_0": "owner",
+        "orm_1": "owner",
+        "orm_2": 1,
+        "orm_3": 0
+      },
+      "tables": [
+        "auto_vehicles",
+        "auto_vehicle_assignments"
+      ],
+      "scope": "Первая страница активных машин владельца или назначенного участника"
     }
   ]
 }
