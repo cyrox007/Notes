@@ -136,13 +136,28 @@ async function waitForEditorEvent(page, editor, uid, expectedTitle = '') {
 }
 
 async function searchCalendar(page, term) {
-  const menu = page.locator('.navbar__menu-button');
-  if (await menu.isVisible() && await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
-  await page.locator('.sidebar__menu [data-nav-key="search"]').click();
   const search = page.locator('[data-workspace-search]');
+  if (!(await search.isVisible())) {
+    const menu = page.locator('.navbar__menu-button');
+    if (await menu.isVisible() && await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
+    await page.locator('.sidebar__menu [data-nav-key="search"]').click();
+    await search.waitFor({ state: 'visible' });
+  }
   await search.getByRole('searchbox').fill(term);
   await search.locator('[name="module"]').selectOption('calendar');
-  await search.getByRole('button', { name: 'Найти' }).click();
+  // Повторный клик по навигации мог заменить форму между fill и submit.
+  // Дожидаемся ответа именно на отправленный запрос, не старой пустой выдачи.
+  const [response] = await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.origin === origin && url.pathname.replace(/\/$/, '') === basePath + '/search'
+        && url.searchParams.get('q') === term && url.searchParams.get('module') === 'calendar';
+    }),
+    search.getByRole('button', { name: 'Найти' }).click(),
+  ]);
+  assert.equal(response.status(), 200);
+  await page.waitForURL((url) => url.searchParams.get('q') === term
+    && url.searchParams.get('module') === 'calendar');
   return search;
 }
 
