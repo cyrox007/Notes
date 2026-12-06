@@ -267,8 +267,7 @@ class FileController extends Controller
             return;
         }
 
-        $finfo = new \finfo(FILEINFO_MIME_TYPE);
-        $mimeType = (string) $finfo->file($tmpName);
+        $mimeType = FileUploadTypes::detectMime($tmpName, $extension);
         if ($mimeType === '' || !in_array($mimeType, FileUploadTypes::ALLOWED_UPLOADS[$extension], true)) {
             $this->jsonError('Расширение файла не соответствует его содержимому', 415);
             return;

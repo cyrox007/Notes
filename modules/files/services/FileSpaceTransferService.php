@@ -397,7 +397,7 @@ final class FileSpaceTransferService
         if (!isset(FileUploadTypes::ALLOWED_UPLOADS[$extension])) {
             throw new InvalidArgumentException('Этот тип файла запрещён');
         }
-        $mime = (string) (new \finfo(FILEINFO_MIME_TYPE))->file($tmp);
+        $mime = FileUploadTypes::detectMime($tmp, $extension);
         if (!in_array($mime, FileUploadTypes::ALLOWED_UPLOADS[$extension], true)) {
             throw new InvalidArgumentException('Расширение файла не соответствует содержимому');
         }
