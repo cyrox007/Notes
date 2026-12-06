@@ -107,6 +107,7 @@ final class MessengerService
                 utd.pinned_at,
                 utd.archived_at,
                 utd.muted_until,
+                COALESCE(utd.muted_until > UTC_TIMESTAMP(), 0) AS muted,
                 utd.last_read_message_id,
                 (
                     SELECT COUNT(*)
@@ -167,7 +168,7 @@ final class MessengerService
             $members = $participants[$dialogId] ?? [];
             $row['participants'] = $members;
             $row['unread_count'] = (int) ($row['unread_count'] ?? 0);
-            $row['muted'] = !empty($row['muted_until']) && strtotime((string) $row['muted_until']) > time();
+            $row['muted'] = (bool) $row['muted'];
 
             if ($row['type'] === 'private') {
                 $partner = null;

@@ -83,6 +83,7 @@ require_once $root . '/core/DatabaseManager.php';
 require_once $root . '/modules/messenger/services/MessengerMessageNotificationPublisher.php';
 require_once $root . '/app/services/notifications/NotificationDeliveryWorker.php';
 require_once $root . '/modules/messenger/services/MessengerDialogStateService.php';
+require_once $root . '/modules/messenger/services/MessengerService.php';
 require_once $root . '/app/services/notifications/NotificationDeliveryRuntime.php';
 
 \Core\DatabaseManager::resetInstance();
@@ -184,7 +185,38 @@ $worker = new \App\Services\Notifications\NotificationDeliveryWorker(
 );
 $dialogState = new \App\Services\MessengerDialogStateService($db);
 // Используем штатную операцию смены настройки после постановки задания.
-$dialogState->setMuted($userUids['recipient'], $dialogUid, 3600);
+$originalTimezone = date_default_timezone_get();
+$originalDatabaseTimezone = (string) $db->fetchValue('SELECT @@session.time_zone');
+$db->execute("SET SESSION time_zone = '+02:00'");
+try {
+    date_default_timezone_set('America/New_York');
+    $mute = $dialogState->setMuted($userUids['recipient'], $dialogUid, 3600);
+    $duration = (int) $db->fetchValue(
+        'SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(),muted_until) FROM user_to_dialogs
+          WHERE dialog_id=:dialog AND user_id=:user',
+        [':dialog' => $dialogId, ':user' => $ids['recipient']]);
+    messengerNoticeCheck($duration >= 3595 && $duration <= 3600 && $mute['muted'] === true,
+        'час отключения обязан сохраняться как UTC при локальном времени PHP и MySQL');
+
+    date_default_timezone_set('Asia/Kolkata');
+    $dialogs = new \App\Services\MessengerService($db);
+    messengerNoticeCheck(($dialogState->listStates($userUids['recipient'], true)[0]['muted'] ?? null) === true
+        && ($dialogs->listDialogs($userUids['recipient'], dialogUid: $dialogUid)[0]['muted'] ?? null) === true,
+        'фильтр отключённых и список диалогов показывают один и тот же действующий срок');
+    $duringMute = $saveMessage('9ee00000-0000-4000-8000-' . $suffix);
+    messengerNoticeCheck($pendingCount($duringMute) === 1,
+        'очередь новых уведомлений не включает отключившего уведомления участника');
+    $db->execute('DELETE FROM messenger_notification_outbox WHERE message_id=:id', [':id' => $duringMute]);
+    $db->execute('DELETE FROM messages WHERE id=:id', [':id' => $duringMute]);
+
+    messengerNoticeCheck($dialogState->toggleMuted($userUids['recipient'], $dialogUid)['muted'] === false
+        && $dialogState->listStates($userUids['recipient'], true) === [],
+        'переключатель видит действующий срок и включает уведомления');
+    $dialogState->setMuted($userUids['recipient'], $dialogUid, 3600);
+} finally {
+    date_default_timezone_set($originalTimezone);
+    $db->execute('SET SESSION time_zone = :tz', [':tz' => $originalDatabaseTimezone]);
+}
 messengerNoticeCheck(!$resolver->canDeliver($firstJob) && !$resolver->canDeliver($nextJob)
     && $resolver->canDeliver($peerJob), 'mute должен действовать только на выбранного получателя');
 $muted = $worker->runJob('messenger-muted', (int) $firstJob['id']);
@@ -204,7 +236,10 @@ $db->execute('UPDATE user_to_dialogs SET muted_until=UTC_TIMESTAMP()-INTERVAL 1 
 messengerNoticeCheck($resolver->canDeliver($nextJob), 'истёкшее заглушение не должно запрещать ещё ожидающее задание');
 $db->execute('UPDATE user_to_dialogs SET muted_until=UTC_TIMESTAMP() WHERE dialog_id=:dialog AND user_id=:user',
     [':dialog' => $dialogId, ':user' => $ids['recipient']]);
-messengerNoticeCheck($resolver->canDeliver($nextJob), 'граница срока mute считается истёкшей');
+messengerNoticeCheck($resolver->canDeliver($nextJob)
+    && $dialogState->listStates($userUids['recipient'], true) === []
+    && ($dialogs->listDialogs($userUids['recipient'], dialogUid: $dialogUid)[0]['muted'] ?? null) === false,
+    'граница срока mute считается истёкшей в доставке и состояниях диалога');
 $dialogState->setMuted($userUids['recipient'], $dialogUid, 3600);
 $dialogState->setMuted($userUids['recipient'], $dialogUid, null);
 messengerNoticeCheck($resolver->canDeliver($nextJob), 'ручное включение уведомлений восстанавливает допуск');
@@ -325,7 +360,6 @@ $db->execute('UPDATE user_to_dialogs SET muted_until=NULL WHERE dialog_id=:dialo
 putenv('MSG_SECRET_KEY=' . bin2hex(random_bytes(32)));
 require_once $root . '/core/Uuid.php';
 require_once $root . '/modules/messenger/handlers/MessengerCrypto.php';
-require_once $root . '/modules/messenger/services/MessengerService.php';
 $service = new \App\Services\MessengerService($db);
 $actualMessage = $service->sendMessage($userUids['sender'], $dialogUid, 'Штатная проверка исходящего события');
 messengerNoticeCheck(($actualMessage['message'] ?? null) === 'Штатная проверка исходящего события'
