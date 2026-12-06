@@ -129,6 +129,41 @@ try {
   await page.getByRole('heading', { name: 'Роли пользователей', exact: true })
     .waitFor({ state: 'visible', timeout: 10000 });
 
+  // На узком экране случайное нажатие не меняет назначений. Используем тот же
+  // диалог и AJAX-адаптер, что и при удалении прикладной роли.
+  const initialViewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  try {
+    const form = targetRow(page).locator('form[action*="/roles/assign"]');
+    const apply = form.getByRole('button', { name: 'Применить', exact: true });
+    const dialog = page.locator('.wspace-dialog').filter({ hasText: 'Изменение ролей' });
+    const isAssignment = (request) => request.method() === 'POST'
+      && new URL(request.url()).pathname.replace(/\/+$/, '') === `${basePath}/admin/roles/assign`;
+    const assignmentPosts = [];
+    const onAssignment = (request) => { if (isAssignment(request)) assignmentPosts.push(request); };
+    page.on('request', onAssignment);
+    try {
+      await apply.click();
+      await dialog.waitFor({ state: 'visible' });
+      await dialog.getByRole('button', { name: 'Отмена', exact: true }).click();
+      await dialog.waitFor({ state: 'hidden' });
+      if (assignmentPosts.length !== 0) throw new Error('Отмена отправила изменение ролей');
+      await apply.click();
+      const request = page.waitForResponse((response) => isAssignment(response.request()));
+      await dialog.getByRole('button', { name: 'Применить роли', exact: true }).click();
+      const response = await request;
+      if (!response.ok() && ![302, 303].includes(response.status())) {
+        throw new Error('Подтверждённое назначение ролей не прошло');
+      }
+      await page.getByText('Роли пользователя обновлены', { exact: true }).waitFor({ state: 'visible' });
+      if (assignmentPosts.length !== 1) throw new Error('Назначение ролей отправлено повторно');
+    } finally {
+      page.off('request', onAssignment);
+    }
+  } finally {
+    await page.setViewportSize(initialViewport);
+  }
+
   // Управление модулями должно менять весь runtime, а не только пункт меню.
   const modulesLink = page
     .getByRole('navigation', { name: 'Разделы админпанели' })
