@@ -28,6 +28,7 @@ $options = getopt('', [
     'notifications-per-user:',
     'large-registries:',
     'visual-boards',
+    'auto-journals',
     'help',
 ]);
 
@@ -38,6 +39,7 @@ if (isset($options['help'])) {
     echo "По умолчанию: 1200 пользователей, 12 заметок, 18 задач, 12 файлов, 12 сообщений, 8 событий Calendar и 8 уведомлений на пользователя.\n";
     echo "Дополнительный профиль крупных реестров: --large-registries=ci|stand (нужен PERF_ISOLATED_STAND=1).\n";
     echo "--visual-boards: 8 досок по 12 объектов (нужен PERF_ISOLATED_STAND=1).\n";
+    echo "--auto-journals: автомобиль и журнал за октябрь 2026 (нужен PERF_ISOLATED_STAND=1).\n";
     echo "Запускать только на отдельном нагрузочном стенде.\n";
     exit(0);
 }
@@ -47,6 +49,7 @@ $prefix = trim((string) ($options['prefix'] ?? 'perf_11_'));
 $maxUsers = positiveOption($options, 'max-users', 1200, 5000);
 $large = $options['large-registries'] ?? null;
 $visualBoards = array_key_exists('visual-boards', $options);
+$autoJournals = array_key_exists('auto-journals', $options);
 $targets = [
     'notes' => positiveOption($options, 'notes-per-user', 12, 200),
     'tasks' => positiveOption($options, 'tasks-per-user', 18, 300),
@@ -70,6 +73,9 @@ try {
     if ($visualBoards && getenv('PERF_ISOLATED_STAND') !== '1') {
         throw new RuntimeException('Для визуальных досок требуется подтверждение PERF_ISOLATED_STAND=1');
     }
+    if ($autoJournals && getenv('PERF_ISOLATED_STAND') !== '1') {
+        throw new RuntimeException('Для авто требуется подтверждение PERF_ISOLATED_STAND=1');
+    }
 
     $db = DatabaseManager::getInstance();
     foreach ([
@@ -83,6 +89,12 @@ try {
         requireTable($db, 'visual_board_objects');
         require_once $root . '/modules/boards/services/BoardObjectService.php';
         $boardStats = ['boards' => 0, 'objects' => 0];
+    }
+    if ($autoJournals) {
+        foreach (['auto_vehicles', 'auto_fuel_systems', 'auto_refuels', 'auto_maintenance'] as $table) {
+            requireTable($db, $table);
+        }
+        $autoStats = ['vehicles'=>0, 'fuel_systems'=>0, 'refuels'=>0, 'maintenance'=>0];
     }
 
     $users = $db->fetchAll(
@@ -144,6 +156,9 @@ try {
                     $boardStats[$key] += $count;
                 }
             }
+            if ($autoJournals) {
+                foreach (ensureAutoJournals($db, $userId, $userUid) as $key => $count) $autoStats[$key] += $count;
+            }
             $db->endTransaction(true);
         } catch (Throwable $e) {
             $db->endTransaction(false);
@@ -186,6 +201,9 @@ try {
     if ($visualBoards) {
         echo 'Добавлено визуальных досок: ' . $boardStats['boards'] . PHP_EOL;
         echo 'Добавлено объектов досок: ' . $boardStats['objects'] . PHP_EOL;
+    }
+    if ($autoJournals) {
+        echo 'Добавлено в журнал Авто: ' . json_encode($autoStats, JSON_THROW_ON_ERROR) . PHP_EOL;
     }
     echo "Повторный запуск безопасен: уже существующие детерминированные записи не дублируются.\n";
     DatabaseManager::resetInstance();
@@ -260,6 +278,64 @@ function ensureVisualBoards(DatabaseManager $db, int $userId, string $userUid): 
             ]);
             ++$stats['objects'];
         }
+    }
+    return $stats;
+}
+
+function ensureAutoJournals(DatabaseManager $db, int $userId, string $userUid): array
+{
+    $stats = ['vehicles'=>0, 'fuel_systems'=>0, 'refuels'=>0, 'maintenance'=>0];
+    $uid = stableHex("auto-journal:$userUid", 32);
+    $title = 'perf-auto-report';
+    $row = static function (string $table, string $uid, string ...$columns) use ($db): ?array {
+        return ORM::fromTable($db, $table, 'f', ...$columns)->where('f.uid', '=', $uid)->firstRowForUpdate();
+    };
+    $vehicle = $row('auto_vehicles', $uid, 'f.id', 'f.owner_user_id', 'f.title', 'f.archived');
+    if ($vehicle === null) {
+        ORM::insertRow($db, 'auto_vehicles', [
+            'uid'=>$uid, 'owner_user_id'=>$userId, 'title'=>$title, 'usage_mode'=>'personal',
+            'time_zone'=>'Europe/Moscow', 'currency_code'=>'RUB',
+        ]);
+        $vehicle = $row('auto_vehicles', $uid, 'f.id');
+        ++$stats['vehicles'];
+    } elseif ((int)$vehicle['owner_user_id'] !== $userId || $vehicle['title'] !== $title || (int)$vehicle['archived'] !== 0) {
+        throw new RuntimeException('Обнаружена изменённая фикстура Авто; перезапись запрещена');
+    }
+    $vehicleId = (int)$vehicle['id'];
+    foreach (['gasoline'=>'Бензин','lpg'=>'Пропан'] as $type => $fuelTitle) {
+        $fuelUid = stableHex("$uid:$type", 32);
+        $fuel = $row('auto_fuel_systems', $fuelUid, 'f.id', 'f.vehicle_id');
+        if ($fuel === null) {
+            ORM::insertRow($db, 'auto_fuel_systems', ['uid'=>$fuelUid,'vehicle_id'=>$vehicleId,'fuel_type'=>$type,
+                'fuel_unit'=>'l','title'=>$fuelTitle,'started_at'=>'2026-09-30 21:00:00','actor_user_id'=>$userId]);
+            $fuel = $row('auto_fuel_systems', $fuelUid, 'f.id');
+            ++$stats['fuel_systems'];
+        } elseif ((int)$fuel['vehicle_id'] !== $vehicleId) {
+            throw new RuntimeException('Другая машина использует идентификатор испытательной топливной системы');
+        }
+        $gas = $type === 'gasoline';
+        foreach ([2,8,15,22] as $i => $day) {
+            $entry = stableHex("$fuelUid:fill:$day", 32);
+            if ($row('auto_refuels', $entry, 'f.id') !== null) continue;
+            ORM::insertRow($db, 'auto_refuels', [
+                'uid'=>$entry,'fuel_system_id'=>(int)$fuel['id'],'actor_user_id'=>$userId,
+                'occurred_at'=>sprintf('2026-10-%02d %02d:00:00', $day, $gas ? 9 : 12),
+                'quantity_milli'=>$i === 1 ? 18000 : 35000,'fuel_unit'=>'l','cost_amount'=>$gas ? '1620.00' : '945.00',
+                'currency_code'=>'RUB','odometer_m'=>50000000 + $i * 230000 + ($gas ? 0 : 24000),
+                'trip_m'=>$gas ? null : 140000,'distance_basis'=>'known_fuel','reset_confirmed'=>$gas ? 0 : 1,
+                'is_full'=>$i === 1 ? 0 : 1,
+            ]);
+            ++$stats['refuels'];
+        }
+    }
+    $service = stableHex("$uid:service", 32);
+    if ($row('auto_maintenance', $service, 'f.id') === null) {
+        ORM::insertRow($db, 'auto_maintenance', [
+            'uid'=>$service,'vehicle_id'=>$vehicleId,'actor_user_id'=>$userId,
+            'kind'=>'service','title'=>'Синтетическое ТО','occurred_at'=>'2026-10-27 09:00:00',
+            'odometer_m'=>50850000,'cost_amount'=>'4200.00','currency_code'=>'RUB',
+        ]);
+        ++$stats['maintenance'];
     }
     return $stats;
 }
