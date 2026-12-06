@@ -25,7 +25,7 @@
             return;
         }
 
-        const csrf = document.querySelector('#csrf-token-template input[name="csrf_token"]')?.value;
+        const csrf = window.wspace?.security?.getCSRFToken();
         if (!csrf) {
             feedback.textContent = 'Сессия устарела. Обновите страницу.';
             return;
