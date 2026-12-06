@@ -32,6 +32,10 @@
     {
       "name": "Boards",
       "description": "Чтение названия визуальной доски."
+    },
+    {
+      "name": "Calendar",
+      "description": "Чтение названия личного события календаря."
     }
   ],
   "paths": {
@@ -874,6 +878,64 @@
                   "version": 2,
                   "role": "viewer",
                   "state": "active"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/calendar/events/{uid}": {
+      "get": {
+        "tags": [
+          "Calendar"
+        ],
+        "operationId": "readCalendarEventMetadata",
+        "summary": "Прочитать название личного события календаря",
+        "description": "Область ключа: `calendar.metadata.read`. Только Bearer. Нужны `calendar.use` и право владельца активного события. Даты, описание, место, повторы, связи и напоминания не возвращаются.",
+        "x-token-scope": "calendar.metadata.read",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "Идентификатор объекта.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UID и заголовок личного события календаря.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteMetadata"
+                },
+                "example": {
+                  "api_version": "v1",
+                  "uid": "4be6a698-df6d-475f-9809-034be15a9fa1",
+                  "title": "Планёрка"
                 }
               }
             }

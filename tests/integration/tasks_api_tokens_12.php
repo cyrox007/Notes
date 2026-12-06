@@ -141,6 +141,19 @@ apiTokenCheck($service->revoke(11, $boardKey['id'])
     && $service->authenticate($boardAuth, $boardScope) === null,
     'отзыв ключа визуальных досок не применился');
 
+$calendarScope = ScopedApiTokenProvider::SCOPE_CALENDAR_METADATA_READ;
+$calendarKey = $service->issue(11, 'Названия событий календаря', 1, $calendarScope);
+$calendarAuth = 'Bearer ' . $calendarKey['token'];
+apiTokenCheck($service->authenticate($calendarAuth, $calendarScope)['token_id'] === $calendarKey['id']
+    && $service->authenticate($noteAuth, $calendarScope) === null
+    && $service->authenticate($calendarAuth, $noteScope) === null
+    && $service->authenticate($calendarAuth, $workspaceScope) === null
+    && $service->authenticate($calendarAuth, TaskApiTokenService::SCOPE_WRITE) === null,
+    'область метаданных событий календаря изолирована от других ключей');
+apiTokenCheck($service->revoke(11, $calendarKey['id'])
+    && $service->authenticate($calendarAuth, $calendarScope) === null,
+    'отзыв ключа календаря не применился');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {

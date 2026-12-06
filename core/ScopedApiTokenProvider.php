@@ -11,6 +11,7 @@ interface ScopedApiTokenProvider
     public const SCOPE_WORKSPACES_READ = 'workspaces.read';
     public const SCOPE_NOTES_METADATA_READ = 'notes.metadata.read';
     public const SCOPE_BOARDS_METADATA_READ = 'boards.metadata.read';
+    public const SCOPE_CALENDAR_METADATA_READ = 'calendar.metadata.read';
 
     /** @return array{user_id:int,scope:string,token_id:int}|null */
     public function authenticate(string $authorization, string $neededScope): ?array;

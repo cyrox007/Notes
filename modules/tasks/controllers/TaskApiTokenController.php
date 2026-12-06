@@ -39,6 +39,7 @@ final class TaskApiTokenController extends Controller
             'can_issue_workspace_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_WORKSPACES_READ),
             'can_issue_note_metadata_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_NOTES_METADATA_READ),
             'can_issue_board_metadata_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_BOARDS_METADATA_READ),
+            'can_issue_calendar_metadata_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_CALENDAR_METADATA_READ),
         ]);
     }
 
@@ -106,6 +107,7 @@ final class TaskApiTokenController extends Controller
             TaskApiTokenService::SCOPE_WORKSPACES_READ => ['workspace.workspaces', 'workspaces.use'],
             TaskApiTokenService::SCOPE_NOTES_METADATA_READ => ['workspace.notes.calendar-links', 'notes.use'],
             TaskApiTokenService::SCOPE_BOARDS_METADATA_READ => ['workspace.boards', 'boards.use'],
+            TaskApiTokenService::SCOPE_CALENDAR_METADATA_READ => ['workspace.calendar', 'calendar.use'],
             default => null, // Штатные области и проверка неизвестных значений остаются в сервисе ключей.
         };
 

@@ -46,6 +46,9 @@ ob_start();
                         <?php if (!empty($can_issue_board_metadata_key)): ?>
                             <option value="boards.metadata.read">Только названия визуальных досок</option>
                         <?php endif ?>
+                        <?php if (!empty($can_issue_calendar_metadata_key)): ?>
+                            <option value="calendar.metadata.read">Только названия личных событий календаря</option>
+                        <?php endif ?>
                     </select>
                 </label>
                 <label>Срок действия

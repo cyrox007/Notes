@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
 function requiredEnv(name) {
@@ -15,7 +16,8 @@ const bobPassword = requiredEnv('E2E_BOB_PASSWORD');
 const basePath = '/' + basePathRaw.replace(/^\/+|\/+$/g, '');
 const baseUrl = origin + basePath;
 
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.E2E_CHROMIUM_PATH });
+const testExternalMetadata = process.env.E2E_CALENDAR_EXTERNAL_METADATA === '1';
 const pageErrors = [];
 const escapedRequests = [];
 const unexpectedHttpErrors = [];
@@ -51,6 +53,37 @@ async function login(page, username, password) {
     page.waitForURL((url) => !url.pathname.includes('/auth/login'), { timeout: 15000 }),
     page.getByRole('button', { name: 'Войти' }).click(),
   ]);
+}
+
+async function issueKey(context, scope) {
+  const page = await context.newPage();
+  try {
+    await page.goto(`${baseUrl}/tasks/api-tokens/manage/`);
+    await page.getByText('Список подключений обновлён', { exact: true }).waitFor();
+    const form = page.locator('[data-token-create]');
+    await form.locator('[name="name"]').fill('Calendar API E2E');
+    await form.locator('[name="scope"]').selectOption(scope);
+    const issued = page.waitForResponse((response) =>
+      response.request().method() === 'POST'
+      && new URL(response.url()).pathname.replace(/\/$/, '').endsWith('/tasks/api-tokens'));
+    await form.locator('button[type="submit"]').click();
+    const response = await issued;
+    assert.equal(response.status(), 201);
+    const { created } = await response.json();
+    assert.equal(created.scope, scope);
+    return { id: created.id, token: created.token, csrf: await form.locator('[name="csrf_token"]').inputValue() };
+  } finally {
+    await page.close();
+  }
+}
+
+async function externalMetadata(uid, token, status) {
+  const response = await fetch(`${baseUrl}/api/v1/calendar/events/${uid}`, {
+    headers: token ? { Authorization: 'Bearer ' + token } : {},
+  });
+  assert.equal(response.status, status);
+  assert.match(response.headers.get('cache-control') || '', /no-store/);
+  return response.json();
 }
 
 async function openCalendar(page) {
@@ -273,6 +306,21 @@ try {
   if (await search.locator('[data-search-result]').count()) {
     throw new Error('Поиск раскрыл второму пользователю чужое событие');
   }
+  let metadataKey;
+  if (testExternalMetadata) {
+    stage('внешнее чтение с отдельным ключом и проверкой владельца');
+    metadataKey = await issueKey(aliceContext, 'calendar.metadata.read');
+    const foreignKey = await issueKey(bobContext, 'calendar.metadata.read');
+    const tasksKey = await issueKey(aliceContext, 'tasks.read');
+    assert.deepEqual(await externalMetadata(eventUid, metadataKey.token, 200),
+      { api_version: 'v1', uid: eventUid, title: updatedTitle });
+    assert.equal((await externalMetadata(eventUid, tasksKey.token, 401)).error, 'invalid_token');
+    assert.equal((await externalMetadata(eventUid, null, 401)).error, 'unauthorized');
+    assert.equal((await aliceContext.request.get(`${baseUrl}/api/v1/calendar/events/${eventUid}`)).status(), 401);
+    assert.deepEqual(await externalMetadata(eventUid, foreignKey.token, 404),
+      await externalMetadata('00000000-0000-4000-8000-000000000000', foreignKey.token, 404));
+    assert.equal((await externalMetadata('not-a-uuid', metadataKey.token, 422)).error, 'invalid_parameter');
+  }
   await bobContext.close();
 
   stage('удаление события и проверка сохранённого результата');
@@ -296,6 +344,22 @@ try {
   await search.locator('[data-search-empty]').waitFor();
   if (await search.locator('[data-search-result]').count()) {
     throw new Error('Отменённое событие осталось в выдаче поиска');
+  }
+
+  if (metadataKey) {
+    stage('отменённое событие, аудит и отзыв ключа');
+    assert.equal((await externalMetadata(eventUid, metadataKey.token, 404)).error, 'not_found');
+    const history = await aliceContext.request.get(`${baseUrl}/tasks/api-tokens/history/`);
+    assert.equal(history.status(), 200);
+    const { items } = await history.json();
+    for (const status of [200, 404, 422]) {
+      assert.ok(items.some((item) => item.action === 'calendar.metadata.read' && Number(item.status_code) === status));
+    }
+    const revoke = await aliceContext.request.post(`${baseUrl}/tasks/api-tokens/${metadataKey.id}/revoke/`, {
+      headers: { 'X-CSRF-Token': metadataKey.csrf },
+    });
+    assert.equal(revoke.status(), 200);
+    assert.equal((await externalMetadata(eventUid, metadataKey.token, 401)).error, 'invalid_token');
   }
 
   if (pageErrors.length) throw pageErrors[0];

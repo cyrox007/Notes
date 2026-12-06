@@ -11,6 +11,7 @@ use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use Core\WorkspaceSearchProvider;
 use DateTimeImmutable;
+use DomainException;
 use InvalidArgumentException;
 use Modules\Calendar\Services\CalendarReminderPlanner;
 use Modules\Calendar\Services\CalendarReminderPublisher;
@@ -102,6 +103,22 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             catch (\DomainException) { /* Недоступная цель отсутствует. */ }
         }
         return $result;
+    }
+
+    /** @return array{uid:string,title:string} */
+    public function readEventMetadata(int $actor, string $uid): array
+    {
+        $this->requireAccess($actor);
+        $uid = strtolower(trim($uid));
+        if (!self::isEventUid($uid)) {
+            throw new InvalidArgumentException('Некорректный идентификатор события');
+        }
+        $row = $this->searchMetadata($actor, 'e.uid', 'e.title')
+            ->where('e.uid', '=', $uid)->firstRow();
+        if ($row === null) {
+            throw new DomainException('Событие календаря не найдено', 404);
+        }
+        return ['uid' => (string) $row['uid'], 'title' => (string) $row['title']];
     }
 
     public function searchCandidateIds(int $actor, string $query, int $limit): array
