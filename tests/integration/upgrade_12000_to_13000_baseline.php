@@ -848,6 +848,54 @@ try {
     checkUpgrade($draft($lifecycleOwner, 7) === []
         && $calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 7) === 'matched',
         'Отмена не убрала событие из настроенного черновика');
+    $large = static fn (int $i): string => sprintf('20000000-0000-4000-8000-%012d', $i);
+    $lastUid = $large(1201);
+    $largeTitle = 'Город %_ Case';
+    $indexDb->beginTransaction();
+    try {
+        for ($i = 1; $i <= 1201; $i++) {
+            $largeUid = $large($i);
+            Core\ORM::insertRow($indexDb, 'calendar_events', [
+                'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $largeTitle,
+                'starts_at_utc' => '2027-01-08 10:00:00',
+            ]);
+            Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
+                'owner_user_id' => $lifecycleOwner, 'module_id' => 'calendar', 'generation' => 9,
+                'resource_uid' => $largeUid, 'title' => $largeTitle,
+                'source_fingerprint' => hash('sha256', $largeUid . ':' . $largeTitle, true),
+            ]);
+        }
+        $indexDb->endTransaction(true);
+    } catch (Throwable $e) {
+        $indexDb->endTransaction(false);
+        throw $e;
+    }
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 9) === 'too_large'
+        && $calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'matched'
+        && !$indexDb->inTransaction(), 'Полная сверка не обработала 1201 событие или оставила транзакцию');
+    $snapshotPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
+    $snapshotPdo->exec('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    $snapshotDb = Core\DatabaseManager::forConnection($snapshotPdo);
+    $readLast = static fn (): string => (string) $snapshotDb->fetchValue(
+        'SELECT title FROM calendar_events WHERE uid = :uid', [':uid' => $lastUid]);
+    $snapshotDb->beginReadSnapshot();
+    try {
+        checkUpgrade($readLast() === $largeTitle, 'Не удалось прочитать начало снимка');
+        $indexDb->execute('UPDATE calendar_events SET title = :title WHERE uid = :uid',
+            [':title' => 'город %_ case', ':uid' => $lastUid]);
+        checkUpgrade($readLast() === $largeTitle, 'Снимок перечитал данные после параллельного коммита');
+    } finally {
+        $snapshotDb->endTransaction(false);
+    }
+    checkUpgrade($readLast() !== $largeTitle
+        && $calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'different',
+        'Свежая сверка пропустила изменение в последней странице');
+    $indexDb->execute('UPDATE calendar_events SET title = :title WHERE uid = :uid',
+        [':title' => $largeTitle, ':uid' => $lastUid]);
+    $indexDb->execute('DELETE FROM workspace_search_metadata WHERE resource_uid = :uid AND generation = 9',
+        [':uid' => $lastUid]);
+    checkUpgrade($calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'different',
+        'Полная сверка пропустила отсутствие последней строки');
 } finally {
     if ($triggerCreated) $raw->query("DROP TRIGGER `{$testTrigger}`");
     foreach ([$lifecycleOwner, $lifecycleOther] as $userId) {
