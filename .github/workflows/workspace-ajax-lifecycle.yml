@@ -105,6 +105,7 @@ jobs:
           php tests/integration/notification_action_preview_contract.php
           php tests/integration/notification_delivery_action_links_contract.php
           php tests/integration/notification_task_action_contract.php
+          php tests/integration/notification_action_tokens_mysql_12.php
           php tests/integration/notification_action_delivery_mysql_12.php
 
       - name: Точечные испытания отложенной доставки Messenger
