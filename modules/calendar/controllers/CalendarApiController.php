@@ -7,11 +7,14 @@ namespace Modules\Calendar\Controllers;
 use App\Services\PermissionService;
 use Core\Controller;
 use Core\Request;
+use Core\ScopedApiRead;
+use Core\ScopedApiTokenProvider;
 use Core\UserActionLog;
 use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
 use InvalidArgumentException;
+use Modules\Calendar\CalendarCapability;
 use Modules\Calendar\Services\CalendarEventService;
 use Throwable;
 
@@ -32,6 +35,12 @@ final class CalendarApiController extends Controller
             'status' => 'ok',
             'event' => (new CalendarEventService())->detailForUser($userId, $uid),
         ]);
+    }
+
+    public function readExternal(Request $request, string $uid): void
+    {
+        ScopedApiRead::run($request, ScopedApiTokenProvider::SCOPE_CALENDAR_METADATA_READ,
+            static fn (int $actor): array => (new CalendarCapability())->readEventMetadata($actor, $uid));
     }
 
     public function create(Request $request): void

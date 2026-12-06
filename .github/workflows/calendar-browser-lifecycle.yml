@@ -7,6 +7,7 @@ on:
       - 'fix/1.1-calendar-browser-lifecycle-*'
     paths:
       - 'modules/calendar/**'
+      - 'modules/tasks/**'
       - 'core/**'
       - 'app/services/PermissionService.php'
       - 'app/views/**'
@@ -19,9 +20,10 @@ on:
       - 'tests/support/ci_license_fixture.php'
       - '.github/workflows/calendar-browser-lifecycle.yml'
   pull_request:
-    branches: ['1.1', '1.2']
+    branches: ['1.1', '1.2', '1.3']
     paths:
       - 'modules/calendar/**'
+      - 'modules/tasks/**'
       - 'core/**'
       - 'app/services/PermissionService.php'
       - 'app/views/**'
@@ -62,10 +64,10 @@ jobs:
       - name: Получить исходники
         uses: actions/checkout@v4
 
-      - name: Подготовить PHP 8.3
+      - name: Подготовить PHP для ветки
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.3'
+          php-version: ${{ github.base_ref == '1.3' && '8.4' || '8.3' }}
           extensions: mysqli, pdo_mysql, mbstring, sodium, fileinfo
           coverage: none
 
@@ -86,7 +88,7 @@ jobs:
           php -l tests/e2e/router.php
           php tests/integration/calendar_crud_contract.php
 
-      - name: Подготовить схему Calendar по составу пакета 1.2
+      - name: Подготовить схему Calendar по составу пакета
         shell: bash
         env:
           DBHOST: 127.0.0.1
@@ -94,6 +96,7 @@ jobs:
           DBUSER: root
           DBPASS: root
           DBNAME: calendar_browser_lifecycle
+          E2E_CALENDAR_EXTERNAL_METADATA: ${{ github.base_ref == '1.3' && '1' || '0' }}
         run: |
           set -euo pipefail
           php <<'PHP'
@@ -114,6 +117,9 @@ jobs:
               'database/migrations/20261021_notification_action_tokens.sql',
           ] as $migration) {
               $schemas[] = getcwd() . '/' . $migration;
+          }
+          if (getenv('E2E_CALENDAR_EXTERNAL_METADATA') === '1') {
+              $schemas[] = getcwd() . '/database/migrations/20261205_workspace_search_metadata.sql';
           }
           (new Core\InstallerDatabaseService())->importSchemas(
               getenv('DBHOST'),
@@ -243,6 +249,7 @@ jobs:
         env:
           E2E_ORIGIN: http://127.0.0.1:18091
           E2E_BASE_PATH: /workspace
+          E2E_CALENDAR_EXTERNAL_METADATA: ${{ github.base_ref == '1.3' && '1' || '0' }}
         run: |
           set -o pipefail
           node tests/e2e/calendar-lifecycle.mjs 2>&1 | tee /tmp/calendar-e2e.log

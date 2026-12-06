@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Modules\Calendar;
 
+use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
@@ -53,6 +54,9 @@ final class CalendarRuntimeProvider implements ModuleRuntimeProvider
         $router->group('/calendar')
             ->add('GET', '/', [CalendarController::class, 'index'], [LoginRequared::class, RequireCalendarUse::class], 'calendar')
             ->endGroup();
+
+        $router->add('GET', '/api/v1/calendar/events/{str:uid}', [CalendarApiController::class, 'readExternal'],
+            [ApiCredentialRateLimit::class], 'calendar_external_metadata');
 
         $router->group('/api/calendar/events')
             ->add('GET', '/', [CalendarApiController::class, 'index'], [ApiLoginRequired::class], 'calendar_events')
