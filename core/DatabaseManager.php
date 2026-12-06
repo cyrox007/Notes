@@ -574,6 +574,20 @@ class DatabaseManager
         return $this->inTransaction;
     }
 
+    /** Открыть неизменяемый снимок нескольких чтений без смены настроек сессии. */
+    public function beginReadSnapshot(): bool
+    {
+        $this->ensureConnection();
+        if ($this->pdo->inTransaction() || $this->transactionQueue !== []) {
+            throw new \LogicException('A read snapshot requires an idle connection');
+        }
+        if ($this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'mysql') {
+            throw new \LogicException('A read snapshot requires MySQL or MariaDB');
+        }
+        $this->pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+        return $this->beginTransaction();
+    }
+
     public function endTransaction(bool $commit = true): void
     {
         if (!$this->inTransaction || !$this->pdo?->inTransaction()) {

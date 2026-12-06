@@ -228,15 +228,20 @@ try {
         try {
             $checkpoint = new UpdateStepCheckpoint($storage->child('calendar-draft-' . $identity . '.json'), $identity);
             $state = $checkpoint->read();
-            if (!$db->beginTransaction()) {
-                throw new RuntimeException('Не удалось начать транзакцию черновика Calendar');
-            }
-            try {
-                $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state);
-                $db->endTransaction(true);
-            } catch (Throwable $e) {
-                $db->endTransaction(false);
-                throw $e;
+            if ($state === ['phase' => 'verify']) {
+                $result = ['state' => $state,
+                    'verification' => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation)];
+            } else {
+                if (!$db->beginTransaction()) {
+                    throw new RuntimeException('Не удалось начать транзакцию черновика Calendar');
+                }
+                try {
+                    $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state);
+                    $db->endTransaction(true);
+                } catch (Throwable $e) {
+                    $db->endTransaction(false);
+                    throw $e;
+                }
             }
             if ($result['state'] !== $state) {
                 $checkpoint->write($result['state']);

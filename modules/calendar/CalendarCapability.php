@@ -20,6 +20,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
 {
     private const SEARCH_SEED_WINDOW = 50;
     private const SEARCH_VERIFY_LIMIT = 500;
+    private const SEARCH_VERIFY_SNAPSHOT_LIMIT = 20_000;
 
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
@@ -302,16 +303,77 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new InvalidArgumentException('Некорректное поколение проекции событий');
         }
         $this->requireAccess($actor, $db);
-        $limit = self::SEARCH_VERIFY_LIMIT + 1;
-        $rows = ORM::fromTable($db, 'calendar_events', 'e',
+        [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, self::SEARCH_VERIFY_LIMIT + 1);
+        if (count($active) > self::SEARCH_VERIFY_LIMIT || count($indexed) > self::SEARCH_VERIFY_LIMIT) {
+            return 'too_large';
+        }
+        return $active === $indexed ? 'matched' : 'different';
+    }
+
+    /**
+     * Операторская сверка большого черновика страницами внутри одного снимка
+     * БД. Не хранит частичные результаты и не публикует поколение.
+     * @return 'matched'|'different'|'too_large'
+     */
+    public function verifySearchMetadataDraftSnapshot(DatabaseManager $db, int $actor, int $generation): string
+    {
+        if ($generation < 1) {
+            throw new InvalidArgumentException('Некорректное поколение проекции событий');
+        }
+        if (!$db->beginReadSnapshot()) {
+            throw new \RuntimeException('Не удалось открыть снимок черновика Calendar');
+        }
+        try {
+            $this->requireAccess($actor, $db);
+            $after = '';
+            $total = 0;
+            do {
+                $limit = min(self::SEARCH_VERIFY_LIMIT, self::SEARCH_VERIFY_SNAPSHOT_LIMIT - $total + 1);
+                [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, $limit, $after);
+                if ($total + max(count($active), count($indexed)) > self::SEARCH_VERIFY_SNAPSHOT_LIMIT) {
+                    return 'too_large';
+                }
+                if ($active !== $indexed) {
+                    return 'different';
+                }
+                foreach (array_keys($active) as $uid) {
+                    if (!self::isEventUid($uid)) {
+                        return 'different';
+                    }
+                }
+                $count = count($active);
+                $total += $count;
+                if ($count === $limit) {
+                    $after = array_key_last($active);
+                }
+            } while ($count === $limit);
+            return 'matched';
+        } finally {
+            $db->endTransaction(false);
+        }
+    }
+
+    /** @return array{array<string,array{string,string}>,array<string,array{string,string}>} */
+    private function searchMetadataVerificationPage(
+        DatabaseManager $db, int $actor, int $generation, int $limit, ?string $after = null
+    ): array {
+        $source = ORM::fromTable($db, 'calendar_events', 'e',
             'e.uid AS uid', 'e.title AS title', 'e.status AS source_kind', 'e.uid AS fingerprint')
-            ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')->limit($limit)
-            ->boundedUnionRows('workspace_search_metadata', 'i',
-                ['i.resource_uid', 'i.title', 'i.module_id', 'i.source_fingerprint'],
-                static function (ORM $draft) use ($actor, $generation, $limit): void {
-                    $draft->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-                        ->where('i.generation', '=', $generation)->limit($limit);
-                });
+            ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')->limit($limit);
+        if ($after !== null) {
+            if ($after !== '') $source->where('e.uid', '>', $after);
+            $source->orderBy('e.uid', 'ASC');
+        }
+        $rows = $source->boundedUnionRows('workspace_search_metadata', 'i',
+            ['i.resource_uid', 'i.title', 'i.module_id', 'i.source_fingerprint'],
+            static function (ORM $draft) use ($actor, $generation, $limit, $after): void {
+                $draft->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
+                    ->where('i.generation', '=', $generation)->limit($limit);
+                if ($after !== null) {
+                    if ($after !== '') $draft->where('i.resource_uid', '>', $after);
+                    $draft->orderBy('i.resource_uid', 'ASC');
+                }
+            });
         $active = $indexed = [];
         foreach ($rows as $row) {
             $uid = $row['uid'];
@@ -322,12 +384,9 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
                 $indexed[$uid] = [$row['title'], substr($row['fingerprint'], 0, 32)];
             }
         }
-        if (count($active) > self::SEARCH_VERIFY_LIMIT || count($indexed) > self::SEARCH_VERIFY_LIMIT) {
-            return 'too_large';
-        }
         ksort($active, SORT_STRING);
         ksort($indexed, SORT_STRING);
-        return $active === $indexed ? 'matched' : 'different';
+        return [$active, $indexed];
     }
 
     private static function searchFingerprint(string $uid, string $title): string
