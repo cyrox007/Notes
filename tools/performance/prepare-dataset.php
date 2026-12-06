@@ -13,8 +13,11 @@ use App\Services\MessengerSavedService;
 use App\Services\MessengerService;
 use Core\DatabaseManager;
 use Core\DatabasePrefix;
+use Core\ModuleCapabilityRegistry;
 use Core\ORM;
 use Modules\Boards\Services\BoardObjectService;
+use Modules\Notes\NotesCalendarLinkProvider;
+use Modules\Workspaces\WorkspaceService;
 
 $options = getopt('', [
     'confirm:',
@@ -29,6 +32,7 @@ $options = getopt('', [
     'large-registries:',
     'visual-boards',
     'auto-journals',
+    'workspaces',
     'help',
 ]);
 
@@ -40,6 +44,7 @@ if (isset($options['help'])) {
     echo "Дополнительный профиль крупных реестров: --large-registries=ci|stand (нужен PERF_ISOLATED_STAND=1).\n";
     echo "--visual-boards: 8 досок по 12 объектов (нужен PERF_ISOLATED_STAND=1).\n";
     echo "--auto-journals: автомобиль и журнал за октябрь 2026 (нужен PERF_ISOLATED_STAND=1).\n";
+    echo "--workspaces: своё рабочее пространство со ссылкой на заметку (нужен PERF_ISOLATED_STAND=1).\n";
     echo "Запускать только на отдельном нагрузочном стенде.\n";
     exit(0);
 }
@@ -50,6 +55,7 @@ $maxUsers = positiveOption($options, 'max-users', 1200, 5000);
 $large = $options['large-registries'] ?? null;
 $visualBoards = array_key_exists('visual-boards', $options);
 $autoJournals = array_key_exists('auto-journals', $options);
+$workspaces = array_key_exists('workspaces', $options);
 $targets = [
     'notes' => positiveOption($options, 'notes-per-user', 12, 200),
     'tasks' => positiveOption($options, 'tasks-per-user', 18, 300),
@@ -77,6 +83,10 @@ try {
         throw new RuntimeException('Для авто требуется подтверждение PERF_ISOLATED_STAND=1');
     }
 
+    if ($workspaces && getenv('PERF_ISOLATED_STAND') !== '1') {
+        throw new RuntimeException('Для рабочих пространств требуется подтверждение PERF_ISOLATED_STAND=1');
+    }
+
     $db = DatabaseManager::getInstance();
     foreach ([
         'users', 'notes', 'tasks', 'user_files', 'dialogs', 'user_to_dialogs', 'messages',
@@ -95,6 +105,19 @@ try {
             requireTable($db, $table);
         }
         $autoStats = ['vehicles'=>0, 'fuel_systems'=>0, 'refuels'=>0, 'maintenance'=>0];
+    }
+
+    if ($workspaces) {
+        foreach (['project_workspaces', 'project_workspace_members', 'project_workspace_links', 'mutation_commands'] as $table) {
+            requireTable($db, $table);
+        }
+        require_once $root . '/modules/workspaces/WorkspaceService.php';
+        require_once $root . '/modules/notes/NotesCalendarLinkProvider.php';
+        $capabilities = new ModuleCapabilityRegistry();
+        $capabilities->register('notes', 'workspace.notes.calendar-links', new NotesCalendarLinkProvider($db));
+        $capabilities->seal();
+        $workspaceService = new WorkspaceService($db, $capabilities);
+        $workspaceStats = ['spaces' => 0, 'note_links' => 0];
     }
 
     $users = $db->fetchAll(
@@ -165,6 +188,13 @@ try {
             throw $e;
         }
 
+        // WorkspaceService manages its own transaction and checks the owner and linked note.
+        if ($workspaces) {
+            foreach (ensureWorkspace($workspaceService, $userId, $userUid, $username) as $key => $count) {
+                $workspaceStats[$key] += $count;
+            }
+        }
+
         $dialog = $savedService->getOrCreate($userUid);
         $dialogUid = (string) ($dialog['uid'] ?? '');
         if ($dialogUid === '') {
@@ -202,6 +232,9 @@ try {
         echo 'Добавлено визуальных досок: ' . $boardStats['boards'] . PHP_EOL;
         echo 'Добавлено объектов досок: ' . $boardStats['objects'] . PHP_EOL;
     }
+    if ($workspaces) {
+        echo 'Добавлено в Рабочие пространства: ' . json_encode($workspaceStats, JSON_THROW_ON_ERROR) . PHP_EOL;
+    }
     if ($autoJournals) {
         echo 'Добавлено в журнал Авто: ' . json_encode($autoStats, JSON_THROW_ON_ERROR) . PHP_EOL;
     }
@@ -238,6 +271,24 @@ function requireTable(DatabaseManager $db, string $table): void
 function stableHex(string $seed, int $length): string
 {
     return substr(hash('sha256', $seed), 0, $length);
+}
+
+/** UID вычисляется так же, как в load-runner; учетная запись уже проверена как performance_fixture. */
+function ensureWorkspace(WorkspaceService $service, int $userId, string $userUid, string $username): array
+{
+    $uid = stableHex('performance:workspace:' . $username, 32);
+    $name = 'perf-workspace-' . $username;
+    $noteUid = stableHex('performance:note:' . $userUid . ':1', 32);
+    $created = $service->create($userId, $uid, $name, 'perf-workspace-create:' . $uid);
+    $linked = $service->changeResourceLink($userId, $uid, 'note', $noteUid, true, 1, 'perf-workspace-note:' . $uid);
+    $space = $service->showWorkspace($userId, $uid);
+    $page = $service->resourceLinkPage($userId, $uid);
+    if (($created['success'] ?? false) !== true || ($linked['success'] ?? false) !== true
+        || $space['name'] !== $name || $space['role'] !== 'owner' || $space['state'] !== 'active'
+        || !in_array($noteUid, array_column($page['items'], 'uid'), true)) {
+        throw new RuntimeException('Неполный нагрузочный набор Рабочих пространств: ' . $username);
+    }
+    return ['spaces' => empty($created['replayed']) ? 1 : 0, 'note_links' => empty($linked['replayed']) ? 1 : 0];
 }
 
 /** Добавляем только детерминированные записи, не редактируем уже существующий холст. */

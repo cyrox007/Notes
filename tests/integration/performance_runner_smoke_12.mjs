@@ -2,6 +2,7 @@
 
 // Автономный тест генератора нагрузки: только локальный сервер и три учётные записи.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,6 +36,8 @@ let transferDownloads = 0;
 let transferDeletes = 0;
 const messengerWriters = new Set();
 const openedBoards = new Set();
+const openedWorkspaces = new Set();
+let emptyWorkspaceLinks = false;
 const openedAutoReports = new Set();
 const defects = new Map();
 let emptyBoardList = false;
@@ -72,6 +75,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     state.authorized = true;
+    state.username = data.get('login');
     authenticated.add(sessionId);
     loginCount++;
     res.writeHead(302, { Location: '/workspace/' }).end();
@@ -85,6 +89,25 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   authorizedCalls++;
+  if (req.method === 'GET' && pathname.startsWith('/api/workspaces/')) {
+    const uid = createHash('sha256').update('performance:workspace:' + state.username).digest('hex').slice(0, 32);
+    let response;
+    if (pathname === '/api/workspaces/' + uid) {
+      response = { uid, name: 'perf-workspace-' + state.username, version: 2, role: 'owner', state: 'active' };
+    } else if (pathname === '/api/workspaces/' + uid + '/links') {
+      assert.equal(new URL(req.url, 'http://127.0.0.1').searchParams.get('page'), '1');
+      openedWorkspaces.add(state.username);
+      response = { page: 1, can_change: true, version: 2,
+        items: emptyWorkspaceLinks ? [] : [{ type: 'note', uid: '3'.repeat(32), title: 'Performance заметка 001' }] };
+    } else {
+      errors.push('Пространство выбрано не из текущей синтетической учётной записи');
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(response));
+    return;
+  }
   if (req.method === 'GET' && pathname.startsWith('/api/auto/')) {
     const uid = Number(sessionId.split('-').at(-1)).toString(16).padStart(32, '0');
     let response;
@@ -502,6 +525,27 @@ try {
   const emptyReport = JSON.parse(fs.readFileSync(boardsReportPath, 'utf8'));
   assert.ok(emptyReport.requests.errors >= 3, emptyBoardsRun.transcript);
   assert.equal(openedBoards.size, 3);
+  assert.deepEqual(errors, []);
+
+  const workspaceProfilePath = path.join(temporary, 'workspace-profile.json');
+  const workspaceReportPath = path.join(temporary, 'workspace-report.json');
+  const workspaceProfile = JSON.parse(fs.readFileSync(path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'));
+  const workspaceOperation = workspaceProfile.operations.find(op => op.name === 'workspaces_open');
+  assert.equal(workspaceOperation?.kind, 'read');
+  workspaceProfile.operations = [{ ...workspaceOperation, weight: 100 }];
+  fs.writeFileSync(workspaceProfilePath, JSON.stringify(workspaceProfile));
+  const workspaceArgs = ['--mode=smoke', '--profile=' + workspaceProfilePath, '--base-url=' + target,
+    '--credentials=' + credentialsFile, '--output=' + workspaceReportPath, '--users=3', '--ramp=1', '--steady=3'];
+  const workspaceRun = await run(workspaceArgs, { PERF_MODE: 'smoke' });
+  assert.equal(workspaceRun.code, 2, workspaceRun.transcript);
+  assert.equal(openedWorkspaces.size, 3);
+  assert.equal(JSON.parse(fs.readFileSync(workspaceReportPath, 'utf8')).requests.errors, 0);
+  emptyWorkspaceLinks = true;
+  const emptyWorkspaceRun = await run(workspaceArgs, { PERF_MODE: 'smoke' });
+  assert.equal(emptyWorkspaceRun.code, 2, emptyWorkspaceRun.transcript);
+  const noLinks = JSON.parse(fs.readFileSync(workspaceReportPath, 'utf8'));
+  assert.ok(noLinks.requests.errors >= 3);
+  assert.ok(noLinks.acceptance.requirements.all_operations_exercised.missing.includes('workspaces_open'));
   assert.deepEqual(errors, []);
 
   const autoProfilePath = path.join(temporary, 'auto-profile.json');

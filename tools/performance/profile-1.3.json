@@ -21,7 +21,7 @@
     {
       "name": "notes_list",
       "kind": "read",
-      "weight": 10
+      "weight": 9
     },
     {
       "name": "notes_search",
@@ -42,6 +42,11 @@
       "name": "tasks_status_change",
       "kind": "write",
       "weight": 3
+    },
+    {
+      "name": "workspaces_open",
+      "kind": "read",
+      "weight": 1
     },
     {
       "name": "visual_boards_open",
