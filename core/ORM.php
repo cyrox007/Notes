@@ -129,6 +129,12 @@ abstract class ORM {
             . ' ' . self::quoteColumn($right), false);
     }
 
+    /** Сравнивает время с часами БД, включая миллисекунды, без литерала от вызывающего кода. */
+    public function whereAfterDatabaseNow(string $column): static {
+        $this->structuredDatabase();
+        return $this->appendPredicate(self::quoteColumn($column) . ' > CURRENT_TIMESTAMP(3)', false);
+    }
+
     /** Буквальная подстрока с collation колонки; пользовательские % и _ не являются шаблоном. */
     public function whereContainsLiteral(string $column, string $value): static {
         $this->structuredDatabase();

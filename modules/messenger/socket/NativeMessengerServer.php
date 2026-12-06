@@ -9,6 +9,7 @@ use App\Models\UserModel;
 use App\Services\LicenseModuleEntitlementService;
 use App\Services\LicenseRuntimePolicy;
 use App\Services\MaintenanceModeService;
+use App\Services\MessengerActivityService;
 use App\Services\MessengerRealtimeRevisionService;
 use App\Services\PermissionService;
 use Closure;
@@ -114,6 +115,8 @@ final class NativeMessengerServer
     private float $lastFallbackRevisionCheckAt = 0.0;
     private int $lastFallbackRevision = 0;
     private ?MessengerRealtimeRevisionService $fallbackRevisionService = null;
+    private ?MessengerActivityService $activityService = null;
+    private float $lastActivitySnapshotAt = 0.0;
 
     /**
      * @param list<string> $allowedOrigins
@@ -971,6 +974,7 @@ final class NativeMessengerServer
     {
         $now = microtime(true);
         $this->pollFallbackRevisionBridge($now);
+        $this->pollActivitySnapshots($now);
 
         foreach ($this->clients as $client) {
             $client->enforceCloseDeadline($now);
@@ -1082,6 +1086,51 @@ final class NativeMessengerServer
             }
             if (empty($this->connections[$uid])) {
                 unset($this->connections[$uid]);
+            }
+        }
+    }
+
+    private function pollActivitySnapshots(float $now): void
+    {
+        if ($now - $this->lastActivitySnapshotAt < self::FALLBACK_REVISION_CHECK_INTERVAL_SECONDS) {
+            return;
+        }
+        $this->lastActivitySnapshotAt = $now;
+        $targets = [];
+        $recipients = [];
+        foreach ($this->clients as $client) {
+            if (!$client->authenticated || $client->userId === null || $client->activityDialogUid === null
+                || $client->isClosing() || $client->isDestroyed()) {
+                continue;
+            }
+            $key = $client->userId . ':' . $client->activityDialogUid;
+            $targets[$key] = ['user_id' => $client->userId, 'dialog_uid' => $client->activityDialogUid];
+            $recipients[$key][] = $client;
+        }
+        if ($targets === []) return;
+
+        try {
+            $this->activityService ??= new MessengerActivityService();
+            $snapshots = $this->activityService->snapshotsForConnectedDialogs($targets);
+        } catch (Throwable $error) {
+            // Отказ снимка не сбрасывает транспорт или постоянную ревизию.
+            error_log('Messenger activity snapshot temporarily unavailable: ' . $error::class);
+            return;
+        }
+
+        foreach ($recipients as $key => $clients) {
+            $snapshot = $snapshots[$key] ?? [];
+            foreach ($clients as $client) {
+                if ($snapshot === $client->previousActivitySnapshot) continue;
+                $client->previousActivitySnapshot = $snapshot;
+                $this->sendJson($client, [
+                    'action' => 'activity_snapshot',
+                    'dialog_uid' => $client->activityDialogUid,
+                    'activities' => array_map(static fn (array $row): array => [
+                        'user_uid' => $row['user_uid'],
+                        'activity' => $row['activity'],
+                    ], $snapshot),
+                ]);
             }
         }
     }

@@ -28,6 +28,8 @@ final class NativeSocketConnection extends SocketConnection
 
     public bool $handshakeComplete = false;
     public ?int $authSessionEpoch = null;
+    public ?string $activityDialogUid = null;
+    public array $previousActivitySnapshot = [];
     public float $acceptedAt;
     public float $lastActivityAt;
     public ?int $fragmentOpcode = null;

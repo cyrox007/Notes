@@ -1,9 +1,11 @@
 <?php
 declare(strict_types=1);
 require_once dirname(__DIR__,2).'/core/DatabaseManager.php';
+require_once dirname(__DIR__,2).'/core/ORM.php';
 require_once dirname(__DIR__,2).'/modules/messenger/services/MessengerActivityService.php';
 final class PresenceDatabase extends \Core\DatabaseManager {
     public PDO $pdo;
+    public int $calls = 0;
     public function __construct() {
         $this->pdo=PDO::connect('sqlite::memory:');
         $this->pdo->createFunction('UNIX_TIMESTAMP',static fn($v)=>strtotime((string)$v.' UTC'));
@@ -23,6 +25,7 @@ final class PresenceDatabase extends \Core\DatabaseManager {
             'ON CONFLICT(dialog_id,user_id,activity) DO UPDATE SET expires_at=excluded.expires_at,updated_at=excluded.updated_at',$sql);
     }
     public function execute(string $query,array $params=[]): PDOStatement|int {
+        ++$this->calls;
         $s=$this->pdo->prepare($this->translated($query));$s->execute($params);return $s;
     }
     public function fetchAll(string $query,array $params=[]): array {
@@ -51,6 +54,19 @@ $b->touchPresence('bob');$db->pdo->exec('UPDATE users SET is_active=0 WHERE id=2
 check($a->onlineUids('alice')===['alice'],'Inactive peers must be offline');
 $db->pdo->exec("UPDATE users SET is_active=1 WHERE id=2; INSERT INTO messenger_activity VALUES(10,2,'typing','2099-01-01','2026-01-01')");
 check($a->snapshot('alice','dialog-a')===[['user_uid'=>'bob','activity'=>'typing']],'Участник должен видеть текущую активность другого участника');
+$calls = $db->calls;
+$targets = [
+    '1:dialog-a' => ['user_id' => 1, 'dialog_uid' => 'dialog-a'],
+    '2:dialog-a' => ['user_id' => 2, 'dialog_uid' => 'dialog-a'],
+    '3:dialog-a' => ['user_id' => 3, 'dialog_uid' => 'dialog-a'],
+];
+$snapshots = $a->snapshotsForConnectedDialogs($targets);
+check($db->calls - $calls === 1, 'Пачка открытых диалогов должна использовать один запрос');
+check($snapshots === ['1:dialog-a' => [['user_uid'=>'bob','activity'=>'typing','updated_at'=>'2026-01-01']]],
+    'Снимок не должен раскрывать собственную и недоступную активность');
+$db->pdo->exec('UPDATE user_to_dialogs SET is_deleted=1 WHERE user_id=1');
+check($a->snapshotsForConnectedDialogs($targets) === [], 'Исключённый получатель не должен видеть активность');
+$db->pdo->exec('UPDATE user_to_dialogs SET is_deleted=0 WHERE user_id=1');
 $db->pdo->exec('UPDATE user_to_dialogs SET is_deleted=1 WHERE user_id=2');
 check($a->snapshot('alice','dialog-a')===[],'Исключённый участник не должен оставаться в снимке активности');
 check($a->onlineUids('alice')===['alice'],'Removed members must not leak presence');

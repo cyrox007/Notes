@@ -97,8 +97,15 @@ activityContractAssert(
     str_contains($activityService, 'TTL_SECONDS = 6')
     && str_contains($activityService, 'messenger_activity')
     && str_contains($activityService, 'expires_at <= CURRENT_TIMESTAMP(3)')
-    && str_contains($activityService, 'expires_at > CURRENT_TIMESTAMP(3)'),
+    && str_contains($activityService, "whereAfterDatabaseNow('ma.expires_at')"),
     'activity service does not enforce short-lived TTL state'
+);
+activityContractAssert(
+    str_contains($server, '->snapshotsForConnectedDialogs($targets)')
+    && str_contains($server, '$snapshot === $client->previousActivitySnapshot')
+    && str_contains($socket, '$connection->activityDialogUid =')
+    && str_contains($activityService, 'SNAPSHOT_BATCH_SIZE = 64'),
+    'native WebSocket must subscribe an opened dialog and batch cross-node snapshots'
 );
 activityContractAssert(
     str_contains($longPoll, 'activity_state')

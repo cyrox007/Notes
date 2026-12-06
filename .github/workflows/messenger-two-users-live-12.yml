@@ -321,6 +321,20 @@ jobs:
             exit 1
           fi
 
+          WS_PORT=27807 WS_PUBLIC_URL=ws://127.0.0.1:27807/workspace/ws WS_PID_FILE=/tmp/notes-messenger-secondary.pid \
+            php ws_server/server.php start >/tmp/workspace-ajax-browser-ws-secondary.log 2>&1 &
+          echo $! > /tmp/workspace-ajax-browser-ws-secondary.pid
+          READY_SECONDARY=0
+          for i in {1..60}; do
+            if (exec 3<>/dev/tcp/127.0.0.1/27807) 2>/dev/null; then READY_SECONDARY=1; break; fi
+            sleep 0.25
+          done
+          if [[ "$READY_SECONDARY" != '1' ]]; then
+            cat /tmp/workspace-ajax-browser-ws-secondary.log >&2
+            exit 1
+          fi
+          export E2E_SECOND_WS_PORT=27807
+
           node --check tests/e2e/messenger-websocket-live-12.mjs
           php -l tests/e2e/messenger-websocket-verify-12.php
           node tests/e2e/messenger-websocket-live-12.mjs
@@ -423,6 +437,9 @@ jobs:
 
           # Отдельная последовательная SQL-проба после всех конкурентных
           # испытаний. WS-процесс не должен загрязнять интервалы маршрутов.
+          if [[ -f /tmp/workspace-ajax-browser-ws-secondary.pid ]]; then
+            kill "$(cat /tmp/workspace-ajax-browser-ws-secondary.pid)" >/dev/null 2>&1 || true
+          fi
           if [[ -f /tmp/workspace-ajax-browser-ws.pid ]]; then
             kill "$(cat /tmp/workspace-ajax-browser-ws.pid)" >/dev/null 2>&1 || true
             rm -f /tmp/workspace-ajax-browser-ws.pid
@@ -458,12 +475,15 @@ jobs:
           echo '--- application log ---'
           cat /tmp/workspace-ajax-browser/logs/app.log || true
           echo '--- WebSocket runtime ---'
-          cat /tmp/workspace-ajax-browser-ws.log || true
+          cat /tmp/workspace-ajax-browser-ws.log /tmp/workspace-ajax-browser-ws-secondary.log || true
 
       - name: Stop local server
         if: always()
         shell: bash
         run: |
+          if [[ -f /tmp/workspace-ajax-browser-ws-secondary.pid ]]; then
+            kill "$(cat /tmp/workspace-ajax-browser-ws-secondary.pid)" >/dev/null 2>&1 || true
+          fi
           if [[ -f /tmp/workspace-ajax-browser-ws.pid ]]; then
             kill "$(cat /tmp/workspace-ajax-browser-ws.pid)" >/dev/null 2>&1 || true
           fi
