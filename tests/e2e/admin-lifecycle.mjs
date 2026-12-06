@@ -143,10 +143,23 @@ try {
     const onAssignment = (request) => { if (isAssignment(request)) assignmentPosts.push(request); };
     page.on('request', onAssignment);
     try {
-      await apply.click();
-      await dialog.waitFor({ state: 'visible' });
-      await dialog.getByRole('button', { name: 'Отмена', exact: true }).click();
+      await apply.focus();
+      await page.keyboard.press('Enter');
+      const namedDialog = page.getByRole('dialog', { name: 'Изменение ролей', exact: true });
+      await namedDialog.waitFor({ state: 'visible' });
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Отмена'
+        && document.activeElement.closest('.wspace-dialog') !== null);
+      for (const key of ['Tab', 'Tab', 'Shift+Tab', 'Shift+Tab']) {
+        await page.keyboard.press(key);
+        if (!await namedDialog.evaluate((el) => el.contains(document.activeElement))) {
+          throw new Error('Фокус клавиатуры вышел из окна подтверждения');
+        }
+      }
+      await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'hidden' });
+      if (!await apply.evaluate((el) => document.activeElement === el)) {
+        throw new Error('Фокус не вернулся к кнопке назначения ролей');
+      }
       if (assignmentPosts.length !== 0) throw new Error('Отмена отправила изменение ролей');
       await apply.click();
       const request = page.waitForResponse((response) => isAssignment(response.request()));
