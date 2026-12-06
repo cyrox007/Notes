@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+require_once __DIR__ . '/MessengerMessageNotificationPublisher.php';
+
 use App\Helpers\MessengerCrypto;
 use Core\DatabaseManager;
 use Core\Environment;
@@ -254,13 +256,14 @@ final class MessengerMediaService
             throw new DomainException('Пользователь не найден или заблокирован');
         }
 
+        $publisher = new MessengerMessageNotificationPublisher($this->db);
         $this->db->beginTransaction();
         try {
             $attachment = $this->db->fetchOne(
                 'SELECT
                     a.id, a.uid, a.dialog_id, a.uploader_user_id, a.message_id,
                     a.original_name, a.stored_path, a.mime_type, a.extension,
-                    a.media_kind, a.size, d.uid AS dialog_uid
+                    a.media_kind, a.size, d.uid AS dialog_uid, d.encryption_mode
                  FROM messenger_attachments a
                  INNER JOIN dialogs d ON d.id = a.dialog_id
                  INNER JOIN user_to_dialogs utd
@@ -379,7 +382,20 @@ final class MessengerMediaService
                 [':updated_at' => $now, ':dialog_id' => (int) $attachment['dialog_id']]
             );
 
+            // Не включаем в общую очередь отдельный транспорт E2EE.
+            $notify = $attachment['encryption_mode'] === 'server_encrypted';
+            if ($notify) {
+                $publisher->enqueue($messageId);
+            }
             $this->db->endTransaction(true);
+
+            if ($notify) {
+                try {
+                    $publisher->drain(20, $messageId);
+                } catch (\Throwable) {
+                    error_log('Публикация уведомления Messenger отложена');
+                }
+            }
 
             return [
                 'id' => $messageId,

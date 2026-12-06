@@ -380,6 +380,61 @@ messengerNoticeCheck($pendingCount((int) $saved['id']) === 0
         [':key'=>'message:' . $saved['uid'] . ':batch-0']) === null,
     'сохранение в личный диалог не создаёт уведомление самому себе');
 
+// Тестируем штатную отправку подготовленного файла и повтор записи.
+require_once $root . '/core/PrivateStoragePath.php';
+$fixtureRoot = sys_get_temp_dir() . '/notes-media-notice-' . $suffix;
+mkdir($fixtureRoot . '/messenger', 0700, true);
+putenv('PRIVATE_STORAGE_PATH=' . $fixtureRoot);
+$media = new \App\Services\MessengerMediaService($db);
+try {
+    foreach (['file', 'voice', 'video'] as $kind) {
+        $attachmentUid = \Core\Uuid::v4();
+        $name = 'private-fixture-' . $kind . '.webm';
+        $path = $fixtureRoot . '/messenger/' . $name;
+        $mime = $kind === 'voice' ? 'audio/webm' : 'video/webm';
+        file_put_contents($path, 'private-media-bytes');
+        $db->execute(
+            "INSERT INTO messenger_attachments(uid,dialog_id,uploader_user_id,original_name,stored_path,
+                mime_type,extension,media_kind,size) VALUES (:uid,:dialog,:user,:name,:path,:mime,'webm',:kind,19)",
+            [':uid'=>$attachmentUid, ':dialog'=>$targetId, ':user'=>$ids['recipient'],
+             ':name'=>$name, ':path'=>$path, ':mime'=>$mime, ':kind'=>$kind]
+        );
+        $caption = 'Приватная подпись к вложению';
+        if ($kind === 'file') {
+            $message = $media->send($userUids['recipient'], $attachmentUid, $caption);
+        } else {
+            $sent = $media->sendRecorded($ids['recipient'], $attachmentUid);
+            messengerNoticeCheck(!$sent['already_sent'] && $media->sendRecorded($ids['recipient'], $attachmentUid)['already_sent'],
+                'для записи повтор подтверждает прежнюю отправку');
+            $message = $sent['message'];
+        }
+        $mediaUid = (string) $message['uid'];
+        $mediaEvent = $db->fetchOne('SELECT id,payload_json FROM notification_events WHERE idempotency_key=:key',
+            [':key'=>'message:' . $mediaUid . ':batch-0']);
+        messengerNoticeCheck($mediaEvent !== null && $pendingCount((int) $message['id']) === 0,
+            'отправленное вложение должно опубликовать уведомление');
+        $mediaPayload = json_decode((string) $mediaEvent['payload_json'], true, 16, JSON_THROW_ON_ERROR);
+        $mediaJob = $jobFor($mediaUid, $ids['muted']);
+        $mediaSent = $worker->runJob('messenger-attachment', (int) $mediaJob['id']);
+        $mediaDelivery = $transport->jobs[array_key_last($transport->jobs)] ?? [];
+        $serializedMedia = $mediaDelivery['title'] . $mediaDelivery['body'] . $mediaDelivery['payload_json'];
+        messengerNoticeCheck($mediaSent['sent'] === 1
+            && $mediaPayload === ['dialog_uid'=>$targetUid, 'message_uid'=>$mediaUid]
+            && !str_contains($serializedMedia, $caption) && !str_contains($serializedMedia, $name)
+            && !str_contains($serializedMedia, $attachmentUid)
+            && (int) $db->fetchValue('SELECT COUNT(*) FROM notifications WHERE event_id=:event',
+                [':event'=>(int) $mediaEvent['id']]) === 1,
+            'единственное нейтральное уведомление не раскрывает подпись, имя файла или адрес вложения');
+    }
+} finally {
+    foreach (glob($fixtureRoot . '/messenger/*') ?: [] as $fixture) {
+        unlink($fixture);
+    }
+    rmdir($fixtureRoot . '/messenger');
+    rmdir($fixtureRoot);
+    putenv('PRIVATE_STORAGE_PATH');
+}
+
 $serviceSource = (string) file_get_contents($root . '/modules/messenger/services/MessengerService.php');
 $sendStart = strpos($serviceSource, 'public function sendMessage(');
 $sendEnd = strpos($serviceSource, 'public function editMessage(', $sendStart);
