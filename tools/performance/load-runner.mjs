@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -193,6 +193,8 @@ async function executeOperation(vu, op) {
       return measuredRequest(vu, op, 'GET', '/tasks/boards');
     case 'tasks_status_change':
       return taskStatusChange(vu, op);
+    case 'workspaces_open':
+      return openWorkspace(vu, op);
     case 'visual_boards_open':
       return openVisualBoard(vu, op);
     case 'auto_report_open':
@@ -238,6 +240,40 @@ async function executeOperation(vu, op) {
     default:
       throw new Error(`Неизвестная операция профиля: ${op.name}`);
   }
+}
+
+async function openWorkspace(vu, op) {
+  const { username } = vu.credential;
+  if (!/^perf_[a-z0-9_]+$/.test(username)) throw new Error('Для Workspaces нужна синтетическая учётная запись perf_.');
+  const uid = createHash('sha256').update('performance:workspace:' + username).digest('hex').slice(0, 32);
+  const flags = {
+    captureBody: true,
+    followRedirects: false,
+    expectedStatus: 200,
+    headers: { Accept: 'application/json' },
+  };
+  const path = '/api/workspaces/' + uid;
+  const usable = body => {
+    const space = safeJson(body);
+    return space?.uid === uid && space.name === 'perf-workspace-' + username
+      && space.role === 'owner' && space.state === 'active'
+      && Number.isSafeInteger(space.version) && space.version >= 2;
+  };
+  const response = await measuredRequest(vu, { ...op, name: 'workspaces_metadata' }, 'GET', path, {
+    ...flags, validateBody: usable,
+  });
+  if (response.status !== 200 || !usable(response.body)) return;
+  return measuredRequest(vu, op, 'GET', path + '/links?page=1', {
+    ...flags,
+    validateBody: body => {
+      const links = safeJson(body);
+      return links?.page === 1 && links.can_change === true
+        && links.version === safeJson(response.body).version
+        && Array.isArray(links.items) && links.items.some(item =>
+          item?.type === 'note' && typeof item.uid === 'string' && /^[a-f0-9]{32}$/.test(item.uid)
+          && item.title === 'Performance заметка 001');
+    },
+  });
 }
 
 async function openVisualBoard(vu, op) {
