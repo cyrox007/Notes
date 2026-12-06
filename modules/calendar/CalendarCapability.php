@@ -230,6 +230,68 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     }
 
     /**
+     * Один шаг восстановления непубличного черновика. Пустое состояние только
+     * фиксирует верхнюю границу, не пишет проекцию. После падения вызывающий
+     * код повторяет шаг со старым курсором, пока новый не сохранён после коммита.
+     * Результат сверки действителен только в момент чтения.
+     * @param array<string,mixed> $state
+     * @return array{state:array<string,mixed>,verification:?string}
+     */
+    public function advanceSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation, array $state): array
+    {
+        if ($generation < 1) {
+            throw new InvalidArgumentException('Некорректное поколение проекции событий');
+        }
+        if (!$db->inTransaction()) {
+            throw new \LogicException('An active transaction is required');
+        }
+        $this->requireAccess($actor, $db);
+        $source = static fn (): ORM => ORM::fromTable($db, 'calendar_events', 'e', 'e.id')
+            ->where('e.owner_user_id', '=', $actor);
+
+        if ($state === []) {
+            $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
+                ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
+                ->where('i.generation', '=', $generation)->firstRow();
+            if ($draft !== null) {
+                throw new \RuntimeException('Для начала нужна новая пустая проекция Calendar');
+            }
+            $last = $source()->orderBy('e.id', 'DESC')->firstRow();
+            return ['state' => ['phase' => 'seed', 'through' => (int) ($last['id'] ?? 0), 'after' => 0],
+                'verification' => null];
+        }
+
+        $phase = $state['phase'] ?? null;
+        if ($phase === 'seed') {
+            $through = $state['through'] ?? null;
+            $after = $state['after'] ?? null;
+            if (count($state) !== 3 || !is_int($through) || !is_int($after) || $after < 0 || $through < $after) {
+                throw new InvalidArgumentException('Некорректный диапазон восстановления Calendar');
+            }
+            // Глобальные ID могут иметь большие разрывы между событиями одного владельца.
+            $next = $source()->where('e.id', '>', $after)->where('e.id', '<=', $through)
+                ->orderBy('e.id', 'ASC')->firstRow();
+            if ($next === null) {
+                return ['state' => ['phase' => 'sweep', 'after' => null], 'verification' => null];
+            }
+            $id = (int) $next['id'];
+            $end = $id + min($through - $id, self::SEARCH_SEED_WINDOW - 1);
+            $this->seedSearchMetadataRange($db, $actor, $generation, $id - 1, $end);
+            return ['state' => ['phase' => 'seed', 'through' => $through, 'after' => $end], 'verification' => null];
+        }
+        if ($phase === 'sweep' && count($state) === 2 && array_key_exists('after', $state)
+            && ($state['after'] === null || is_string($state['after']))) {
+            $page = $this->reconcileSearchMetadataDraftPage($db, $actor, $generation, $state['after']);
+            return ['state' => $page['next'] === null ? ['phase' => 'verify'] : ['phase' => 'sweep', 'after' => $page['next']],
+                'verification' => null];
+        }
+        if ($phase === 'verify' && count($state) === 1) {
+            return ['state' => $state, 'verification' => $this->verifySearchMetadataDraft($db, $actor, $generation)];
+        }
+        throw new InvalidArgumentException('Некорректный этап восстановления Calendar');
+    }
+
+    /**
      * Сверить черновик с активными событиями в одном снимке чтения InnoDB.
      * Результат не публикует поколение и ничего не обещает о более поздней записи.
      * @return 'matched'|'different'|'too_large'
