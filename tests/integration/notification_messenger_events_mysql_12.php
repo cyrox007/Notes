@@ -336,6 +336,50 @@ messengerNoticeCheck($resolver->canDeliver($actualJob)
     && !str_contains($actualJob['title'] . $actualJob['body'] . $actualJob['payload_json'], 'Штатная проверка исходящего события'),
     'штатный путь создаёт нейтральное задание доставки');
 
+// Штатная пересылка публикует событие только для адресатов нового диалога.
+require_once $root . '/modules/messenger/services/MessengerMediaService.php';
+require_once $root . '/modules/messenger/services/MessengerSavedService.php';
+require_once $root . '/modules/messenger/services/MessengerForwardService.php';
+$targetUid = \Core\Uuid::v4();
+$db->execute(
+    "INSERT INTO dialogs(uid,type,name,created_by) VALUES (:uid,'group','Целевой диалог',:creator)",
+    [':uid'=>$targetUid, ':creator'=>$ids['recipient']]
+);
+$targetId = (int) $db->lastInsertId();
+foreach ([$ids['recipient'], $ids['muted']] as $participant) {
+    $db->execute("INSERT INTO user_to_dialogs(dialog_id,user_id,role) VALUES (:dialog,:user,'member')",
+        [':dialog'=>$targetId, ':user'=>$participant]);
+}
+$forwarder = new \App\Services\MessengerForwardService($db);
+$forwarded = $forwarder->forward($userUids['recipient'], (string) $actualMessage['uid'], $targetUid);
+$forwardedUid = (string) $forwarded['uid'];
+$forwardKey = 'message:' . $forwardedUid . ':batch-0';
+$forwardEvent = $db->fetchOne('SELECT id,payload_json FROM notification_events WHERE idempotency_key=:key', [':key'=>$forwardKey]);
+messengerNoticeCheck(($forwarded['message'] ?? null) === 'Штатная проверка исходящего события'
+    && $forwardEvent !== null && $pendingCount((int) $forwarded['id']) === 0,
+    'пересылка должна сохранить сообщение и опубликовать исходящее событие');
+$forwardRecipients = $db->fetchAll('SELECT recipient_user_id FROM notifications WHERE event_id=:event',
+    [':event'=>(int) $forwardEvent['id']]);
+$forwardPayload = json_decode((string) $forwardEvent['payload_json'], true, 16, JSON_THROW_ON_ERROR);
+messengerNoticeCheck(count($forwardRecipients) === 1 && (int) $forwardRecipients[0]['recipient_user_id'] === $ids['muted']
+    && count($forwardPayload) === 2 && ($forwardPayload['dialog_uid'] ?? null) === $targetUid
+    && ($forwardPayload['message_uid'] ?? null) === $forwardedUid,
+    'только получатель нового диалога, без метаданных исходного сообщения');
+$forwardJob = $jobFor($forwardedUid, $ids['muted']);
+$forwardSent = $worker->runJob('messenger-forward', (int) $forwardJob['id']);
+$forwardDelivery = $transport->jobs[array_key_last($transport->jobs)] ?? [];
+messengerNoticeCheck($forwardSent['sent'] === 1
+    && ($forwardDelivery['target_path'] ?? '') === '/messenger?dialog=' . $targetUid . '&message=' . $forwardedUid
+    && !str_contains($forwardDelivery['title'] . $forwardDelivery['body'] . $forwardDelivery['payload_json'],
+        'Штатная проверка исходящего события')
+    && $worker->runJob('messenger-forward-replay', (int) $forwardJob['id'])['claimed'] === 0,
+    'имитатор получает нейтральное задание один раз и ссылку только на пересылку');
+$saved = $forwarder->save($userUids['recipient'], (string) $actualMessage['uid']);
+messengerNoticeCheck($pendingCount((int) $saved['id']) === 0
+    && $db->fetchValue('SELECT id FROM notification_events WHERE idempotency_key=:key',
+        [':key'=>'message:' . $saved['uid'] . ':batch-0']) === null,
+    'сохранение в личный диалог не создаёт уведомление самому себе');
+
 $serviceSource = (string) file_get_contents($root . '/modules/messenger/services/MessengerService.php');
 $sendStart = strpos($serviceSource, 'public function sendMessage(');
 $sendEnd = strpos($serviceSource, 'public function editMessage(', $sendStart);
