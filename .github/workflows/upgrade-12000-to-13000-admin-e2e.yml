@@ -101,6 +101,7 @@ jobs:
             rm -rf "./modules/$new_module"
           done
           composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
+          node tools/install-messenger-e2ee-sdk.mjs
           npm install --no-save playwright@1.55.0
           npx playwright install --with-deps chromium
           if ! command -v mysql || ! command -v jq; then
@@ -350,6 +351,7 @@ jobs:
             cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$DRILL/runtime-for-candidate/DatabaseOwnership.php"
           fi
 
+          node tools/install-messenger-e2ee-sdk.mjs --verify "$TARGET/modules/messenger/crypto/sdk"
           cd "$DRILL"
           zip -qr "$DRILL/workspace-organizer-v1.3.0-alpha.1.zip" "$(basename "$TARGET")"
           cd "$GITHUB_WORKSPACE"
@@ -459,6 +461,7 @@ jobs:
       - name: Проверить результат, права и сохранность
         run: |
           set -euo pipefail
+          node tools/install-messenger-e2ee-sdk.mjs --verify "$E2E_APP_ROOT/modules/messenger/crypto/sdk"
           php tests/integration/upgrade_12000_signed_fixture.php committed
           php tests/support/admin_update_preservation_probe.php --verify
           (cd "$E2E_APP_ROOT" && php bin/migrate.php --status && php bin/healthcheck.php --json > /tmp/workspace-1200-1300/post-update-health.json)
