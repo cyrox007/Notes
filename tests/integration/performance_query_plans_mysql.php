@@ -621,8 +621,12 @@ try {
         $fixture = 'perf_plans_';
         runPlanCommand($root, ['tools/performance/prepare-users.php', '--count=3', '--prefix=' . $fixture,
             '--output=' . $credentials]);
-        $dataset = ['tools/performance/prepare-dataset.php', '--max-users=3', '--prefix=' . $fixture, '--large-registries=ci'];
-        runPlanCommand($root, $dataset);
+        $dataset = ['tools/performance/prepare-dataset.php', '--max-users=3', '--prefix=' . $fixture,
+            '--large-registries=ci', '--visual-boards'];
+        $seedOutput = runPlanCommand($root, $dataset);
+        checkPlans(in_array('Добавлено визуальных досок: 24', explode("\n", $seedOutput), true)
+            && in_array('Добавлено объектов досок: 288', explode("\n", $seedOutput), true),
+            'Не подготовлены визуальные доски и объекты для каждого владельца');
         // Keep a nonempty Auto plan without expanding the shared fixture.
         $fixtureDb = \Core\DatabaseManager::forConnection(new \Core\PrefixPDO(
             $dsn, $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]));
@@ -677,7 +681,10 @@ try {
         checkPlans((int) $db->fetchValue("SELECT COUNT(*) FROM user_to_dialogs u JOIN dialogs d ON d.id=u.dialog_id
             WHERE u.user_id=:id AND d.type='group'", ['id' => $owners[2]['id']]) === 0, 'Посторонний пользователь попал в группу');
 
-        runPlanCommand($root, $dataset);
+        $seedOutput = runPlanCommand($root, $dataset);
+        checkPlans(in_array('Добавлено визуальных досок: 0', explode("\n", $seedOutput), true)
+            && in_array('Добавлено объектов досок: 0', explode("\n", $seedOutput), true),
+            'Визуальные доски или объекты продублированы повторным наполнением');
         $second = json_decode(runPlanCommand($root, $command), true, 64, JSON_THROW_ON_ERROR);
         checkPlans($first['table_rows'] === $second['table_rows'] && $first['fixture_rows'] === $second['fixture_rows'],
             'Повторное наполнение изменило число строк или распределение');

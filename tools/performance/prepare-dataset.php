@@ -12,6 +12,9 @@ use App\Helpers\CryptMethods;
 use App\Services\MessengerSavedService;
 use App\Services\MessengerService;
 use Core\DatabaseManager;
+use Core\DatabasePrefix;
+use Core\ORM;
+use Modules\Boards\Services\BoardObjectService;
 
 $options = getopt('', [
     'confirm:',
@@ -24,6 +27,7 @@ $options = getopt('', [
     'calendar-per-user:',
     'notifications-per-user:',
     'large-registries:',
+    'visual-boards',
     'help',
 ]);
 
@@ -33,6 +37,7 @@ if (isset($options['help'])) {
     echo "Команда наполняет только синтетических пользователей с perf-префиксом.\n";
     echo "По умолчанию: 1200 пользователей, 12 заметок, 18 задач, 12 файлов, 12 сообщений, 8 событий Calendar и 8 уведомлений на пользователя.\n";
     echo "Дополнительный профиль крупных реестров: --large-registries=ci|stand (нужен PERF_ISOLATED_STAND=1).\n";
+    echo "--visual-boards: 8 досок по 12 объектов (нужен PERF_ISOLATED_STAND=1).\n";
     echo "Запускать только на отдельном нагрузочном стенде.\n";
     exit(0);
 }
@@ -41,6 +46,7 @@ $confirm = trim((string) ($options['confirm'] ?? getenv('PERF_FIXTURE_CONFIRM') 
 $prefix = trim((string) ($options['prefix'] ?? 'perf_11_'));
 $maxUsers = positiveOption($options, 'max-users', 1200, 5000);
 $large = $options['large-registries'] ?? null;
+$visualBoards = array_key_exists('visual-boards', $options);
 $targets = [
     'notes' => positiveOption($options, 'notes-per-user', 12, 200),
     'tasks' => positiveOption($options, 'tasks-per-user', 18, 300),
@@ -61,6 +67,9 @@ try {
     if ($large !== null && (!in_array($large, ['ci','stand'], true) || getenv('PERF_ISOLATED_STAND') !== '1')) {
         throw new RuntimeException('Для крупных реестров требуется ci|stand и отдельное подтверждение PERF_ISOLATED_STAND=1');
     }
+    if ($visualBoards && getenv('PERF_ISOLATED_STAND') !== '1') {
+        throw new RuntimeException('Для визуальных досок требуется подтверждение PERF_ISOLATED_STAND=1');
+    }
 
     $db = DatabaseManager::getInstance();
     foreach ([
@@ -68,6 +77,12 @@ try {
         'calendar_events', 'notification_events', 'notifications',
     ] as $table) {
         requireTable($db, $table);
+    }
+    if ($visualBoards) {
+        requireTable($db, 'visual_boards');
+        requireTable($db, 'visual_board_objects');
+        require_once $root . '/modules/boards/services/BoardObjectService.php';
+        $boardStats = ['boards' => 0, 'objects' => 0];
     }
 
     $users = $db->fetchAll(
@@ -124,6 +139,11 @@ try {
             $stats['files'] += ensureFiles($db, $userId, $userUid, $username, $userTargets['files']);
             $stats['calendar'] += ensureCalendar($db, $userId, $userUid, $username, $userTargets['calendar'], $userIndex);
             $stats['notifications'] += ensureNotifications($db, $userId, $userUid, $username, $userTargets['notifications']);
+            if ($visualBoards) {
+                foreach (ensureVisualBoards($db, $userId, $userUid) as $key => $count) {
+                    $boardStats[$key] += $count;
+                }
+            }
             $db->endTransaction(true);
         } catch (Throwable $e) {
             $db->endTransaction(false);
@@ -163,6 +183,10 @@ try {
     echo 'Добавлено сообщений: ' . $stats['messages'] . PHP_EOL;
     echo 'Добавлено событий Calendar: ' . $stats['calendar'] . PHP_EOL;
     echo 'Добавлено уведомлений: ' . $stats['notifications'] . PHP_EOL;
+    if ($visualBoards) {
+        echo 'Добавлено визуальных досок: ' . $boardStats['boards'] . PHP_EOL;
+        echo 'Добавлено объектов досок: ' . $boardStats['objects'] . PHP_EOL;
+    }
     echo "Повторный запуск безопасен: уже существующие детерминированные записи не дублируются.\n";
     DatabaseManager::resetInstance();
     exit(0);
@@ -186,7 +210,7 @@ function requireTable(DatabaseManager $db, string $table): void
 {
     $exists = (int) $db->fetchValue(
         'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = :table',
-        [':table' => $table]
+        [':table' => (new DatabasePrefix())->name($table)]
     );
     if ($exists !== 1) {
         throw new RuntimeException('На стенде отсутствует обязательная таблица: ' . $table);
@@ -196,6 +220,48 @@ function requireTable(DatabaseManager $db, string $table): void
 function stableHex(string $seed, int $length): string
 {
     return substr(hash('sha256', $seed), 0, $length);
+}
+
+/** Добавляем только детерминированные записи, не редактируем уже существующий холст. */
+function ensureVisualBoards(DatabaseManager $db, int $userId, string $userUid): array
+{
+    $stats = ['boards' => 0, 'objects' => 0];
+    for ($i = 1; $i <= 8; ++$i) {
+        $boardUid = stableHex("visual-board:$userUid:$i", 32);
+        $title = sprintf('perf-board-%02d', $i);
+        $board = ORM::fromTable($db, 'visual_boards', 'b', 'b.owner_user_id', 'b.title', 'b.lifecycle_state')
+            ->where('b.uid', '=', $boardUid)->firstRowForUpdate();
+        if ($board === null) {
+            ORM::insertRow($db, 'visual_boards', [
+                'uid' => $boardUid, 'owner_user_id' => $userId, 'title' => $title,
+            ]);
+            ++$stats['boards'];
+        } elseif ((int) $board['owner_user_id'] !== $userId || $board['title'] !== $title
+            || $board['lifecycle_state'] !== 'active') {
+            throw new RuntimeException('Обнаружена изменённая фикстура визуальной доски; перезапись запрещена');
+        }
+        $objectUids = array_map(static fn (int $j) => stableHex("visual-object:$boardUid:$j", 32), range(0, 11));
+        $known = array_column(ORM::fromTable($db, 'visual_board_objects', 'o', 'o.uid')
+            ->where('o.board_uid', '=', $boardUid)->whereGroup(static function (ORM $query) use ($objectUids): void {
+                foreach ($objectUids as $uid) $query->whereOR('o.uid', '=', $uid);
+            })->limit(12)->rows(), 'uid');
+        foreach ($objectUids as $j => $uid) {
+            if (in_array($uid, $known, true)) continue;
+            $payload = BoardObjectService::normalize([
+                'uid' => $uid, 'type' => $j % 2 ? 'text' : 'sticky',
+                'color' => $j % 2 ? 'blue' : 'yellow',
+                'x' => ($j % 4) * 144, 'y' => intdiv($j, 4) * 96, 'width' => 128, 'height' => 80,
+                'text' => sprintf('Синтетический объект %02d', $j + 1), 'bold' => false, 'italic' => false,
+                'layer' => $j,
+            ]);
+            ORM::insertRow($db, 'visual_board_objects', [
+                'board_uid' => $boardUid, 'uid' => $uid,
+                'payload' => json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            ]);
+            ++$stats['objects'];
+        }
+    }
+    return $stats;
 }
 
 function stableUuid(string $seed): string
