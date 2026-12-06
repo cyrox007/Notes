@@ -34,7 +34,9 @@ let transferUploads = 0;
 let transferDownloads = 0;
 let transferDeletes = 0;
 const messengerWriters = new Set();
+const openedBoards = new Set();
 const defects = new Map();
+let emptyBoardList = false;
 
 const server = http.createServer(async (req, res) => {
   const cookie = req.headers.cookie || '';
@@ -82,6 +84,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   authorizedCalls++;
+  if (req.method === 'GET' && pathname.startsWith('/api/boards/')) {
+    const board = { uid: Number(sessionId.split('-').at(-1)).toString(16).padStart(32, '0'),
+      title: 'perf-board-own', state: 'active' };
+    const json = payload => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (pathname === '/api/boards/') {
+      const filters = new URL(req.url, 'http://127.0.0.1').searchParams;
+      assert.equal(filters.get('q'), 'perf-board-');
+      assert.equal(filters.get('page'), '1');
+      return json({ page: 1, items: emptyBoardList ? [] : [board] });
+    }
+    if (pathname === '/api/boards/' + board.uid) {
+      openedBoards.add(sessionId);
+      return json({ ...board, objects: [{ type: 'text' }] });
+    }
+    errors.push('Доска не выбрана из списка собственной сессии');
+    res.writeHead(404).end();
+    return;
+  }
   if (req.method !== 'GET' && req.headers['x-csrf-token'] !== state.csrf) {
     errors.push('Изменяющая команда без CSRF');
     res.writeHead(403).end();
@@ -432,6 +455,31 @@ try {
   const messengerReport = JSON.parse(fs.readFileSync(messengerReportPath, 'utf8'));
   assert.equal(messengerWriters.size, 3, 'Messenger не подтвердил запись тремя независимыми сессиями');
   assert.equal(messengerReport.requests.errors, 0, messengerRun.transcript);
+  assert.deepEqual(errors, []);
+
+  const boardsProfilePath = path.join(temporary, 'boards-profile.json');
+  const boardsReportPath = path.join(temporary, 'boards-report.json');
+  const boardsProfile = JSON.parse(fs.readFileSync(
+    path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'
+  ));
+  assert.equal(boardsProfile.operations.reduce((total, op) => total + op.weight, 0), 100);
+  const boardsOperation = boardsProfile.operations.find(op => op.name === 'visual_boards_open');
+  assert.equal(boardsOperation?.kind, 'read');
+  boardsProfile.operations = [{ ...boardsOperation, weight: 100 }];
+  fs.writeFileSync(boardsProfilePath, JSON.stringify(boardsProfile));
+  const boardsArgs = ['--mode=smoke', '--profile=' + boardsProfilePath, '--base-url=' + target,
+    '--credentials=' + credentialsFile, '--output=' + boardsReportPath,
+    '--users=3', '--ramp=1', '--steady=3'];
+  const boardsRun = await run(boardsArgs, { PERF_MODE: 'smoke' });
+  assert.equal(boardsRun.code, 2, boardsRun.transcript);
+  assert.equal(openedBoards.size, 3);
+  assert.equal(JSON.parse(fs.readFileSync(boardsReportPath, 'utf8')).requests.errors, 0);
+  emptyBoardList = true;
+  const emptyBoardsRun = await run(boardsArgs, { PERF_MODE: 'smoke' });
+  assert.equal(emptyBoardsRun.code, 2, emptyBoardsRun.transcript);
+  const emptyReport = JSON.parse(fs.readFileSync(boardsReportPath, 'utf8'));
+  assert.ok(emptyReport.requests.errors >= 3, emptyBoardsRun.transcript);
+  assert.equal(openedBoards.size, 3);
   assert.deepEqual(errors, []);
 
   const defectsProfilePath = path.join(temporary, 'defects-profile.json');
