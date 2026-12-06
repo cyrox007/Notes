@@ -221,7 +221,9 @@ ob_start();
                         <td data-label="Пользователь"><strong>@<?= $view->e($listedUser['username'] ?? '') ?></strong><small><?= $view->e($listedUser['email'] ?? '') ?></small></td>
                         <td data-label="Статус"><?= $view->e($listedUser['status_label'] ?? '') ?></td>
                         <td data-label="Роли">
-                            <form action="<?= $view->e($view->route('admin_roles_assign')) ?>" method="post" class="admin-user-actions">
+                            <form action="<?= $view->e($view->route('admin_roles_assign')) ?>" method="post" class="admin-user-actions"
+                                  data-confirm-title="Изменение ролей" data-confirm-message="Применить выбранные роли для @<?= $view->e($listedUser['username'] ?? '') ?>? Это может изменить доступ пользователя."
+                                  data-confirm-text="Применить роли">
                                 <?= $view->csrfInput() ?>
                                 <input type="hidden" name="user_id" value="<?= $view->e($listedUser['id'] ?? '') ?>">
                                 <?php foreach ($choices as $assignableRole): ?>
