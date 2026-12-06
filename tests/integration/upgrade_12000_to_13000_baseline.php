@@ -566,6 +566,12 @@ try {
 } catch (LogicException) {
     // Даже пустой диапазон требует транзакцию вызывающего кода.
 }
+try {
+    $calendar->reconcileSearchMetadataDraftPage($indexDb, 1, 2);
+    checkUpgrade(false, 'Сверка страницы допустила запись вне транзакции');
+} catch (LogicException) {
+    // Граница курсора относится к транзакции вызывающего кода.
+}
 $indexDb->beginTransaction();
 try {
     $fixture = $indexDb->fetchOne('SELECT id FROM users WHERE username = :username', [':username' => 'upgrade_13']);
@@ -671,6 +677,45 @@ try {
         && $calendar->refreshSearchMetadata($indexDb, $owner, $activeUid, 2) === 'removed'
         && $calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched',
         'Сверка двух пустых наборов или удалённой цели не сработала');
+    $indexDb->execute("UPDATE calendar_events SET status = 'active' WHERE uid = :uid", [':uid' => $secondUid]);
+    $orphan = static fn (int $i): string => sprintf('00000000-0000-4000-8000-%012d', 1500 + $i);
+    $addDraft = static function (int $actor, int $generation, string $uid) use ($indexDb): void {
+        Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
+            'owner_user_id' => $actor, 'module_id' => 'calendar', 'generation' => $generation,
+            'resource_uid' => $uid, 'title' => 'Старый заголовок', 'source_fingerprint' => str_repeat('0', 32),
+        ]);
+    };
+    for ($i = 1; $i <= 52; $i++) {
+        $addDraft($owner, 3, $orphan($i));
+    }
+    // Старый заголовок своего события и след чужого события в черновике владельца.
+    $otherUid = '00000000-0000-4000-8000-000000001342';
+    $addDraft($owner, 3, $secondUid);
+    $addDraft($owner, 3, $otherUid);
+    $addDraft($owner, 4, $orphan(1));
+    checkUpgrade($calendar->refreshSearchMetadata($indexDb, $other, $otherUid, 3) === 'written',
+        'Не удалось создать проекцию второго владельца');
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 3) === 'different',
+        'Не обнаружены устаревшие строки в черновике наполнения');
+    $page = $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3);
+    checkUpgrade($page === ['written' => 1, 'removed' => 49, 'unchanged' => 0, 'next' => $orphan(48)],
+        'Сверка не остановилась на 50 строках или не сохранила курсор при удалении');
+    checkUpgrade($calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3, $page['next'])
+            === ['written' => 0, 'removed' => 4, 'unchanged' => 0, 'next' => null]
+        && $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3)
+            === ['written' => 0, 'removed' => 0, 'unchanged' => 1, 'next' => null],
+        'Сверка пропустила хвост или повтор изменил черновик');
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 3) === 'matched'
+        && $calendar->verifySearchMetadataDraft($indexDb, $other, 3) === 'matched'
+        && (int) $indexDb->fetchValue('SELECT COUNT(*) FROM workspace_search_metadata WHERE owner_user_id = :owner AND generation = 4',
+            [':owner' => $owner]) === 1,
+        'Сверка изменила чужую область, соседнее поколение или не сошлась с источником');
+    try {
+        $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3, str_repeat('a', 129));
+        checkUpgrade(false, 'Сверка допустила курсор длиннее ключа');
+    } catch (InvalidArgumentException) {
+        // Курсор не может выйти за ширину ключа проекции.
+    }
     $values = [];
     for ($i = 1; $i <= 501; $i++) {
         $uid = sprintf('00000000-0000-4000-8000-%012d', 2000 + $i);
@@ -697,6 +742,12 @@ try {
         checkUpgrade(false, 'Сверку допустили после отзыва права');
     } catch (DomainException $error) {
         checkUpgrade($error->getCode() === 403, 'Сверка не проверила доступ');
+    }
+    try {
+        $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3);
+        checkUpgrade(false, 'Сверка страниц допустила пользователя без права');
+    } catch (DomainException $error) {
+        checkUpgrade($error->getCode() === 403, 'Сверка страниц не проверила доступ');
     }
     $indexDb->execute('DELETE FROM users WHERE id = :id', [':id' => $owner]);
     checkUpgrade($candidates($owner, '%_') === [], 'Удаление владельца не удалило строки индекса');

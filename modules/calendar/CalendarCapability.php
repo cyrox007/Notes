@@ -191,6 +191,45 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     }
 
     /**
+     * Повторно сверить одну страницу уже записанного черновика по курсору UID.
+     * Дополняет заполнение из источника: только эта сторона прохода видит следы
+     * физически удалённых событий, которых уже нет в диапазонах calendar_events.
+     * Курсор передаётся дальше только после коммита; публикация требует отдельной сверки.
+     * @return array{written:int,removed:int,unchanged:int,next:?string}
+     */
+    public function reconcileSearchMetadataDraftPage(
+        DatabaseManager $db,
+        int $actor,
+        int $generation,
+        ?string $after = null
+    ): array {
+        if ($generation < 1 || ($after !== null && (strlen($after) > 128 || !mb_check_encoding($after, 'ASCII')))) {
+            throw new InvalidArgumentException('Некорректный курсор сверки проекции событий');
+        }
+        if (!$db->inTransaction()) {
+            throw new \LogicException('An active transaction is required');
+        }
+        $this->requireAccess($actor, $db);
+        $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
+            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
+            ->where('i.generation', '=', $generation);
+        if ($after !== null) {
+            $draft->where('i.resource_uid', '>', $after);
+        }
+        $uids = array_column(
+            $draft->orderBy('i.resource_uid', 'ASC')->limit(self::SEARCH_SEED_WINDOW + 1)->rows(),
+            'resource_uid'
+        );
+        $uidsToCheck = array_slice($uids, 0, self::SEARCH_SEED_WINDOW);
+        $result = ['written' => 0, 'removed' => 0, 'unchanged' => 0,
+            'next' => count($uids) > self::SEARCH_SEED_WINDOW ? $uidsToCheck[self::SEARCH_SEED_WINDOW - 1] : null];
+        foreach ($uidsToCheck as $uid) {
+            $result[$this->writeSearchMetadata($db, $actor, $uid, $generation)]++;
+        }
+        return $result;
+    }
+
+    /**
      * Сверить черновик с активными событиями в одном снимке чтения InnoDB.
      * Результат не публикует поколение и ничего не обещает о более поздней записи.
      * @return 'matched'|'different'|'too_large'
@@ -237,8 +276,10 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     /** @return 'written'|'removed'|'unchanged' */
     private function writeSearchMetadata(DatabaseManager $db, int $actor, string $uid, int $generation): string
     {
-        $source = ORM::fromTable($db, 'calendar_events', 'e', 'e.title', 'e.status')
-            ->where('e.owner_user_id', '=', $actor)->where('e.uid', '=', $uid)->firstRowForUpdate();
+        $source = self::isEventUid($uid)
+            ? ORM::fromTable($db, 'calendar_events', 'e', 'e.title', 'e.status')
+                ->where('e.owner_user_id', '=', $actor)->where('e.uid', '=', $uid)->firstRowForUpdate()
+            : null;
         $projection = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.title', 'i.source_fingerprint')
             ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
             ->where('i.generation', '=', $generation)->where('i.resource_uid', '=', $uid);
