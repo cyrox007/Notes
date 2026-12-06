@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+require_once __DIR__ . '/MessengerMessageNotificationPublisher.php';
+
 use App\Helpers\MessengerCrypto;
 use Core\DatabaseManager;
 use DomainException;
@@ -53,6 +55,7 @@ final class MessengerForwardService
         $newUid = Uuid::v4();
         $now = date('Y-m-d H:i:s');
         $storedClone = null;
+        $publisher = new MessengerMessageNotificationPublisher($this->db);
 
         $this->db->beginTransaction();
         try {
@@ -164,6 +167,7 @@ final class MessengerForwardService
                 'UPDATE dialogs SET updated_at = :updated_at WHERE id = :dialog_id',
                 [':updated_at' => $now, ':dialog_id' => (int) $destination['dialog_id']]
             );
+            $publisher->enqueue($newMessageId);
             $this->db->endTransaction(true);
         } catch (\Throwable $e) {
             $this->db->endTransaction(false);
@@ -171,6 +175,13 @@ final class MessengerForwardService
                 @unlink($storedClone);
             }
             throw $e;
+        }
+
+        // Если быстрый проход не удался, штатный обработчик заберёт исходящую запись из БД.
+        try {
+            $publisher->drain(20, $newMessageId);
+        } catch (\Throwable) {
+            error_log('Публикация уведомления Messenger отложена');
         }
 
         return [
