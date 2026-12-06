@@ -35,6 +35,7 @@ let transferDownloads = 0;
 let transferDeletes = 0;
 const messengerWriters = new Set();
 const openedBoards = new Set();
+const openedAutoReports = new Set();
 const defects = new Map();
 let emptyBoardList = false;
 
@@ -84,6 +85,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   authorizedCalls++;
+  if (req.method === 'GET' && pathname.startsWith('/api/auto/')) {
+    const uid = Number(sessionId.split('-').at(-1)).toString(16).padStart(32, '0');
+    let response;
+    if (pathname === '/api/auto/') {
+      response = { items: [{ uid, title: 'perf-auto-report' }] };
+    } else if (pathname === `/api/auto/${uid}/report`) {
+      const filters = new URL(req.url, 'http://127.0.0.1').searchParams;
+      assert.equal(filters.get('from'), '2026-10-01');
+      assert.equal(filters.get('to'), '2026-10-31');
+      openedAutoReports.add(sessionId);
+      response = { from: '2026-10-01', to: '2026-10-31', odometer: { distance_m: 300000 },
+        fuels: ['gasoline','lpg'].map(fuel_type => ({ fuel_type, fuel_unit: 'l', refuels: 4 })) };
+    } else {
+      errors.push('Отчёт выбран вне списка Авто текущей сессии');
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(response));
+    return;
+  }
   if (req.method === 'GET' && pathname.startsWith('/api/boards/')) {
     const board = { uid: Number(sessionId.split('-').at(-1)).toString(16).padStart(32, '0'),
       title: 'perf-board-own', state: 'active' };
@@ -480,6 +502,21 @@ try {
   const emptyReport = JSON.parse(fs.readFileSync(boardsReportPath, 'utf8'));
   assert.ok(emptyReport.requests.errors >= 3, emptyBoardsRun.transcript);
   assert.equal(openedBoards.size, 3);
+  assert.deepEqual(errors, []);
+
+  const autoProfilePath = path.join(temporary, 'auto-profile.json');
+  const autoReportPath = path.join(temporary, 'auto-report.json');
+  const autoProfile = JSON.parse(fs.readFileSync(path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'));
+  const autoOperation = autoProfile.operations.find(op => op.name === 'auto_report_open');
+  assert.equal(autoOperation?.kind, 'read');
+  autoProfile.operations = [{ ...autoOperation, weight: 100 }];
+  fs.writeFileSync(autoProfilePath, JSON.stringify(autoProfile));
+  const autoRun = await run(['--mode=smoke', '--profile=' + autoProfilePath, '--base-url=' + target,
+    '--credentials=' + credentialsFile, '--output=' + autoReportPath, '--users=3', '--ramp=1', '--steady=3'],
+    { PERF_MODE: 'smoke' });
+  assert.equal(autoRun.code, 2, autoRun.transcript);
+  assert.equal(openedAutoReports.size, 3);
+  assert.equal(JSON.parse(fs.readFileSync(autoReportPath, 'utf8')).requests.errors, 0);
   assert.deepEqual(errors, []);
 
   const defectsProfilePath = path.join(temporary, 'defects-profile.json');

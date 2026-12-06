@@ -195,6 +195,8 @@ async function executeOperation(vu, op) {
       return taskStatusChange(vu, op);
     case 'visual_boards_open':
       return openVisualBoard(vu, op);
+    case 'auto_report_open':
+      return openAutoReport(vu, op);
     case 'calendar_page':
       return measuredRequest(vu, op, 'GET', '/calendar/');
     case 'calendar_range': {
@@ -263,6 +265,36 @@ async function openVisualBoard(vu, op) {
       const board = safeJson(body);
       return board?.uid === uid && board.state === 'active'
         && Array.isArray(board.objects) && board.objects.length > 0;
+    },
+  });
+}
+
+async function openAutoReport(vu, op) {
+  const fixture = item => item?.title === 'perf-auto-report' && typeof item.uid === 'string'
+    && /^[a-f0-9]{32}$/.test(item.uid);
+  const flags = {
+    captureBody: true,
+    followRedirects: false,
+    expectedStatus: 200,
+    headers: { Accept: 'application/json' },
+  };
+  const list = await measuredRequest(vu, op, 'GET', '/api/auto/?archived=0', {
+    ...flags, validateBody: body => {
+      const { items } = safeJson(body) ?? {};
+      return Array.isArray(items) && items.some(fixture);
+    },
+  });
+  const items = safeJson(list.body)?.items;
+  const car = list.status === 200 && Array.isArray(items) ? items.find(fixture) : null;
+  if (!car) return;
+  return measuredRequest(vu, op, 'GET', `/api/auto/${car.uid}/report?from=2026-10-01&to=2026-10-31`, {
+    ...flags,
+    validateBody: body => {
+      const report = safeJson(body);
+      return report?.from === '2026-10-01' && report.to === '2026-10-31'
+        && Array.isArray(report.fuels) && ['gasoline','lpg'].every(type =>
+          report.fuels.some(fuel => fuel.fuel_type === type && fuel.fuel_unit === 'l' && fuel.refuels >= 4))
+        && report.odometer?.distance_m > 0;
     },
   });
 }
@@ -656,7 +688,7 @@ async function request(vu, method, requestPath, options = {}) {
 // Идентификатор маршрута не содержит URL-параметров, UID и иных значений.
 // Для неизвестного сегмента оставляем только признак параметра.
 const publicRouteSegments = new Set([
-  'auth','login','notes','tasks','boards','api','v1','update','calendar','events',
+  'auth','login','notes','tasks','boards','auto','api','v1','update','calendar','events',
   'files','spaces','global','create-folder','rename','delete','upload','get',
   'messenger','realtime','action','poll','notifications','unread-count','defects','report','close',
 ]);

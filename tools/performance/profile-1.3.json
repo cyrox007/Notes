@@ -16,7 +16,7 @@
     {
       "name": "home",
       "kind": "read",
-      "weight": 2
+      "weight": 1
     },
     {
       "name": "notes_list",
@@ -47,6 +47,11 @@
       "name": "visual_boards_open",
       "kind": "read",
       "weight": 2
+    },
+    {
+      "name": "auto_report_open",
+      "kind": "read",
+      "weight": 1
     },
     {
       "name": "calendar_page",
