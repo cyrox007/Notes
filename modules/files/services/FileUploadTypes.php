@@ -42,4 +42,19 @@ final class FileUploadTypes
         'mkv' => ['video/x-matroska', 'application/octet-stream'],
     ];
 
+    private const int ZIP_MIME_SAMPLE_BYTES = 262_144;
+
+    /** Classify the upload, not its contents after extraction. */
+    public static function detectMime(string $path, string $extension): string
+    {
+        $info = new \finfo(FILEINFO_MIME_TYPE);
+        if ($extension !== 'zip') {
+            return (string) $info->file($path);
+        }
+
+        // fileinfo's file mode can allocate a large read buffer for ZIPs.
+        // Keep the content probe bounded; the caller still applies the existing MIME allowlist.
+        $sample = file_get_contents($path, false, null, 0, self::ZIP_MIME_SAMPLE_BYTES);
+        return is_string($sample) && $sample !== '' ? (string) $info->buffer($sample) : '';
+    }
 }

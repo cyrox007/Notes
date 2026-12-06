@@ -7,11 +7,25 @@ require_once $root . '/modules/files/services/FileUploadTypes.php';
 require_once $root . '/modules/files/services/FileSpaceTransferService.php';
 
 use App\Services\Files\FileSpaceTransferService;
+use App\Services\Files\FileUploadTypes;
 
 $privateRoot = sys_get_temp_dir() . '/filespaces_' . bin2hex(random_bytes(8));
 filespaceCheck(mkdir($privateRoot, 0700, true), 'создан защищённый временный каталог');
 $tempFile = $privateRoot . '/fixture.txt';
 file_put_contents($tempFile, 'Файл для проверки общего хранилища 1.2');
+// Former fileinfo allocation is avoided for ZIP, but matching remains content-based.
+$zipSample = $privateRoot . '/sample.zip';
+file_put_contents($zipSample, base64_decode('UEsDBBQAAAAIAAAAIVz4RnU+HwAAAB0AAAAKAAAAbWFudWFsLnR4dHPLzEktVigtyMlPTFEoqSxIVShKTS9KLS7OzM/jAgBQSwECFAMUAAAACAAAACFc+EZ1Ph8AAAAdAAAACgAAAAAAAAAAAAAAgAEAAAAAbWFudWFsLnR4dFBLBQYAAAAAAQABADgAAABHAAAAAAA=', true));
+try {
+    filespaceCheck(in_array(FileUploadTypes::detectMime($zipSample, 'zip'), FileUploadTypes::ALLOWED_UPLOADS['zip'], true),
+        'обычный ZIP распознаётся по содержимому');
+    filespaceCheck(!in_array(FileUploadTypes::detectMime($tempFile, 'zip'), FileUploadTypes::ALLOWED_UPLOADS['zip'], true),
+        'текст с расширением ZIP не проходит MIME-проверку');
+    filespaceCheck(FileUploadTypes::detectMime($tempFile, 'txt') === 'text/plain',
+        'определение остальных форматов работает без изменения');
+} finally {
+    unlink($zipSample);
+}
 $fixture = [
     'name' => 'Инструкция.txt',
     'tmp_name' => $tempFile,
