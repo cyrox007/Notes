@@ -91,6 +91,14 @@ jobs:
           php tests/integration/external_update_runtime_contract.php
           php tests/integration/updater_artifact_retention_contract.php
 
+      - name: Prepare pinned Messenger SDK
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install local Messenger SDK
+        run: node tools/install-messenger-e2ee-sdk.mjs
+
       - name: Build hosting bundle
         shell: bash
         run: |
@@ -189,6 +197,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SDK_CHECK="$(mktemp -d)"
+          trap 'rm -rf "$SDK_CHECK"' EXIT
+          SDK_PATH="${BUNDLE_NAME%.zip}/modules/messenger/crypto/sdk"
+          unzip -q "$BUNDLE" "$SDK_PATH/*" -d "$SDK_CHECK"
+          node tools/install-messenger-e2ee-sdk.mjs --verify "$SDK_CHECK/$SDK_PATH"
           unzip -l "$BUNDLE" | grep -F 'install.php'
           unzip -l "$BUNDLE" | grep -F 'core/NativeViewRenderer.php'
           unzip -l "$BUNDLE" | grep -F 'modules/messenger/socket/NativeMessengerServer.php'
