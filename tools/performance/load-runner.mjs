@@ -193,6 +193,8 @@ async function executeOperation(vu, op) {
       return measuredRequest(vu, op, 'GET', '/tasks/boards');
     case 'tasks_status_change':
       return taskStatusChange(vu, op);
+    case 'visual_boards_open':
+      return openVisualBoard(vu, op);
     case 'calendar_page':
       return measuredRequest(vu, op, 'GET', '/calendar/');
     case 'calendar_range': {
@@ -234,6 +236,35 @@ async function executeOperation(vu, op) {
     default:
       throw new Error(`Неизвестная операция профиля: ${op.name}`);
   }
+}
+
+async function openVisualBoard(vu, op) {
+  const isFixture = item => typeof item?.uid === 'string' && /^[a-f0-9]{32}$/.test(item.uid)
+    && typeof item.title === 'string' && item.title.startsWith('perf-board-');
+  const flags = {
+    captureBody: true,
+    followRedirects: false,
+    expectedStatus: 200,
+    headers: { Accept: 'application/json' },
+  };
+  const usable = body => {
+    const list = safeJson(body);
+    return list?.page === 1 && Array.isArray(list.items) && list.items.some(isFixture);
+  };
+  const list = await measuredRequest(vu, op, 'GET', '/api/boards/?q=perf-board-&page=1', {
+    ...flags, validateBody: usable,
+  });
+  if (list.status !== 200 || !usable(list.body)) return;
+  const boards = safeJson(list.body).items.filter(isFixture);
+  const uid = boards[randomInt(0, boards.length - 1)].uid;
+  return measuredRequest(vu, op, 'GET', `/api/boards/${uid}`, {
+    ...flags,
+    validateBody: body => {
+      const board = safeJson(body);
+      return board?.uid === uid && board.state === 'active'
+        && Array.isArray(board.objects) && board.objects.length > 0;
+    },
+  });
 }
 
 function loadDefectsFixture(file) {
