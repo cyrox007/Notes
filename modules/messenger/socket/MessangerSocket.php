@@ -163,6 +163,11 @@ final class MessangerSocket
                 $result['dialog']['partner']['last_seen'] = $lastSeen[$result['dialog']['partner']['uid']] ?? null;
                 $result['dialog']['partner']['online'] = isset($online[$result['dialog']['partner']['uid']]);
             }
+            if ($beforeId === null && $connection instanceof NativeSocketConnection
+                && $connection->activityDialogUid !== $dialogUid) {
+                $connection->activityDialogUid = (string) $result['dialog']['uid'];
+                $connection->previousActivitySnapshot = [];
+            }
             $this->send($connection, [
                 'action' => 'get_messages',
                 'dialog_uid' => $dialogUid,

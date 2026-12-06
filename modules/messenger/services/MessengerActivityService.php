@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace App\Services;
 
 use Core\DatabaseManager;
+use Core\ORM;
 use DomainException;
 use InvalidArgumentException;
 
 final class MessengerActivityService
 {
     private const TTL_SECONDS = 6;
+    private const SNAPSHOT_BATCH_SIZE = 64;
 
     /** @var list<string> */
     private const ALLOWED_TYPES = [
@@ -136,23 +138,11 @@ final class MessengerActivityService
         [$viewerId, $dialogId] = $this->membership($viewerUid, $dialogUid);
         $this->cleanupExpired();
 
-        $rows = $this->db->fetchAll(
-            'SELECT u.uid AS user_uid, ma.activity
-             FROM messenger_activity ma
-             INNER JOIN users u ON u.id = ma.user_id
-             INNER JOIN user_to_dialogs member
-                ON member.dialog_id = ma.dialog_id AND member.user_id = ma.user_id AND member.is_deleted = 0
-             WHERE ma.dialog_id = :dialog_id
-               AND ma.activity <> "presence"
-               AND ma.user_id <> :viewer_id
-               AND ma.expires_at > CURRENT_TIMESTAMP(3)
-               AND u.is_active = 1
-             ORDER BY ma.updated_at ASC, ma.activity ASC',
-            [
-                ':dialog_id' => $dialogId,
-                ':viewer_id' => $viewerId,
-            ]
-        );
+        $rows = $this->activeActivityQuery('u.uid AS user_uid', 'ma.activity', 'ma.updated_at')
+            ->where('ma.dialog_id', '=', $dialogId)
+            ->where('ma.user_id', '<>', $viewerId)
+            ->rows();
+        self::sortSnapshot($rows);
 
         return array_values(array_map(
             static fn (array $row): array => [
@@ -161,6 +151,65 @@ final class MessengerActivityService
             ],
             $rows
         ));
+    }
+
+    /**
+     * Снимки только для пар подключённый участник / открытый диалог.
+     * Права получателя и автора проверяются одним запросом на каждую пачку.
+     *
+     * @param array<string,array{user_id:int,dialog_uid:string}> $targets
+     * @return array<string,list<array{user_uid:string,activity:string,updated_at:string}>>
+     */
+    public function snapshotsForConnectedDialogs(array $targets): array
+    {
+        $snapshots = [];
+        foreach (array_chunk($targets, self::SNAPSHOT_BATCH_SIZE, true) as $batch) {
+            $rows = $this->activeActivityQuery(
+                'me.user_id AS viewer_id', 'd.uid AS dialog_uid', 'u.uid AS user_uid', 'ma.activity', 'ma.updated_at'
+            )->joinTable('dialogs', 'd', 'd.id', 'ma.dialog_id')
+                ->joinTable('user_to_dialogs', 'me', 'me.dialog_id', 'ma.dialog_id')
+                ->joinTable('users', 'viewer', 'viewer.id', 'me.user_id')
+                ->where('me.is_deleted', '=', 0)->where('viewer.is_active', '=', 1)
+                ->whereColumn('me.user_id', '<>', 'ma.user_id')
+                ->whereGroup(static function (ORM $pairs) use ($batch): void {
+                    foreach ($batch as $target) {
+                        $pairs->whereGroup(static fn (ORM $pair) => $pair
+                            ->where('me.user_id', '=', $target['user_id'])
+                            ->where('d.uid', '=', $target['dialog_uid']), true);
+                    }
+                })
+                ->rows();
+
+            foreach ($rows as $row) {
+                $key = (int) $row['viewer_id'] . ':' . $row['dialog_uid'];
+                $snapshots[$key][] = [
+                    'user_uid' => (string) $row['user_uid'],
+                    'activity' => (string) $row['activity'],
+                    'updated_at' => (string) $row['updated_at'],
+                ];
+            }
+        }
+        foreach ($snapshots as &$snapshot) {
+            self::sortSnapshot($snapshot);
+        }
+        unset($snapshot);
+        return $snapshots;
+    }
+
+    private static function sortSnapshot(array &$rows): void
+    {
+        usort($rows, static fn (array $a, array $b): int => [$a['updated_at'], $a['activity'], $a['user_uid']]
+            <=> [$b['updated_at'], $b['activity'], $b['user_uid']]);
+    }
+
+    private function activeActivityQuery(string ...$columns): ORM
+    {
+        return ORM::fromTable($this->db, 'messenger_activity', 'ma', ...$columns)
+            ->joinTable('users', 'u', 'u.id', 'ma.user_id')
+            ->joinTable('user_to_dialogs', 'member', 'member.dialog_id', 'ma.dialog_id')
+            ->whereColumn('member.user_id', '=', 'ma.user_id')->where('member.is_deleted', '=', 0)
+            ->where('ma.activity', '<>', 'presence')->whereAfterDatabaseNow('ma.expires_at')
+            ->where('u.is_active', '=', 1);
     }
 
     private function cleanupExpired(): void

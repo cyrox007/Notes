@@ -26,16 +26,18 @@ async function enterMessenger(page, username) {
     await page.waitForFunction(() => document.querySelector('#new-chat-button')?.disabled === false);
 }
 
-async function openAuditSocket(page) {
-    await page.evaluate(() => {
+async function openAuditSocket(page, port) {
+    await page.evaluate((port) => {
         const root = document.querySelector('#messenger-app');
         const url = root?.dataset.socketUrl || '';
         const ticket = root?.dataset.socketTicket || '';
         if (!url.startsWith('ws://') || ticket.length < 20) {
             throw new Error('Браузер не получил адрес WebSocket и подписанный билет');
         }
-        const socket = new WebSocket(url + (url.includes('?') ? '&' : '?')
-            + 'ticket=' + encodeURIComponent(ticket));
+        const endpoint = new URL(url);
+        if (port) endpoint.port = port;
+        endpoint.searchParams.set('ticket', ticket);
+        const socket = new WebSocket(endpoint);
         const audit = { socket, events: [], closed: false };
         window.__wsAudit = audit;
         socket.addEventListener('message', event => {
@@ -47,7 +49,7 @@ async function openAuditSocket(page) {
         });
         socket.addEventListener('close', () => { audit.closed = true; });
         socket.addEventListener('error', () => { audit.connectionError = true; });
-    });
+    }, port);
     await page.waitForFunction(() => window.__wsAudit?.events
         .some(event => event.action === 'Authorized'), null, { timeout: 20000 });
     assert.equal(await page.evaluate(() => window.__wsAudit.connectionError || false), false,
@@ -117,6 +119,48 @@ try {
     }, attachmentUid);
     assert.equal(mediaStatus, 404, 'Посторонний может скачать вложение');
     console.log('[OK] Запрет чтения, записи и доступа к вложению проверен через реальный транспорт');
+
+    if (process.env.E2E_SECOND_WS_PORT) {
+        const secondNode = await bob.context().newPage();
+        await secondNode.goto(base + '/messenger/');
+        await secondNode.locator('#messenger-app').waitFor();
+        const unrelated = await outsider.context().newPage();
+        await unrelated.goto(base + '/messenger/');
+        await unrelated.locator('#messenger-app').waitFor();
+        await Promise.all([secondNode, unrelated].map(page => openAuditSocket(page, process.env.E2E_SECOND_WS_PORT)));
+        assert.equal((await sendAndWait(unrelated, 'MessangerSocket:load', { dialog_uid: dialogUid }, 'error')).code, 'forbidden');
+        await sendAndWait(secondNode, 'MessangerSocket:load', { dialog_uid: dialogUid }, 'get_messages');
+        const activityStart = await secondNode.evaluate(() => window.__wsAudit.events.length);
+        for (const activity of ['typing', 'recording_voice', 'uploading_file']) {
+            await alice.evaluate(({ dialogUid, activity }) => window.__wsAudit.socket.send(JSON.stringify({
+                action: 'MessangerSocket:activity',
+                data: { dialog_uid: dialogUid, activity, active: true }
+            })), { dialogUid, activity });
+        }
+        const snapshot = await secondNode.waitForFunction(({ index, dialogUid }) => window.__wsAudit.events
+            .slice(index).find(e => e.action === 'activity_snapshot' && e.dialog_uid === dialogUid && e.activities.length === 3),
+        { index: activityStart, dialogUid });
+        const { activities } = await snapshot.jsonValue();
+        assert.deepEqual(activities.map(row => row.activity).sort(), ['recording_voice', 'typing', 'uploading_file']);
+        assert.ok(activities.every(row => Object.keys(row).sort().join(',') === 'activity,user_uid'));
+        const stopIndex = await secondNode.evaluate(() => window.__wsAudit.events.length);
+        await alice.evaluate(dialogUid => window.__wsAudit.socket.send(JSON.stringify({
+            action: 'MessangerSocket:activity',
+            data: { dialog_uid: dialogUid, activity: 'uploading_file', active: false }
+        })), dialogUid);
+        await secondNode.waitForFunction(({ index, dialogUid }) => window.__wsAudit.events.slice(index)
+            .some(e => e.action === 'activity_snapshot' && e.dialog_uid === dialogUid && e.activities.length === 2),
+        { index: stopIndex, dialogUid });
+        await secondNode.waitForFunction(({ index, dialogUid }) => window.__wsAudit.events.slice(index)
+            .some(e => e.action === 'activity_snapshot' && e.dialog_uid === dialogUid && e.activities.length === 0),
+        { index: stopIndex, dialogUid });
+        assert.equal(await secondNode.evaluate(index => window.__wsAudit.events.slice(index)
+            .some(e => e.action === 'sync_required'), activityStart), false);
+        assert.equal(await unrelated.evaluate(uid => window.__wsAudit.events
+            .some(e => e.dialog_uid === uid && ['activity','activity_snapshot'].includes(e.action)), dialogUid), false);
+        await Promise.all([secondNode.close(), unrelated.close()]);
+        console.log('[OK] Второй WebSocket-узел получил активность, остановку и истечение TTL без перезагрузки истории');
+    }
 
     const bobOffset = await bob.evaluate(() => window.__wsAudit.events.length);
     const confirmed = await sendAndWait(alice, 'MessangerSocket:message_send',
