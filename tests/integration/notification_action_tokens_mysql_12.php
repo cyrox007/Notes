@@ -13,10 +13,11 @@ if (!str_contains(strtolower($name), 'test')) {
     throw new RuntimeException('Испытание токенов разрешено только на тестовой базе');
 }
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
-$mysql = new mysqli($host, $user, $pass, $name, $port);
+require_once $root . '/core/PrefixMysqli.php';
+$mysql = new \Core\PrefixMysqli($host, $user, $pass, $name, $port);
 $mysql->set_charset('utf8mb4');
 
-function tokenMysqlSchema(mysqli $mysql, string $file): void
+function tokenMysqlSchema(\Core\PrefixMysqli $mysql, string $file): void
 {
     $sql = file_get_contents($file);
     if (!is_string($sql)) {
@@ -25,7 +26,7 @@ function tokenMysqlSchema(mysqli $mysql, string $file): void
     $sql = preg_replace('/^[ \t]*--[^\r\n]*(?:\r?\n|$)/m', '', $sql) ?? '';
     foreach (explode(';', $sql) as $statement) {
         if (trim($statement) !== '') {
-            $mysql->query($statement);
+            $mysql->schemaQuery($statement);
         }
     }
 }
