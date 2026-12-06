@@ -10,11 +10,19 @@ require_once $root . '/core/Config.php';
 use App\Services\LicenseModuleEntitlementService;
 use App\Services\LicenseService;
 use Core\CliRuntime;
+use Core\Config;
 use Core\DatabaseManager;
+use Core\DatabasePrefix;
 use Core\LocalControlPlaneContext;
 use Core\ModuleLifecycleStore;
+use Core\ModuleManifest;
 use Core\ModuleRegistry;
+use Core\ORM;
+use Core\PrivateStoragePath;
+use Core\UpdateApplyOperationLock;
+use Core\UpdateStepCheckpoint;
 use Core\Version;
+use Modules\Calendar\CalendarCapability;
 
 /** @param list<string> $args */
 function controlHasFlag(array $args, string $flag): bool
@@ -92,6 +100,8 @@ function controlUsage(): void
     echo "  php bin/control.php modules install <module-id> [--json]\n";
     echo "  php bin/control.php modules enable <module-id> [--json]\n";
     echo "  php bin/control.php modules disable <module-id> [--json]\n";
+    echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--json]\n";
+    echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
 }
 
 $args = array_values(array_slice($argv, 1));
@@ -187,7 +197,69 @@ try {
         exit(0);
     }
 
-    throw new RuntimeException('Неизвестная область управления; используйте license или modules');
+    if ($area === 'search' && $action === 'calendar-draft') {
+        $owner = filter_var(controlOptionValue($args, '--owner'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $generation = filter_var(controlOptionValue($args, '--generation'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($owner === false || $generation === false) {
+            throw new InvalidArgumentException('Укажите положительные --owner и --generation');
+        }
+        CliRuntime::admitBackground($root, $json, false);
+        $db = DatabaseManager::getInstance();
+        $calendarModule = ModuleManifest::fromFile($root . '/modules/calendar/module.json', 'calendar');
+        $lifecycle = ORM::fromTable($db, 'module_lifecycle', 'm', 'm.effective_state')
+            ->where('m.module_id', '=', 'calendar')->firstRow();
+        if (($lifecycle['effective_state'] ?? null) !== 'enabled'
+            || !(new LicenseModuleEntitlementService())->isEntitled($calendarModule)) {
+            throw new RuntimeException('Calendar должен быть включён и разрешён лицензией');
+        }
+        $provider = require $root . '/modules/calendar/runtime.php';
+        $calendar = $provider->capabilities()['workspace.calendar'] ?? null;
+        if (!$calendar instanceof CalendarCapability) {
+            throw new RuntimeException('Calendar не предоставил capability');
+        }
+        $connection = Config::$db_connection;
+        $identity = hash('sha256', json_encode([
+            'calendar-search-draft-v1', $connection['driver'], $connection['hostname'],
+            (string) $connection['port'], $connection['database'], (new DatabasePrefix())->prefix,
+            $owner, $generation,
+        ], JSON_THROW_ON_ERROR));
+        $storage = new PrivateStoragePath($root);
+        $lock = new UpdateApplyOperationLock($storage->root(), 'calendar-draft-' . $identity);
+        try {
+            $checkpoint = new UpdateStepCheckpoint($storage->child('calendar-draft-' . $identity . '.json'), $identity);
+            $state = $checkpoint->read();
+            if (!$db->beginTransaction()) {
+                throw new RuntimeException('Не удалось начать транзакцию черновика Calendar');
+            }
+            try {
+                $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state);
+                $db->endTransaction(true);
+            } catch (Throwable $e) {
+                $db->endTransaction(false);
+                throw $e;
+            }
+            if ($result['state'] !== $state) {
+                $checkpoint->write($result['state']);
+            }
+        } finally {
+            $lock->release();
+        }
+        $verification = $result['verification'];
+        $status = $verification ?? 'continue';
+        if ($json) {
+            CliRuntime::writeJson(['status' => $status, 'phase' => $result['state']['phase']]);
+        } else {
+            echo match ($status) {
+                'continue' => 'Черновик: шаг сохранён. Повторите команду с теми же параметрами.',
+                'matched' => 'Черновик совпал с источником на момент сверки. Поиск не переключён.',
+                'different' => 'Черновик не совпал с источником. Поиск не переключён.',
+                'too_large' => 'Размер черновика превышает безопасную границу сверки. Поиск не переключён.',
+            } . PHP_EOL;
+        }
+        exit($verification === null || $verification === 'matched' ? 0 : 4);
+    }
+
+    throw new RuntimeException('Неизвестная область управления; используйте license, modules или search');
 } catch (Throwable $e) {
     CliRuntime::fail($e, $json, 'control_plane_error');
 }

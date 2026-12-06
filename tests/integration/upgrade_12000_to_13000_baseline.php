@@ -716,6 +716,27 @@ try {
     } catch (InvalidArgumentException) {
         // Курсор не может выйти за ширину ключа проекции.
     }
+    $init = $calendar->advanceSearchMetadataDraft($indexDb, $owner, 5, []);
+    $countDraft = static fn (): int => (int) $indexDb->fetchValue(
+        'SELECT COUNT(*) FROM workspace_search_metadata WHERE owner_user_id = :owner AND generation = 5',
+        [':owner' => $owner]
+    );
+    checkUpgrade($init === ['state' => ['phase' => 'seed', 'through' => $secondId, 'after' => 0], 'verification' => null]
+        && $countDraft() === 0, 'Начальное состояние черновика не должно записывать строки');
+    $step = $calendar->advanceSearchMetadataDraft($indexDb, $owner, 5, $init['state']);
+    checkUpgrade($step['state']['after'] === $secondId && $countDraft() === 1
+        && $calendar->advanceSearchMetadataDraft($indexDb, $owner, 5, $init['state']) === $step && $countDraft() === 1,
+        'Повтор сохранённого шага изменил курсор или число строк');
+    $next = $calendar->advanceSearchMetadataDraft($indexDb, $owner, 5, $step['state']);
+    checkUpgrade($next === ['state' => ['phase' => 'sweep', 'after' => null], 'verification' => null],
+        'Заполнение не перешло к проверке старых строк');
+    $verify = $calendar->advanceSearchMetadataDraft($indexDb, $owner, 5, $next['state']);
+    checkUpgrade($verify === ['state' => ['phase' => 'verify'], 'verification' => null]
+        && $calendar->advanceSearchMetadataDraft($indexDb, $owner, 5, $verify['state'])['verification'] === 'matched',
+        'Сверка не завершила проход восстановления');
+    $indexDb->execute("UPDATE calendar_events SET title = 'Записано позже' WHERE uid = :uid", [':uid' => $secondUid]);
+    checkUpgrade($calendar->advanceSearchMetadataDraft($indexDb, $owner, 5, $verify['state'])['verification'] === 'different',
+        'Результат сверки сохранился после изменения источника');
     $values = [];
     for ($i = 1; $i <= 501; $i++) {
         $uid = sprintf('00000000-0000-4000-8000-%012d', 2000 + $i);
