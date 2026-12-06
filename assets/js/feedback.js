@@ -42,6 +42,7 @@
 
     function ask({ title, message, input = false, initialValue = '', confirmText = 'Подтвердить', cancelText = 'Отмена', danger = false }) {
         return new Promise((resolve) => {
+            const trigger = document.activeElement;
             const root = ensureDialogRoot();
             root.replaceChildren();
             root.classList.remove('is-closing');
@@ -52,14 +53,18 @@
             dialog.className = 'wspace-dialog';
             dialog.setAttribute('role', 'dialog');
             dialog.setAttribute('aria-modal', 'true');
+            dialog.setAttribute('aria-labelledby', 'wspace-dialog-title');
+            dialog.setAttribute('aria-describedby', 'wspace-dialog-message');
 
             const heading = document.createElement('h2');
             heading.className = 'wspace-dialog__title';
+            heading.id = 'wspace-dialog-title';
             heading.textContent = title || 'Подтверждение';
             dialog.appendChild(heading);
 
             const text = document.createElement('p');
             text.className = 'wspace-dialog__message';
+            text.id = 'wspace-dialog-message';
             text.textContent = String(message || '');
             dialog.appendChild(text);
 
@@ -100,6 +105,7 @@
                 document.removeEventListener('keydown', onKeydown, true);
                 root.removeEventListener('mousedown', onBackdropMouseDown);
                 if (closeTimer !== null) window.clearTimeout(closeTimer);
+                if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
                 resolve(value);
             };
             const finish = (value) => {
@@ -112,11 +118,23 @@
                 root.classList.add('is-closing');
                 closeTimer = window.setTimeout(() => cleanup(value), 170);
             };
+            const first = field || cancel;
+            const last = confirmButton;
             const onKeydown = (event) => {
-                if (event.key === 'Escape') finish(input ? null : false);
-                if (event.key === 'Enter' && document.activeElement !== cancel) {
+                const focused = document.activeElement;
+                if (event.key === 'Escape') {
                     event.preventDefault();
-                    finish(input ? field.value : true);
+                    event.stopPropagation();
+                    finish(input ? null : false);
+                } else if (event.key === 'Tab') {
+                    const edge = event.shiftKey ? first : last;
+                    if (!dialog.contains(focused) || focused === edge) {
+                        event.preventDefault();
+                        (event.shiftKey ? last : first).focus();
+                    }
+                } else if (event.key === 'Enter' && field && focused === field) {
+                    event.preventDefault();
+                    finish(field.value);
                 }
             };
 
@@ -125,8 +143,11 @@
             root.addEventListener('mousedown', onBackdropMouseDown);
             document.addEventListener('keydown', onKeydown, true);
 
-            window.setTimeout(() => (field || confirmButton).focus(), 0);
-            if (field) field.select();
+            window.setTimeout(() => {
+                if (settled) return;
+                (field || (danger ? cancel : confirmButton)).focus();
+                if (field) field.select();
+            }, 0);
         });
     }
 
