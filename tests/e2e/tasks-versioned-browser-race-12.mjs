@@ -25,6 +25,7 @@ const php = [
 ].join('');
 const personalHtml = execFileSync(process.env.E2E_PHP_BINARY || 'php', ['-r', php], {encoding:'utf8'});
 const personalJs = await readFile('modules/tasks/assets/tasks-versioned-mutations.js', 'utf8');
+const personalPageJs = await readFile('modules/tasks/assets/tasks-page.js', 'utf8');
 const boardJs = await readFile('modules/tasks/assets/task-boards-versioned.js', 'utf8');
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -35,7 +36,7 @@ async function until(test, description) {
         await delay(20);
     }
 }
-async function setup(html, source) {
+async function setup(html, source, additionalSource = null) {
     const page = await browser.newPage({ viewport: { width: 390, height: 860 } });
     page.on('pageerror', e => errors.push(e.message));
     const requests = [];
@@ -57,6 +58,7 @@ async function setup(html, source) {
         window.wspace = {path: p => 'http://tasks.test' + p,
             navigation: {visit: async () => true}};
     });
+    if (additionalSource) await addWorkspaceScript(page, {content: additionalSource});
     await addWorkspaceScript(page, {content: source});
     async function respond(status, body) {
         await until(() => pending.length > 0, 'ответ сервера');
@@ -70,10 +72,27 @@ function current(title, version, status='pending') {
 }
 async function personal() {
     const {page, requests, respond} = await setup('<section class="tasks">' +
-        personalHtml + '</section>', personalJs);
+        personalHtml + '</section>', personalJs, personalPageJs);
     const task = page.locator('.task-item');
     const form = task.locator('.task-edit-form');
-    await page.evaluate(() => {document.querySelector('.task-edit-panel').hidden=false;});
+    const toggle = task.locator('.edit-task');
+    const panel = task.locator('.task-edit-panel');
+    const title = panel.getByRole('textbox', { name: 'Название', exact: true });
+    const focused = locator => locator.evaluate(el => el === document.activeElement);
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(await toggle.getAttribute('aria-controls'), await panel.getAttribute('id'));
+    assert.equal(await focused(title), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await panel.isHidden(), true);
+    assert.equal(await focused(toggle), true);
+    await page.keyboard.press('Space');
+    await panel.locator('.close-task-edit').focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await panel.isHidden(), true);
+    assert.equal(await focused(toggle), true);
+    await page.keyboard.press('Enter');
     async function submit(times=1) {
         await page.evaluate(n => {
             const form = document.querySelector('.task-edit-form');
@@ -94,8 +113,11 @@ async function personal() {
     await page.waitForFunction(() => document.querySelector('.task-item').dataset.version==='2' &&
         !document.querySelector('.task-item').hasAttribute('aria-busy'));
     assert.notEqual(await form.locator('input[name="command_id"]').inputValue(),firstCommand);
+    assert.equal(await panel.isHidden(), true);
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await focused(toggle), true);
 
-    await page.evaluate(() => {document.querySelector('.task-edit-panel').hidden=false;});
+    await toggle.click();
     await form.locator('input[name="title"]').fill('Устаревшие изменения');
     await submit(2);
     await until(() => requests.length === 2, 'версионный конфликт');

@@ -30,6 +30,7 @@ if (mb_strlen($displayDescription) > 200) {
 $dueDate = $formatDate($taskRow['due_date'] ?? '', 'd.m.Y H:i');
 $dueInput = $formatDate($taskRow['due_date'] ?? '', 'Y-m-d\TH:i');
 $createdAt = $formatDate($taskRow['created_at'] ?? '', 'd.m.Y H:i');
+$editorId = 'task-editor-' . $uid;
 ?>
 <div class="task-item task-priority-<?= $view->e($priority) ?>" data-task-id="<?= $view->e($uid) ?>" data-status="<?= $view->e($status) ?>" data-version="<?= $version ?>">
     <div class="task-header">
@@ -64,7 +65,8 @@ $createdAt = $formatDate($taskRow['created_at'] ?? '', 'd.m.Y H:i');
                 <option value="review" <?= $status === 'review' ? 'selected' : '' ?>>Проверка</option>
                 <option value="completed" <?= $status === 'completed' ? 'selected' : '' ?>>Завершено</option>
             </select>
-            <button type="button" class="btn-icon edit-task" data-task-id="<?= $view->e($uid) ?>" title="Редактировать"><i class="fa fa-edit" aria-hidden="true"></i></button>
+            <button type="button" class="btn-icon edit-task" data-task-id="<?= $view->e($uid) ?>" title="Редактировать"
+                aria-expanded="false" aria-controls="<?= $view->e($editorId) ?>"><i class="fa fa-edit" aria-hidden="true"></i></button>
             <form action="<?= $view->e($view->route('delete_task', ['uid' => $uid])) ?>" method="post" class="task-delete-form" data-confirm-message="Вы уверены, что хотите удалить эту задачу?" data-confirm-title="Удаление задачи" data-confirm-text="Удалить">
                 <?= $view->csrfInput() ?>
                 <input type="hidden" name="expected_version" value="<?= $version ?>">
@@ -142,12 +144,12 @@ $createdAt = $formatDate($taskRow['created_at'] ?? '', 'd.m.Y H:i');
         </ul>
     </div>
 
-    <div class="task-edit-panel" data-task-edit-panel="<?= $view->e($uid) ?>" hidden>
+    <div id="<?= $view->e($editorId) ?>" class="task-edit-panel" data-task-edit-panel="<?= $view->e($uid) ?>" hidden>
         <form action="<?= $view->e($view->route('update_task', ['uid' => $uid])) ?>" method="post" class="task-edit-form">
             <?= $view->csrfInput() ?>
             <input type="hidden" name="expected_version" value="<?= $version ?>">
             <input type="hidden" name="command_id" value="<?= $view->e($commandId('task-edit')) ?>">
-            <div class="form-group"><label>Название</label><input type="text" name="title" maxlength="255" required value="<?= $view->e($title) ?>"></div>
+            <div class="form-group"><label for="<?= $view->e($editorId) ?>-title">Название</label><input id="<?= $view->e($editorId) ?>-title" type="text" name="title" maxlength="255" required value="<?= $view->e($title) ?>"></div>
             <div class="form-group"><label>Описание</label><textarea name="description" rows="4" maxlength="10000"><?= $view->e($description) ?></textarea></div>
             <div class="form-row">
                 <div class="form-group">
