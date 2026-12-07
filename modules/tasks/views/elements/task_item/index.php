@@ -8,6 +8,7 @@ $availableCategories = isset($categories) && is_array($categories) ? $categories
 $uid = (string) ($taskRow['uid'] ?? '');
 $status = (string) ($taskRow['status'] ?? 'pending');
 $priority = (string) ($taskRow['priority'] ?? 'medium');
+$priorityLabels = ['low' => 'Низкий', 'medium' => 'Средний', 'high' => 'Высокий', 'urgent' => 'Срочный'];
 $title = (string) ($taskRow['title'] ?? '');
 $description = (string) ($taskRow['description'] ?? '');
 $version = max(1, (int) ($taskRow['version'] ?? 1));
@@ -37,7 +38,7 @@ $editorId = 'task-editor-' . $uid;
         <div class="task-title-section">
             <input type="checkbox" class="task-complete-toggle" <?= !empty($taskRow['archived_at']) ? 'disabled' : '' ?> <?= $status === 'completed' ? 'checked' : '' ?> data-task-id="<?= $view->e($uid) ?>" title="Отметить как выполненную">
             <h3 class="task-title<?= $status === 'completed' ? ' completed' : '' ?>"><?= $view->e($title) ?></h3>
-            <span class="task-priority-badge"><?= $view->e($priority) ?></span>
+            <span class="task-priority-badge"><?= $view->e($priorityLabels[$priority] ?? 'Не указан') ?></span>
         </div>
 
         <div class="task-actions">
@@ -165,10 +166,9 @@ $editorId = 'task-editor-' . $uid;
                 <div class="form-group">
                     <label>Приоритет</label>
                     <select name="priority">
-                        <option value="low" <?= $priority === 'low' ? 'selected' : '' ?>>Низкий</option>
-                        <option value="medium" <?= $priority === 'medium' ? 'selected' : '' ?>>Средний</option>
-                        <option value="high" <?= $priority === 'high' ? 'selected' : '' ?>>Высокий</option>
-                        <option value="urgent" <?= $priority === 'urgent' ? 'selected' : '' ?>>Срочный</option>
+                        <?php foreach ($priorityLabels as $value => $label): ?>
+                            <option value="<?= $view->e($value) ?>" <?= $priority === $value ? 'selected' : '' ?>><?= $view->e($label) ?></option>
+                        <?php endforeach; ?>
                     </select>
                 </div>
                 <div class="form-group"><label>Срок выполнения</label><input type="datetime-local" name="due_date" value="<?= $view->e($dueInput) ?>"></div>

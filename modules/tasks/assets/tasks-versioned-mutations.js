@@ -74,7 +74,15 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
         const description = task.querySelector('.task-edit-form textarea[name="description"]');
         if (description) description.value = current.description || '';
         const priority = task.querySelector('.task-edit-form select[name="priority"]');
-        if (priority && typeof current.priority === 'string') priority.value = current.priority;
+        const selectedPriority = priority && Array.from(priority.options).find(option => option.value === current.priority);
+        if (selectedPriority) {
+            priority.value = selectedPriority.value;
+            const badge = task.querySelector('.task-priority-badge');
+            if (badge) badge.textContent = selectedPriority.textContent.trim();
+            Array.from(priority.options).forEach(option => {
+                task.classList.toggle('task-priority-' + option.value, option === selectedPriority);
+            });
+        }
         const editStatus = task.querySelector('.task-edit-form select[name="status"]');
         if (editStatus && typeof current.status === 'string') editStatus.value = current.status;
         const dueDate = task.querySelector('.task-edit-form input[name="due_date"]');

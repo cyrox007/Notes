@@ -76,6 +76,9 @@ async function personal() {
     const task = page.locator('.task-item');
     const form = task.locator('.task-edit-form');
     const toggle = task.locator('.edit-task');
+    const badge = task.locator('.task-priority-badge');
+    assert.equal(await badge.textContent(), 'Средний');
+
     const panel = task.locator('.task-edit-panel');
     const title = panel.getByRole('textbox', { name: 'Название', exact: true });
     const focused = locator => locator.evaluate(el => el === document.activeElement);
@@ -101,6 +104,7 @@ async function personal() {
         }, times);
     }
     await form.locator('input[name="title"]').fill('Первое сохранение');
+    await form.locator('select[name="priority"]').selectOption('high');
     await submit(2);
     await until(() => requests.length === 1, 'первое сохранение');
     assert.equal(await task.getAttribute('aria-busy'),'true');
@@ -109,10 +113,15 @@ async function personal() {
     assert.ok(firstCommand);
     await delay(120);
     assert.equal(requests.length,1,'двойная отправка создала дубликат');
-    await respond(200,{success:true,version:2,current:current('Первое сохранение',2)});
+    await respond(200,{success:true,version:2,current:{...current('Первое сохранение',2),priority:'high'}});
     await page.waitForFunction(() => document.querySelector('.task-item').dataset.version==='2' &&
         !document.querySelector('.task-item').hasAttribute('aria-busy'));
     assert.notEqual(await form.locator('input[name="command_id"]').inputValue(),firstCommand);
+    assert.equal(requests[0].get('priority'), 'high');
+    assert.equal(await badge.textContent(), 'Высокий');
+    assert.match(await task.getAttribute('class'), /task-priority-high/);
+    assert.doesNotMatch(await task.getAttribute('class'), /task-priority-medium/);
+
     assert.equal(await panel.isHidden(), true);
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(await focused(toggle), true);
@@ -123,10 +132,15 @@ async function personal() {
     await until(() => requests.length === 2, 'версионный конфликт');
     await respond(409,{success:false,error:'version_conflict',
         message:'Задача изменена в другой вкладке',
-        current:current('Данные из второй вкладки',3,'in_progress')});
+        current:{...current('Данные из второй вкладки',3,'in_progress'),priority:'urgent'}});
     await page.waitForFunction(() => document.querySelector('.task-item').dataset.version==='3' &&
         !document.querySelector('.task-item').hasAttribute('aria-busy'));
     assert.equal(await task.locator('.task-title').textContent(),'Данные из второй вкладки');
+    assert.equal(await badge.textContent(), 'Срочный');
+    assert.equal(await form.locator('select[name="priority"]').inputValue(), 'urgent');
+    assert.match(await task.getAttribute('class'), /task-priority-urgent/);
+    assert.doesNotMatch(await task.getAttribute('class'), /task-priority-high/);
+
     assert.equal(await form.locator('input[name="title"]').inputValue(),'Данные из второй вкладки');
     assert.equal(await form.locator('input[name="expected_version"]').inputValue(),'3');
     assert.ok((await page.evaluate(() => window.__alerts)).length > 0);
