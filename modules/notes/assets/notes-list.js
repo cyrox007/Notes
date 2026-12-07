@@ -57,14 +57,36 @@ window.wspace.page.register('modules/notes/assets/notes-list.js', (pageScope) =>
             current.replaceWith(document.importNode(fresh, true));
         }
 
+        function personalLinks() {
+            return [...root.querySelectorAll('#personal .notes__name a[href]')];
+        }
+
+        function restoreListFocus(neighbors) {
+            const links = personalLinks();
+            const link = neighbors.map((href) => links.find((item) => item.href === href)).find(Boolean);
+            (link || links[0] || root.querySelector('.notes__create input[name="notename"]'))?.focus();
+        }
+
         async function deleteNote(form, button) {
             if (busyForms.has(form)) return;
             const message = form.dataset.confirmMessage || 'Вы уверены, что хотите удалить эту заметку?';
             if (!confirmAction(message)) return;
 
+            const row = form.closest('.notes__list_item');
+            const startedWithFocus = document.activeElement === button;
+            const links = personalLinks();
+            const position = links.indexOf(row?.querySelector('.notes__name a[href]'));
+            const neighbors = position < 0 ? [] : [links[position + 1]?.href, links[position - 1]?.href].filter(Boolean);
+            let focusMoved = false;
+            const trackFocus = (event) => {
+                if (event.target !== button && event.target !== document.body) focusMoved = true;
+            };
+            const canRestoreFocus = () => startedWithFocus && !focusMoved &&
+                (document.activeElement === button || document.activeElement === document.body);
+            document.addEventListener('focusin', trackFocus);
+
             busyForms.add(form);
             button.disabled = true;
-            const row = form.closest('.notes__list_item');
             const deletedAction = new URL(form.action, window.location.href).pathname;
             let deleted = false;
 
@@ -78,16 +100,23 @@ window.wspace.page.register('modules/notes/assets/notes-list.js', (pageScope) =>
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
                 const html = await response.text();
+                const restoreFocus = canRestoreFocus();
                 replaceNotesContent(html, response.url || window.location.href, deletedAction);
                 deleted = true;
+                if (restoreFocus) restoreListFocus(neighbors);
                 toast('Заметка удалена', 'success');
             } catch (error) {
                 const message = error instanceof Error ? error.message : 'Не удалось удалить заметку';
                 feedback?.inline?.(form, message, 'error');
                 toast(message, 'error');
             } finally {
+                document.removeEventListener('focusin', trackFocus);
                 busyForms.delete(form);
-                if (!deleted && button.isConnected) button.disabled = false;
+                if (!deleted && button.isConnected) {
+                    const restoreFocus = canRestoreFocus();
+                    button.disabled = false;
+                    if (restoreFocus) button.focus({ preventScroll: true });
+                }
                 if (deleted && row?.isConnected) {
                     row.remove();
                     ensurePersonalEmptyState();
