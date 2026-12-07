@@ -57,7 +57,12 @@ const pushStatusPath = (basePath === '/' ? '' : basePath) + '/api/notifications/
 const modules = [
   { path: '/notes/', selector: '.notes' },
   { path: '/tasks/', selector: '.tasks' },
-  { path: '/files/', selector: '.file-manager' },
+  {
+    path: '/files/',
+    selector: '.file-manager',
+    readySelector: '#file-manager-quota.file-manager__quota--ready',
+    errorSelector: '#file-manager-quota.file-manager__quota--error',
+  },
   { path: '/profile/', selector: '.profile' },
 ];
 
@@ -323,6 +328,15 @@ for (const scenario of scenarios) {
       }
       await page.locator(module.selector).waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('#main-content').waitFor({ state: 'visible', timeout: 15000 });
+      if (module.readySelector) {
+        // Не уходим со страницы сразу после появления оболочки: квота
+        // загружается штатным AJAX уже после открытия файлового менеджера.
+        const ready = page.locator(module.readySelector);
+        await ready.or(page.locator(module.errorSelector)).waitFor({ state: 'visible', timeout: 15000 });
+        if (!(await ready.isVisible())) {
+          throw new Error(scenario.name + ': ' + module.path + ' данные квоты не загрузились');
+        }
+      }
       await assertDocumentFits(page, scenario.name + ' ' + module.path);
     }
 
