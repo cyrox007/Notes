@@ -231,6 +231,24 @@ if ($composition === $expected) {
         . ']; not registered: [' . implode(', ', array_keys($extra)) . ']');
 }
 
+if ($messengerActive) {
+    $assets = array_column($routes, null, 'name');
+    foreach ([
+        'client/matrix-device-bootstrap.mjs' => 'messenger_e2ee_client_asset',
+        'sdk/index.mjs' => 'messenger_e2ee_sdk_asset',
+        'sdk/pkg/matrix_sdk_crypto_wasm_bg.js' => 'messenger_e2ee_sdk_package_asset',
+        'sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm' => 'messenger_e2ee_sdk_package_asset',
+    ] as $asset => $name) {
+        $route = $assets[$name] ?? null;
+        runtimeCompositionAssert($route !== null && $route['method'] === 'GET'
+            && preg_match(\Core\RouteTemplate::compile($route['path']), "/messenger/e2ee/{$asset}/") === 1,
+            "browser asset does not match the real router: {$asset}");
+        runtimeCompositionAssert(in_array(\App\Middlewares\LoginRequared::class, $route['middlewares'], true)
+            && in_array(\App\Middlewares\RequireMessengerUse::class, $route['middlewares'], true),
+            "browser asset lost Messenger ACL: {$asset}");
+    }
+}
+
 $routeControllers = [];
 foreach ($routes as $route) {
     $controller = $route['controller'][0] ?? null;

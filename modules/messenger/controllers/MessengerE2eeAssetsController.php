@@ -31,18 +31,18 @@ final class MessengerE2eeAssetsController extends Controller
 
     public function client(Request $request, string $filename): void
     {
-        $this->serve($filename, self::CLIENT_FILES, dirname(__DIR__) . '/crypto');
+        $this->serve($filename . '.mjs', self::CLIENT_FILES, dirname(__DIR__) . '/crypto');
     }
 
-    public function sdk(Request $request, string $filename): void
+    public function sdk(Request $request): void
     {
-        $this->serve($filename, ['index.mjs'], dirname(__DIR__) . '/crypto/sdk');
+        $this->serve('index.mjs', ['index.mjs'], dirname(__DIR__) . '/crypto/sdk');
     }
 
-    public function sdkPackage(Request $request, string $filename): void
+    public function sdkPackage(Request $request, string $extension): void
     {
         $this->serve(
-            $filename,
+            'matrix_sdk_crypto_wasm_bg.' . $extension,
             ['matrix_sdk_crypto_wasm_bg.js', 'matrix_sdk_crypto_wasm_bg.wasm'],
             dirname(__DIR__) . '/crypto/sdk/pkg'
         );

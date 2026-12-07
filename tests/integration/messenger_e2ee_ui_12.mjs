@@ -47,9 +47,9 @@ test('сервер отдаёт только локальные проверен
     assert.ok(assets.includes('dirname($path) !== $folder'));
     assert.ok(assets.includes('application/wasm'));
     assert.ok(assets.includes('Cross-Origin-Resource-Policy: same-origin'));
-    assert.ok(routes.includes("'/e2ee/client/{str:filename}'"));
-    assert.ok(routes.includes("'/e2ee/sdk/{str:filename}'"));
-    assert.ok(routes.includes("'/e2ee/sdk/pkg/{str:filename}'"));
+    assert.ok(routes.includes("'/e2ee/client/{str:filename}.mjs'"));
+    assert.ok(routes.includes("'/e2ee/sdk/index.mjs'"));
+    assert.ok(routes.includes("'/e2ee/sdk/pkg/matrix_sdk_crypto_wasm_bg.{str:extension}'"));
 });
 
 test('интерфейс не может переключать существующий обычный чат в защищённый',()=>{
