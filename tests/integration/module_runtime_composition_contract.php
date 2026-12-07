@@ -200,6 +200,37 @@ if ($composition === []) {
     runtimeCompositionAssert($routes !== [], 'active module composition registered no routes');
 }
 
+// The public contract covers the full bundled composition, not an individual installation.
+if ($composition === $expected) {
+    $registeredApi = [];
+    foreach ($routes as $route) {
+        if (!str_starts_with($route['path'], '/api/v1/')) {
+            continue;
+        }
+        $path = preg_replace('/\{(?:int|str):([A-Za-z_][A-Za-z0-9_]*)\}/', '{$1}', rtrim($route['path'], '/'));
+        $operation = $route['method'] . ' ' . $path;
+        runtimeCompositionAssert(!isset($registeredApi[$operation]), "duplicate API operation: {$operation}");
+        $registeredApi[$operation] = true;
+    }
+
+    $schema = json_decode((string) file_get_contents($root . '/docs/api/openapi-v1.json'), true, 512, JSON_THROW_ON_ERROR);
+    runtimeCompositionAssert(is_array($schema['paths'] ?? null), 'OpenAPI paths are missing');
+    $documentedApi = [];
+    foreach ($schema['paths'] as $path => $item) {
+        foreach (['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'] as $method) {
+            if (isset($item[$method])) {
+                $documentedApi[strtoupper($method) . ' ' . rtrim($path, '/')] = true;
+            }
+        }
+    }
+
+    $missing = array_diff_key($registeredApi, $documentedApi);
+    $extra = array_diff_key($documentedApi, $registeredApi);
+    runtimeCompositionAssert($missing === [] && $extra === [],
+        'OpenAPI route mismatch; missing: [' . implode(', ', array_keys($missing))
+        . ']; not registered: [' . implode(', ', array_keys($extra)) . ']');
+}
+
 $routeControllers = [];
 foreach ($routes as $route) {
     $controller = $route['controller'][0] ?? null;
