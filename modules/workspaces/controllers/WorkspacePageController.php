@@ -23,6 +23,10 @@ final class WorkspacePageController extends Controller
         $user = DatabaseManager::getInstance()->fetchOne(
             'SELECT id, uid, username, firstname, lastname, avatar FROM users WHERE id=:id LIMIT 1', [':id' => $actor]
         );
-        $this->render_template('@workspaces/index', ['user' => $user ?? []]);
+        $uid = $request->get('workspace');
+        $this->render_template('@workspaces/index', [
+            'user' => $user ?? [],
+            'initial_workspace_uid' => is_string($uid) && preg_match('/^[a-f0-9]{32}$/D', $uid) === 1 ? $uid : '',
+        ]);
     }
 }

@@ -8,12 +8,17 @@ use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
+use Core\WorkspaceSearchProvider;
 
 final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
 {
     public function moduleId(): string { return 'workspaces'; }
     public function boot(): void {}
-    public function capabilities(): array { return ['workspace.workspaces' => new WorkspaceService()]; }
+    public function capabilities(): array
+    {
+        $workspaces = new WorkspaceService();
+        return ['workspace.workspaces' => $workspaces, WorkspaceSearchProvider::CAPABILITY_PREFIX . 'workspaces' => $workspaces];
+    }
     public function registerRoutes(Router $router): void
     {
         $session = [ApiLoginRequired::class];

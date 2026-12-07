@@ -8,13 +8,15 @@ use App\Services\RolePolicyService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
 use Core\ORM;
+use Core\RouteTemplate;
 use Core\WorkspaceAccessProvider;
+use Core\WorkspaceSearchProvider;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
 
 /** Все изменения состава сериализуются строкой пространства, квитанция — в той же транзакции. */
-final class WorkspaceService implements WorkspaceAccessProvider
+final class WorkspaceService implements WorkspaceAccessProvider, WorkspaceSearchProvider
 {
     public function __construct(private ?DatabaseManager $db = null, private ?\Core\ModuleCapabilityRegistry $capabilities = null) {}
     private function db(): DatabaseManager { return $this->db ??= DatabaseManager::getInstance(); }
@@ -55,6 +57,57 @@ final class WorkspaceService implements WorkspaceAccessProvider
         }
         return ['uid' => $uid, 'name' => (string) $row['name'], 'version' => (int) $row['version'],
             'role' => $role, 'state' => $state];
+    }
+
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        $query = trim($query);
+        if ($query === '' || !mb_check_encoding($query, 'UTF-8')
+            || mb_strlen($query, 'UTF-8') > self::MAX_QUERY_LENGTH
+            || preg_match('/[\x00-\x1f\x7f]/', $query) === 1
+            || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный запрос поиска пространств');
+        }
+        return array_column($this->activeSearchScope($actor, 'w.uid')
+            ->whereContainsLiteral('w.name', $query)
+            ->orderBy('w.uid', 'DESC')->limit($limit)->rows(), 'uid');
+    }
+
+    public function resolveSearchResults(int $actor, array $uids): array
+    {
+        if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректный пакет поиска пространств');
+        }
+        $query = $this->activeSearchScope($actor, 'w.uid', 'w.name');
+        if ($uids === []) return [];
+        foreach ($uids as $uid) {
+            if (!is_string($uid)) throw new InvalidArgumentException('Некорректный идентификатор пространства');
+            $this->validateUid($uid);
+        }
+        $rows = $query->whereGroup(static function (ORM $matches) use ($uids): void {
+            foreach (array_unique($uids) as $uid) $matches->whereOR('w.uid', '=', $uid);
+        })->limit(self::MAX_CANDIDATES)->rows();
+        $result = [];
+        foreach ($rows as $row) {
+            $uid = $row['uid'];
+            $result[$uid] = ['uid' => $uid, 'title' => $row['name'],
+                'href' => RouteTemplate::normalize('/workspaces') . '?workspace=' . rawurlencode($uid)];
+        }
+        return $result;
+    }
+
+    private function activeSearchScope(int $actor, string ...$columns): ORM
+    {
+        (new PermissionService($this->db()))->requirePermission($actor, 'workspaces.use');
+        // Как в requireCurrentMembership: владелец или текущее членство; поиск только active.
+        return ORM::fromTable($this->db(), 'project_workspaces', 'w', ...$columns)
+            ->where('w.lifecycle_state', '=', 'active')
+            ->whereGroup(static function (ORM $access) use ($actor): void {
+                $access->where('w.owner_user_id', '=', $actor)
+                    ->whereExists('project_workspace_members', 'm', static function (ORM $membership) use ($actor): void {
+                        $membership->whereColumn('m.workspace_uid', '=', 'w.uid')->where('m.user_id', '=', $actor);
+                    }, or: true);
+            });
     }
 
     /** Клиент задаёт UID, чтобы потерянный ответ создания можно было безопасно повторить. */

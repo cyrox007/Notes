@@ -1161,7 +1161,8 @@ try {
         const form = workspace.locator('[data-workspace-link-form]');
         const link = workspace.locator('[data-workspace-link-items]').getByRole('link',{name:'Визуальная доска: '+title});
         const create = workspace.locator('[data-workspace-create]');
-        await create.locator('[name="name"]').fill('Пространство с визуальной доской '+stamp);
+        const workspaceTitle = 'Пространство %_ <тест> & '+stamp;
+        await create.locator('[name="name"]').fill(workspaceTitle);
         await create.getByRole('button',{name:'Создать'}).click();
         await form.waitFor();
         const workspaceUid = await workspace.locator('[data-workspace-uid]').textContent();
@@ -1256,6 +1257,25 @@ try {
             }
             assert.equal(await browserPage.evaluate(()=>window.ajaxDocumentMarker),browserPage===page?marker:guestMarker);
         };
+        const searchWorkspace = async (browserPage, visible) => {
+            const url = base+'/search/?'+new URLSearchParams({q:workspaceTitle,module:'workspaces'});
+            await browserPage.evaluate(href=>window.wspace.navigation.visit(href),url);
+            const search = browserPage.locator(searchSelector);
+            await search.waitFor();
+            if (visible) {
+                const found = search.locator('[data-search-result]').filter({hasText:workspaceTitle});
+                await found.waitFor();
+                const target = new URL(await found.getAttribute('href'),base);
+                assert.equal(target.pathname,new URL(base+'/workspaces/').pathname);
+                assert.equal(target.searchParams.get('workspace'),workspaceUid);
+                await found.click();
+                await browserPage.waitForFunction(title=>document.querySelector('[data-workspace-name]')?.textContent===title,workspaceTitle);
+            } else {
+                await search.locator('[data-search-empty]').waitFor();
+                assert.equal(await search.locator('[data-search-result]').count(),0);
+            }
+            assert.equal(await browserPage.evaluate(()=>window.ajaxDocumentMarker),browserPage===page?marker:guestMarker);
+        };
         const anon = await browser.newContext();
         const privateSearch = await anon.request.get(base+'/search/?q='+encodeURIComponent(title),{maxRedirects:0});
         assert.ok([302,303].includes(privateSearch.status()));
@@ -1267,7 +1287,10 @@ try {
         await page.waitForFunction(() => document.querySelector('.navbar__menu-button')?.getAttribute('aria-expanded') === 'false');
         await searchForBoard(page,true);
 
+        await searchWorkspace(page,true);
+        await searchWorkspace(guest,false);
         await membership('viewer');
+        await searchWorkspace(guest,true);
         assert.deepEqual((await links()).items,[]);
         await json(guest,boardApi+'/',404);
         await searchForBoard(guest,false);
@@ -1284,6 +1307,10 @@ try {
         await grantBoard();
         assert.equal((await links()).items[0].uid,boardUid);
         await membership(null);
+        await searchWorkspace(guest,false);
+        await guest.evaluate(href=>window.wspace.navigation.visit(href),base+'/workspaces/?workspace='+workspaceUid);
+        await guest.locator('[data-workspace-feedback]').getByText('Пространство не найдено или недоступно.',{exact:true}).waitFor();
+        assert.equal(await guest.locator('[data-workspace-detail]').isVisible(),false);
         await json(guest,workspaceApi+'/links/',404);
         assert.equal((await json(guest,boardApi+'/',200)).title,title,'Отзыв пространства не должен менять членство Boards');
         assert.deepEqual(await read(200),{api_version:'v1',uid:boardUid,title});

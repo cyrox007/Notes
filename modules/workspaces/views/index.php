@@ -6,6 +6,7 @@ declare(strict_types=1);
 ob_start();
 ?>
 <section class="ui-form" data-workspaces
+         data-workspace-initial="<?= $view->e($initial_workspace_uid ?? '') ?>"
          data-create-url="<?= $view->e($view->route('workspace_create')) ?>"
          data-show-url="<?= $view->e($view->route('workspace_show', ['uid' => 'WORKSPACE_UID'])) ?>"
          data-links-url="<?= $view->e($view->route('workspace_resource_links', ['uid' => 'WORKSPACE_UID'])) ?>"
