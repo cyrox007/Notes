@@ -455,6 +455,7 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
         const data = Object.fromEntries(new FormData(maintenanceForm)), key = JSON.stringify([uid, data]);
         if (pendingMaintenance?.key !== key) pendingMaintenance = {key, body:{...data, uid:id(), command_id:id()}};
         const button = maintenanceForm.querySelector('[type=submit]');
+        const restoreFocus = document.activeElement === button;
         busy = button.disabled = true;
         notify('Сохраняем работу или расход…');
         try {
@@ -471,6 +472,10 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             notify(error.message);
         } finally {
             busy = button.disabled = false;
+            if (restoreFocus && root.isConnected && selected?.vehicle.uid === uid
+                && document.activeElement === document.body && !button.closest('[hidden]')) {
+                button.focus({preventScroll: true});
+            }
         }
     }
     scope.listen(maintenanceForm, 'submit', event => { event.preventDefault(); void changeMaintenance(); });

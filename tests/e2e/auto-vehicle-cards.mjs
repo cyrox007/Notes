@@ -112,14 +112,49 @@ try {
         due_odometer_km:'10320', due_on:'2026-12-03', cost:'1200.50'})) {
         await maintenance.locator('[name='+key+']').fill(value);
     }
-    const [workSaved] = await Promise.all([
-        driver.waitForResponse(r => r.request().method()==='POST'
-            && new URL(r.url()).pathname.replace(/\/$/,'').endsWith('/maintenance')),
-        maintenance.getByRole('button',{name:'Записать работу или расход'}).click(),
-    ]);
-    assert.equal(workSaved.status(),200);
+    const maintenanceSubmit = maintenance.getByRole('button', {name:'Записать работу или расход'});
+    const maintenancePath = /\/api\/auto\/[^/]+\/maintenance\/?$/;
+    let attempts = 0;
+    let command;
+    const onMaintenance = async route => {
+        if (route.request().method() !== 'POST') return route.continue();
+        const body = route.request().postDataJSON();
+        attempts++;
+        if (attempts === 1) {
+            command = body;
+            return route.fulfill({status:503, json:{status:'error', message:'Временная ошибка сохранения'}});
+        }
+        assert.equal(body.command_id, command.command_id);
+        assert.equal(body.uid, command.uid);
+        await maintenance.locator('[name=title]').focus();
+        return route.continue();
+    };
+    await driver.route(maintenancePath, onMaintenance);
+    try {
+        await maintenanceSubmit.focus();
+        await maintenanceSubmit.press('Enter');
+        await driver.locator('[data-auto-feedback]').getByText('Временная ошибка сохранения').waitFor();
+        await driver.waitForFunction(() => {
+            const button = document.querySelector('[data-auto-maintenance-form] [type=submit]');
+            return button && !button.disabled;
+        });
+        assert.equal(await maintenanceSubmit.evaluate(button => button === document.activeElement), true,
+            'После ошибки фокус возвращается к кнопке сохранения');
+        assert.equal(await maintenance.locator('[name=title]').inputValue(), 'Фильтр ГБО');
+        const [workSaved] = await Promise.all([
+            driver.waitForResponse(r => r.request().method() === 'POST' && maintenancePath.test(new URL(r.url()).pathname)),
+            maintenanceSubmit.press('Enter'),
+        ]);
+        assert.equal(workSaved.status(), 200);
+        assert.equal(attempts, 2);
+    } finally {
+        await driver.unroute(maintenancePath, onMaintenance);
+    }
     const driverEntry = driver.locator('[data-auto-maintenance-rows]').getByText(/Фильтр ГБО/);
     await driverEntry.waitFor();
+    await driver.waitForFunction(() => !document.querySelector('[data-auto-maintenance-form] [type=submit]').disabled);
+    assert.equal(await maintenance.locator('[name=title]').evaluate(input => input === document.activeElement), true,
+        'Сохранение не перехватывает фокус, перенесённый пользователем');
     assert.match(await driverEntry.textContent(), /срок на 10320 км \(наступил\)/);
     assert.doesNotMatch(await driverEntry.textContent(), /1200\.5000/);
     await owner.locator('[data-auto-list]').getByRole('button',{name:'Тестовый автопарк'}).click();
