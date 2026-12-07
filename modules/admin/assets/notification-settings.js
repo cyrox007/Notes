@@ -8,6 +8,7 @@ window.wspace.page.register('modules/admin/assets/notification-settings.js', (pa
                 event.preventDefault();
                 const button = form.querySelector('[type="submit"]');
                 if (!button || button.disabled) return;
+                const wasFocused = document.activeElement === button;
                 button.disabled = true;
                 form.setAttribute('aria-busy', 'true');
                 feedback.hidden = false;
@@ -51,6 +52,9 @@ window.wspace.page.register('modules/admin/assets/notification-settings.js', (pa
                 } finally {
                     button.disabled = false;
                     form.removeAttribute('aria-busy');
+                    if (wasFocused && button.isConnected && document.activeElement === document.body) {
+                        button.focus({ preventScroll: true });
+                    }
                 }
             });
         });
