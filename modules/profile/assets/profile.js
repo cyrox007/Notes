@@ -4,6 +4,7 @@ pageScope.onInit( () => {
     const cardInfo = document.querySelector('.profile__card-info--data');
     const cardEdit = document.querySelector('.profile__card-info--edit');
     const closeEdit = document.getElementById('close');
+    let editTrigger = null;
 
     if (cardEdit && !cardEdit.id) {
         cardEdit.id = 'profile-account-settings';
@@ -17,8 +18,9 @@ pageScope.onInit( () => {
         });
     };
 
-    const showEdit = () => {
+    const showEdit = (trigger) => {
         if (!cardInfo || !cardEdit) return;
+        editTrigger = trigger;
         setEditButtonsState(true);
         cardInfo.classList.add('hidden');
         cardInfo.classList.remove('visible');
@@ -33,13 +35,14 @@ pageScope.onInit( () => {
         cardInfo.classList.remove('hidden');
         cardInfo.classList.add('visible');
         cardEdit.classList.remove('visible');
-        editButtons[0]?.focus({ preventScroll: true });
+        editTrigger?.focus();
+        editTrigger = null;
     };
 
     editButtons.forEach((button) => {
         button.addEventListener('click', (event) => {
             event.preventDefault();
-            showEdit();
+            showEdit(button);
         });
     });
 
