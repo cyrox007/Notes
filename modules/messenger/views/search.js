@@ -15,6 +15,7 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         searchButton.className = 'messenger-icon-button';
         searchButton.title = 'Поиск сообщений';
         searchButton.setAttribute('aria-label', 'Поиск сообщений');
+        searchButton.setAttribute('aria-haspopup', 'dialog');
         const searchIcon = document.createElement('i');
         searchIcon.className = 'fa fa-search';
         searchIcon.setAttribute('aria-hidden', 'true');
@@ -23,6 +24,7 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
 
         const dialog = document.createElement('dialog');
         dialog.className = 'messenger-dialog-modal';
+        dialog.setAttribute('aria-labelledby', 'messenger-search-heading');
 
         const surface = document.createElement('form');
         surface.method = 'dialog';
@@ -31,7 +33,8 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         const header = document.createElement('header');
         const headerCopy = document.createElement('div');
         const headerTitle = document.createElement('strong');
-        headerTitle.textContent = 'Поиск';
+        headerTitle.id = 'messenger-search-heading';
+        headerTitle.textContent = 'Поиск сообщений';
         const headerSubtitle = document.createElement('span');
         headerSubtitle.textContent = 'По сообщениям и чатам';
         headerCopy.append(headerTitle, headerSubtitle);
@@ -51,21 +54,24 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         input.type = 'search';
         input.className = 'messenger-search-modal__input';
         input.autocomplete = 'off';
+        input.autofocus = true;
         input.placeholder = 'Введите минимум 2 символа';
         input.setAttribute('aria-label', 'Поисковый запрос');
 
         const tabs = document.createElement('div');
         tabs.className = 'messenger-search-tabs';
+        tabs.setAttribute('role', 'group');
+        tabs.setAttribute('aria-label', 'Область поиска');
         const currentTab = document.createElement('button');
         currentTab.type = 'button';
         currentTab.className = 'messenger-search-tab';
         currentTab.textContent = 'В этом чате';
-        currentTab.setAttribute('aria-selected', 'true');
+        currentTab.setAttribute('aria-pressed', 'true');
         const globalTab = document.createElement('button');
         globalTab.type = 'button';
         globalTab.className = 'messenger-search-tab';
         globalTab.textContent = 'Во всех чатах';
-        globalTab.setAttribute('aria-selected', 'false');
+        globalTab.setAttribute('aria-pressed', 'false');
         tabs.append(currentTab, globalTab);
 
         const results = document.createElement('div');
@@ -79,6 +85,19 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         let mode = 'chat';
         let debounceTimer = null;
         let pendingLocate = null;
+        let returnFocus = true;
+
+        dialog.addEventListener('close', () => {
+            if (!returnFocus || !searchButton.isConnected) return;
+            const active = document.activeElement;
+            if (active && active !== document.body && !dialog.contains(active) && !active.closest('[inert]')) return;
+
+            // Выбор поиска на узком экране сворачивает панель действий.
+            const target = searchButton.closest('[inert]')
+                ? headerActions.querySelector('.messenger-chat-actions-toggle')
+                : searchButton;
+            target?.focus({ preventScroll: true });
+        });
 
         const showHint = (text) => {
             results.replaceChildren();
@@ -89,8 +108,8 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         };
 
         const updateTabs = () => {
-            currentTab.setAttribute('aria-selected', mode === 'chat' ? 'true' : 'false');
-            globalTab.setAttribute('aria-selected', mode === 'global' ? 'true' : 'false');
+            currentTab.setAttribute('aria-pressed', mode === 'chat' ? 'true' : 'false');
+            globalTab.setAttribute('aria-pressed', mode === 'global' ? 'true' : 'false');
             headerSubtitle.textContent = mode === 'chat'
                 ? `В чате «${app.currentDialog?.title || 'Диалог'}»`
                 : 'По сообщениям и чатам';
@@ -147,12 +166,12 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
                 app.showToast('Сначала выберите диалог');
                 return;
             }
+            returnFocus = true;
             mode = 'chat';
             input.value = '';
             updateTabs();
             showHint('Введите минимум 2 символа');
             if (!dialog.open) window.wspace.modalMotion.openDialog(dialog);
-            requestAnimationFrame(() => input.focus());
         });
 
         const resultAvatar = (title) => app.createAvatar(title || '?', 'messenger-avatar messenger-avatar--small');
@@ -165,6 +184,7 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         };
 
         const openDialogResult = (dialogUid) => {
+            returnFocus = false;
             window.wspace.modalMotion.closeDialog(dialog);
             app.openDialog(dialogUid);
         };
@@ -179,6 +199,7 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
                 message_id: messageId,
                 targeted_load_requested: false
             };
+            returnFocus = false;
             window.wspace.modalMotion.closeDialog(dialog);
             app.openDialog(message.dialog_uid);
         };
