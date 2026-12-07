@@ -1228,6 +1228,45 @@ foreach (['', 'test_'] as $prefix) {
         $uid = str_repeat('a',32);
         wsAssert($service->create(1,$uid,'Проект','create-project-001')['version'] === 1,'Создание');
         wsAssert($service->create(1,$uid,'Проект','create-project-001')['replayed'] === true,'Повтор создания');
+        $searchProjects = [
+            md5('ws-search-active-owned') => [1, 'Поиск %_ свой', 'active'],
+            md5('ws-search-active-member') => [2, 'Поиск %_ участник', 'active'],
+            md5('ws-search-active-foreign') => [3, 'Поиск %_ чужой', 'active'],
+            md5('ws-search-archived') => [1, 'Поиск %_ архив', 'archived'],
+            md5('ws-search-deleted') => [1, 'Поиск %_ удалён', 'deleted'],
+            md5('ws-search-nonliteral') => [1, 'Поиск XX другой', 'active'],
+        ];
+        [$searchOwned,$searchMember,$searchForeign,$searchArchived,$searchDeleted] = array_keys($searchProjects);
+        $insertSearch = $pdo->prepare('INSERT INTO project_workspaces(uid,owner_user_id,name,lifecycle_state) VALUES(?,?,?,?)');
+        foreach ($searchProjects as $projectUid => $fixture) $insertSearch->execute([$projectUid, ...$fixture]);
+        $service->changeMember(2,$searchMember,1,'viewer',1,'search-member-grant');
+        $searchExpected = [$searchOwned,$searchMember];
+        rsort($searchExpected);
+        wsAssert($service->searchCandidateIds(1,'Поиск %_',50) === $searchExpected
+            && $service->searchCandidateIds(1,'Поиск %_',1) === [$searchExpected[0]], 'Буквальный ограниченный поиск пространств');
+        $foundSpaces = $service->resolveSearchResults(1,[$searchOwned,$searchMember,$searchForeign,$searchArchived,$searchDeleted]);
+        ksort($foundSpaces);
+        $visibleSpaces = [
+            $searchOwned => ['uid'=>$searchOwned,'title'=>'Поиск %_ свой','href'=>'/workspaces/?workspace='.$searchOwned],
+            $searchMember => ['uid'=>$searchMember,'title'=>'Поиск %_ участник','href'=>'/workspaces/?workspace='.$searchMember],
+        ];
+        ksort($visibleSpaces);
+        wsAssert($foundSpaces === $visibleSpaces, 'Выдача не включает чужие, архив и корзину');
+        $pdo->prepare('UPDATE project_workspaces SET name=? WHERE uid=?')->execute(['Новое название',$searchOwned]);
+        wsAssert($service->resolveSearchResults(1,[$searchOwned]) === [
+            $searchOwned => ['uid'=>$searchOwned,'title'=>'Новое название','href'=>'/workspaces/?workspace='.$searchOwned],
+        ], 'Берётся текущее название');
+        $service->changeMember(2,$searchMember,1,null,2,'search-member-revoke');
+        wsAssert($service->resolveSearchResults(1,[$searchMember]) === []
+            && $service->searchCandidateIds(1,'Поиск %_',50) === [], 'Повторная проверка не выдаёт отозванное членство');
+        $pdo->exec('UPDATE users SET is_active=0 WHERE id=1');
+        wsDenied(fn() => $service->searchCandidateIds(1,'Новое',50));
+        wsDenied(fn() => $service->resolveSearchResults(1,[$searchOwned]));
+        $pdo->exec('UPDATE users SET is_active=1 WHERE id=1');
+        $deleteSearch = $pdo->prepare('DELETE FROM project_workspaces WHERE uid=?');
+        foreach (array_keys($searchProjects) as $projectUid) $deleteSearch->execute([$projectUid]);
+        echo "[OK] Поиск рабочих пространств: имена, ACL, отзыв; DBPREFIX=" . $prefix . PHP_EOL;
+
         wsDenied(fn() => $service->requireWorkspaceAccess(2,$uid));
         $service->changeMember(1,$uid,2,'manager',1,'member-add-002');
         $service->changeMember(1,$uid,3,'manager',2,'member-add-003');

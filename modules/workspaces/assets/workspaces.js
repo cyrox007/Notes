@@ -569,4 +569,9 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
     });
 
     fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
+    const initialUid = root.dataset.workspaceInitial;
+    if (/^[a-f0-9]{32}$/.test(initialUid || '')) {
+        open.elements.uid.value = initialUid;
+        open.requestSubmit();
+    }
 });
