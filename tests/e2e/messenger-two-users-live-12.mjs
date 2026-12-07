@@ -46,6 +46,34 @@ async function displayed(page, text) {
         .first().waitFor({ timeout: 30000 });
 }
 
+async function assertKeyboardSearch(page) {
+    const original = page.viewportSize();
+    const menu = page.getByRole('button', { name: 'Действия с чатом', exact: true });
+    const opener = page.getByRole('button', { name: 'Поиск сообщений', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Поиск сообщений', exact: true });
+    const input = dialog.getByRole('searchbox', { name: 'Поисковый запрос' });
+    const scope = dialog.getByRole('group', { name: 'Область поиска' });
+    for (const width of [390, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        const compact = width === 390;
+        await menu.waitFor({ state: compact ? 'visible' : 'hidden' });
+        if (compact) await menu.press('Enter');
+        await opener.press('Enter');
+        await input.waitFor();
+        assert.equal(await input.evaluate(el => el === document.activeElement), true);
+        await scope.getByRole('button', { name: 'В этом чате', pressed: true }).waitFor();
+        await scope.getByRole('button', { name: 'Во всех чатах', pressed: false }).press('Space');
+        await scope.getByRole('button', { name: 'Во всех чатах', pressed: true }).waitFor();
+        if (compact) await page.keyboard.press('Escape');
+        else await dialog.getByRole('button', { name: 'Закрыть поиск', exact: true }).press('Enter');
+        await dialog.waitFor({ state: 'hidden' });
+        const restoreLabel = compact ? 'Действия с чатом' : 'Поиск сообщений';
+        await page.waitForFunction(label => document.activeElement?.getAttribute('aria-label') === label, restoreLabel);
+    }
+    await page.setViewportSize(original);
+    console.log('[OK] Поиск Messenger: имя окна, выбор области и возврат фокуса на 390/1440 px');
+}
+
 async function reloadAndVerifyHistory(selected, messages) {
     // Match the database browser test: reload each real session and wait for
     // app state, not for incidental assets across two concurrent reloads.
@@ -133,6 +161,7 @@ try {
     await displayed(bob, second);
     await displayed(alice, second);
     console.log('[OK] Двусторонний обмен подтверждён');
+    await assertKeyboardSearch(alice);
 
     if (textOnly) {
         const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
