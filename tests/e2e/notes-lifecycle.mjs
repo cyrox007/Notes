@@ -227,7 +227,7 @@ try {
   const listSentinel = `list-ajax-${stamp}`;
   await notesRoot.evaluate((element, value) => { element.dataset.ajaxSentinel = value; }, listSentinel);
 
-  const deleteRow = ownerPage.locator('.notes__list_item').filter({ hasText: updatedName });
+  const deleteRow = ownerPage.locator('#personal .notes__list_item').filter({ hasText: updatedName });
   await deleteRow.waitFor({ state: 'visible', timeout: 10000 });
   const deleteAction = await deleteRow.locator('.notes__delete-form').getAttribute('action');
   if (!deleteAction) throw new Error('У формы удаления отсутствует маршрут');
@@ -236,14 +236,26 @@ try {
     const url = new URL(response.url());
     return url.origin === origin && url.pathname === deletePath && response.request().method() === 'POST';
   }, { timeout: 15000 });
+  const expectedFocus = await deleteRow.evaluate((element) => {
+    const links = [...element.closest('#personal').querySelectorAll('.notes__name a[href]')];
+    const index = links.indexOf(element.querySelector('.notes__name a[href]'));
+    return [links[index + 1]?.href, links[index - 1]?.href].filter(Boolean);
+  });
   const deleteDialogPromise = acceptNextDialog(ownerPage, 'Вы уверены, что хотите удалить эту заметку?');
-  await deleteRow.locator('.notes__btn--delete').click();
+  await deleteRow.locator('.notes__btn--delete').focus();
+  await ownerPage.keyboard.press('Enter');
   await deleteDialogPromise;
   const deleteResponse = await deleteResponsePromise;
   if (deleteResponse.status() >= 400) {
     throw new Error(`AJAX-удаление заметки завершилось с HTTP ${deleteResponse.status()}`);
   }
   await deleteRow.waitFor({ state: 'detached', timeout: 15000 });
+  await ownerPage.waitForFunction((neighbors) => {
+    const links = [...document.querySelectorAll('#personal .notes__name a[href]')];
+    const target = neighbors.map((href) => links.find((item) => item.href === href)).find(Boolean) ||
+      links[0] || document.querySelector('.notes__create input[name="notename"]');
+    return target && document.activeElement === target;
+  }, expectedFocus, { timeout: 5000 });
 
   if ((await notesRoot.getAttribute('data-ajax-sentinel')) !== listSentinel) {
     throw new Error('Удаление заметки вызвало полную перезагрузку списка Notes');
@@ -251,7 +263,7 @@ try {
   if (ownerPage.url() !== listUrl) {
     throw new Error(`AJAX-удаление изменило URL списка Notes: ${ownerPage.url()}`);
   }
-  if (await ownerPage.locator('.notes__list_item').filter({ hasText: updatedName }).count()) {
+  if (await ownerPage.locator('#personal .notes__list_item').filter({ hasText: updatedName }).count()) {
     throw new Error('Deleted note is still visible in the personal Notes list');
   }
 
