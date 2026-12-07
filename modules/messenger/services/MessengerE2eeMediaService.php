@@ -84,7 +84,7 @@ final class MessengerE2eeMediaService
              INNER JOIN users u ON u.id = member.user_id AND u.is_active = 1
              INNER JOIN dialogs d ON d.id = a.dialog_id AND d.encryption_mode = \'e2ee\'
              WHERE a.uid = :uid
-               AND (a.event_id IS NOT NULL OR a.uploader_user_id = :user)
+               AND (a.event_id IS NOT NULL OR a.uploader_user_id = member.user_id)
              LIMIT 1',
             [':uid'=>$uid, ':user'=>$userId]
         );
