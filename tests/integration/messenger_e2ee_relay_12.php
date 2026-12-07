@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/core/DatabaseManager.php';
 require_once dirname(__DIR__, 2) . '/core/SessionSecurity.php';
+require_once dirname(__DIR__, 2) . '/core/PrivateStoragePath.php';
 require_once dirname(__DIR__, 2) . '/modules/messenger/services/MessengerE2eeIdentity.php';
 require_once dirname(__DIR__, 2) . '/modules/messenger/services/MessengerE2eeMediaService.php';
 require_once dirname(__DIR__, 2) . '/modules/messenger/services/MessengerE2eeRelayService.php';
 
 use App\Services\MessengerE2eeRelayService;
 use App\Services\MessengerE2eeIdentity;
+use App\Services\MessengerE2eeMediaService;
 use Core\DatabaseManager;
 
 /** Сквозные проверки БД: одноразовые ключи, владение, идемпотентность и отзыв. */
@@ -37,7 +39,11 @@ $db = new PDO(
     'mysql:host=' . $host . ';port=' . $port . ';dbname=' . $dbname . ';charset=utf8mb4',
     getenv('DBUSER') ?: 'root',
     getenv('DBPASS') ?: '',
-    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]
+    [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES => false,
+    ]
 );
 
 $db->exec('CREATE TABLE users (id INT NOT NULL PRIMARY KEY, uid CHAR(36) NOT NULL UNIQUE, is_active TINYINT NOT NULL DEFAULT 1, auth_session_epoch INT UNSIGNED NOT NULL DEFAULT 1) ENGINE=InnoDB');
@@ -215,13 +221,42 @@ assertRelay(count($service->roomEvents(2, $dialogUid, $storedEvents[0]['id'])) =
 
 // Новый шифротекст вложения без имени/ключа: привязка внутри транзакции.
 $fileUid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+$privateRoot = sys_get_temp_dir() . '/notes-e2ee-relay-' . bin2hex(random_bytes(12));
+$fileDir = $privateRoot . '/messenger-e2ee';
+$cipherFile = $fileDir . '/fixture.bin';
+assertRelay(mkdir($fileDir, 0700, true), 'создано одноразовое приватное хранилище');
+register_shutdown_function(static function () use ($cipherFile, $fileDir, $privateRoot): void {
+    if (is_file($cipherFile)) {
+        unlink($cipherFile);
+    }
+    rmdir($fileDir);
+    $log = $privateRoot . '/logs/service-events.jsonl';
+    if (is_file($log)) {
+        unlink($log);
+    }
+    if (is_dir(dirname($log))) {
+        rmdir(dirname($log));
+    }
+    rmdir($privateRoot);
+});
+putenv('PRIVATE_STORAGE_PATH=' . $privateRoot);
+$cipherFixture = random_bytes(33);
+assertRelay(file_put_contents($cipherFile, $cipherFixture) === 33, 'записаны тестовые данные');
+$media = new MessengerE2eeMediaService(DatabaseManager::forConnection($db));
 $db->prepare('INSERT INTO messenger_e2ee_attachments
     (uid, dialog_id, uploader_user_id, stored_path, size) VALUES (?, ?, ?, ?, ?)')
-    ->execute([$fileUid, 7, 1, '/example/encrypted.bin', 33]);
+    ->execute([$fileUid, 7, 1, $cipherFile, strlen($cipherFixture)]);
+assertRelay($media->download(1, $fileUid)['size'] === 33,
+    'отправитель читает своё вложение до привязки при нативном PDO');
+mustReject(fn () => $media->download(2, $fileUid), 'получатель ждёт привязки вложения к событию');
 $fileTransaction = 'room_with_attachment_00001';
 $service->sendRoomEvent(1, 'device_001', $dialogUid, $fileTransaction, $encryptedRoom, [$fileUid]);
 $attached = $db->query("SELECT event_id FROM messenger_e2ee_attachments WHERE uid='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'")->fetchColumn();
 assertRelay((int)$attached > 0, 'зашифрованное вложение связано с событием');
+$downloaded = $media->download(2, $fileUid);
+assertRelay($downloaded['size'] === 33 && file_get_contents($downloaded['path']) === $cipherFixture,
+    'получатель после привязки читает только сохранённый шифротекст');
+mustReject(fn () => $media->download(3, $fileUid), 'посторонний не получает шифротекст');
 $service->sendRoomEvent(1, 'device_001', $dialogUid, $fileTransaction, $encryptedRoom, [$fileUid]);
 mustReject(fn () => $service->sendRoomEvent(1, 'device_001', $dialogUid, $fileTransaction, $encryptedRoom), 'нельзя убрать вложение повтором');
 mustReject(fn () => $service->sendRoomEvent(1, 'device_001', $dialogUid, 'room_with_attachment_00002', $encryptedRoom, [$fileUid]), 'нельзя прикрепить файл к другому сообщению');
