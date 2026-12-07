@@ -36,7 +36,11 @@ function instrument(page) {
   });
   page.on('response', (response) => {
     const url = new URL(response.url());
-    if (url.origin === origin && response.status() >= 400 && !url.pathname.includes('/api/calendar/events/')) {
+    const injectedSaveFailure = response.status() === 503
+      && response.request().method() === 'POST'
+      && response.url() === `${baseUrl}/api/calendar/events`
+      && response.headers()['x-calendar-test-fixture'] === 'save-unavailable';
+    if (!injectedSaveFailure && url.origin === origin && response.status() >= 400 && !url.pathname.includes('/api/calendar/events/')) {
       unexpectedHttpErrors.push(`${response.status()} ${url.pathname}`);
     }
   });
@@ -212,6 +216,21 @@ try {
   if (!(await reminderInput.isChecked())) {
     throw new Error('Напоминание за 15 минут не выбралось через видимый переключатель');
   }
+
+  stage('фокус после временного сбоя сохранения');
+  await alicePage.route(`${baseUrl}/api/calendar/events`, async (route) => {
+    assert.equal(route.request().method(), 'POST');
+    await route.fulfill({
+      status: 503,
+      headers: { 'X-Calendar-Test-Fixture': 'save-unavailable' },
+      json: { message: 'Временная недоступность стенда' },
+    });
+  }, { times: 1 });
+  const saveButton = editor.locator('[data-calendar-save]');
+  await saveButton.press('Enter');
+  await editor.getByText('Временная недоступность стенда', { exact: true }).waitFor();
+  await alicePage.waitForFunction(() => document.activeElement?.matches('[data-calendar-save]'));
+  assert.equal(await editor.locator('[data-field="title"]').inputValue(), title);
 
   const createRequest = alicePage.waitForResponse((response) => {
     const url = new URL(response.url());
