@@ -298,18 +298,37 @@ window.wspace.page.register('modules/tasks/assets/tasks-page.js', (pageScope) =>
             });
         });
 
-        root.querySelectorAll('.edit-task').forEach((button) => {
+        function setTaskEditor(task, open, restoreFocus = true) {
+            const panel = task?.querySelector('[data-task-edit-panel]');
+            const trigger = task?.querySelector('.edit-task');
+            if (!panel || !trigger) return false;
+            panel.hidden = !open;
+            trigger.setAttribute('aria-expanded', String(open));
+            if (open) panel.querySelector('input[name="title"]')?.focus();
+            else if (restoreFocus) trigger.focus({ preventScroll: true });
+            return true;
+        }
+
+        root.querySelectorAll('.edit-task').forEach(button => {
             button.addEventListener('click', () => {
-                const panel = document.querySelector(`[data-task-edit-panel="${CSS.escape(button.dataset.taskId)}"]`);
-                if (panel) panel.hidden = !panel.hidden;
+                const task = taskItemFor(button);
+                const panel = task?.querySelector('[data-task-edit-panel]');
+                if (panel) setTaskEditor(task, panel.hidden);
             });
         });
 
-        root.querySelectorAll('.close-task-edit').forEach((button) => {
-            button.addEventListener('click', () => {
-                const panel = document.querySelector(`[data-task-edit-panel="${CSS.escape(button.dataset.taskId)}"]`);
-                if (panel) panel.hidden = true;
-            });
+        root.querySelectorAll('.close-task-edit').forEach(button => {
+            button.addEventListener('click', () => setTaskEditor(taskItemFor(button), false));
+        });
+
+        root.addEventListener('keydown', event => {
+            if (event.defaultPrevented || event.isComposing || event.key !== 'Escape') return;
+            const panel = event.target instanceof Element && event.target.closest('[data-task-edit-panel]');
+            if (panel && !panel.hidden && setTaskEditor(taskItemFor(panel), false)) event.preventDefault();
+        });
+
+        root.addEventListener('tasks:editor-saved', event => {
+            if (setTaskEditor(taskItemFor(event.target), false, event.detail.restoreFocus)) event.preventDefault();
         });
 
         root.addEventListener('click', async (event) => {

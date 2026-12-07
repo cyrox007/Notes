@@ -232,6 +232,7 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
         const params = new URLSearchParams(new FormData(form));
         params.set('expected_version', String(taskVersion(task) || form.querySelector('input[name="expected_version"]')?.value || ''));
 
+        const editorHadFocus = form.contains(document.activeElement);
         pendingTasks.add(task);
         task.setAttribute('aria-busy', 'true');
         saveState(task, 'saving');
@@ -252,7 +253,13 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
                 return;
             }
             const panel = task.querySelector('.task-edit-panel');
-            if (panel) panel.hidden = true;
+            if (panel) {
+                const focus = document.activeElement;
+                const restoreFocus = editorHadFocus && (form.contains(focus) || focus === document.body);
+                if (task.dispatchEvent(new CustomEvent('tasks:editor-saved', {
+                    bubbles: true, cancelable: true, detail: { restoreFocus },
+                }))) panel.hidden = true;
+            }
             replaceCommandId(form, action);
         }).catch((error) => {
             const conflict = handleMutationError(task, error, 'Не удалось сохранить задачу');
