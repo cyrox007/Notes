@@ -318,6 +318,8 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
         const uid = fields.uid.value.trim();
         const method = uid ? 'PUT' : 'POST';
         const url = uid ? `${apiRoot()}/${encodeURIComponent(uid)}` : apiRoot();
+        const active = document.activeElement;
+        const restoreFocus = active instanceof HTMLElement && form.contains(active);
         setFormBusy(true);
         try {
             const response = await requestJson(url, {
@@ -332,6 +334,11 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
             showFeedback(formFeedback, message(error, 'Не удалось сохранить событие.'));
         } finally {
             setFormBusy(false);
+            if (restoreFocus && state.editorOpen && root.isConnected && form.contains(active)
+                && document.activeElement === document.body && !active.matches(':disabled')
+                && !active.closest('[hidden]')) {
+                active.focus({preventScroll: true});
+            }
         }
     }
 
