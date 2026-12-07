@@ -1167,6 +1167,39 @@ try {
         await form.waitFor();
         const workspaceUid = await workspace.locator('[data-workspace-uid]').textContent();
         const workspaceApi = base+'/api/workspaces/'+workspaceUid;
+        const openInput = workspace.locator('[data-workspace-open] [name="uid"]');
+        const openButton = workspace.locator('[data-workspace-open] button[type="submit"]');
+        const sidebar = page.locator('.sidebar__menu [data-nav-key="boards"]');
+        const showApi = url => url.pathname.replace(/\/$/, '') === new URL(workspaceApi).pathname;
+        const busy = state => workspace.locator('xpath=self::*[@aria-busy="' + state + '"]').waitFor();
+        for (const [width, moveFocus] of [[390, false], [1280, true]]) {
+            await page.setViewportSize({width,height:844});
+            let release;
+            const gate = new Promise(resolve => { release = resolve; });
+            await page.route(showApi, async route => {
+                await gate;
+                await route.fulfill({status:503, contentType:'application/json', body:'{}'});
+            }, {times:1});
+            assert.equal(await openInput.inputValue(), workspaceUid);
+            await openButton.focus();
+            await openButton.press('Enter');
+            try {
+                await busy('true');
+                assert.equal(await openButton.isDisabled(), true);
+                if (moveFocus) await sidebar.focus();
+            } finally { release(); }
+            await busy('false');
+            assert.match(await workspace.locator('[data-workspace-feedback]').textContent(), /не подтвердил/);
+            const expected = moveFocus ? sidebar : openButton;
+            assert.equal(await expected.evaluate(el => el === document.activeElement), true,
+                'Workspaces: submit lost focus or application stole manually moved focus');
+            await openButton.focus();
+            await openButton.press('Enter');
+            await busy('false');
+            await form.waitFor();
+            assert.equal(await openButton.evaluate(el => el === document.activeElement), true);
+            assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
+        }
         await form.locator('[name="type"]').selectOption('visual_board');
         await form.locator('[name="target"]').fill(focus);
         await form.getByRole('button',{name:'Связать'}).click();

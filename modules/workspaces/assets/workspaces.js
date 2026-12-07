@@ -129,6 +129,8 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
 
     async function run(operation) {
         if (root.getAttribute('aria-busy') === 'true') return;
+        const active = document.activeElement;
+        const restoreFocus = active instanceof HTMLElement && fieldsets.includes(active.closest('fieldset'));
         root.setAttribute('aria-busy', 'true');
         fieldsets.forEach((fieldset) => { fieldset.disabled = true; });
         feedback.textContent = 'Загрузка…';
@@ -141,6 +143,10 @@ window.wspace.page.register('modules/workspaces/assets/workspaces.js', (scope) =
         } finally {
             fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
             root.setAttribute('aria-busy', 'false');
+            if (restoreFocus && root.isConnected && root.contains(active) && document.activeElement === document.body
+                && !active.matches(':disabled') && !active.closest('[hidden]')) {
+                active.focus({preventScroll: true});
+            }
         }
     }
 
