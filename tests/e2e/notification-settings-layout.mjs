@@ -89,6 +89,56 @@ try {
         await page.waitForURL('**/admin/notifications');
         await page.waitForFunction(() => !!document.querySelector('[data-notification-administration]') && !document.documentElement.classList.contains('workspace-navigating'));
         await checkLayout();
+        if (theme === 'light' && (width === 390 || width === 1440)) {
+            await page.addScriptTag({ url: origin + '/modules/admin/assets/notification-settings.js' });
+            const button = page.getByRole('button', { name: 'Отправить пробное письмо' });
+            const form = page.locator('[data-notification-ajax-form]').filter({ has: button });
+            const feedback = page.locator('[data-notification-feedback]');
+            const other = page.locator('input[name="host"]');
+            const action = await form.evaluate(element => element.action);
+            const scenarios = [{ error: false, moved: false }, { error: true, moved: false }, { error: true, moved: true }];
+            let requests = 0;
+            for (const [index, scenario] of scenarios.entries()) {
+                let allowResponse;
+                const hold = new Promise(resolve => { allowResponse = resolve; });
+                let observed;
+                const received = new Promise(resolve => { observed = resolve; });
+                await page.route(action, async route => {
+                    requests++;
+                    observed();
+                    await hold;
+                    if (scenario.error) {
+                        await route.abort('failed');
+                    } else {
+                        await route.fulfill({ json: { status: 'ok', message: 'Тестовый ответ, отправки не было.' } });
+                    }
+                }, { times: 1 });
+                await button.focus();
+                await page.keyboard.press('Enter');
+                await received;
+                try {
+                    assert.equal(await button.isDisabled(), true);
+                    assert.equal(await form.getAttribute('aria-busy'), 'true');
+                    assert.equal(await feedback.getAttribute('data-state'), 'loading');
+                    await form.evaluate(element => element.requestSubmit());
+                    assert.equal(requests, index + 1);
+                    if (scenario.moved) await other.focus();
+                } finally {
+                    allowResponse();
+                }
+                await page.waitForFunction(() => {
+                    const state = document.querySelector('[data-notification-feedback]')?.dataset.state;
+                    return state === 'success' || state === 'error';
+                });
+                assert.equal(await feedback.getAttribute('data-state'), scenario.error ? 'error' : 'success');
+                assert.equal(await button.isEnabled(), true);
+                assert.equal(await form.getAttribute('aria-busy'), null);
+                const expectedFocus = scenario.moved ? other : button;
+                assert.equal(await expectedFocus.evaluate(element => element === document.activeElement), true,
+                    `Keyboard focus after ${scenario.error ? 'network error' : 'success'} at ${width}px`);
+            }
+            assert.equal(requests, scenarios.length);
+        }
         if (process.env.E2E_SCREENSHOT_DIR) {
             mkdirSync(process.env.E2E_SCREENSHOT_DIR, { recursive: true });
             await page.screenshot({ path: resolve(process.env.E2E_SCREENSHOT_DIR, `notifications-${theme}-${width}.png`), fullPage: true });
