@@ -115,13 +115,17 @@ export async function handleToDevice(machine, request, senderDeviceId, dialogUid
                 || !envelope?.sender_key || !envelope?.ciphertext) {
                 throw new Error('Запрос содержит незашифрованный пакет');
             }
+            // Matrix WASM добавляет идентификатор доставки. В Notes повтор
+            // защищает transaction_id; сервер принимает только поля пакета Olm.
+            const relayEnvelope = { ...envelope };
+            delete relayEnvelope['org.matrix.msgid'];
             await send({
                 sender_device_id: senderDeviceId,
                 recipient_user_uid: uid,
                 recipient_device_id: deviceId,
                 dialog_uid: dialogUid,
                 transaction_id: await stableTransactionId(request.id, uid, deviceId),
-                envelope,
+                envelope: relayEnvelope,
             });
         }
     }
