@@ -42,7 +42,8 @@ test('неудачный сетевой запрос не отмечается �
 test('доставка пакетов при повторе получает постоянный идентификатор', async () => {
     const sent = [];
     const event = { algorithm: 'm.olm.v1.curve25519-aes-sha2', sender_key: 'key', ciphertext: { key: { type: 0, body: 'cipher' } } };
-    const r = request({ messages: { [matrixUid]: { DEVICE_002: event } } });
+    const nativeEvent = { ...event, 'org.matrix.msgid': 'sdk-message-id' };
+    const r = request({ messages: { [matrixUid]: { DEVICE_002: nativeEvent } } });
     const first = machine();
     await handleToDevice(first, r, 'DEVICE_001', '77777777-7777-4777-8777-777777777777',
         async payload => { sent.push(payload); });
@@ -50,6 +51,9 @@ test('доставка пакетов при повторе получает п�
     await handleToDevice(second, r, 'DEVICE_001', '77777777-7777-4777-8777-777777777777',
         async payload => { sent.push(payload); });
     assert.equal(sent[0].transaction_id, sent[1].transaction_id);
+    assert.deepEqual(sent[0].envelope, event);
+    assert.deepEqual(sent[1].envelope, event);
+    assert.equal(nativeEvent['org.matrix.msgid'], 'sdk-message-id');
     assert.equal(first.marked.length, 1);
     assert.equal(second.marked.length, 1);
 });
