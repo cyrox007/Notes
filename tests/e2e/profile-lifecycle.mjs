@@ -174,8 +174,24 @@ try {
   const phone = '+37061234567';
 
   const settingsButton = page.locator('.profile-metrics__settings');
-  await settingsButton.click();
   const editPanel = page.locator('.profile__card-info--edit');
+  const closeSettings = editPanel.getByRole('button', { name: 'Закрыть редактирование', exact: true });
+  const primaryEditButton = page.getByRole('button', { name: 'Редактировать профиль', exact: true });
+
+  for (const [trigger, key] of [[primaryEditButton, 'Enter'], [settingsButton, 'Space']]) {
+    await trigger.press(key);
+    await editPanel.waitFor({ state: 'visible', timeout: 5000 });
+    if (!(await closeSettings.evaluate((node) => node === document.activeElement))) {
+      throw new Error('Keyboard focus did not enter the profile settings');
+    }
+    await closeSettings.press('Enter');
+    await editPanel.waitFor({ state: 'hidden', timeout: 5000 });
+    if (!(await trigger.evaluate((node) => node === document.activeElement))) {
+      throw new Error('Keyboard focus did not return to the profile settings opener');
+    }
+  }
+
+  await settingsButton.click();
   await editPanel.waitFor({ state: 'visible', timeout: 5000 });
   if (await editPanel.getAttribute('id') !== 'profile-account-settings') {
     throw new Error('Profile settings panel is not wired to the compact settings entry');
