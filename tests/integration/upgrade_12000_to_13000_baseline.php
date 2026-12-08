@@ -1050,14 +1050,14 @@ try {
     $publicationTrigger = $prefix . 'search_publication_rollback_probe';
     $publicationTriggerCreated = false;
     try {
-        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled' WHERE module_id='calendar'");
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='calendar'");
         try {
             $publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7);
             checkUpgrade(false, 'Опубликовали отключённый Calendar');
         } catch (DomainException $error) {
             checkUpgrade($error->getCode() === 403, 'Неверный отказ отключённого Calendar');
         }
-        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled' WHERE module_id='calendar'");
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='calendar'");
         $entitlements->allowed = false;
         try {
             $publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7);
@@ -1122,7 +1122,7 @@ try {
             'Публикация не сохранила обе части указателя атомарно');
     } finally {
         if ($publicationTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
-        $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state WHERE module_id='calendar'",
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
             [':state' => $lifecycleState]);
     }
     $protectedRows = $draft($lifecycleOther, 7);
