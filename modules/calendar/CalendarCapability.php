@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Modules\Calendar;
 
 use App\Services\PermissionService;
+use App\Services\LicenseModuleEntitlementService;
 use Core\DatabaseManager;
+use Core\ModuleEntitlementResolver;
+use Core\ModuleManifest;
 use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
@@ -26,7 +29,8 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
         private ?CalendarReminderPublisher $publisher = null,
-        private ?CalendarReminderPlanner $planner = null
+        private ?CalendarReminderPlanner $planner = null,
+        private ?ModuleEntitlementResolver $searchEntitlements = null
     ) {
     }
 
@@ -170,17 +174,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function lockSearchRevision(DatabaseManager $db, int $actor): int
     {
-        $owner = ORM::fromTable($db, 'users', 'u', 'u.id', 'u.is_active', 'u.account_status', 'u.anonymized_at')
-            ->where('u.id', '=', $actor)->firstRowForUpdate();
-        if ($owner === null) {
-            throw new DomainException('Владелец Calendar не найден', 404);
-        }
-        // Текущее блокирующее чтение, а не ACL из ранее открытого снимка.
-        if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
-            || $owner['anonymized_at'] !== null) {
-            throw new DomainException('Владелец Calendar неактивен', 403);
-        }
-        $state = $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
+        $state = $this->lockSearchState($db, $actor);
         if ($state === null) {
             ORM::insertRow($db, 'workspace_search_generation_state', [
                 'owner_user_id' => $actor, 'module_id' => 'calendar',
@@ -192,6 +186,22 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new \RuntimeException('Некорректная ревизия Calendar');
         }
         return $revision;
+    }
+
+    /** Блокировка без создания состояния; публикация не создаёт строку задним числом. */
+    private function lockSearchState(DatabaseManager $db, int $actor): ?array
+    {
+        $owner = ORM::fromTable($db, 'users', 'u', 'u.id', 'u.is_active', 'u.account_status', 'u.anonymized_at')
+            ->where('u.id', '=', $actor)->firstRowForUpdate();
+        if ($owner === null) {
+            throw new DomainException('Владелец Calendar не найден', 404);
+        }
+        // Текущее блокирующее чтение, а не ACL из ранее открытого снимка.
+        if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
+            || $owner['anonymized_at'] !== null) {
+            throw new DomainException('Владелец Calendar неактивен', 403);
+        }
+        return $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
     }
 
     /** Увеличение ревизии в той же транзакции, что и изменение источника/проекции. */
@@ -208,7 +218,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
 
     private function searchRevisionRow(DatabaseManager $db, int $actor): ORM
     {
-        return ORM::fromTable($db, 'workspace_search_generation_state', 's', 's.revision', 's.published_generation')
+        return ORM::fromTable($db, 'workspace_search_generation_state', 's', 's.revision', 's.published_generation', 's.published_revision')
             ->where('s.owner_user_id', '=', $actor)->where('s.module_id', '=', 'calendar');
     }
 
@@ -478,6 +488,64 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             return ['status' => 'matched', 'revision' => $revision];
         } finally {
             $db->endTransaction(false);
+        }
+    }
+
+    /**
+     * Внутренний примитив публикации. Не подключён к CLI или HTTP.
+     * Ревизия никогда не принимается от вызывающего кода: сверка выполняется заново.
+     * @return 'published'|'unchanged'|'stale'|'no_state'|'different'|'too_large'
+     */
+    public function publishSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation): string
+    {
+        $verified = $this->verifySearchMetadataDraftSnapshotWithRevision($db, $actor, $generation);
+        if ($verified['status'] !== 'matched') {
+            return $verified['status'];
+        }
+        if ($verified['revision'] === null) {
+            return 'no_state';
+        }
+        $this->requireSearchPublicationEntitlement();
+        if (!$db->beginTransaction()) {
+            throw new \RuntimeException('Не удалось начать публикацию Calendar');
+        }
+        try {
+            $state = $this->lockSearchState($db, $actor);
+            if ($state === null || (string) $state['revision'] !== (string) $verified['revision']) {
+                return 'stale';
+            }
+            $module = ORM::fromTable($db, 'module_lifecycle', 'm', 'm.effective_state')
+                ->where('m.module_id', '=', 'calendar')->firstRowForUpdate();
+            if (($module['effective_state'] ?? null) !== 'enabled') {
+                throw new DomainException('Calendar не включён', 403);
+            }
+            $this->requireSearchPublicationEntitlement();
+            $this->requireAccess($actor, $db);
+            if ((string) $state['published_generation'] === (string) $generation
+                && (string) $state['published_revision'] === (string) $verified['revision']) {
+                return 'unchanged';
+            }
+            $updated = $this->searchRevisionRow($db, $actor)
+                ->where('s.revision', '=', $verified['revision'])
+                ->updateMatchingRows(['published_generation' => $generation, 'published_revision' => $verified['revision']]);
+            if ($updated !== 1) {
+                throw new \RuntimeException('Не удалось опубликовать поколение Calendar');
+            }
+            $db->endTransaction(true);
+            return 'published';
+        } finally {
+            if ($db->inTransaction()) {
+                $db->endTransaction(false);
+            }
+        }
+    }
+
+    private function requireSearchPublicationEntitlement(): void
+    {
+        $manifest = ModuleManifest::fromFile(__DIR__ . '/module.json', 'calendar');
+        $resolver = $this->searchEntitlements ?? new LicenseModuleEntitlementService();
+        if (!$resolver->decision($manifest)['entitled']) {
+            throw new DomainException('Calendar не разрешён лицензией', 403);
         }
     }
 
