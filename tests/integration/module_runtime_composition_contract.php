@@ -29,7 +29,9 @@ use Core\ModuleRuntimeLoader;
 use Core\ProfileContentProvider;
 use Core\Router;
 use Core\RuntimeAutoloader;
+use Core\ScopedApiTokenProvider;
 use Core\Version;
+use Modules\Tasks\TaskApiTokenService;
 
 function runtimeCompositionAssert(bool $condition, string $message): void
 {
@@ -202,6 +204,23 @@ if ($composition === []) {
 
 // The public contract covers the full bundled composition, not an individual installation.
 if ($composition === $expected) {
+    // Ожидаемые области публичных операций. Это контракт, а не источник
+    // разрешений: фактическую аутентификацию проверяют HTTP-тесты модулей.
+    $expectedScopes = [
+        'api_v1_task_boards_index' => TaskApiTokenService::SCOPE_READ,
+        'api_v1_task_boards_tasks' => TaskApiTokenService::SCOPE_READ,
+        'api_v1_task_boards_create' => TaskApiTokenService::SCOPE_WRITE,
+        'api_v1_task_board_member_change' => TaskApiTokenService::SCOPE_WRITE,
+        'api_v1_task_board_items_update' => TaskApiTokenService::SCOPE_WRITE,
+        'api_v1_task_board_items_accept' => TaskApiTokenService::SCOPE_WRITE,
+        'api_v1_tasks_index' => TaskApiTokenService::SCOPE_READ,
+        'api_v1_tasks_create' => TaskApiTokenService::SCOPE_WRITE,
+        'api_v1_tasks_update' => TaskApiTokenService::SCOPE_WRITE,
+        'api_v1_workspace_read' => ScopedApiTokenProvider::SCOPE_WORKSPACES_READ,
+        'api_v1_note_metadata' => ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ,
+        'boards_external_metadata' => ScopedApiTokenProvider::SCOPE_BOARDS_METADATA_READ,
+        'calendar_external_metadata' => ScopedApiTokenProvider::SCOPE_CALENDAR_METADATA_READ,
+    ];
     $registeredApi = [];
     foreach ($routes as $route) {
         if (!str_starts_with($route['path'], '/api/v1/')) {
@@ -210,16 +229,29 @@ if ($composition === $expected) {
         $path = preg_replace('/\{(?:int|str):([A-Za-z_][A-Za-z0-9_]*)\}/', '{$1}', rtrim($route['path'], '/'));
         $operation = $route['method'] . ' ' . $path;
         runtimeCompositionAssert(!isset($registeredApi[$operation]), "duplicate API operation: {$operation}");
-        $registeredApi[$operation] = true;
+        $name = $route['name'] ?? '';
+        runtimeCompositionAssert(isset($expectedScopes[$name]), "API operation has no expected token scope: {$operation}");
+        $registeredApi[$operation] = $expectedScopes[$name];
+        unset($expectedScopes[$name]);
     }
 
     $schema = json_decode((string) file_get_contents($root . '/docs/api/openapi-v1.json'), true, 512, JSON_THROW_ON_ERROR);
     runtimeCompositionAssert(is_array($schema['paths'] ?? null), 'OpenAPI paths are missing');
+    $bearer = $schema['components']['securitySchemes']['BearerKey'] ?? null;
+    $bearerRequired = [['BearerKey' => []]];
+    runtimeCompositionAssert(is_array($bearer) && ($bearer['type'] ?? null) === 'http'
+        && ($bearer['scheme'] ?? null) === 'bearer' && ($schema['security'] ?? null) === $bearerRequired,
+        'OpenAPI must require BearerKey for external API');
     $documentedApi = [];
     foreach ($schema['paths'] as $path => $item) {
         foreach (['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'] as $method) {
             if (isset($item[$method])) {
-                $documentedApi[strtoupper($method) . ' ' . rtrim($path, '/')] = true;
+                $operation = strtoupper($method) . ' ' . rtrim($path, '/');
+                $definition = $item[$method];
+                runtimeCompositionAssert(is_array($definition)
+                    && (!array_key_exists('security', $definition) || $definition['security'] === $bearerRequired),
+                    "OpenAPI operation must require BearerKey: {$operation}");
+                $documentedApi[$operation] = $definition['x-token-scope'] ?? null;
             }
         }
     }
@@ -229,6 +261,11 @@ if ($composition === $expected) {
     runtimeCompositionAssert($missing === [] && $extra === [],
         'OpenAPI route mismatch; missing: [' . implode(', ', array_keys($missing))
         . ']; not registered: [' . implode(', ', array_keys($extra)) . ']');
+    runtimeCompositionAssert($expectedScopes === [], 'Named public operations not registered: ' . implode(', ', array_keys($expectedScopes)));
+    foreach ($registeredApi as $operation => $scope) {
+        runtimeCompositionAssert($documentedApi[$operation] === $scope,
+            "OpenAPI token scope mismatch for {$operation}; expected {$scope}");
+    }
 }
 
 if ($messengerActive) {
