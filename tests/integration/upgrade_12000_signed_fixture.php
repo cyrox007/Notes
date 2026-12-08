@@ -83,6 +83,7 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
         'notification_sms_quota', 'messenger_notification_outbox', 'messenger_e2ee_devices',
         'messenger_e2ee_prekeys', 'messenger_e2ee_mailbox', 'messenger_e2ee_events', 'messenger_e2ee_attachments',
         'workspace_search_metadata',
+        'workspace_search_generation_state',
     ];
     $expectedLive = $expected;
     if ($committed) {
@@ -143,6 +144,7 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
         '20261108_messenger_e2ee_membership_epochs.sql',
         '20261108_auth_session_epoch.sql',
         '20261205_workspace_search_metadata.sql',
+        '20261208_workspace_search_generation_state.sql',
     ];
     if ($added) $newMigrations[] = '20261130_composition_probe.sql';
     $checksums = array_column($db->query('SELECT migration,checksum FROM schema_migrations')->fetch_all(MYSQLI_ASSOC),
