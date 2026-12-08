@@ -432,6 +432,22 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      - name: Проверить назначение роли после потери ответа
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_ADMIN_ROLE_RECOVERY: '1'
+        run: |
+          php <<'PHP'
+          <?php
+          require_once 'core/PrefixPDO.php';
+          $pdo = new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4', 'root', 'root');
+          $pdo->exec("INSERT INTO roles(code,name,is_system) VALUES ('qa_role_recovery','Проверочная роль',0)");
+          PHP
+          node tests/e2e/workspace-ajax-lifecycle.mjs
+
       - name: Run all module AJAX lifecycle in Chromium
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
