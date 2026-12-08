@@ -652,6 +652,27 @@ try {
         && $calendar->verifySearchMetadataDraft($indexDb, $owner, 1) === 'different'
         && $calendar->verifySearchMetadataDraft($indexDb, $other, 2) === 'different',
         'Сверка пропустила отсутствие записи в другом поколении или области');
+    // Повреждённая исходная запись и совпадающий отпечаток не делают проекцию корректной.
+    $invalidSearchUid = '00000000-0000-4000-8000-00000000zzzz';
+    $invalidSearchTitle = 'Повреждённый UID';
+    Core\ORM::insertRow($indexDb, 'calendar_events', [
+        'uid' => $invalidSearchUid, 'owner_user_id' => $owner, 'title' => $invalidSearchTitle,
+        'starts_at_utc' => '2026-12-01 10:00:00', 'status' => 'active',
+    ]);
+    Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
+        'owner_user_id' => $owner, 'module_id' => 'calendar', 'generation' => 2,
+        'resource_uid' => $invalidSearchUid, 'title' => $invalidSearchTitle,
+        'source_fingerprint' => hash('sha256', $invalidSearchUid . ':' . $invalidSearchTitle, true),
+    ]);
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'different',
+        'Сверка приняла совпадающий черновик с повреждённым UID');
+    Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid')
+        ->where('i.owner_user_id', '=', $owner)->where('i.module_id', '=', 'calendar')
+        ->where('i.generation', '=', 2)->where('i.resource_uid', '=', $invalidSearchUid)->deleteMatchingRows();
+    Core\ORM::fromTable($indexDb, 'calendar_events', 'e', 'e.uid')
+        ->where('e.owner_user_id', '=', $owner)->where('e.uid', '=', $invalidSearchUid)->deleteMatchingRows();
+    checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched',
+        'После удаления повреждённой записи корректная проекция не принята');
     $indexDb->execute('UPDATE calendar_events SET title = :title WHERE uid = :uid',
         [':title' => 'второе окно', ':uid' => $secondUid]);
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'different',

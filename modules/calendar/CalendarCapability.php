@@ -324,7 +324,15 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         if (count($active) > self::SEARCH_VERIFY_LIMIT || count($indexed) > self::SEARCH_VERIFY_LIMIT) {
             return 'too_large';
         }
-        return $active === $indexed ? 'matched' : 'different';
+        if ($active !== $indexed) {
+            return 'different';
+        }
+        foreach (array_keys($active) as $uid) {
+            if (!self::isEventUid($uid)) {
+                return 'different';
+            }
+        }
+        return 'matched';
     }
 
     /**
