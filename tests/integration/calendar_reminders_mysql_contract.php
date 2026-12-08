@@ -94,6 +94,7 @@ $admin->set_charset('utf8mb4');
 calendarMysqlApplySql($admin, $root . '/database/access_control_schema.sql');
 $admin->close();
 calendarMysqlApplySql($mysqli, $root . '/database/calendar_schema.sql');
+calendarMysqlApplySql($mysqli, $root . '/database/migrations/20261208_workspace_search_generation_state.sql');
 
 $mysqli->query('SET FOREIGN_KEY_CHECKS=0');
 foreach ([
@@ -106,6 +107,7 @@ foreach ([
     'calendar_reminders',
     'calendar_event_reminder_offsets',
     'calendar_events',
+    'workspace_search_generation_state',
 ] as $table) {
     $mysqli->query('DELETE FROM `' . $table . '`');
 }
@@ -158,7 +160,9 @@ require_once $root . '/modules/calendar/services/CalendarReminderPublisher.php';
 require_once $root . '/core/Uuid.php';
 require_once $root . '/modules/calendar/services/CalendarRecurrence.php';
 require_once $root . '/modules/calendar/services/CalendarReminderPlanner.php';
-require_once $root . '/modules/calendar/services/CalendarEventService.php';
+require_once $root . '/core/RuntimeAutoloader.php';
+Core\RuntimeAutoloader::register($root);
+require $root . '/modules/calendar/runtime.php';
 require_once $root . '/app/services/notifications/NotificationDeliveryWorker.php';
 
 DatabaseManager::resetInstance();
