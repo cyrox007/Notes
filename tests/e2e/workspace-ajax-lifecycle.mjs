@@ -1459,6 +1459,8 @@ try {
         await writeFile(path, fileContent, 'utf8');
         await page.locator('#file-input').setInputFiles(path);
         await fileItem.waitFor();
+        // Карточка может появиться раньше завершения анимации окна загрузки.
+        await page.locator('#modal-upload-progress').waitFor({ state: 'hidden' });
     } finally {
         await rm(fileDir, { recursive: true, force: true });
     }
