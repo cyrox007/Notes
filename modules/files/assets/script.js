@@ -28,6 +28,7 @@ pageScope.onInit( function () {
     const effectiveUploadLimit = Number.parseInt(root.dataset.effectiveUploadBytes || '0', 10) || configuredUploadLimit;
     let currentItemId = null;
     let uploadingFiles = false;
+    let renamePending = false;
     let lastFocusedElement = null;
 
     const imageExtensions = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp']);
@@ -46,16 +47,15 @@ pageScope.onInit( function () {
         }
     }
 
-    function hideModal(modal) {
+    function hideModal(modal, focusTarget = () => lastFocusedElement) {
         if (!modal) return;
         window.wspace.modalMotion.close(modal, () => {
-        modal.classList.remove('show');
-        if (!document.querySelector('.file-manager__modal.show')) {
-            document.body.classList.remove('file-manager-modal-open');
-        }
-        if (lastFocusedElement && document.contains(lastFocusedElement)) {
-            lastFocusedElement.focus();
-        }
+            modal.classList.remove('show');
+            if (!document.querySelector('.file-manager__modal.show')) {
+                document.body.classList.remove('file-manager-modal-open');
+            }
+            const target = focusTarget();
+            if (target instanceof HTMLElement && target.isConnected) target.focus();
         });
     }
 
@@ -155,27 +155,41 @@ pageScope.onInit( function () {
     }
 
     async function renameItem() {
+        if (renamePending) return;
+        const id = currentItemId;
+        const trigger = lastFocusedElement;
         const newName = renameInput ? renameInput.value.trim() : '';
-        if (!currentItemId || !newName) {
+        if (!id || !newName) {
             showError('Введите название');
             renameInput?.focus();
             return;
         }
 
+        renamePending = true;
         try {
-            const data = await postForm('/files/rename/', {
-                id: currentItemId,
-                name: newName
-            });
+            const data = await postForm('/files/rename/', { id, name: newName });
             if (!data.success) {
                 showError(data.message || 'Ошибка при переименовании');
                 return;
             }
-            hideModal(modalRename);
-            await refreshAfterMutation();
+            const refreshed = await refreshAfterMutation();
+            if (root.isConnected && modalRename?.classList.contains('show')
+                && currentItemId === id && lastFocusedElement === trigger) {
+                hideModal(modalRename, () => {
+                    // После AJAX старой кнопки уже нет. Возвращаемся к той же
+                    // операции в обновлённой карточке, но не забираем фокус с другого поля.
+                    const active = document.activeElement;
+                    if (active && active !== document.body && !modalRename.contains(active)) return null;
+                    return refreshed
+                        ? root.querySelector(`.file-manager__item[data-id="${CSS.escape(id)}"] .btn-rename`)
+                        : trigger;
+                });
+            }
         } catch (error) {
             console.error('Rename failed:', error);
             showError('Ошибка при переименовании');
+        } finally {
+            renamePending = false;
         }
     }
 
@@ -373,7 +387,10 @@ pageScope.onInit( function () {
             renameInput.value = item.dataset.name || '';
             renameIdInput.value = currentItemId || '';
             showModal(modalRename);
-            pageScope.setTimeout(() => renameInput.select(), 0);
+            pageScope.setTimeout(() => {
+                renameInput.focus();
+                renameInput.select();
+            }, 0);
             return;
         }
 
