@@ -18,6 +18,7 @@ require_once __DIR__ . '/UpdateMigrationPostcheck.php';
 require_once __DIR__ . '/UpdateCommandRunner.php';
 require_once __DIR__ . '/UpdateProcessRunner.php';
 require_once __DIR__ . '/UpdateApplyOperationLock.php';
+require_once __DIR__ . '/OperatorRequestBarrier.php';
 require_once __DIR__ . '/UpdateLiveApplier.php';
 require_once __DIR__ . '/UpdateRollbackCodeRestorer.php';
 require_once __DIR__ . '/ServiceLog.php';
@@ -42,6 +43,7 @@ final class UpdateApplyCommand
     private bool $json;
     private UpdateCommandRunner $processRunner;
     private ?UpdateStepBudget $budget = null;
+    private bool $singleStep = false;
 
     public function __construct(string $appRoot, bool $json = false, ?UpdateCommandRunner $processRunner = null)
     {
@@ -74,7 +76,7 @@ final class UpdateApplyCommand
         $stateRoot = $this->resolveRoot((string) ($options['state-root'] ?? ''), 'UPDATE_STATE_PATH', 'updates');
         $backupRoot = $this->resolveRoot((string) ($options['backup-root'] ?? ''), 'UPDATE_BACKUP_PATH', 'update-backups');
         $candidateOption = trim((string) ($options['candidate-dir'] ?? ''));
-        $singleStep = array_key_exists('single-step', $options);
+        $singleStep = $this->singleStep = array_key_exists('single-step', $options);
         // Межфайловые HTTP-паузы допустимы только во внешнем окружении:
         // следующий запрос не должен загружать частично заменённые классы.
         $externalExecutor = !UpdatePath::inside(UpdatePath::normalize(__DIR__), $this->appRoot);
@@ -274,6 +276,7 @@ final class UpdateApplyCommand
             $verified = $this->rollback(
                 $transactionId,
                 $journalState,
+                $maintenance,
                 $stateMachine,
                 $applier,
                 $backupManager,
@@ -281,6 +284,13 @@ final class UpdateApplyCommand
             );
         } catch (UpdateStepPending $pause) {
             throw $pause;
+        } catch (OperatorRequestBarrierBusy $busy) {
+            throw new UpdateApplyException(
+                'Восстановление ждёт завершения фоновой операции. Повторите --recover.',
+                'operation_busy',
+                75,
+                ['maintenance_active' => true]
+            );
         } catch (Throwable $rollbackError) {
             $this->logService('updater.rollback_failed', 'critical', $transactionId, [
                 'recovery_mode' => true,
@@ -893,6 +903,7 @@ final class UpdateApplyCommand
             $verified = $this->rollback(
                 $transactionId,
                 $journalState,
+                $maintenance,
                 $stateMachine,
                 $applier,
                 $backupManager,
@@ -901,6 +912,13 @@ final class UpdateApplyCommand
             );
         } catch (UpdateStepPending $pause) {
             throw $pause;
+        } catch (OperatorRequestBarrierBusy $busy) {
+            throw new UpdateApplyException(
+                'Восстановление ждёт завершения фоновой операции. Повторите --recover.',
+                'operation_busy',
+                75,
+                ['maintenance_active' => true]
+            );
         } catch (Throwable $rollbackError) {
             $this->recordRollbackFailure($stateMachine, $transactionId, [
                 'apply_error' => $applyError->getMessage(),
@@ -955,6 +973,7 @@ final class UpdateApplyCommand
     private function rollback(
         string $transactionId,
         array $journalState,
+        MaintenanceModeService $maintenance,
         UpdateTransactionStateMachine $stateMachine,
         UpdateLiveApplier $applier,
         UpdateBackupManager $backupManager,
@@ -1000,23 +1019,35 @@ final class UpdateApplyCommand
         }
 
         if ($state === 'code_restored') {
-            $db = $this->database();
+            // Админское восстановление и фоновые проходы используют тот же барьер.
+            // Не удерживаем его во время последующих проверок живого приложения.
             try {
-                $db->namespace->includeTargetIdentifiers(
-                    (array) ($current['preflight']['database_tables'] ?? []),
-                    (array) ($current['preflight']['database_routines'] ?? [])
-                );
-                $database = $applier->restoreDatabase(
-                    $db,
-                    $backups['backup_dir'],
-                    $backups['database'],
-                    $this->budget
-                );
-            } finally {
-                $db->close();
+                $lease = OperatorRequestBarrier::exclusive($maintenance, $transactionId, $this->singleStep ? 0 : 1);
+            } catch (OperatorRequestBarrierBusy $busy) {
+                if ($this->singleStep) throw new UpdateStepPending('rollback');
+                throw $busy;
             }
-            $stateMachine->markDatabaseRestored($transactionId, $database);
-            $state = 'database_restored';
+            try {
+                $db = $this->database();
+                try {
+                    $db->namespace->includeTargetIdentifiers(
+                        (array) ($current['preflight']['database_tables'] ?? []),
+                        (array) ($current['preflight']['database_routines'] ?? [])
+                    );
+                    $database = $applier->restoreDatabase(
+                        $db,
+                        $backups['backup_dir'],
+                        $backups['database'],
+                        $this->budget
+                    );
+                } finally {
+                    $db->close();
+                }
+                $stateMachine->markDatabaseRestored($transactionId, $database);
+                $state = 'database_restored';
+            } finally {
+                OperatorRequestBarrier::release($lease);
+            }
         }
 
         if ($state !== 'database_restored') {
