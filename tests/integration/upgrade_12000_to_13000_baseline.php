@@ -257,6 +257,7 @@ $newMigrations = [
     '20261108_messenger_e2ee_membership_epochs.sql',
     '20261108_auth_session_epoch.sql',
     '20261205_workspace_search_metadata.sql',
+    '20261208_workspace_search_generation_state.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -267,6 +268,7 @@ $newTables = [
     'messenger_e2ee_events',
     'messenger_e2ee_attachments',
     'workspace_search_metadata',
+    'workspace_search_generation_state',
 ];
 $newTriggers = [
     'messenger_reject_plain_e2ee_message',
@@ -281,9 +283,11 @@ checkUpgrade([...$names, ...$newMigrations] === $targetManifest->names(), 'Не�
 checkUpgrade([...$sourceSelected, ...$newMigrations] === $targetOwnership->migrationNamesInCanonicalOrder($targetManifest->names()), 'Изменился состав миграций модулей');
 checkUpgrade($expectedTables === $targetTables, 'Неизвестные изменения состава таблиц');
 $searchIndexSchema = 'database/migrations/20261205_workspace_search_metadata.sql';
+$searchStateSchema = 'database/migrations/20261208_workspace_search_generation_state.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($searchStateSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
@@ -578,6 +582,40 @@ try {
     $owner = (int) ($fixture['id'] ?? 0);
     $activeUid = '00000000-0000-4000-8000-000000001301';
     checkUpgrade($owner > 0, 'Нет владельца стендового события');
+
+    $stateRow = static fn (): array => Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's',
+        's.revision', 's.published_generation', 's.published_revision')
+        ->where('s.owner_user_id', '=', $owner)->where('s.module_id', '=', 'calendar')->firstRow() ?? [];
+    Core\ORM::insertRow($indexDb, 'workspace_search_generation_state', [
+        'owner_user_id' => $owner, 'module_id' => 'calendar',
+    ]);
+    $state = $stateRow();
+    checkUpgrade((int) $state['revision'] === 0 && $state['published_generation'] === null
+        && $state['published_revision'] === null, 'Новое состояние не должно публиковать индекс');
+    foreach ([
+        ['published_generation' => 1, 'published_revision' => null],
+        ['published_generation' => null, 'published_revision' => 0],
+        ['published_generation' => 0, 'published_revision' => 0],
+        ['published_generation' => 1, 'published_revision' => 1],
+    ] as $invalid) {
+        try {
+            $indexDb->execute('UPDATE workspace_search_generation_state SET published_generation = :generation, published_revision = :revision
+                WHERE owner_user_id = :owner AND module_id = :module',
+                [':generation' => $invalid['published_generation'], ':revision' => $invalid['published_revision'],
+                    ':owner' => $owner, ':module' => 'calendar']);
+            checkUpgrade(false, 'Схема приняла недопустимое состояние публикации');
+        } catch (PDOException) {
+            // Ограничение БД запрещает неполную или опережающую публикацию.
+        }
+        checkUpgrade($stateRow() === $state, 'Отклонённая публикация изменила состояние');
+    }
+    $indexDb->execute('UPDATE workspace_search_generation_state SET revision = 2, published_generation = 1, published_revision = 1
+        WHERE owner_user_id = :owner AND module_id = :module', [':owner' => $owner, ':module' => 'calendar']);
+    $state = $stateRow();
+    checkUpgrade((int) $state['revision'] === 2 && (int) $state['published_generation'] === 1
+        && (int) $state['published_revision'] === 1, 'Схема не сохраняет явно устаревшее поколение');
+    Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's', 's.owner_user_id')
+        ->where('s.owner_user_id', '=', $owner)->where('s.module_id', '=', 'calendar')->deleteMatchingRows();
 
     $indexDb->execute("INSERT INTO users (uid,username,email,password_hash) VALUES
         ('00000000-0000-4000-8000-000000001340','index_13_other','index13@example.test','fixture')");
