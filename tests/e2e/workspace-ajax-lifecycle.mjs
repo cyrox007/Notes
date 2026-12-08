@@ -45,7 +45,78 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
-    if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
+    if (process.env.E2E_ADMIN_ROLE_RECOVERY === '1') {
+        await page.setViewportSize({width:390,height:844});
+        const rolesUrl = base + '/admin/roles';
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), rolesUrl));
+        const target = process.env.E2E_TARGET_USER;
+        assert.ok(target, 'Укажите отдельного тестового пользователя');
+        const row = tab => tab.locator('.admin-users-table tbody tr').filter({hasText:'@' + target});
+        const form = row(page).locator('form[action*="/roles/assign"]');
+        const role = tab => row(tab).getByRole('checkbox',{name:'Проверочная роль',exact:true});
+        const apply = form.getByRole('button',{name:'Применить',exact:true});
+        const confirm = page.getByRole('dialog',{name:'Изменение ролей',exact:true})
+            .getByRole('button',{name:'Применить роли',exact:true});
+        const success = page.getByText('Роли пользователя обновлены',{exact:true});
+        const assignment = new URL(await form.getAttribute('action'), page.url());
+        const isAssignment = url => url.origin === assignment.origin && url.pathname === assignment.pathname;
+        assert.equal(await role(page).isChecked(),false);
+        await role(page).check();
+
+        let attempts = 0;
+        let ignoredResponse;
+        const loseResponse = async route => {
+            if (route.request().method() !== 'POST') return route.continue();
+            if (++attempts !== 1) return route.continue();
+            // Сервер получает штатный POST; только его ответ не доходит до страницы.
+            const response = await route.fetch({maxRetries:0,maxRedirects:0});
+            ignoredResponse = {status:response.status(), location:response.headers().location};
+            await route.abort('connectionreset');
+        };
+        await page.route(isAssignment,loseResponse);
+        try {
+            await apply.click();
+            const failed = page.waitForEvent('requestfailed',{
+                predicate: request => request.method() === 'POST' && isAssignment(new URL(request.url())),
+                timeout:15000,
+            });
+            await confirm.click();
+            await failed;
+            await form.locator('button[type=submit]:enabled').waitFor();
+            assert.equal(attempts,1);
+            assert.ok([302,303].includes(ignoredResponse?.status));
+            assert.equal(new URL(ignoredResponse.location,rolesUrl).pathname.replace(/\/+$/,''),new URL(rolesUrl).pathname);
+            assert.equal(await success.count(),0,'При потерянном ответе показан ложный успех');
+            assert.equal(await role(page).isChecked(),true);
+            assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker);
+
+            const fresh = await page.request.get(rolesUrl,{maxRedirects:0});
+            assert.equal(fresh.status(),200);
+            const assigned = await page.evaluate(({html,target}) => {
+                const doc = new DOMParser().parseFromString(html,'text/html');
+                const row = [...doc.querySelectorAll('.admin-users-table tbody tr')]
+                    .find(row => row.querySelector('strong')?.textContent === '@' + target);
+                return [...(row?.querySelectorAll('input[name="role_ids[]"]') || [])]
+                    .some(input => input.checked && input.closest('label')?.textContent.trim() === 'Проверочная роль');
+            },{html:await fresh.text(),target});
+            assert.equal(assigned,true,'Свежий GET не увидел назначение после записи');
+
+            await apply.click();
+            await action(() => confirm.click());
+            await success.waitFor();
+            assert.equal(attempts,2);
+            assert.equal(await role(page).isChecked(),true);
+        } finally { await page.unroute(isAssignment,loseResponse); }
+
+        // Вернуть одноразовую учётку к исходному набору ролей для остальных тестов.
+        await role(page).uncheck();
+        await apply.click();
+        await action(() => confirm.click());
+        await success.waitFor();
+        assert.equal(await role(page).isChecked(),false);
+        assert.deepEqual(errors,[]);
+        console.log('Admin role recovery: committed response lost, no false success, retry and cleanup without document reload.');
+    } else if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
         await page.setViewportSize({width:360,height:800});
         await page.emulateMedia({reducedMotion:'reduce'});
         const tile = page.locator('[data-home-boards]');
