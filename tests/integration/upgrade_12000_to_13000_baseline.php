@@ -676,6 +676,15 @@ try {
             ->where('i.owner_user_id', '=', $actor)->where('i.generation', '=', 2)
             ->orderBy('i.resource_uid', 'ASC')->rows(), 'resource_uid');
     };
+    $batchRevision = static fn (): int => (int) (Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's', 's.revision')
+        ->where('s.owner_user_id', '=', $owner)->where('s.module_id', '=', 'calendar')->firstRow()['revision'] ?? 0);
+    $beforeSeed = $batchRevision();
+    try {
+        Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's')->updateMatchingRows(['revision' => 0]);
+        checkUpgrade(false, 'ORM разрешил обновление без ограничения');
+    } catch (LogicException) {
+        // Явная область обязательна и для UPDATE.
+    }
     checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId - 1, $firstId)
             === ['written' => 1, 'removed' => 0, 'unchanged' => 0]
         && $batchUids($owner) === [$activeUid], 'Первое окно пропустило границу или включило следующее');
@@ -686,6 +695,7 @@ try {
     checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId, $secondId)
             === ['written' => 0, 'removed' => 0, 'unchanged' => 2],
         'Повтор второго окна изменил проекцию');
+    checkUpgrade($batchRevision() === $beforeSeed + 2, 'Пакетное заполнение или повтор неверно изменили ревизию');
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched'
         && $calendar->verifySearchMetadataDraft($indexDb, $owner, 1) === 'different'
         && $calendar->verifySearchMetadataDraft($indexDb, $other, 2) === 'different',
@@ -756,6 +766,7 @@ try {
         'Не удалось создать проекцию второго владельца');
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 3) === 'different',
         'Не обнаружены устаревшие строки в черновике наполнения');
+    $beforeSweep = $batchRevision();
     $page = $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3);
     checkUpgrade($page === ['written' => 1, 'removed' => 49, 'unchanged' => 0, 'next' => $orphan(48)],
         'Сверка не остановилась на 50 строках или не сохранила курсор при удалении');
@@ -764,6 +775,7 @@ try {
         && $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3)
             === ['written' => 0, 'removed' => 0, 'unchanged' => 1, 'next' => null],
         'Сверка пропустила хвост или повтор изменил черновик');
+    checkUpgrade($batchRevision() === $beforeSweep + 2, 'Пакетная сверка или повтор неверно изменили ревизию');
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 3) === 'matched'
         && $calendar->verifySearchMetadataDraft($indexDb, $other, 3) === 'matched'
         && (int) $indexDb->fetchValue('SELECT COUNT(*) FROM workspace_search_metadata WHERE owner_user_id = :owner AND generation = 4',
