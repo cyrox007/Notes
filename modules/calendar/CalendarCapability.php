@@ -400,6 +400,16 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function verifySearchMetadataDraftSnapshot(DatabaseManager $db, int $actor, int $generation): string
     {
+        return $this->verifySearchMetadataDraftSnapshotWithRevision($db, $actor, $generation)['status'];
+    }
+
+    /**
+     * Сверка и ревизия читаются одним снимком; это не подтверждение публикации.
+     * Ревизия отсутствует при несовпадении или если состояние ещё не создано.
+     * @return array{status:'matched'|'different'|'too_large',revision:?int}
+     */
+    public function verifySearchMetadataDraftSnapshotWithRevision(DatabaseManager $db, int $actor, int $generation): array
+    {
         if ($generation < 1) {
             throw new InvalidArgumentException('Некорректное поколение проекции событий');
         }
@@ -408,20 +418,28 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         }
         try {
             $this->requireAccess($actor, $db);
+            $state = $this->searchRevisionRow($db, $actor)->firstRow();
+            $revision = null;
+            if ($state !== null) {
+                $revision = filter_var($state['revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+                if ($revision === false) {
+                    throw new \RuntimeException('Некорректная ревизия Calendar');
+                }
+            }
             $after = '';
             $total = 0;
             do {
                 $limit = min(self::SEARCH_VERIFY_LIMIT, self::SEARCH_VERIFY_SNAPSHOT_LIMIT - $total + 1);
                 [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, $limit, $after);
                 if ($total + max(count($active), count($indexed)) > self::SEARCH_VERIFY_SNAPSHOT_LIMIT) {
-                    return 'too_large';
+                    return ['status' => 'too_large', 'revision' => null];
                 }
                 if ($active !== $indexed) {
-                    return 'different';
+                    return ['status' => 'different', 'revision' => null];
                 }
                 foreach (array_keys($active) as $uid) {
                     if (!self::isEventUid($uid)) {
-                        return 'different';
+                        return ['status' => 'different', 'revision' => null];
                     }
                 }
                 $count = count($active);
@@ -430,7 +448,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
                     $after = array_key_last($active);
                 }
             } while ($count === $limit);
-            return 'matched';
+            return ['status' => 'matched', 'revision' => $revision];
         } finally {
             $db->endTransaction(false);
         }
