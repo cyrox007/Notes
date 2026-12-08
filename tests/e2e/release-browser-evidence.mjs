@@ -97,6 +97,29 @@ function isExpectedMessengerNavigationAbort(request) {
     || normalizedFailure.includes('cancel');
 }
 
+function isWorkspaceFavicon(request) {
+  const url = new URL(request.url());
+  return url.origin === origin
+    && url.pathname === baseUrl.slice(origin.length) + '/assets/img/workspace-brand-mark.svg'
+    && /^\?v=[0-9a-f]+$/.test(url.search)
+    && request.method() === 'GET'
+    && ['image', 'other'].includes(request.resourceType());
+}
+
+async function assertCancelledFavicons(context, urls, scenarioName) {
+  for (const url of urls) {
+    // Firefox can cancel an icon fetch on leaving a document. Confirm the
+    // exact asset separately; don't discard missing or broken SVG responses.
+    const response = await context.request.get(url, { maxRedirects: 0, timeout: 10000 });
+    const type = response.headers()['content-type'] || '';
+    if (response.status() !== 200 || !/^image\/svg\+xml\b/i.test(type)
+      || !/<svg(?:[\s>])/i.test(await response.text())) {
+      throw new Error(scenarioName + ': cancelled favicon did not return an SVG on recheck (HTTP '
+        + response.status() + ')');
+    }
+  }
+}
+
 async function waitForSocketTicket(page, label) {
   // The shared shell starts notifications after DOMContentLoaded. A load event
   // alone does not guarantee its fetch has finished before the next navigation.
@@ -267,10 +290,14 @@ for (const scenario of scenarios) {
     const pageErrors = [];
     const failedRequests = [];
     const escapedRequests = [];
+    const cancelledFavicons = new Set();
     page.on('response', response => {
       const url = new URL(response.url());
       if (url.origin === origin && url.pathname === pushStatusPath && response.status() >= 400) {
         failedRequests.push('Статус Push: HTTP ' + response.status());
+      }
+      if (isWorkspaceFavicon(response.request()) && response.status() >= 400) {
+        failedRequests.push('Значок Notes: HTTP ' + response.status());
       }
     });
     page.on('pageerror', error => pageErrors.push(String(error?.stack || error)));
@@ -279,6 +306,11 @@ for (const scenario of scenarios) {
       // Long Poll и получение ticket для необязательного WebSocket-ускорителя.
       // Такая отмена освобождает канал и не является сетевой ошибкой релиза.
       if (isExpectedMessengerNavigationAbort(request)) return;
+      if (scenario.name === 'firefox-desktop'
+        && request.failure()?.errorText === 'NS_BINDING_ABORTED' && isWorkspaceFavicon(request)) {
+        cancelledFavicons.add(request.url());
+        return;
+      }
       failedRequests.push(request.url() + ': ' + (request.failure()?.errorText || 'request failed'));
     });
     page.on('request', request => {
@@ -342,6 +374,7 @@ for (const scenario of scenarios) {
 
     const pwa = branded ? await assertPwa(page, scenario.name) : null;
 
+    await assertCancelledFavicons(context, cancelledFavicons, scenario.name);
     if (pageErrors.length > 0) {
       throw new Error(scenario.name + ': page error: ' + pageErrors[0]);
     }
