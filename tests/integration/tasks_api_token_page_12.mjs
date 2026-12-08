@@ -22,6 +22,11 @@ class Element {
         if (selector === '[type="submit"]') return submit;
         return null;
     }
+    querySelectorAll(tag) {
+        return this.children.flatMap(node => [
+            ...(node.tag === tag ? [node] : []), ...node.querySelectorAll(tag)
+        ]);
+    }
     reset() {}
     focus() {}
     select() {}
@@ -76,6 +81,7 @@ const revoked = {
 };
 let secretCopied = '';
 let confirmed = false;
+let listGate;
 
 const context = {
     URLSearchParams,
@@ -105,6 +111,7 @@ const context = {
         } else if (options.method === 'POST') {
             data = { created: { token: 'ntk1_' + 'a'.repeat(64) } };
         } else {
+            if (listGate) await listGate;
             data = { items: [revoked, active] };
         }
         return {
@@ -144,7 +151,36 @@ hide.listeners.click();
 assert.equal(secretValue.value, '');
 assert.equal(secretPanel.hidden, true);
 
-const revoke = list.children[1].children.find(child => child.tag === 'button');
+const revokeButton = () => list.children[1].children.find(child => child.tag === 'button');
+let releaseList;
+listGate = new Promise(resolve => { releaseList = resolve; });
+const pendingRefresh = refresh.listeners.click();
+assert.equal(refresh.disabled, true);
+assert.equal(submit.disabled, true);
+assert.equal(revokeButton().disabled, true);
+await revokeButton().listeners.click();
+assert.equal(confirmed, false);
+await form.listeners.submit({ preventDefault() {} });
+assert.equal(requests.filter(item => item.method === 'POST').length, 1);
+releaseList();
+await pendingRefresh;
+listGate = undefined;
+assert.equal(refresh.disabled, false);
+assert.equal(submit.disabled, false);
+assert.equal(revokeButton().disabled, false);
+
+let rejectList;
+listGate = new Promise((resolve, reject) => { rejectList = reject; });
+const failedRefresh = refresh.listeners.click();
+assert.equal(revokeButton().disabled, true);
+rejectList(new Error('Список временно недоступен'));
+await failedRefresh;
+listGate = undefined;
+assert.equal(status.textContent, 'Список временно недоступен');
+assert.equal(refresh.disabled, false);
+assert.equal(submit.disabled, false);
+const revoke = revokeButton();
+assert.equal(revoke.disabled, false);
 await revoke.listeners.click();
 await flush();
 assert.equal(confirmed, true);

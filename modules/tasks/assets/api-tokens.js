@@ -16,6 +16,7 @@
     const auditList = page.querySelector('[data-audit-list]');
     const auditRefresh = page.querySelector('[data-audit-refresh]');
     const csrf = form.querySelector('[name="csrf_token"]');
+    const submit = form.querySelector('[type="submit"]');
     const scopeNames = {
         'tasks.read': 'Только просмотр',
         'tasks.write': 'Просмотр и изменение задач',
@@ -26,6 +27,13 @@
         'auto.metadata.read': 'Только названия доступных машин'
     };
     let busy = false;
+
+    function setBusy(value) {
+        busy = value;
+        refresh.disabled = value;
+        submit.disabled = value;
+        for (const button of list.querySelectorAll('button')) button.disabled = value;
+    }
 
     function setStatus(message, error = false) {
         status.textContent = message;
@@ -100,7 +108,8 @@
             if (!revoked && !expired) {
                 const button = makeElement('button', 'btn-secondary', 'Отозвать');
                 button.type = 'button';
-                button.addEventListener('click', () => revokeKey(item.id, button));
+                button.disabled = busy;
+                button.addEventListener('click', () => revokeKey(item.id));
                 card.append(button);
             }
             list.append(card);
@@ -110,8 +119,7 @@
 
     async function loadKeys() {
         if (busy) return;
-        busy = true;
-        refresh.disabled = true;
+        setBusy(true);
         setStatus('Обновляем список…');
         try {
             const data = await request(page.dataset.listUrl);
@@ -120,16 +128,14 @@
         } catch (error) {
             setStatus(error.message, true);
         } finally {
-            refresh.disabled = false;
-            busy = false;
+            setBusy(false);
         }
     }
 
-    async function revokeKey(id, button) {
+    async function revokeKey(id) {
         if (!Number.isSafeInteger(Number(id)) || Number(id) < 1 || busy) return;
         if (!window.confirm('Отозвать этот ключ? Подключение сразу потеряет доступ.')) return;
-        busy = true;
-        button.disabled = true;
+        setBusy(true);
         setStatus('Отзываем ключ…');
         const params = new URLSearchParams({ csrf_token: csrf.value });
         try {
@@ -141,8 +147,7 @@
         } catch (error) {
             setStatus(error.message, true);
         } finally {
-            busy = false;
-            button.disabled = false;
+            setBusy(false);
             await loadKeys();
         }
     }
@@ -201,9 +206,7 @@
     form.addEventListener('submit', async event => {
         event.preventDefault();
         if (busy) return;
-        busy = true;
-        const button = form.querySelector('[type="submit"]');
-        button.disabled = true;
+        setBusy(true);
         clearSecret();
         setStatus('Создаём ключ…');
         try {
@@ -221,8 +224,7 @@
         } catch (error) {
             setStatus(error.message, true);
         } finally {
-            button.disabled = false;
-            busy = false;
+            setBusy(false);
             // Список перечитывается отдельно, чтобы секрет не хранился в нём.
             await loadKeys();
         }
