@@ -1023,6 +1023,73 @@ try {
         [':uid' => $lastUid]);
     checkUpgrade($calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'different',
         'Полная сверка пропустила отсутствие последней строки');
+
+    // Указатель задаётся только в фикстуре. Производственный механизм публикации
+    // ещё не подключён. Оператор не может менять даже устаревшее поколение.
+    putenv($draftEnv . '=7');
+    $protectedEvent = $events->createForUser($lifecycleOther, $payload);
+    $protectedUid = $protectedEvent['uid'];
+    $publishedRevision = $revision($lifecycleOther);
+    $indexDb->beginTransaction();
+    try {
+        Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's', 's.revision')
+            ->where('s.owner_user_id', '=', $lifecycleOther)->where('s.module_id', '=', 'calendar')
+            ->updateMatchingRows(['published_generation' => 7, 'published_revision' => $publishedRevision]);
+        $indexDb->endTransaction(true);
+    } catch (Throwable $e) {
+        $indexDb->endTransaction(false);
+        throw $e;
+    }
+    $protectedRows = $draft($lifecycleOther, 7);
+    $protectedState = $readRevision($lifecycleOther);
+    $protectedId = (int) $indexDb->fetchValue('SELECT id FROM calendar_events WHERE uid = :uid', [':uid' => $protectedUid]);
+    $blocked = [
+        fn () => $calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 7),
+        fn () => $calendar->seedSearchMetadataRange($indexDb, $lifecycleOther, 7, $protectedId - 1, $protectedId),
+        fn () => $calendar->reconcileSearchMetadataDraftPage($indexDb, $lifecycleOther, 7),
+        fn () => $calendar->advanceSearchMetadataDraft($indexDb, $lifecycleOther, 7, []),
+    ];
+    foreach ($blocked as $operation) {
+        $indexDb->beginTransaction();
+        try {
+            $operation();
+            checkUpgrade(false, 'Оператор изменил опубликованное поколение');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 409, 'Неверный отказ для опубликованного поколения');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+    }
+    checkUpgrade($readRevision($lifecycleOther) === $protectedState
+        && $draft($lifecycleOther, 7) === $protectedRows, 'Отказ изменил указатель или проекцию');
+    $events->updateForUser($lifecycleOther, $protectedUid, $new);
+    checkUpgrade($events->detailForUser($lifecycleOther, $protectedUid)['title'] === $new['title']
+        && $revision($lifecycleOther) === $publishedRevision + 1
+        && $draft($lifecycleOther, 7) === $protectedRows, 'CRUD не инвалидировал опубликованный индекс без его изменения');
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 7, skipPublished: true) === 'unchanged',
+            'Защищённое поколение не пропущено');
+        checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 8) === 'written',
+            'Запрет опубликованного поколения затронул независимый черновик');
+        try {
+            $calendar->reconcileSearchMetadataDraftPage($indexDb, $lifecycleOther, 7);
+            checkUpgrade(false, 'Устаревшее опубликованное поколение разрешили менять');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 409, 'Неверный отказ для устаревшего поколения');
+        }
+        $indexDb->endTransaction(true);
+    } catch (Throwable $e) {
+        $indexDb->endTransaction(false);
+        throw $e;
+    }
+    $events->cancelForUser($lifecycleOther, $protectedUid);
+    $protectedAfter = $readRevision($lifecycleOther);
+    checkUpgrade($revision($lifecycleOther) === $publishedRevision + 3
+        && (int) $protectedAfter['published_generation'] === 7
+        && (int) $protectedAfter['published_revision'] === $publishedRevision
+        && $draft($lifecycleOther, 7) === $protectedRows,
+        'Отмена изменила опубликованный снимок или не инвалидировала его');
 } finally {
     if ($triggerCreated) $raw->query("DROP TRIGGER `{$testTrigger}`");
     foreach ([$lifecycleOwner, $lifecycleOther] as $userId) {
