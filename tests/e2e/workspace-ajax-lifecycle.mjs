@@ -1467,11 +1467,26 @@ try {
     const fileUrl = base + '/files/get/' + encodeURIComponent(fileId) + '/';
     const fileUid = await fileItem.getAttribute('data-uid');
     assert.ok(fileUid, 'У загруженного файла отсутствует UID');
+    const renameInput = page.locator('#rename-input');
+    await fileItem.locator('.btn-rename').press('Enter');
+    await page.waitForFunction(() => document.activeElement?.id === 'rename-input');
+    const renamedStem = `ajax-${stamp}-renamed`;
+    await renameInput.fill(renamedStem);
+    await renameInput.press('Enter');
+    const renamedName = renamedStem + '.txt';
+    const renamedItem = page.locator('.file-manager__item').filter({ has: page.getByText(renamedName, { exact: true }) });
+    await renamedItem.waitFor();
+    await page.locator('#modal-rename').waitFor({ state: 'hidden' });
+    assert.equal(await renamedItem.locator('.btn-rename').evaluate(button => document.activeElement === button), true,
+        'После переименования фокус не вернулся в карточку файла');
+    assert.equal(await renamedItem.getAttribute('data-id'), fileId);
+    assert.equal(await renamedItem.getAttribute('data-uid'), fileUid);
+    assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
     await visit('search');
     await search.getByRole('searchbox').fill(`ajax-${stamp}`);
     await search.locator('[name="module"]').selectOption('files');
     await action(() => search.getByRole('button',{name:'Найти'}).click());
-    const ownFile = search.locator('[data-search-result]').filter({hasText:fileName});
+    const ownFile = search.locator('[data-search-result]').filter({hasText:renamedName});
     await ownFile.waitFor();
     const cardUrl = base + '/files/?file=' + encodeURIComponent(fileUid);
     assert.equal(new URL(await ownFile.getAttribute('href'),base).href,cardUrl);
@@ -1481,7 +1496,7 @@ try {
     try {
         await action(() => ownFile.click());
         await page.waitForURL(cardUrl);
-        await fileItem.waitFor();
+        await renamedItem.waitFor();
         assert.equal(await page.locator('.file-manager__item').count(),1);
         assert.deepEqual(autoFetch,[], 'Переход из поиска автоматически прочитал содержимое файла');
     } finally { page.off('request', record); }
