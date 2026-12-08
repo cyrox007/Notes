@@ -64,6 +64,11 @@ ownershipAssert(in_array('workspace_search_metadata', $full->tables(), true)
     && in_array($searchIndexSchema, $full->schemaFiles(), true)
     && in_array($searchIndexSchema, $full->migrationFiles(), true),
     'search metadata uses one canonical definition for install and upgrade');
+$searchStateSchema = 'database/migrations/20261208_workspace_search_generation_state.sql';
+ownershipAssert(in_array('workspace_search_generation_state', $full->tables(), true)
+    && in_array($searchStateSchema, $full->schemaFiles(), true)
+    && in_array($searchStateSchema, $full->migrationFiles(), true),
+    'search state uses one canonical definition for install and upgrade');
 ownershipAssert(in_array('system_settings', $full->tables(), true), 'core owns system_settings');
 ownershipAssert(in_array('dialogs', $full->tables(), true), 'Messenger tables are included in full package');
 ownershipAssert(in_array('notes', $full->tables(), true), 'Notes tables are included in full package');
@@ -87,6 +92,9 @@ try {
     ownershipAssert(!in_array('workspace_search_metadata', $coreOnly->tables(), true)
         && !in_array($searchIndexSchema, $coreOnly->schemaFiles(), true),
         'older packages do not require a future search index');
+    ownershipAssert(!in_array('workspace_search_generation_state', $coreOnly->tables(), true)
+        && !in_array($searchStateSchema, $coreOnly->schemaFiles(), true),
+        'older packages do not require search generation state');
     ownershipAssert(!in_array('dialogs', $coreOnly->tables(), true), 'core-only does not require Messenger tables');
     ownershipAssert(!in_array('user_storage_quotas', $coreOnly->tables(), true), 'core-only does not require Files quota');
     mkdir($coreFixture . '/core');
