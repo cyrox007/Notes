@@ -1023,6 +1023,125 @@ try {
         [':uid' => $lastUid]);
     checkUpgrade($calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'different',
         'Полная сверка пропустила отсутствие последней строки');
+
+    // Указатель задаётся только в фикстуре. Производственный механизм публикации
+    // ещё не подключён. Оператор не может менять даже устаревшее поколение.
+    putenv($draftEnv . '=7');
+    $protectedEvent = $events->createForUser($lifecycleOther, $payload);
+    $protectedUid = $protectedEvent['uid'];
+    $publishedRevision = $revision($lifecycleOther);
+    $indexDb->beginTransaction();
+    try {
+        Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's', 's.revision')
+            ->where('s.owner_user_id', '=', $lifecycleOther)->where('s.module_id', '=', 'calendar')
+            ->updateMatchingRows(['published_generation' => 7, 'published_revision' => $publishedRevision]);
+        $indexDb->endTransaction(true);
+    } catch (Throwable $e) {
+        $indexDb->endTransaction(false);
+        throw $e;
+    }
+    $protectedRows = $draft($lifecycleOther, 7);
+    $protectedState = $readRevision($lifecycleOther);
+    $protectedId = (int) $indexDb->fetchValue('SELECT id FROM calendar_events WHERE uid = :uid', [':uid' => $protectedUid]);
+    $blocked = [
+        fn () => $calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 7),
+        fn () => $calendar->seedSearchMetadataRange($indexDb, $lifecycleOther, 7, $protectedId - 1, $protectedId),
+        fn () => $calendar->reconcileSearchMetadataDraftPage($indexDb, $lifecycleOther, 7),
+        fn () => $calendar->advanceSearchMetadataDraft($indexDb, $lifecycleOther, 7, []),
+    ];
+    foreach ($blocked as $operation) {
+        $indexDb->beginTransaction();
+        try {
+            $operation();
+            checkUpgrade(false, 'Оператор изменил опубликованное поколение');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 409, 'Неверный отказ для опубликованного поколения');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+    }
+    checkUpgrade($readRevision($lifecycleOther) === $protectedState
+        && $draft($lifecycleOther, 7) === $protectedRows, 'Отказ изменил указатель или проекцию');
+    $events->updateForUser($lifecycleOther, $protectedUid, $new);
+    checkUpgrade($events->detailForUser($lifecycleOther, $protectedUid)['title'] === $new['title']
+        && $revision($lifecycleOther) === $publishedRevision + 1
+        && $draft($lifecycleOther, 7) === $protectedRows, 'CRUD не инвалидировал опубликованный индекс без его изменения');
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 7, skipPublished: true) === 'unchanged',
+            'Защищённое поколение не пропущено');
+        checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 8) === 'written',
+            'Запрет опубликованного поколения затронул независимый черновик');
+        try {
+            $calendar->reconcileSearchMetadataDraftPage($indexDb, $lifecycleOther, 7);
+            checkUpgrade(false, 'Устаревшее опубликованное поколение разрешили менять');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 409, 'Неверный отказ для устаревшего поколения');
+        }
+        $indexDb->endTransaction(true);
+    } catch (Throwable $e) {
+        $indexDb->endTransaction(false);
+        throw $e;
+    }
+    $events->cancelForUser($lifecycleOther, $protectedUid);
+    $protectedAfter = $readRevision($lifecycleOther);
+    checkUpgrade($revision($lifecycleOther) === $publishedRevision + 3
+        && (int) $protectedAfter['published_generation'] === 7
+        && (int) $protectedAfter['published_revision'] === $publishedRevision
+        && $draft($lifecycleOther, 7) === $protectedRows,
+        'Отмена изменила опубликованный снимок или не инвалидировала его');
+
+    // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
+    $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
+    $otherStateBeforePurge = $readRevision($lifecycleOwner);
+    $purgeRows = $draft($lifecycleOther, 7);
+    $purgeState = $readRevision($lifecycleOther);
+    $indexDb->execute("UPDATE users SET is_active=0, account_status='inactive',
+        deletion_requested_at='2026-01-01 00:00:00', purge_after='2026-01-02 00:00:00' WHERE id=:id",
+        [':id' => $lifecycleOther]);
+    $previousPrivatePath = getenv('PRIVATE_STORAGE_PATH');
+    putenv('PRIVATE_STORAGE_PATH=' . $storage);
+    $purgeTrigger = $prefix . 'search_purge_rollback_probe';
+    $purgeTriggerCreated = false;
+    try {
+        $retention = new App\Services\RetentionService($indexDb, $root);
+        $raw->query('CREATE TRIGGER ' . chr(96) . $purgeTrigger . chr(96)
+            . ' BEFORE DELETE ON ' . chr(96) . $prefix . 'workspace_search_metadata' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='search purge rollback probe'");
+        $purgeTriggerCreated = true;
+        $failedPurge = $retention->purgeScheduledAccounts(1);
+        checkUpgrade($failedPurge['accounts_failed'] === 1 && $failedPurge['accounts_purged'] === 0
+            && $indexDb->fetchValue('SELECT anonymized_at FROM users WHERE id=:id', [':id' => $lifecycleOther]) === null
+            && $readRevision($lifecycleOther) === $purgeState && $draft($lifecycleOther, 7) === $purgeRows,
+            'Сбой удаления производных данных не откатил обезличивание и состояние индекса');
+        $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
+        $purgeTriggerCreated = false;
+        $purged = $retention->purgeScheduledAccounts(1);
+        checkUpgrade($purged['accounts_purged'] === 1 && $purged['accounts_failed'] === 0
+            && $indexDb->fetchValue('SELECT anonymized_at FROM users WHERE id=:id', [':id' => $lifecycleOther]) !== null
+            && $readRevision($lifecycleOther) === null
+            && $draft($lifecycleOther, 7) === [] && $draft($lifecycleOther, 8) === []
+            && $indexDb->fetchValue('SELECT uid FROM calendar_events WHERE uid=:uid', [':uid' => $protectedUid]) === $protectedUid,
+            'Обезличивание не очистило только производные данные Calendar');
+        checkUpgrade($readRevision($lifecycleOwner) === $otherStateBeforePurge
+            && $draft($lifecycleOwner, 9) === $otherRowsBeforePurge,
+            'Обезличивание затронуло другого владельца');
+        checkUpgrade($retention->purgeScheduledAccounts(1)['accounts_purged'] === 0,
+            'Повтор обезличивания неидемпотентен');
+        $indexDb->beginTransaction();
+        try {
+            $calendar->advanceSearchRevision($indexDb, $lifecycleOther);
+            checkUpgrade(false, 'Писатель восстановил состояние обезличенного владельца');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ для обезличенного владельца');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        checkUpgrade($readRevision($lifecycleOther) === null, 'Отказ оставил новое состояние');
+    } finally {
+        if ($purgeTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
+        putenv($previousPrivatePath === false ? 'PRIVATE_STORAGE_PATH' : 'PRIVATE_STORAGE_PATH=' . $previousPrivatePath);
+    }
 } finally {
     if ($triggerCreated) $raw->query("DROP TRIGGER `{$testTrigger}`");
     foreach ([$lifecycleOwner, $lifecycleOther] as $userId) {

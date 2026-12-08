@@ -11,6 +11,7 @@ use Core\BackgroundRetentionCleanup;
 use Core\RetentionCleanupContext;
 use Core\RetentionFileCleanup;
 use Core\DatabaseManager;
+use Core\ORM;
 use Core\SecurityEventLog;
 use RuntimeException;
 use Throwable;
@@ -261,6 +262,14 @@ final class RetentionService
                     );
                 }
                 $this->moduleCleanup()->purgeAccountData($userId, $this->cleanupContext());
+                // Производные данные поиска принадлежат ядру; исходные события сохраняются.
+                // Строка владельца уже заблокирована, как и в писателях Calendar.
+                foreach (['workspace_search_generation_state', 'workspace_search_metadata'] as $table) {
+                    if ($this->hasTable($table)) {
+                        ORM::fromTable($this->db, $table, 's')
+                            ->where('s.owner_user_id', '=', $userId)->deleteMatchingRows();
+                    }
+                }
 
                 $this->db->endTransaction(true);
             } catch (Throwable $e) {

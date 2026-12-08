@@ -170,10 +170,15 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function lockSearchRevision(DatabaseManager $db, int $actor): int
     {
-        $owner = ORM::fromTable($db, 'users', 'u', 'u.id')
+        $owner = ORM::fromTable($db, 'users', 'u', 'u.id', 'u.is_active', 'u.account_status', 'u.anonymized_at')
             ->where('u.id', '=', $actor)->firstRowForUpdate();
         if ($owner === null) {
             throw new DomainException('Владелец Calendar не найден', 404);
+        }
+        // Текущее блокирующее чтение, а не ACL из ранее открытого снимка.
+        if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
+            || $owner['anonymized_at'] !== null) {
+            throw new DomainException('Владелец Calendar неактивен', 403);
         }
         $state = $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
         if ($state === null) {
@@ -203,22 +208,43 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
 
     private function searchRevisionRow(DatabaseManager $db, int $actor): ORM
     {
-        return ORM::fromTable($db, 'workspace_search_generation_state', 's', 's.revision')
+        return ORM::fromTable($db, 'workspace_search_generation_state', 's', 's.revision', 's.published_generation')
             ->where('s.owner_user_id', '=', $actor)->where('s.module_id', '=', 'calendar');
     }
 
     /**
+     * Проверка указателя только после общего барьера писателей, текущим чтением.
+     * Даже устаревшее опубликованное поколение защищено от изменения.
+     * Штатный CRUD вправе пропустить такой черновик, но не изменять его.
+     */
+    private function lockDraftGeneration(DatabaseManager $db, int $actor, int $generation, bool $skipPublished = false): bool
+    {
+        $this->lockSearchRevision($db, $actor);
+        $state = $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
+        if ((string) ($state['published_generation'] ?? '') !== (string) $generation) {
+            return true;
+        }
+        if ($skipPublished) {
+            return false;
+        }
+        throw new DomainException('Опубликованное поколение Calendar нельзя изменять как черновик', 409);
+    }
+
+    /**
      * Обновить одну запись отдельной проекции в транзакции вызывающего кода.
-     * Не подключается к CRUD, HTTP/выдаче, очереди или расписанию.
+     * Штатный CRUD может пропустить опубликованное поколение; ревизия источника
+     * увеличивается независимо в той же транзакции. Оператору изменение запрещено.
      * @return 'written'|'removed'|'unchanged'
      */
-    public function refreshSearchMetadata(DatabaseManager $db, int $actor, string $uid, int $generation): string
+    public function refreshSearchMetadata(DatabaseManager $db, int $actor, string $uid, int $generation, bool $skipPublished = false): string
     {
         if (!self::isEventUid($uid) || $generation < 1) {
             throw new InvalidArgumentException('Некорректный ключ проекции события');
         }
         $this->requireAccess($actor, $db);
-        $this->lockSearchRevision($db, $actor);
+        if (!$this->lockDraftGeneration($db, $actor, $generation, $skipPublished)) {
+            return 'unchanged';
+        }
         $result = $this->writeSearchMetadata($db, $actor, $uid, $generation);
         if ($result !== 'unchanged') {
             $this->advanceSearchRevision($db, $actor);
@@ -246,7 +272,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new \LogicException('An active transaction is required');
         }
         $this->requireAccess($actor, $db);
-        $this->lockSearchRevision($db, $actor);
+        $this->lockDraftGeneration($db, $actor, $generation);
         $rows = ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
             ->where('e.owner_user_id', '=', $actor)->where('e.id', '>', $after)
             ->where('e.id', '<=', $through)->orderBy('e.id', 'ASC')->limit(self::SEARCH_SEED_WINDOW)->rows();
@@ -282,7 +308,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new \LogicException('An active transaction is required');
         }
         $this->requireAccess($actor, $db);
-        $this->lockSearchRevision($db, $actor);
+        $this->lockDraftGeneration($db, $actor, $generation);
         $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
             ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
             ->where('i.generation', '=', $generation);
@@ -326,6 +352,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             ->where('e.owner_user_id', '=', $actor);
 
         if ($state === []) {
+            $this->lockDraftGeneration($db, $actor, $generation);
             $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
                 ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
                 ->where('i.generation', '=', $generation)->firstRow();
