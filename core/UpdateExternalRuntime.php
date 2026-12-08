@@ -50,6 +50,7 @@ final class UpdateExternalRuntime
         'core/UpdateBackupManager.php',
         'core/UpdateLiveApplier.php',
         'core/UpdateApplyOperationLock.php',
+        'core/OperatorRequestBarrier.php',
         'core/UpdateRollbackCodeRestorer.php',
         'core/UpdateApplyCommand.php',
         'core/UpdateMigrationPostcheck.php',

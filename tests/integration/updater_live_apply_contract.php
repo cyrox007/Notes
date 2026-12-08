@@ -460,6 +460,8 @@ try {
         ]);
 
         $crashMaintenance = new MaintenanceModeService($crashStateRoot, $live);
+        $background = Core\OperatorRequestBarrier::sharedOperation($crashMaintenance);
+        liveApplyAssert(is_resource($background), 'background fixture did not acquire the shared lease');
         $crashMaintenance->enter($crashTransaction, 'Проверка recovery после аварийного обрыва');
         $crashMachine->markLiveMutationStarted($crashTransaction, ['at' => time()]);
 
@@ -477,12 +479,34 @@ try {
         // Здесь исходный updater считается погибшим: catch/rollback не вызываются.
         // Новый экземпляр команды обязан восстановиться только по durable journal.
         $recoverCommand = new UpdateApplyCommand($live, true);
-        $recoverResult = $recoverCommand->execute([
+        $recoveryOptions = [
             'recover' => true,
             'transaction' => $crashTransaction,
             'state-root' => $crashStateRoot,
             'backup-root' => $crashBackupRoot,
-        ]);
+        ];
+        try {
+            $pending = $recoverCommand->execute($recoveryOptions + ['single-step' => true]);
+            liveApplyAssert(
+                ($pending['status'] ?? null) === 'in_progress' && ($pending['phase'] ?? null) === 'rollback',
+                'web recovery did not pause while a background operation held the barrier'
+            );
+            try {
+                $recoverCommand->execute($recoveryOptions);
+                liveApplyAssert(false, 'CLI recovery should signal that the barrier is busy');
+            } catch (Core\UpdateApplyException $busy) {
+                liveApplyAssert($busy->errorCode === 'operation_busy' && $busy->exitCode === 75,
+                    'CLI recovery did not recognize the busy barrier');
+            }
+            liveApplyAssert(($crashMachine->load($crashTransaction)['state'] ?? null) === 'code_restored',
+                'busy rollback did not preserve the resumable journal state');
+            liveApplyAssert($crashMaintenance->state()['active'], 'busy rollback released maintenance');
+            liveApplyAssert((string) ($db->query('SELECT title FROM items WHERE id=1')->fetch_assoc()['title'] ?? '')
+                === 'crash-mutated', 'database restore began before the background lease was released');
+        } finally {
+            Core\OperatorRequestBarrier::finishOperation($background);
+        }
+        $recoverResult = $recoverCommand->execute($recoveryOptions);
 
         liveApplyAssert(($recoverResult['status'] ?? null) === 'rolled_back', 'crash recovery did not finish with rolled_back');
         $recoveredJournal = $crashMachine->load($crashTransaction);

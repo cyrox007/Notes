@@ -7,6 +7,10 @@ namespace Core;
 use App\Services\MaintenanceModeService;
 use RuntimeException;
 
+final class OperatorRequestBarrierBusy extends RuntimeException
+{
+}
+
 /**
  * Общий файловый барьер обычных HTTP-запросов и операторских копий.
  * Запросы удерживают разделяемую блокировку до окончания PHP-процесса запроса.
@@ -109,7 +113,7 @@ final class OperatorRequestBarrier
         } while (true);
 
         self::release($handle);
-        throw new RuntimeException('Активные веб-запросы не завершились или работают фоновые операции; операция отменена до изменения данных');
+        throw new OperatorRequestBarrierBusy('Активные веб-запросы не завершились или работают фоновые операции; операция отменена до изменения данных');
     }
 
     /** @param resource $handle */
