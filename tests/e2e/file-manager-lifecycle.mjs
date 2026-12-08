@@ -136,12 +136,18 @@ try {
 
   // Переименование выполняется без полной перезагрузки страницы.
   const renameUrl = page.url();
-  await fileItem.locator('.btn-rename').click();
+  await fileItem.locator('.btn-rename').press('Enter');
   await page.locator('#modal-rename').waitFor({ state: 'visible', timeout: 5000 });
-  await page.locator('#rename-input').fill(renamedStem);
-  await page.locator('#modal-rename .modal-ok').click();
+  const renameInput = page.locator('#rename-input');
+  await page.waitForFunction(() => document.activeElement?.id === 'rename-input');
+  await renameInput.fill(renamedStem);
+  await renameInput.press('Enter');
   fileItem = page.locator(`.file-manager__item[data-id="${fileId}"]`);
   await fileItem.locator('.file-manager__item-name').filter({ hasText: `${renamedStem}.txt` }).waitFor({ state: 'visible', timeout: 10000 });
+  await page.locator('#modal-rename').waitFor({ state: 'hidden', timeout: 5000 });
+  if (!await fileItem.locator('.btn-rename').evaluate(button => document.activeElement === button)) {
+    throw new Error('File rename did not restore focus to the refreshed card');
+  }
   if (page.url() !== renameUrl) throw new Error('File rename unexpectedly navigated the page');
   download = await context.request.get(origin + downloadHref);
   if (download.status() !== 200 || (await download.text()) !== fileContent) throw new Error(`Renamed file download failed: HTTP ${download.status()}`);
