@@ -676,6 +676,15 @@ try {
             ->where('i.owner_user_id', '=', $actor)->where('i.generation', '=', 2)
             ->orderBy('i.resource_uid', 'ASC')->rows(), 'resource_uid');
     };
+    $batchRevision = static fn (): int => (int) (Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's', 's.revision')
+        ->where('s.owner_user_id', '=', $owner)->where('s.module_id', '=', 'calendar')->firstRow()['revision'] ?? 0);
+    $beforeSeed = $batchRevision();
+    try {
+        Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's')->updateMatchingRows(['revision' => 0]);
+        checkUpgrade(false, 'ORM разрешил обновление без ограничения');
+    } catch (LogicException) {
+        // Явная область обязательна и для UPDATE.
+    }
     checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId - 1, $firstId)
             === ['written' => 1, 'removed' => 0, 'unchanged' => 0]
         && $batchUids($owner) === [$activeUid], 'Первое окно пропустило границу или включило следующее');
@@ -686,6 +695,7 @@ try {
     checkUpgrade($calendar->seedSearchMetadataRange($indexDb, $owner, 2, $firstId, $secondId)
             === ['written' => 0, 'removed' => 0, 'unchanged' => 2],
         'Повтор второго окна изменил проекцию');
+    checkUpgrade($batchRevision() === $beforeSeed + 2, 'Пакетное заполнение или повтор неверно изменили ревизию');
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 2) === 'matched'
         && $calendar->verifySearchMetadataDraft($indexDb, $owner, 1) === 'different'
         && $calendar->verifySearchMetadataDraft($indexDb, $other, 2) === 'different',
@@ -756,6 +766,7 @@ try {
         'Не удалось создать проекцию второго владельца');
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 3) === 'different',
         'Не обнаружены устаревшие строки в черновике наполнения');
+    $beforeSweep = $batchRevision();
     $page = $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3);
     checkUpgrade($page === ['written' => 1, 'removed' => 49, 'unchanged' => 0, 'next' => $orphan(48)],
         'Сверка не остановилась на 50 строках или не сохранила курсор при удалении');
@@ -764,6 +775,7 @@ try {
         && $calendar->reconcileSearchMetadataDraftPage($indexDb, $owner, 3)
             === ['written' => 0, 'removed' => 0, 'unchanged' => 1, 'next' => null],
         'Сверка пропустила хвост или повтор изменил черновик');
+    checkUpgrade($batchRevision() === $beforeSweep + 2, 'Пакетная сверка или повтор неверно изменили ревизию');
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $owner, 3) === 'matched'
         && $calendar->verifySearchMetadataDraft($indexDb, $other, 3) === 'matched'
         && (int) $indexDb->fetchValue('SELECT COUNT(*) FROM workspace_search_metadata WHERE owner_user_id = :owner AND generation = 4',
@@ -860,19 +872,31 @@ try {
     $draft = static fn (int $owner, int $gen): array =>
         Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title')
             ->where('i.owner_user_id', '=', $owner)->where('i.generation', '=', $gen)->rows();
+    $readRevision = static fn (int $owner): ?array =>
+        Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's',
+            's.revision', 's.published_generation', 's.published_revision')
+            ->where('s.owner_user_id', '=', $owner)->where('s.module_id', '=', 'calendar')->firstRow();
+    $revision = static fn (int $owner): int => (int) ($readRevision($owner)['revision'] ?? 0);
     putenv($draftEnv);
+    checkUpgrade($readRevision($lifecycleOwner) === null, 'У нового владельца уже есть состояние индекса');
     $oldEvent = $events->createForUser($lifecycleOwner, $payload);
+    checkUpgrade($revision($lifecycleOwner) === 1, 'Создание без пилота не увеличило ревизию');
     checkUpgrade($draft($lifecycleOwner, 7) === [], 'Выключенный пилот создал проекцию');
     $events->cancelForUser($lifecycleOwner, $oldEvent['uid']);
+    checkUpgrade($revision($lifecycleOwner) === 2, 'Отмена без пилота не увеличила ревизию');
     putenv($draftEnv . '=7');
     $event = $events->createForUser($lifecycleOwner, $payload);
     $uid = $event['uid'];
+    checkUpgrade($revision($lifecycleOwner) === 4, 'Источник и проекция не увеличили общую ревизию');
     checkUpgrade($draft($lifecycleOwner, 7) === [['resource_uid' => $uid, 'title' => $payload['title']]]
         && $calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 7) === 'matched',
         'Создание события не обновило черновик');
     $indexDb->beginTransaction();
     try {
         $calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $uid, 8);
+        checkUpgrade($revision($lifecycleOwner) === 5
+            && $calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $uid, 8) === 'unchanged'
+            && $revision($lifecycleOwner) === 5, 'Повтор проекции изменил ревизию');
         $indexDb->endTransaction(true);
     } catch (Throwable $e) {
         $indexDb->endTransaction(false);
@@ -882,10 +906,12 @@ try {
         $events->updateForUser($lifecycleOther, $uid, array_replace($payload, ['title' => 'Чужое']));
         checkUpgrade(false, 'Допустили изменение чужого события');
     } catch (DomainException $error) {
-        checkUpgrade($error->getCode() === 404 && $draft($lifecycleOther, 7) === [], 'Изменили чужой черновик');
+        checkUpgrade($error->getCode() === 404 && $draft($lifecycleOther, 7) === []
+            && $readRevision($lifecycleOther) === null, 'Изменили чужой черновик или оставили ревизию отказа');
     }
     $new = array_replace($payload, ['title' => 'Новое название']);
     $events->updateForUser($lifecycleOwner, $uid, $new);
+    checkUpgrade($revision($lifecycleOwner) === 7, 'Переименование не изменило обе ревизии');
     checkUpgrade($draft($lifecycleOwner, 7) === [['resource_uid' => $uid, 'title' => $new['title']]]
         && $draft($lifecycleOwner, 8) === [['resource_uid' => $uid, 'title' => $payload['title']]],
         'Переименование не сохранило изоляцию поколений');
@@ -900,13 +926,46 @@ try {
     } catch (PDOException $error) {
         checkUpgrade((string) $error->getCode() === '45000', 'Не подтверждён контролируемый отказ черновика');
     }
+    checkUpgrade($revision($lifecycleOwner) === 7, 'Откат оставил изменение ревизии');
     checkUpgrade($events->detailForUser($lifecycleOwner, $uid)['title'] === $new['title']
         && $draft($lifecycleOwner, 7) === [['resource_uid' => $uid, 'title' => $new['title']]],
         'Откат не восстановил событие и проекцию вместе');
     $events->cancelForUser($lifecycleOwner, $uid);
+    checkUpgrade($revision($lifecycleOwner) === 9, 'Отмена не изменила обе ревизии');
     checkUpgrade($draft($lifecycleOwner, 7) === []
         && $calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 7) === 'matched',
         'Отмена не убрала событие из настроенного черновика');
+    // Два соединения: незавершённое первое создание строки состояния не может
+    // быть обойдено вторым писателем; rollback освобождает барьер и не тратит ревизию.
+    $revisionPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
+    $revisionPdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+    $revisionDb = Core\DatabaseManager::forConnection($revisionPdo);
+    $indexDb->beginTransaction();
+    try {
+        $calendar->advanceSearchRevision($indexDb, $lifecycleOther);
+        $revisionDb->beginTransaction();
+        try {
+            $calendar->advanceSearchRevision($revisionDb, $lifecycleOther);
+            checkUpgrade(false, 'Второй писатель обошёл блокировку владельца');
+        } catch (PDOException $error) {
+            checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался таймаут блокировки');
+        } finally {
+            $revisionDb->endTransaction(false);
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    checkUpgrade($readRevision($lifecycleOther) === null, 'Откат оставил первую строку состояния');
+    $revisionDb->beginTransaction();
+    try {
+        $calendar->advanceSearchRevision($revisionDb, $lifecycleOther);
+        $revisionDb->endTransaction(true);
+    } catch (Throwable $e) {
+        $revisionDb->endTransaction(false);
+        throw $e;
+    }
+    checkUpgrade($revision($lifecycleOther) === 1 && $revision($lifecycleOwner) === 9,
+        'Повтор после отката не сохранил независимые ревизии владельцев');
     $large = static fn (int $i): string => sprintf('20000000-0000-4000-8000-%012d', $i);
     $lastUid = $large(1201);
     $largeTitle = 'Город %_ Case';

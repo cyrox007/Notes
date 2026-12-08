@@ -91,6 +91,8 @@ final class CalendarEventService
 
         $this->db->beginTransaction();
         try {
+            // Состояние поиска блокируется до записей событий и напоминаний.
+            (new CalendarCapability())->advanceSearchRevision($this->db, $userId);
             $this->db->execute(
                 'INSERT INTO calendar_events ('
                 . 'uid, owner_user_id, title, description, location, is_all_day, timezone, starts_at_utc, ends_at_utc, recurrence_rule, status'
@@ -130,6 +132,8 @@ final class CalendarEventService
 
         $this->db->beginTransaction();
         try {
+            // Состояние поиска блокируется до записей событий и напоминаний.
+            (new CalendarCapability())->advanceSearchRevision($this->db, $userId);
             $row = $this->db->fetchOne(
                 "SELECT id, starts_at_utc, timezone, recurrence_rule FROM calendar_events WHERE owner_user_id = :user_id AND uid = :uid AND status = 'active' FOR UPDATE",
                 [':user_id' => $userId, ':uid' => $uid]
@@ -177,6 +181,8 @@ final class CalendarEventService
 
         $this->db->beginTransaction();
         try {
+            // Состояние поиска блокируется до записей событий и напоминаний.
+            (new CalendarCapability())->advanceSearchRevision($this->db, $userId);
             $row = $this->db->fetchOne(
                 "SELECT id FROM calendar_events WHERE owner_user_id = :user_id AND uid = :uid AND status = 'active' FOR UPDATE",
                 [':user_id' => $userId, ':uid' => $uid]

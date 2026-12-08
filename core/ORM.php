@@ -252,6 +252,29 @@ abstract class ORM {
             . ' AS ' . $alias . ' ' . implode(' ', $this->whereConditions), $this->params);
     }
 
+    /** Обновление по явному условию в транзакции вызывающего кода. */
+    public function updateMatchingRows(#[\SensitiveParameter] array $values): int {
+        $db = $this->structuredTransaction();
+        if ($values === [] || $this->whereConditions === [] || $this->joins !== [] || $this->groupBy !== null
+            || $this->orderBy !== null || $this->limit !== null || $this->offset !== null) {
+            throw new LogicException('A structured update requires values and a filtered single-table query');
+        }
+        $params = $this->params;
+        $assignments = [];
+        foreach ($values as $column => $value) {
+            if (!is_string($column) || (!is_scalar($value) && $value !== null)) {
+                throw new InvalidArgumentException('Invalid ORM update field');
+            }
+            $placeholder = ':orm_set_' . count($assignments);
+            $assignments[] = self::quoteIdentifier($column) . ' = ' . $placeholder;
+            $params[$placeholder] = $value;
+        }
+        self::$queryCounter++;
+        return (int) $db->execute('UPDATE ' . self::quoteIdentifier($this->_tablename)
+            . ' AS ' . self::quoteIdentifier($this->tableAlias)
+            . ' SET ' . implode(', ', $assignments) . ' ' . implode(' ', $this->whereConditions), $params);
+    }
+
     private function structuredTransaction(): DatabaseManager {
         $db = $this->structuredDatabase();
         if (!$db->getPdo()->inTransaction()) {
