@@ -879,6 +879,9 @@ try {
     $revision = static fn (int $owner): int => (int) ($readRevision($owner)['revision'] ?? 0);
     putenv($draftEnv);
     checkUpgrade($readRevision($lifecycleOwner) === null, 'У нового владельца уже есть состояние индекса');
+    checkUpgrade($calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOwner, 7)
+        === ['status' => 'matched', 'revision' => null] && $readRevision($lifecycleOwner) === null,
+        'Снимок без состояния выдал ревизию или создал строку');
     $oldEvent = $events->createForUser($lifecycleOwner, $payload);
     checkUpgrade($revision($lifecycleOwner) === 1, 'Создание без пилота не увеличило ревизию');
     checkUpgrade($draft($lifecycleOwner, 7) === [], 'Выключенный пилот создал проекцию');
@@ -990,6 +993,10 @@ try {
     }
     checkUpgrade($calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 9) === 'too_large'
         && $calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'matched'
+        && $calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOwner, 9)
+            === ['status' => 'matched', 'revision' => 9]
+        && $calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOther, 9)
+            === ['status' => 'matched', 'revision' => 1]
         && !$indexDb->inTransaction(), 'Полная сверка не обработала 1201 событие или оставила транзакцию');
     $snapshotPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
     $snapshotPdo->exec('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
@@ -1006,7 +1013,9 @@ try {
         $snapshotDb->endTransaction(false);
     }
     checkUpgrade($readLast() !== $largeTitle
-        && $calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'different',
+        && $calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOwner, 9)
+            === ['status' => 'different', 'revision' => null]
+        && !$indexDb->inTransaction(),
         'Свежая сверка пропустила изменение в последней странице');
     $indexDb->execute('UPDATE calendar_events SET title = :title WHERE uid = :uid',
         [':title' => $largeTitle, ':uid' => $lastUid]);
