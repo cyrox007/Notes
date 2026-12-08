@@ -215,7 +215,7 @@ final class CalendarEventService
         if (!is_string($raw) || preg_match('/^[1-9][0-9]*$/D', $raw) !== 1) return;
         $generation = filter_var($raw, FILTER_VALIDATE_INT);
         if ($generation === false) return;
-        (new CalendarCapability())->refreshSearchMetadata($this->db, $userId, $uid, $generation);
+        (new CalendarCapability())->refreshSearchMetadata($this->db, $userId, $uid, $generation, skipPublished: true);
     }
 
     /** Удаляет только отозванные записи; неизменившиеся экземпляры серии сохраняют ID. */
