@@ -170,10 +170,15 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function lockSearchRevision(DatabaseManager $db, int $actor): int
     {
-        $owner = ORM::fromTable($db, 'users', 'u', 'u.id')
+        $owner = ORM::fromTable($db, 'users', 'u', 'u.id', 'u.is_active', 'u.account_status', 'u.anonymized_at')
             ->where('u.id', '=', $actor)->firstRowForUpdate();
         if ($owner === null) {
             throw new DomainException('Владелец Calendar не найден', 404);
+        }
+        // Текущее блокирующее чтение, а не ACL из ранее открытого снимка.
+        if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
+            || $owner['anonymized_at'] !== null) {
+            throw new DomainException('Владелец Calendar неактивен', 403);
         }
         $state = $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
         if ($state === null) {
