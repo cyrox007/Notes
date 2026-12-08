@@ -18,6 +18,7 @@ use RuntimeException;
 final class DatabaseOwnership
 {
     private const SEARCH_METADATA_MIGRATION = '20261205_workspace_search_metadata.sql';
+    private const SEARCH_STATE_MIGRATION = '20261208_workspace_search_generation_state.sql';
 
     /** @var list<string> */
     private const CORE_TABLES = [
@@ -83,6 +84,7 @@ final class DatabaseOwnership
         '20261108_auth_session_epoch.sql',
         '20261201_users_active_directory_index.sql',
         self::SEARCH_METADATA_MIGRATION,
+        self::SEARCH_STATE_MIGRATION,
     ];
 
     /**
@@ -164,6 +166,9 @@ final class DatabaseOwnership
         if (in_array($this->searchMetadataSchema(), $this->packageCoreMigrations, true)) {
             $coreTables[] = 'workspace_search_metadata';
         }
+        if (in_array('database/migrations/' . self::SEARCH_STATE_MIGRATION, $this->packageCoreMigrations, true)) {
+            $coreTables[] = 'workspace_search_generation_state';
+        }
 
         return $this->uniqueOwned(
             [...$coreTables, ...($this->hasNotifications() ? [
@@ -195,10 +200,12 @@ final class DatabaseOwnership
     public function schemaFiles(): array
     {
         $searchMetadataSchema = $this->searchMetadataSchema();
+        $searchStateSchema = 'database/migrations/' . self::SEARCH_STATE_MIGRATION;
         return $this->uniqueOwned([
             ...self::CORE_SCHEMAS,
             ...($this->hasNotifications() ? ['database/notifications_schema.sql'] : []),
             ...(in_array($searchMetadataSchema, $this->packageCoreMigrations, true) ? [$searchMetadataSchema] : []),
+            ...(in_array($searchStateSchema, $this->packageCoreMigrations, true) ? [$searchStateSchema] : []),
         ], 'schema', static fn (ModuleManifest $m): array => $m->databaseSchemas());
     }
 
