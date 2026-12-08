@@ -8,6 +8,8 @@ use App\Services\PermissionService;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
+use Core\ScopedApiRead;
+use Core\ScopedApiTokenProvider;
 use DomainException;
 use InvalidArgumentException;
 use Modules\Auto\Services\FuelJournalService;
@@ -44,6 +46,12 @@ final class VehicleController extends Controller
     {
         $this->respond($request, fn (VehicleService $service, int $actor): array =>
             $service->show($actor, $uid, $this->cursor($request)));
+    }
+
+    public function readExternal(Request $request, string $uid): void
+    {
+        ScopedApiRead::run($request, ScopedApiTokenProvider::SCOPE_AUTO_METADATA_READ, static fn (int $actor): array =>
+            (new VehicleService(DatabaseManager::getInstance()))->readVehicleMetadata($actor, $uid));
     }
 
     public function command(Request $request, string $uid): void

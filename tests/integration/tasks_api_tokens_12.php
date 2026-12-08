@@ -154,6 +154,16 @@ apiTokenCheck($service->revoke(11, $calendarKey['id'])
     && $service->authenticate($calendarAuth, $calendarScope) === null,
     'отзыв ключа календаря не применился');
 
+$autoScope = ScopedApiTokenProvider::SCOPE_AUTO_METADATA_READ;
+$autoKey = $service->issue(11, 'Названия машин', 1, $autoScope);
+$autoAuth = 'Bearer ' . $autoKey['token'];
+apiTokenCheck($service->authenticate($autoAuth, $autoScope)['token_id'] === $autoKey['id']
+    && $service->authenticate($autoAuth, $calendarScope) === null
+    && $service->authenticate('Bearer ' . $write['token'], $autoScope) === null,
+    'Область названий машин не выдаёт права других ключей');
+apiTokenCheck($service->revoke(11, $autoKey['id'])
+    && $service->authenticate($autoAuth, $autoScope) === null, 'Отозванный ключ машин больше не действует');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {

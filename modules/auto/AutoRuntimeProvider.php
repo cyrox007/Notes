@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Modules\Auto;
 
+use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
@@ -38,6 +39,8 @@ final class AutoRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSearc
         $router->group('/auto')
             ->add('GET', '/', [VehicleController::class, 'page'], [LoginRequared::class], 'auto_vehicles_page')
             ->endGroup();
+        $router->add('GET', '/api/v1/auto/vehicles/{str:uid}', [VehicleController::class, 'readExternal'],
+            [ApiCredentialRateLimit::class], 'auto_external_metadata');
         $router->group('/api/auto')
             ->add('GET', '/', [VehicleController::class, 'listing'], [ApiLoginRequired::class], 'auto_vehicles_list')
             ->add('POST', '/import', [VehicleController::class, 'transferImport'],

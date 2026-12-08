@@ -93,6 +93,13 @@ final class VehicleService
         return $result;
     }
 
+    /** @return array{uid:string,title:string} */
+    public function readVehicleMetadata(int $actor, string $uid): array
+    {
+        $value = $this->resolveSearchResults($actor, [$uid])[$uid] ?? throw $this->notFound();
+        return ['uid' => $value['uid'], 'title' => $value['title']];
+    }
+
     public function listing(int $actor, bool $archived, int $before = 0): array
     {
         $this->permissions->requirePermission($actor, 'auto.use');
