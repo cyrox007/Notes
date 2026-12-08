@@ -77,6 +77,11 @@ foreach (['', 'auto_'] as $prefix) {
     checkAuto($service->searchCandidateIds(1,'автопарк',50) === [$uid]
         && $service->searchCandidateIds(2,'автопарк',50) === []
         && $service->resolveSearchResults(2,[$uid]) === [], 'Поиск ограничен текущими правами на машину');
+    checkAuto($service->readVehicleMetadata(1, $uid) === ['uid'=>$uid, 'title'=>'Автопарк №1'],
+        'Внешнее чтение не включает журналы и внутренние поля');
+    rejectAuto(404, fn () => $service->readVehicleMetadata(2, $uid));
+    rejectAuto(404, fn () => $service->readVehicleMetadata(1, str_repeat('f', 32)));
+    rejectAuto(403, fn () => $service->readVehicleMetadata(5, $uid));
     rejectAuto(403, fn () => $service->searchCandidateIds(5,'автопарк',50));
     rejectAuto(422, fn () => $service->searchCandidateIds(1,'автопарк',51));
     rejectAuto(422, fn () => $service->resolveSearchResults(1,[123]));
@@ -87,6 +92,9 @@ foreach (['', 'auto_'] as $prefix) {
     checkAuto($service->show(2,$uid)['role'] === 'driver' && !isset($service->show(2,$uid)['assignments'])
         && array_column($service->listing(2,false)['items'],'uid') === [$uid],
         'Водитель видит только назначенную машину');
+    checkAuto($service->readVehicleMetadata(2, $uid) === ['uid'=>$uid, 'title'=>'Автопарк №1'],
+        'Внешнее чтение переиспользует действующее назначение водителя');
+    rejectAuto(404, fn () => $service->readVehicleMetadata(2, $personal));
     checkAuto($service->searchCandidateIds(2,'автопарк',1) === [$uid]
         && $service->resolveSearchResults(2,[$uid,$personal]) === [$uid => [
             'uid'=>$uid, 'title'=>'Автопарк №1', 'href'=>'/auto/?vehicle='.$uid,
@@ -103,6 +111,7 @@ foreach (['', 'auto_'] as $prefix) {
         'Символы поиска буквальные, название перечитывается');
     checkAuto($run(1,'archive',4)['version'] === 5 && $service->listing(2,false)['items'] === []
         && $service->show(2,$uid)['vehicle']['archived'], 'Архив сохраняет чтение для текущих участников');
+    rejectAuto(404, fn () => $service->readVehicleMetadata(2, $uid));
     checkAuto($service->searchCandidateIds(2,'автопарк',50) === []
         && $service->resolveSearchResults(2,$driverCandidates) === [], 'Архив не попадает в общий поиск');
 

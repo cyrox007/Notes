@@ -22,7 +22,8 @@
         'workspaces.read': 'Только просмотр рабочих пространств',
         'notes.metadata.read': 'Только названия личных заметок',
         'boards.metadata.read': 'Только названия визуальных досок',
-        'calendar.metadata.read': 'Только названия личных событий календаря'
+        'calendar.metadata.read': 'Только названия личных событий календаря',
+        'auto.metadata.read': 'Только названия доступных машин'
     };
     let busy = false;
 
@@ -154,7 +155,8 @@
         'workspaces.read': 'Просмотр рабочего пространства',
         'notes.metadata.read': 'Просмотр названия личной заметки',
         'boards.metadata.read': 'Просмотр названия визуальной доски',
-        'calendar.metadata.read': 'Просмотр названия личного события календаря'
+        'calendar.metadata.read': 'Просмотр названия личного события календаря',
+        'auto.metadata.read': 'Просмотр названия машины'
     };
 
     function showAudit(entries) {

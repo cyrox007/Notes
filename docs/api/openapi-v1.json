@@ -961,6 +961,71 @@
         }
       }
     },
+    "/api/v1/auto/vehicles/{uid}": {
+      "get": {
+        "tags": [
+          "Auto"
+        ],
+        "operationId": "readAutoVehicleMetadata",
+        "summary": "Прочитать название доступной машины",
+        "description": "Область ключа: `auto.metadata.read`. Только Bearer. Нужны `auto.use` и владение или действующее назначение на неархивную машину. Журналы, водители и история не возвращаются.",
+        "x-token-scope": "auto.metadata.read",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "Идентификатор объекта.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UID и название доступной неархивной машины.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["api_version", "uid", "title"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "api_version": {"type": "string", "enum": ["v1"]},
+                    "uid": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "title": {"type": "string"}
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "uid": "4be6a698df6d475f9809034be15a9fa1",
+                  "title": "Машина №1"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/boards/{uid}": {
       "get": {
         "tags": [

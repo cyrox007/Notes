@@ -220,6 +220,7 @@ if ($composition === $expected) {
         'api_v1_note_metadata' => ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ,
         'boards_external_metadata' => ScopedApiTokenProvider::SCOPE_BOARDS_METADATA_READ,
         'calendar_external_metadata' => ScopedApiTokenProvider::SCOPE_CALENDAR_METADATA_READ,
+        'auto_external_metadata' => ScopedApiTokenProvider::SCOPE_AUTO_METADATA_READ,
     ];
     $registeredApi = [];
     foreach ($routes as $route) {
