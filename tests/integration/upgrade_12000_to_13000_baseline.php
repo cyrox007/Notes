@@ -882,6 +882,8 @@ try {
     checkUpgrade($calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOwner, 7)
         === ['status' => 'matched', 'revision' => null] && $readRevision($lifecycleOwner) === null,
         'Снимок без состояния выдал ревизию или создал строку');
+    checkUpgrade($calendar->publishSearchMetadataDraft($indexDb, $lifecycleOwner, 7) === 'no_state'
+        && $readRevision($lifecycleOwner) === null, 'Публикация создала отсутствующее состояние');
     $oldEvent = $events->createForUser($lifecycleOwner, $payload);
     checkUpgrade($revision($lifecycleOwner) === 1, 'Создание без пилота не увеличило ревизию');
     checkUpgrade($draft($lifecycleOwner, 7) === [], 'Выключенный пилот создал проекцию');
@@ -1024,21 +1026,104 @@ try {
     checkUpgrade($calendar->verifySearchMetadataDraftSnapshot($indexDb, $lifecycleOwner, 9) === 'different',
         'Полная сверка пропустила отсутствие последней строки');
 
-    // Указатель задаётся только в фикстуре. Производственный механизм публикации
-    // ещё не подключён. Оператор не может менять даже устаревшее поколение.
+    // Публикация проверяет снимок самостоятельно; тест подменяет только лицензионное решение.
     putenv($draftEnv . '=7');
     $protectedEvent = $events->createForUser($lifecycleOther, $payload);
     $protectedUid = $protectedEvent['uid'];
-    $publishedRevision = $revision($lifecycleOther);
-    $indexDb->beginTransaction();
+    $entitlements = new class implements Core\ModuleEntitlementResolver {
+        public bool $allowed = true;
+        public ?Closure $before = null;
+        public function decision(Core\ModuleManifest $manifest): array
+        {
+            if ($this->before !== null) {
+                $callback = $this->before;
+                $this->before = null;
+                $callback();
+            }
+            return ['entitled' => $this->allowed, 'feature' => $manifest->licenseFeature(), 'reason' => null];
+        }
+    };
+    $publisher = new Modules\Calendar\CalendarCapability(searchEntitlements: $entitlements);
+    $beforePublication = $readRevision($lifecycleOther);
+    $lifecycleState = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='calendar'");
+    checkUpgrade(is_string($lifecycleState), 'Нет состояния модуля для теста публикации');
+    $publicationTrigger = $prefix . 'search_publication_rollback_probe';
+    $publicationTriggerCreated = false;
     try {
-        Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's', 's.revision')
-            ->where('s.owner_user_id', '=', $lifecycleOther)->where('s.module_id', '=', 'calendar')
-            ->updateMatchingRows(['published_generation' => 7, 'published_revision' => $publishedRevision]);
-        $indexDb->endTransaction(true);
-    } catch (Throwable $e) {
-        $indexDb->endTransaction(false);
-        throw $e;
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled' WHERE module_id='calendar'");
+        try {
+            $publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7);
+            checkUpgrade(false, 'Опубликовали отключённый Calendar');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ отключённого Calendar');
+        }
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled' WHERE module_id='calendar'");
+        $entitlements->allowed = false;
+        try {
+            $publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7);
+            checkUpgrade(false, 'Опубликовали без лицензии');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ лицензии');
+        }
+        $entitlements->allowed = true;
+        checkUpgrade($publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 8) === 'different'
+            && $readRevision($lifecycleOther) === $beforePublication, 'Отказ изменил указатель');
+        // Другое соединение меняет ревизию после сверки, до захвата барьера.
+        $entitlements->before = static function () use ($calendar, $revisionDb, $lifecycleOther): void {
+            $revisionDb->beginTransaction();
+            try {
+                $calendar->advanceSearchRevision($revisionDb, $lifecycleOther);
+                $revisionDb->endTransaction(true);
+            } catch (Throwable $e) {
+                $revisionDb->endTransaction(false);
+                throw $e;
+            }
+        };
+        checkUpgrade($publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7) === 'stale'
+            && $readRevision($lifecycleOther)['published_generation'] === null
+            && !$indexDb->inTransaction(), 'Изменившаяся ревизия прошла публикацию');
+        $publishedRevision = $revision($lifecycleOther);
+        $beforePublication = $readRevision($lifecycleOther);
+        // Отзыв доступа после снимка должен проверяться заново.
+        $entitlements->before = static function () use ($revisionDb, $lifecycleOther): void {
+            $revisionDb->execute("UPDATE users SET is_active=0, account_status='inactive' WHERE id=:id",
+                [':id' => $lifecycleOther]);
+        };
+        try {
+            $publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7);
+            checkUpgrade(false, 'Опубликовали после деактивации владельца');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ после деактивации');
+        } finally {
+            $indexDb->execute("UPDATE users SET is_active=1, account_status='active' WHERE id=:id",
+                [':id' => $lifecycleOther]);
+        }
+        $raw->query('CREATE TRIGGER ' . chr(96) . $publicationTrigger . chr(96)
+            . ' BEFORE UPDATE ON ' . chr(96) . $prefix . 'workspace_search_generation_state' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='search publication rollback probe'");
+        $publicationTriggerCreated = true;
+        try {
+            $publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7);
+            checkUpgrade(false, 'Отказ БД не прервал публикацию');
+        } catch (PDOException $error) {
+            checkUpgrade((string) $error->getCode() === '45000', 'Не подтверждён контролируемый отказ публикации');
+        }
+        checkUpgrade($readRevision($lifecycleOther) === $beforePublication && !$indexDb->inTransaction(),
+            'Отказ публикации изменил указатель или оставил транзакцию');
+        $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
+        $publicationTriggerCreated = false;
+        checkUpgrade($publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7) === 'published'
+            && $publisher->publishSearchMetadataDraft($indexDb, $lifecycleOther, 7) === 'unchanged',
+            'Публикация или её повтор не идемпотентны');
+        $publishedState = $readRevision($lifecycleOther);
+        checkUpgrade((int) $publishedState['published_generation'] === 7
+            && (int) $publishedState['published_revision'] === $publishedRevision
+            && $revision($lifecycleOther) === $publishedRevision && !$indexDb->inTransaction(),
+            'Публикация не сохранила обе части указателя атомарно');
+    } finally {
+        if ($publicationTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state WHERE module_id='calendar'",
+            [':state' => $lifecycleState]);
     }
     $protectedRows = $draft($lifecycleOther, 7);
     $protectedState = $readRevision($lifecycleOther);
