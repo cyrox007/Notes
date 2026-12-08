@@ -163,6 +163,51 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     }
 
     /**
+     * Внутренний транзакционный барьер для штатных писателей Calendar.
+     * Сначала блокируется владелец, затем состояние: это сериализует и первое
+     * создание строки без гонки INSERT. Вызывающий код уже проверил право операции.
+     * До этого вызова нельзя захватывать строки событий или проекции.
+     */
+    public function lockSearchRevision(DatabaseManager $db, int $actor): int
+    {
+        $owner = ORM::fromTable($db, 'users', 'u', 'u.id')
+            ->where('u.id', '=', $actor)->firstRowForUpdate();
+        if ($owner === null) {
+            throw new DomainException('Владелец Calendar не найден', 404);
+        }
+        $state = $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
+        if ($state === null) {
+            ORM::insertRow($db, 'workspace_search_generation_state', [
+                'owner_user_id' => $actor, 'module_id' => 'calendar',
+            ]);
+            return 0;
+        }
+        $revision = filter_var($state['revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($revision === false) {
+            throw new \RuntimeException('Некорректная ревизия Calendar');
+        }
+        return $revision;
+    }
+
+    /** Увеличение ревизии в той же транзакции, что и изменение источника/проекции. */
+    public function advanceSearchRevision(DatabaseManager $db, int $actor): void
+    {
+        $revision = $this->lockSearchRevision($db, $actor);
+        if ($revision === PHP_INT_MAX) {
+            throw new \RuntimeException('Исчерпана ревизия Calendar');
+        }
+        if ($this->searchRevisionRow($db, $actor)->updateMatchingRows(['revision' => $revision + 1]) !== 1) {
+            throw new \RuntimeException('Не удалось изменить ревизию Calendar');
+        }
+    }
+
+    private function searchRevisionRow(DatabaseManager $db, int $actor): ORM
+    {
+        return ORM::fromTable($db, 'workspace_search_generation_state', 's', 's.revision')
+            ->where('s.owner_user_id', '=', $actor)->where('s.module_id', '=', 'calendar');
+    }
+
+    /**
      * Обновить одну запись отдельной проекции в транзакции вызывающего кода.
      * Не подключается к CRUD, HTTP/выдаче, очереди или расписанию.
      * @return 'written'|'removed'|'unchanged'
@@ -173,7 +218,12 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new InvalidArgumentException('Некорректный ключ проекции события');
         }
         $this->requireAccess($actor, $db);
-        return $this->writeSearchMetadata($db, $actor, $uid, $generation);
+        $this->lockSearchRevision($db, $actor);
+        $result = $this->writeSearchMetadata($db, $actor, $uid, $generation);
+        if ($result !== 'unchanged') {
+            $this->advanceSearchRevision($db, $actor);
+        }
+        return $result;
     }
 
     /**
@@ -196,6 +246,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new \LogicException('An active transaction is required');
         }
         $this->requireAccess($actor, $db);
+        $this->lockSearchRevision($db, $actor);
         $rows = ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
             ->where('e.owner_user_id', '=', $actor)->where('e.id', '>', $after)
             ->where('e.id', '<=', $through)->orderBy('e.id', 'ASC')->limit(self::SEARCH_SEED_WINDOW)->rows();
@@ -204,6 +255,9 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             $uid = $row['uid'];
             if (!self::isEventUid($uid)) continue;
             $result[$this->writeSearchMetadata($db, $actor, $uid, $generation)]++;
+        }
+        if ($result['written'] + $result['removed'] > 0) {
+            $this->advanceSearchRevision($db, $actor);
         }
         return $result;
     }
@@ -228,6 +282,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new \LogicException('An active transaction is required');
         }
         $this->requireAccess($actor, $db);
+        $this->lockSearchRevision($db, $actor);
         $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
             ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
             ->where('i.generation', '=', $generation);
@@ -243,6 +298,9 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             'next' => count($uids) > self::SEARCH_SEED_WINDOW ? $uidsToCheck[self::SEARCH_SEED_WINDOW - 1] : null];
         foreach ($uidsToCheck as $uid) {
             $result[$this->writeSearchMetadata($db, $actor, $uid, $generation)]++;
+        }
+        if ($result['written'] + $result['removed'] > 0) {
+            $this->advanceSearchRevision($db, $actor);
         }
         return $result;
     }
