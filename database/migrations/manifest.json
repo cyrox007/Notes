@@ -102,6 +102,7 @@
     "20261204_auto_fuel_forecast.sql",
     "20261204_auto_fuel_preference.sql",
     "20261204_auto_refuel_links.sql",
-    "20261205_workspace_search_metadata.sql"
+    "20261205_workspace_search_metadata.sql",
+    "20261208_workspace_search_generation_state.sql"
   ]
 }
