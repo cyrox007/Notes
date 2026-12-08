@@ -1090,6 +1090,58 @@ try {
         && (int) $protectedAfter['published_revision'] === $publishedRevision
         && $draft($lifecycleOther, 7) === $protectedRows,
         'Отмена изменила опубликованный снимок или не инвалидировала его');
+
+    // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
+    $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
+    $otherStateBeforePurge = $readRevision($lifecycleOwner);
+    $purgeRows = $draft($lifecycleOther, 7);
+    $purgeState = $readRevision($lifecycleOther);
+    $indexDb->execute("UPDATE users SET is_active=0, account_status='inactive',
+        deletion_requested_at='2026-01-01 00:00:00', purge_after='2026-01-02 00:00:00' WHERE id=:id",
+        [':id' => $lifecycleOther]);
+    $previousPrivatePath = getenv('PRIVATE_STORAGE_PATH');
+    putenv('PRIVATE_STORAGE_PATH=' . $storage);
+    $purgeTrigger = $prefix . 'search_purge_rollback_probe';
+    $purgeTriggerCreated = false;
+    try {
+        $retention = new App\Services\RetentionService($indexDb, $root);
+        $raw->query('CREATE TRIGGER ' . chr(96) . $purgeTrigger . chr(96)
+            . ' BEFORE DELETE ON ' . chr(96) . $prefix . 'workspace_search_metadata' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='search purge rollback probe'");
+        $purgeTriggerCreated = true;
+        $failedPurge = $retention->purgeScheduledAccounts(1);
+        checkUpgrade($failedPurge['accounts_failed'] === 1 && $failedPurge['accounts_purged'] === 0
+            && $indexDb->fetchValue('SELECT anonymized_at FROM users WHERE id=:id', [':id' => $lifecycleOther]) === null
+            && $readRevision($lifecycleOther) === $purgeState && $draft($lifecycleOther, 7) === $purgeRows,
+            'Сбой удаления производных данных не откатил обезличивание и состояние индекса');
+        $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
+        $purgeTriggerCreated = false;
+        $purged = $retention->purgeScheduledAccounts(1);
+        checkUpgrade($purged['accounts_purged'] === 1 && $purged['accounts_failed'] === 0
+            && $indexDb->fetchValue('SELECT anonymized_at FROM users WHERE id=:id', [':id' => $lifecycleOther]) !== null
+            && $readRevision($lifecycleOther) === null
+            && $draft($lifecycleOther, 7) === [] && $draft($lifecycleOther, 8) === []
+            && $indexDb->fetchValue('SELECT uid FROM calendar_events WHERE uid=:uid', [':uid' => $protectedUid]) === $protectedUid,
+            'Обезличивание не очистило только производные данные Calendar');
+        checkUpgrade($readRevision($lifecycleOwner) === $otherStateBeforePurge
+            && $draft($lifecycleOwner, 9) === $otherRowsBeforePurge,
+            'Обезличивание затронуло другого владельца');
+        checkUpgrade($retention->purgeScheduledAccounts(1)['accounts_purged'] === 0,
+            'Повтор обезличивания неидемпотентен');
+        $indexDb->beginTransaction();
+        try {
+            $calendar->advanceSearchRevision($indexDb, $lifecycleOther);
+            checkUpgrade(false, 'Писатель восстановил состояние обезличенного владельца');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ для обезличенного владельца');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        checkUpgrade($readRevision($lifecycleOther) === null, 'Отказ оставил новое состояние');
+    } finally {
+        if ($purgeTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
+        putenv($previousPrivatePath === false ? 'PRIVATE_STORAGE_PATH' : 'PRIVATE_STORAGE_PATH=' . $previousPrivatePath);
+    }
 } finally {
     if ($triggerCreated) $raw->query("DROP TRIGGER `{$testTrigger}`");
     foreach ([$lifecycleOwner, $lifecycleOther] as $userId) {
