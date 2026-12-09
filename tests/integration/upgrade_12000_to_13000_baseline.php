@@ -877,7 +877,12 @@ try {
             's.revision', 's.published_generation', 's.published_revision')
             ->where('s.owner_user_id', '=', $owner)->where('s.module_id', '=', 'calendar')->firstRow();
     $revision = static fn (int $owner): int => (int) ($readRevision($owner)['revision'] ?? 0);
+    $directSearch = new Modules\Calendar\CalendarCapability(searchDb: $indexDb);
+    $indexedSearch = new Modules\Calendar\CalendarCapability(searchDb: $indexDb, usePublishedSearchIndex: true);
     putenv($draftEnv);
+    checkUpgrade($directSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === []
+        && $indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === []
+        && !$indexDb->inTransaction(), 'Отсутствующее состояние не переключилось на прямой поиск');
     checkUpgrade($readRevision($lifecycleOwner) === null, 'У нового владельца уже есть состояние индекса');
     checkUpgrade($calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOwner, 7)
         === ['status' => 'matched', 'revision' => null] && $readRevision($lifecycleOwner) === null,
@@ -886,6 +891,8 @@ try {
         && $readRevision($lifecycleOwner) === null, 'Публикация создала отсутствующее состояние');
     $oldEvent = $events->createForUser($lifecycleOwner, $payload);
     checkUpgrade($revision($lifecycleOwner) === 1, 'Создание без пилота не увеличило ревизию');
+    checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === [$oldEvent['uid']],
+        'Неопубликованный источник пропал из резервного поиска');
     checkUpgrade($draft($lifecycleOwner, 7) === [], 'Выключенный пилот создал проекцию');
     $events->cancelForUser($lifecycleOwner, $oldEvent['uid']);
     checkUpgrade($revision($lifecycleOwner) === 2, 'Отмена без пилота не увеличила ревизию');
@@ -1120,6 +1127,77 @@ try {
             && (int) $publishedState['published_revision'] === $publishedRevision
             && $revision($lifecycleOther) === $publishedRevision && !$indexDb->inTransaction(),
             'Публикация не сохранила обе части указателя атомарно');
+
+        // Восстановить последнюю строку большого черновика и проверить порядок и LIMIT
+        // на существующих 1201 событиях, не меняя схему или исходные данные.
+        $indexDb->beginTransaction();
+        try {
+            checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $lastUid, 9) === 'written',
+                'Не восстановлена последняя строка большого черновика');
+            $indexDb->endTransaction(true);
+        } catch (Throwable $e) {
+            $indexDb->endTransaction(false);
+            throw $e;
+        }
+        checkUpgrade($publisher->publishSearchMetadataDraft($indexDb, $lifecycleOwner, 9) === 'published',
+            'Не опубликован большой черновик для проверки поиска');
+        $readIndexed = new ReflectionMethod(Modules\Calendar\CalendarCapability::class, 'indexedSearchCandidates');
+        foreach (['Город', 'город', '%_', '%', '_', 'case', 'несуществующий маркер'] as $term) {
+            foreach ([1, 50] as $limit) {
+                $expected = $directSearch->searchCandidateIds($lifecycleOwner, $term, $limit);
+                $actualRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
+                checkUpgrade(is_array($actualRows) && array_column($actualRows, 'uid') === $expected
+                    && $indexedSearch->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
+                    && !$indexDb->inTransaction(), 'Индекс и прямой поиск расходятся: ' . $term . '/' . $limit);
+            }
+        }
+        checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOwner, '%_', 50)
+            === array_map($large, range(1201, 1152)), 'Индекс нарушил исходный порядок или LIMIT');
+        checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOther, '%_', 50) === []
+            && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
+            && $indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === [],
+            'Индекс раскрыл чужих кандидатов');
+        $resolved = $indexedSearch->resolveSearchResults($lifecycleOther, [$lastUid, $protectedUid]);
+        checkUpgrade(array_keys($resolved) === [$protectedUid] && $resolved[$protectedUid]['title'] === $payload['title'],
+            'Повторная проверка не исключила чужое событие');
+        // Занятая транзакция не должна закрываться резервным поиском.
+        $indexDb->beginTransaction();
+        try {
+            checkUpgrade($readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOther, 'заголовок', 50) === null
+                && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
+                && $indexDb->inTransaction(), 'Резервный поиск изменил чужую транзакцию');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        // Имитируем недоступную таблицу только в одноразовой БД и возвращаем её до дальнейших тестов.
+        $indexTable = chr(96) . $prefix . 'workspace_search_metadata' . chr(96);
+        $hiddenTable = chr(96) . $prefix . 'workspace_search_metadata_test_hidden' . chr(96);
+        $raw->query('RENAME TABLE ' . $indexTable . ' TO ' . $hiddenTable);
+        try {
+            checkUpgrade($readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOther, 'заголовок', 50) === null
+                && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
+                && !$indexDb->inTransaction(), 'Ошибка индекса не переключила поиск на источник');
+        } finally {
+            $raw->query('RENAME TABLE ' . $hiddenTable . ' TO ' . $indexTable);
+        }
+        $indexDb->execute("UPDATE users SET is_active=0, account_status='inactive', updated_at=updated_at WHERE id=:id",
+            [':id' => $lifecycleOther]);
+        try {
+            foreach ([
+                fn () => $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50),
+                fn () => $indexedSearch->resolveSearchResults($lifecycleOther, [$protectedUid]),
+            ] as $denied) {
+                try {
+                    $denied();
+                    checkUpgrade(false, 'Поиск обошёл отзыв доступа');
+                } catch (DomainException $error) {
+                    checkUpgrade($error->getCode() === 403, 'Неверный отказ после отзыва доступа');
+                }
+            }
+        } finally {
+            $indexDb->execute("UPDATE users SET is_active=1, account_status='active', updated_at=updated_at WHERE id=:id",
+                [':id' => $lifecycleOther]);
+        }
     } finally {
         if ($publicationTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
         $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
@@ -1151,6 +1229,10 @@ try {
     checkUpgrade($events->detailForUser($lifecycleOther, $protectedUid)['title'] === $new['title']
         && $revision($lifecycleOther) === $publishedRevision + 1
         && $draft($lifecycleOther, 7) === $protectedRows, 'CRUD не инвалидировал опубликованный индекс без его изменения');
+    checkUpgrade($readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOther, $new['title'], 50) === null
+        && $indexedSearch->searchCandidateIds($lifecycleOther, $new['title'], 50) === [$protectedUid]
+        && $indexedSearch->searchCandidateIds($lifecycleOther, $payload['title'], 50) === [],
+        'Устаревший указатель скрыл новое название или вернул старое');
     $indexDb->beginTransaction();
     try {
         checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 7, skipPublished: true) === 'unchanged',
@@ -1175,6 +1257,9 @@ try {
         && (int) $protectedAfter['published_revision'] === $publishedRevision
         && $draft($lifecycleOther, 7) === $protectedRows,
         'Отмена изменила опубликованный снимок или не инвалидировала его');
+    checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOther, $new['title'], 50) === []
+        && $indexedSearch->resolveSearchResults($lifecycleOther, [$protectedUid]) === [],
+        'Поиск вернул отменённое событие');
 
     // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
     $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
