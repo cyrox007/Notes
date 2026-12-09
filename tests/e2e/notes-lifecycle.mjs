@@ -1,4 +1,5 @@
-import { chromium } from 'playwright';
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(import.meta.url)('playwright');
 
 function requiredEnv(name) {
   const value = process.env[name];
