@@ -979,20 +979,22 @@ try {
     checkUpgrade($revision($lifecycleOther) === 1 && $revision($lifecycleOwner) === 9,
         'Повтор после отката не сохранил независимые ревизии владельцев');
     $large = static fn (int $i): string => sprintf('20000000-0000-4000-8000-%012d', $i);
-    $lastUid = $large(1201);
+    $largeCount = 8000;
+    $lastUid = $large($largeCount);
     $largeTitle = 'Город %_ Case';
     $indexDb->beginTransaction();
     try {
-        for ($i = 1; $i <= 1201; $i++) {
+        for ($i = 1; $i <= $largeCount; $i++) {
             $largeUid = $large($i);
+            $title = $i > $largeCount - 100 || $i % 100 === 0 ? $largeTitle : 'Город обычный';
             Core\ORM::insertRow($indexDb, 'calendar_events', [
-                'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $largeTitle,
+                'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $title,
                 'starts_at_utc' => '2027-01-08 10:00:00',
             ]);
             Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
                 'owner_user_id' => $lifecycleOwner, 'module_id' => 'calendar', 'generation' => 9,
-                'resource_uid' => $largeUid, 'title' => $largeTitle,
-                'source_fingerprint' => hash('sha256', $largeUid . ':' . $largeTitle, true),
+                'resource_uid' => $largeUid, 'title' => $title,
+                'source_fingerprint' => hash('sha256', $largeUid . ':' . $title, true),
             ]);
         }
         $indexDb->endTransaction(true);
@@ -1006,7 +1008,7 @@ try {
             === ['status' => 'matched', 'revision' => 9]
         && $calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOther, 9)
             === ['status' => 'matched', 'revision' => 1]
-        && !$indexDb->inTransaction(), 'Полная сверка не обработала 1201 событие или оставила транзакцию');
+        && !$indexDb->inTransaction(), 'Полная сверка не обработала 8000 событий или оставила транзакцию');
     $snapshotPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
     $snapshotPdo->exec('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
     $snapshotDb = Core\DatabaseManager::forConnection($snapshotPdo);
@@ -1129,7 +1131,7 @@ try {
             'Публикация не сохранила обе части указателя атомарно');
 
         // Восстановить последнюю строку большого черновика и проверить порядок и LIMIT
-        // на существующих 1201 событиях, не меняя схему или исходные данные.
+        // на существующих 8000 событиях, не меняя схему или исходные данные.
         $indexDb->beginTransaction();
         try {
             checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $lastUid, 9) === 'written',
@@ -1152,11 +1154,94 @@ try {
             }
         }
         checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOwner, '%_', 50)
-            === array_map($large, range(1201, 1152)), 'Индекс нарушил исходный порядок или LIMIT');
+            === array_map($large, range($largeCount, $largeCount - 49)), 'Индекс нарушил исходный порядок или LIMIT');
         checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOther, '%_', 50) === []
             && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
             && $indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === [],
             'Индекс раскрыл чужих кандидатов');
+        // Измеряем штатные две фазы поставщика, а не упрощённый SQL.
+        // SHOW STATUS выполняется вне таймера и не увеличивает Com_select.
+        $selectCount = static function () use ($pdo): int {
+            $stmt = $pdo->query("SHOW SESSION STATUS LIKE 'Com_select'");
+            $value = $stmt->fetchColumn(1);
+            $stmt->closeCursor();
+            checkUpgrade(is_numeric($value), 'Не доступен счётчик SELECT соединения');
+            return (int) $value;
+        };
+        $percentile = static function (array $samples, float $p): float {
+            sort($samples, SORT_NUMERIC);
+            return round($samples[(int) ceil(count($samples) * $p) - 1], 3);
+        };
+        $profileSearch = static function ($provider, string $query, int $limit) use ($lifecycleOwner): array {
+            $ids = $provider->searchCandidateIds($lifecycleOwner, $query, $limit);
+            $resolved = $ids === [] ? [] : $provider->resolveSearchResults($lifecycleOwner, $ids);
+            $ordered = [];
+            foreach ($ids as $id) {
+                checkUpgrade(isset($resolved[$id]), 'Кандидат потерян при разрешении');
+                $ordered[] = $resolved[$id];
+            }
+            return $ordered;
+        };
+        $profileResults = [];
+        foreach (['wide' => 'Город', 'literal' => '%_', 'rare' => 'case', 'miss' => 'несуществующий маркер'] as $case => $term) {
+            foreach ([1, 50] as $limit) {
+                $reference = $profileSearch($directSearch, $term, $limit);
+                $freshRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
+                checkUpgrade(is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
+                    'Профиль не подтвердил реальный индексный путь');
+                checkUpgrade(count(array_unique(array_column($reference, 'uid'))) === count($reference),
+                    'Дубли в контрольной выдаче');
+                $samples = ['direct' => [], 'indexed' => []];
+                $sql = $orm = $samples;
+                $providers = ['direct' => $directSearch, 'indexed' => $indexedSearch];
+                for ($sample = -4; $sample < 30; $sample++) {
+                    $order = $sample % 2 === 0 ? ['direct', 'indexed'] : ['indexed', 'direct'];
+                    foreach ($order as $mode) {
+                        $beforeSelect = $selectCount();
+                        $beforeOrm = Core\ORM::getQueryStats();
+                        $started = hrtime(true);
+                        $actual = $profileSearch($providers[$mode], $term, $limit);
+                        $elapsed = (hrtime(true) - $started) / 1e6;
+                        $ormDelta = Core\ORM::getQueryStats() - $beforeOrm;
+                        $selectDelta = $selectCount() - $beforeSelect;
+                        checkUpgrade($actual === $reference && !$indexDb->inTransaction(),
+                            'Расхождение результатов или незакрытая транзакция в профиле');
+                        if ($sample < 0) continue;
+                        $samples[$mode][] = $elapsed;
+                        $sql[$mode][] = $selectDelta;
+                        $orm[$mode][] = $ormDelta;
+                    }
+                }
+                $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30];
+                foreach (['direct', 'indexed'] as $mode) {
+                    checkUpgrade(min($sql[$mode]) === max($sql[$mode]) && min($orm[$mode]) === max($orm[$mode]),
+                        'Нестабильное число SQL/ORM обращений в неизменном наборе');
+                    $row[$mode] = ['p50_ms' => $percentile($samples[$mode], 0.50),
+                        'p95_ms' => $percentile($samples[$mode], 0.95),
+                        'selects' => max($sql[$mode]), 'orm_queries' => max($orm[$mode])];
+                }
+                // Шум общего CI не должен ломать функциональный тест. Порог оценки —
+                // одновременно +25% и +1 мс; не разрешает включение индекса автоматически.
+                $row['regression'] = $row['indexed']['p95_ms'] > max(
+                    $row['direct']['p95_ms'] * 1.25, $row['direct']['p95_ms'] + 1.0);
+                $profileResults[$case][$limit] = $row;
+            }
+        }
+        foreach ($profileResults as $case => $limits) {
+            foreach (['direct', 'indexed'] as $mode) {
+                checkUpgrade($limits[1][$mode]['selects'] === $limits[50][$mode]['selects']
+                    && $limits[1][$mode]['orm_queries'] === $limits[50][$mode]['orm_queries'],
+                    'Рост числа запросов при увеличении LIMIT: ' . $case . '/' . $mode);
+            }
+        }
+        echo 'CALENDAR_SEARCH_PROFILE ' . json_encode([
+            'schema' => 1, 'db' => $pdo->getAttribute(PDO::ATTR_SERVER_VERSION),
+            'php' => PHP_VERSION, 'prefix' => $prefix, 'composition' => getenv('UPGRADE_COMPOSITION'),
+            'active_events' => $largeCount, 'warmups_per_mode' => 4,
+            'scope' => 'provider_candidates_and_resolution_without_http',
+            'results' => array_merge(...array_map('array_values', array_values($profileResults))),
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+
         $resolved = $indexedSearch->resolveSearchResults($lifecycleOther, [$lastUid, $protectedUid]);
         checkUpgrade(array_keys($resolved) === [$protectedUid] && $resolved[$protectedUid]['title'] === $payload['title'],
             'Повторная проверка не исключила чужое событие');
