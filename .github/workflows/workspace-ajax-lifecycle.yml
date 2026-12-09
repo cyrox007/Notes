@@ -508,6 +508,43 @@ jobs:
           jq -e '.status == "ok" and (.checks | index("messenger-bidirectional") != null) and (.checks | index("messenger-reload") != null) and (.checks | index("pwa-worker") != null) and (.checks | index("pwa-manifest") != null) and (.checks | index("pwa-private-storage") != null) and (.checks | index("pwa-logout") != null)' "$RUNNER_TEMP/firefox-evidence.json" >/dev/null
           jq -e '.status == "ok" and (.blocked | length) == 0 and .authenticated_sessions == 8 and (.scenarios | length) == 8 and ([.scenarios[].scenario] | sort) == (["chromium-desktop", "firefox-desktop", "chromium-mobile-390", "chromium-mobile-412", "chrome-desktop", "edge-desktop", "opera-desktop", "yandex-desktop"] | sort) and all(.scenarios[]; .status == "ok" and .pwa.workerActive == true and .pwa.validManifest == true and .pwa.noStore == true and .pwa.cacheEmpty == true and .pwa.privateStorageEmpty == true)' "$RUNNER_TEMP/workspace-browser-evidence.json" >/dev/null
 
+      - name: Проверить мобильную AJAX-диагностику уведомлений
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_ADMIN_NOTIFICATION_REVIEW: '1'
+        run: |
+          set -euo pipefail
+          php <<'PHP'
+          <?php
+          require_once 'core/PrefixPDO.php';
+          $pdo = new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4', 'root', 'root');
+          $pdo->beginTransaction();
+          $userId = (int) $pdo->query("SELECT id FROM users WHERE username = 'admin-target-user'")->fetchColumn();
+          if ($userId < 1) {
+              throw new RuntimeException('Нет тестового получателя уведомлений');
+          }
+          $pdo->exec("INSERT INTO notification_channel_configs(channel,owner_scope,label,enabled,config_json,secret_ref)
+                      VALUES ('email',0,'CI mobile review, disabled',0,'{}','env:QA_REVIEW_PRIVATE')");
+          $channelId = $pdo->lastInsertId();
+          $event = $pdo->prepare("INSERT INTO notification_events(event_name,idempotency_key,source_name,category,occurred_at,payload_json)
+                                  VALUES ('system.ci_mobile_review',?,'ci','system',UTC_TIMESTAMP(),'{}')");
+          $notice = $pdo->prepare("INSERT INTO notifications(event_id,recipient_user_id,title,body)
+                                   VALUES (?,?,'QA_REVIEW_PRIVATE','QA_REVIEW_PRIVATE')");
+          $job = $pdo->prepare("INSERT INTO notification_delivery_jobs(notification_id,channel_config_id,channel,recipient_ref,state,attempts,last_result_code)
+                                VALUES (?,?,'email','review-private@example.test',?,1,?)");
+          for ($i = 1; $i <= 22; $i++) {
+              $event->execute(['ci-mobile-review-' . $i]);
+              $notice->execute([$pdo->lastInsertId(), $userId]);
+              $job->execute([$pdo->lastInsertId(), $channelId, $i === 22 ? 'sent' : 'failed',
+                  $i === 22 ? 'smtp_sent' : 'smtp_permanent']);
+          }
+          $pdo->commit();
+          PHP
+          node tests/e2e/workspace-ajax-lifecycle.mjs
+
       - name: Logs on failure
         if: failure()
         shell: bash

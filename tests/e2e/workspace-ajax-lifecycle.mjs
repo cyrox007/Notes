@@ -11,7 +11,7 @@ if (channel && executablePath) throw new Error('Укажите либо кана
 const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
 const stamp = Date.now();
 try {
-    const page = await browser.newPage();
+    const page = await browser.newPage(process.env.E2E_ADMIN_NOTIFICATION_REVIEW === '1' ? {hasTouch:true,isMobile:true} : {});
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/auth/login/');
@@ -45,7 +45,39 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
-    if (process.env.E2E_ADMIN_ROLE_RECOVERY === '1') {
+    if (process.env.E2E_ADMIN_NOTIFICATION_REVIEW === '1') {
+        await page.setViewportSize({width:390,height:844});
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/notifications'));
+        const panel = page.locator('section.admin-notification-panel--wide')
+            .filter({has:page.getByRole('heading',{name:'Ручная приёмка получения',exact:true})});
+        const attention = panel.getByRole('navigation',{name:'Требуют внимания — страницы'});
+        const pending = panel.getByRole('navigation',{name:'Ожидают подтверждения — страницы'});
+        const attentionRows = panel.getByRole('table').nth(0).locator('tbody tr');
+        assert.equal(await attentionRows.count(),20);
+        let writes = 0;
+        page.on('request', request => {
+            if (request.method() !== 'GET' && /\/admin\/notifications(?:\/|$)/.test(new URL(request.url()).pathname)) writes++;
+        });
+        await action(() => attention.getByRole('link',{name:'Следующая страница'}).click());
+        assert.match(await attention.innerText(),/Страница 2/);
+        assert.equal(new URL(page.url()).searchParams.get('unverified_page'),'1');
+        assert.match(await pending.innerText(),/Страница 1/);
+        assert.equal(await pending.getByRole('link',{name:'Следующая страница'}).count(),0);
+        assert.equal(await attentionRows.count(),1);
+        assert.equal(await panel.getByRole('table').nth(1).locator('tbody tr').count(),1);
+        await action(() => attentionRows.first().getByRole('link',{name:'История и проверка'}).press('Enter'));
+        const detail = panel.getByText('Результат личной проверки:',{exact:false});
+        await detail.waitFor();
+        assert.equal(new URL(page.url()).searchParams.get('attention_page'),'2');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+        await page.setViewportSize({width:844,height:390});
+        await detail.waitFor();
+        assert.match(await attention.innerText(),/Страница 2/);
+        assert.doesNotMatch(await panel.innerText(),/review-private@example\.test|QA_REVIEW_PRIVATE/);
+        assert.equal(writes,0,'Чтение диагностики отправило изменяющий запрос');
+        assert.deepEqual(errors,[]);
+        console.log('Admin notification review: mobile AJAX pagination, keyboard detail, orientation and read-only state.');
+    } else if (process.env.E2E_ADMIN_ROLE_RECOVERY === '1') {
         await page.setViewportSize({width:390,height:844});
         const rolesUrl = base + '/admin/roles';
         await action(() => page.evaluate(url => window.wspace.navigation.visit(url), rolesUrl));
