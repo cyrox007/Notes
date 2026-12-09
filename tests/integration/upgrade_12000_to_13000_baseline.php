@@ -866,6 +866,49 @@ try {
     };
     $lifecycleOwner = $makeOwner('1');
     $lifecycleOther = $makeOwner('2');
+
+    // Notes: реальный отзыв роли между фазами поиска, не подмена поставщика.
+    require_once $root . '/modules/notes/NotesCalendarLinkProvider.php';
+    $noteSearch = new Modules\Notes\NotesCalendarLinkProvider($indexDb);
+    $indexDb->beginTransaction();
+    try {
+        $noteUid = 'acl-search-note-13';
+        $otherNoteUid = 'acl-search-other-note-13';
+        foreach ([$lifecycleOwner => $noteUid, $lifecycleOther => $otherNoteUid] as $noteOwner => $candidateUid) {
+            Core\ORM::insertRow($indexDb, 'notes', [
+                'uid' => $candidateUid, 'user_id' => $noteOwner,
+                'notename' => 'Проверка ACL заметки', 'content' => 'Закрытый текст',
+            ]);
+        }
+        $candidatesBeforeRevoke = $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
+        checkUpgrade($candidatesBeforeRevoke === [$noteUid]
+            && $noteSearch->resolveSearchResults($lifecycleOwner, [$noteUid, $otherNoteUid]) === [
+                $noteUid => ['uid' => $noteUid, 'title' => 'Проверка ACL заметки',
+                    'href' => '/notes/' . $noteUid . '/edit'],
+            ], 'Notes не ограничил исходную выдачу владельцем и метаданными');
+        checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
+            ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
+            'Не выполнен отзыв ролей тестового владельца');
+        foreach ([
+            fn () => $noteSearch->resolveSearchResults($lifecycleOwner, $candidatesBeforeRevoke),
+            fn () => $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Notes выдал метаданные после отзыва роли');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ Notes после отзыва роли');
+            }
+        }
+        checkUpgrade($noteSearch->searchCandidateIds($lifecycleOther, 'Проверка ACL', 50) === [$otherNoteUid]
+            && array_keys($noteSearch->resolveSearchResults($lifecycleOther, [$noteUid, $otherNoteUid])) === [$otherNoteUid],
+            'Отзыв роли затронул независимого владельца');
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'notes.use'),
+        'Тест Notes не восстановил права после отката');
+
     $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
     $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',
         'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
