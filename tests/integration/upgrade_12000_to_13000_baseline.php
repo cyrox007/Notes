@@ -987,6 +987,7 @@ try {
         for ($i = 1; $i <= $largeCount; $i++) {
             $largeUid = $large($i);
             $title = $i > $largeCount - 100 || $i % 100 === 0 ? $largeTitle : 'Город обычный';
+            if ($i < $largeCount - 100 && $i % 1000 === 0) $title .= ' редкий';
             Core\ORM::insertRow($indexDb, 'calendar_events', [
                 'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $title,
                 'starts_at_utc' => '2027-01-08 10:00:00',
@@ -1183,7 +1184,7 @@ try {
             return $ordered;
         };
         $profileResults = [];
-        foreach (['wide' => 'Город', 'literal' => '%_', 'rare' => 'case', 'miss' => 'несуществующий маркер'] as $case => $term) {
+        foreach (['wide' => 'Город', 'literal' => '%_', 'rare' => 'редкий', 'miss' => 'несуществующий маркер'] as $case => $term) {
             foreach ([1, 50] as $limit) {
                 $reference = $profileSearch($directSearch, $term, $limit);
                 $freshRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
