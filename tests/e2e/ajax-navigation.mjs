@@ -55,6 +55,7 @@ const server = createServer(async (request, response) => {
       <script data-workspace-runtime nonce="${nonce}">window.wspaceRuntime={basePath:''};window.wspace=window.wspace||{};window.instance=window.instance||crypto.randomUUID();</script>
       <script src="/assets/js/page-runtime.js"></script>
       <script src="/assets/js/common.js" defer></script>
+      <script src="/assets/js/feedback.js" defer></script>
       <script src="/assets/js/navigation.js" defer></script>
       <link data-workspace-module-style rel="stylesheet" href="/layout.css?section=${section}">
       <script data-workspace-module-script src="/module.js" defer></script>
@@ -137,6 +138,24 @@ try {
     await page.locator('a[data-nav-key="calendar"]').click();
     await page.waitForURL('**/calendar/');
     assert.equal(await page.locator('body').evaluate(body => body.classList.contains('sidebar-is-collapsed')), false, 'Expanded sidebar state was not preserved');
+    const calendarUrl = page.url();
+    const failingLink = page.locator('a[data-nav-key="tasks"]');
+    const failingPath = url => url.pathname === '/tasks/';
+    const failRequest = route => route.abort('failed');
+    await page.route(failingPath, failRequest);
+    try {
+        await failingLink.press('Enter');
+        const alert = page.getByRole('alert').getByText('Не удалось связаться с сервером. Проверьте подключение к сети.');
+        await alert.waitFor();
+        await page.waitForFunction(() => !document.querySelector('#main-content').hasAttribute('aria-busy'));
+        assert.equal(page.url(), calendarUrl);
+        assert.equal(await page.locator('h1').innerText(), 'calendar');
+        assert.equal(await page.evaluate(() => window.instance), instance);
+        assert.equal(await failingLink.evaluate(link => document.activeElement === link), true);
+    } finally { await page.unroute(failingPath, failRequest); }
+    await failingLink.press('Enter');
+    await page.waitForURL('**/tasks/');
+    assert.equal(await page.evaluate(() => window.instance), instance);
     assert.deepEqual(errors, []);
     console.log('AJAX: all module navigation, lifecycle cleanup, HTML forms, CSRF rotation, CSP, back/forward passed');
 } finally {

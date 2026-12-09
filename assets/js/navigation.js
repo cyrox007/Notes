@@ -16,7 +16,12 @@
         return url.origin === location.origin && ['http:', 'https:'].includes(url.protocol) && !nativePath.test(url.pathname) && !mediaPath.test(url.pathname);
     }
 
-    function notify(message) { wspace.feedback?.toast(message, { type: 'error' }); }
+    function notify(message) { wspace.feedback?.toast(message, 'error'); }
+
+    function rethrowConnectionError(error) {
+        if (error.name === 'AbortError') throw error;
+        throw new Error('Не удалось связаться с сервером. Проверьте подключение к сети.', { cause: error });
+    }
 
     async function loadScript(source, nonce, trustedHead = false) {
         const script = document.createElement('script');
@@ -184,7 +189,7 @@
         try {
             const headers = new Headers(options.headers || {});
             headers.set('Accept', 'text/html');
-            const response = await fetch(url, { ...options.fetch, headers, credentials: 'same-origin', cache: 'no-store', signal: request.signal });
+            const response = await fetch(url, { ...options.fetch, headers, credentials: 'same-origin', cache: 'no-store', signal: request.signal }).catch(rethrowConnectionError);
             const type = response.headers.get('Content-Type') || '';
             if (!type.includes('text/html')) throw new Error(`Ожидалась страница, сервер вернул HTTP ${response.status}.`);
             if (ticket !== revision) return false;
@@ -192,7 +197,7 @@
                 location.assign(response.url); return false;
             }
             if (!response.ok && response.status >= 500) throw new Error(`Сервер временно недоступен (HTTP ${response.status}).`);
-            return await render(await response.text(), response, options, ticket);
+            return await render(await response.text().catch(rethrowConnectionError), response, options, ticket);
         } catch (error) {
             if (error.name !== 'AbortError') {
                 console.error(error);

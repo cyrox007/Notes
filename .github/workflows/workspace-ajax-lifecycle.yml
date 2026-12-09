@@ -448,6 +448,10 @@ jobs:
           PHP
           node tests/e2e/workspace-ajax-lifecycle.mjs
 
+      - name: Проверить восстановление AJAX после обрыва сети
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        run: node tests/e2e/ajax-navigation.mjs
+
       - name: Run all module AJAX lifecycle in Chromium
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
