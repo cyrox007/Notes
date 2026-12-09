@@ -36,6 +36,7 @@ checkAuto(str_contains($database, 'test'), 'Нужна одноразовая б
 $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', getenv('TEST_DB_HOST') ?: '127.0.0.1',
     (int) (getenv('TEST_DB_PORT') ?: 3306), $database);
 require_once $root . '/app/services/notifications/NotificationService.php';
+require_once $root . '/app/services/notifications/DatabaseNotificationStore.php';
 $fresh = file_get_contents($root . '/database/auto_schema.sql');
 $migration = file_get_contents($root . '/database/migrations/20261204_auto_vehicle_cards.sql');
 $refuelsMigration = file_get_contents($root . '/database/migrations/20261204_auto_refuels.sql');
@@ -50,7 +51,7 @@ foreach (['', 'auto_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, getenv('TEST_DB_USER') ?: 'workspace', getenv('TEST_DB_PASS') ?: 'workspace',
         [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
-    $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active');
+    $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',deletion_requested_at DATETIME NULL,anonymized_at DATETIME NULL);
         CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32));
         CREATE TABLE permissions(id INT AUTO_INCREMENT PRIMARY KEY,code VARCHAR(96) UNIQUE,module_id VARCHAR(64),description TEXT);
         CREATE TABLE user_roles(user_id INT,role_id INT);
@@ -329,27 +330,43 @@ foreach (['', 'auto_'] as $prefix) {
     $later = array_replace($work,['uid'=>str_repeat('8',32),'command_id'=>'auto-maint-date-1','kind'=>'service',
         'title'=>'Проверка по календарю','due_odometer_km'=>'','due_on'=>'2026-12-05']);
     $maintenance->record(1,$uid,$later);
-    $store = new class implements \App\Services\Notifications\NotificationStore {
-        public array $events = [];
-        public function persist(\App\Services\Notifications\NotificationEvent $event): array {
-            $this->events[] = $event;
-            return ['event_id'=>count($this->events),'notification_ids'=>[1]];
-        }
-    };
+    $pdo->exec(file_get_contents($root . '/database/notifications_schema.sql'));
+    $pdo->exec("INSERT INTO notification_subscriptions (user_id, category, email_enabled)
+        VALUES (1, 'auto.maintenance', 1)");
+    $pdo->exec("INSERT INTO notification_channel_configs (channel, owner_user_id, owner_scope, label, enabled, config_json)
+        VALUES ('email', 1, 1, 'Изолированный тест', 1, JSON_OBJECT())");
     $reminder = new \Modules\Auto\Services\MaintenanceReminderService($db,
-        new \App\Services\Notifications\NotificationService($store));
+        new \App\Services\Notifications\NotificationService(
+            new \App\Services\Notifications\DatabaseNotificationStore($db)));
     $early = new DateTimeImmutable('2026-12-03T18:00:00Z');
     $near = new DateTimeImmutable('2026-12-04T20:59:00Z');
     $afterLocalMidnight = new DateTimeImmutable('2026-12-04T21:00:00Z');
-    checkAuto($reminder->run(20,$early) === 1 && count($store->events) === 1,
+    checkAuto($reminder->run(20,$early) === 1
+        && (int) $pdo->query('SELECT COUNT(*) FROM notifications')->fetchColumn() === 1,
         'Пробег перешёл порог раньше календарного срока');
     $pdo->exec($integrationsMigration);
     checkAuto($reminder->run(20,$near) === 0 && $reminder->run(20,$afterLocalMidnight) === 1
         && $reminder->run(20,$afterLocalMidnight) === 0, 'Локальная дата, повтор и миграция не дублируют уведомления');
-    checkAuto($store->events[0]->recipientUserIds === [1] && $store->events[1]->recipientUserIds === [1]
-        && $store->events[0]->targetPath === '/auto/?vehicle='.$uid
-        && \App\Services\Notifications\NotificationEvent::isInAppOnly($store->events[0]->category),
-        'Только владелец, внутренний канал и безопасный переход');
+    $notices = $pdo->query("SELECT e.event_name, e.category, e.payload_json,
+        n.recipient_user_id, n.title, n.body, n.target_path
+        FROM notification_events e JOIN notifications n ON n.event_id = e.id
+        ORDER BY e.id")->fetchAll(PDO::FETCH_ASSOC);
+    checkAuto(count($notices) === 2
+        && (int) $pdo->query('SELECT COUNT(*) FROM notification_events')->fetchColumn() === 2,
+        'Общее хранилище сохраняет ровно одно событие и уведомление на срок');
+    foreach ($notices as $notice) {
+        checkAuto((int) $notice['recipient_user_id'] === 1
+            && $notice['target_path'] === '/auto/?vehicle=' . $uid
+            && $notice['event_name'] === 'auto.maintenance_due'
+            && $notice['category'] === 'auto.maintenance'
+            && json_decode($notice['payload_json'], true, 512, JSON_THROW_ON_ERROR) === []
+            && $notice['title'] === 'Наступил срок обслуживания автомобиля'
+            && $notice['body'] === 'Откройте автомобильный журнал, чтобы проверить срок.',
+            'Только владелец, внутренний переход и никаких данных журнала');
+    }
+    checkAuto((int) $pdo->query('SELECT COUNT(*) FROM notification_delivery_jobs')->fetchColumn() === 0
+        && (int) $pdo->query('SELECT COUNT(*) FROM notification_delivery_attempts')->fetchColumn() === 0,
+        'Даже с включённой почтой напоминания ТО не попадают во внешнюю очередь');
     $retire = ['action'=>'retire_system','uid'=>$system,'at'=>'2026-12-04T12:00','command_id'=>'auto-retire-001'];
     $fuel->change(1,$uid,$retire);
     checkAuto(count($fuel->listing(4,$uid,$system)['refuels']) === 3, 'Снятие ГБО не стирает историю');
