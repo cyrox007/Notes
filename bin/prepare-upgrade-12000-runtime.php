@@ -11,7 +11,7 @@ require_once __DIR__ . '/../core/Source12000CompositionBridge.php';
 use Core\UpdatePath;
 
 /**
- * Формирует отдельный реестр SQL-идентификаторов для опубликованной r2.
+ * Формирует отдельные файлы подготовки для опубликованной r2.
  * Не изменяет исходную установку, БД, журнал, внешние исполнители и релизы.
  */
 function sourceRuntimePinnedBytes(string $source, string $relative, string $expected): string
@@ -197,7 +197,7 @@ try {
     if (isset($options['help'])) {
         echo "Подготовка автономного исполнителя опубликованной r2 для перехода на 1.3.\n"
             . "--source-root=КАТАЛОГ --output=НОВЫЙ_ВНЕШНИЙ_ФАЙЛ [--composition=full|without-defects] [--target-root=КАТАЛОГ_КАНДИДАТА] [--bridge]\n"
-            . "Команда формирует отдельный реестр и при необходимости точечное дополнение владения БД; --bridge дополнительно формирует два файла проверок r2. Исходная установка не меняется.\n";
+            . "Команда формирует реестр, исправленную сверку таблиц отката и при необходимости дополнение владения БД; --bridge дополнительно формирует два файла проверок r2. Исходная установка не меняется.\n";
         exit(0);
     }
     $source = realpath((string) ($options['source-root'] ?? ''));
@@ -246,7 +246,18 @@ try {
         throw new RuntimeException('Для моста r2 укажите фактический целевой пакет.');
     }
     $plan = sourceRuntimeAssertTarget($source, $candidate, $pins, $bridge);
-    $files = [];
+    // The frozen r2 verifier must compare the same set regardless of server collation.
+    // Prepare only the pinned implementation; retain every other restore check.
+    $restorer = sourceRuntimePinnedBytes($source, 'core/UpdateDatabaseRestorer.php', '958980d2588bf227bf93959050b8666e5c51c071');
+    $restoreSort = "        sort(\$expectedNames, SORT_STRING);";
+    if (substr_count($restorer, $restoreSort) !== 1) {
+        throw new RuntimeException('Исходная проверка набора таблиц отката r2 не подтверждена.');
+    }
+    $files = ['UpdateDatabaseRestorer.php' => str_replace(
+        $restoreSort,
+        $restoreSort . "\n        sort(\$actualNames, SORT_STRING);",
+        $restorer
+    )];
     // Исходный список r2 заморожен. Дополняем только подтверждённый
     // файл владения и только известными миграциями из manifest кандидата.
     // Сам опубликованный пакет не объявляет эти миграции и ничего не получает.

@@ -207,6 +207,7 @@ jobs:
             --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"
           cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-repeat/DatabaseIdentifiers.php"
           cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$DRILL/runtime-repeat/DatabaseOwnership.php"
+          cmp "$DRILL/runtime-preparation/UpdateDatabaseRestorer.php" "$DRILL/runtime-repeat/UpdateDatabaseRestorer.php"
           if php bin/prepare-upgrade-12000-runtime.php --source-root="$SOURCE" --composition="$UPGRADE_COMPOSITION" \
             --output="$DRILL/runtime-repeat/DatabaseIdentifiers.php"; then
             echo 'Повторная команда перезаписала файл результата' >&2
@@ -272,6 +273,10 @@ jobs:
           fi
           grep -Fq 'Файл отличается от опубликованной r2: database/migrations/20260913_messenger_v2.sql' "$DRILL/wrong-sql.log"
           test ! -e "$DRILL/runtime-wrong-target/DatabaseIdentifiers.php"
+          php -l "$DRILL/runtime-preparation/UpdateDatabaseRestorer.php"
+          cmp "$SOURCE/core/UpdateDatabaseRestorer.php" "$LIVE/core/UpdateDatabaseRestorer.php"
+          install -m 644 "$DRILL/runtime-preparation/UpdateDatabaseRestorer.php" "$LIVE/core/UpdateDatabaseRestorer.php"
+          cmp "$DRILL/runtime-preparation/UpdateDatabaseRestorer.php" "$LIVE/core/UpdateDatabaseRestorer.php"
           sha256sum -c "$DRILL/published-identifiers.sha256"
           php -l "$DRILL/runtime-preparation/DatabaseIdentifiers.php"
           cmp "$SOURCE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseIdentifiers.php"
@@ -336,6 +341,7 @@ jobs:
             # Старый исполнитель резервирует только исходный состав.
             cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
             cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$DRILL/runtime-for-candidate/DatabaseOwnership.php"
+            cmp "$DRILL/runtime-preparation/UpdateDatabaseRestorer.php" "$DRILL/runtime-for-candidate/UpdateDatabaseRestorer.php"
             for name in UpdateMigrationPreflight.php PrefixMysqli.php; do
               php -l "$DRILL/runtime-for-candidate/$name"
               cmp "$UPGRADE_SOURCE_ROOT/core/$name" "$LIVE/core/$name"
@@ -349,6 +355,7 @@ jobs:
               --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
             cmp "$DRILL/runtime-preparation/DatabaseIdentifiers.php" "$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
             cmp "$DRILL/runtime-preparation/DatabaseOwnership.php" "$DRILL/runtime-for-candidate/DatabaseOwnership.php"
+            cmp "$DRILL/runtime-preparation/UpdateDatabaseRestorer.php" "$DRILL/runtime-for-candidate/UpdateDatabaseRestorer.php"
           fi
 
           node tools/install-messenger-e2ee-sdk.mjs --verify "$TARGET/modules/messenger/crypto/sdk"
@@ -374,7 +381,7 @@ jobs:
             if (($manifest["min_source_version_code"]??0)!==12000) exit(1);
           ' "$DRILL/release-13000.json"
 
-          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseOwnership.php" "$LIVE/core/UpdateMigrationPreflight.php" "$LIVE/core/PrefixMysqli.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
+          sha256sum "$LIVE/.env" "$LIVE/core/Version.php" "$LIVE/core/DatabaseIdentifiers.php" "$LIVE/core/DatabaseOwnership.php" "$LIVE/core/UpdateMigrationPreflight.php" "$LIVE/core/PrefixMysqli.php" "$LIVE/core/UpdateDatabaseRestorer.php" "$LIVE/config/license_trusted_keys.php" "$LIVE/config/update_trusted_keys.php" > "$DRILL/before-rollback.sha256"
           sha256sum "$LIVE/.env" > "$DRILL/environment.sha256"
           rm -f "$PRIVATE_KEY"
           test ! -e "$PRIVATE_KEY"
