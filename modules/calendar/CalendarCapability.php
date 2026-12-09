@@ -30,7 +30,9 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         private ?CalendarReminderScheduler $scheduler = null,
         private ?CalendarReminderPublisher $publisher = null,
         private ?CalendarReminderPlanner $planner = null,
-        private ?ModuleEntitlementResolver $searchEntitlements = null
+        private ?ModuleEntitlementResolver $searchEntitlements = null,
+        private ?DatabaseManager $searchDb = null,
+        private bool $usePublishedSearchIndex = false
     ) {
     }
 
@@ -112,7 +114,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     /** @return array{uid:string,title:string} */
     public function readEventMetadata(int $actor, string $uid): array
     {
-        $this->requireAccess($actor);
+        $this->requireAccess($actor, $this->searchDb);
         $uid = strtolower(trim($uid));
         if (!self::isEventUid($uid)) {
             throw new InvalidArgumentException('Некорректный идентификатор события');
@@ -134,10 +136,52 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             || $limit < 1 || $limit > self::MAX_CANDIDATES) {
             throw new InvalidArgumentException('Некорректный запрос поиска событий');
         }
-        $this->requireAccess($actor);
-        $rows = $this->searchMetadata($actor, 'e.uid')->whereContainsLiteral('e.title', $query)
+        $db = $this->searchDb ?? DatabaseManager::getInstance();
+        $this->requireAccess($actor, $db);
+        $rows = $this->usePublishedSearchIndex ? $this->indexedSearchCandidates($db, $actor, $query, $limit) : null;
+        $rows ??= $this->searchMetadata($actor, 'e.uid')->whereContainsLiteral('e.title', $query)
             ->orderBy('e.id', 'DESC')->limit($limit)->rows();
+        if ($this->usePublishedSearchIndex) {
+            $this->requireAccess($actor, $db);
+        }
         return array_values(array_filter(array_column($rows, 'uid'), self::isEventUid(...)));
+    }
+
+    /** NULL означает резервный прямой поиск, [] — подтверждённое отсутствие совпадений. */
+    private function indexedSearchCandidates(DatabaseManager $db, int $actor, string $query, int $limit): ?array
+    {
+        if ($db->inTransaction()) {
+            return null;
+        }
+        try {
+            if (!$db->beginReadSnapshot()) {
+                return null;
+            }
+            try {
+                $state = $this->searchRevisionRow($db, $actor)->firstRow();
+                if ($state === null || $state['published_generation'] === null
+                    || $state['published_revision'] === null
+                    || (string) $state['revision'] !== (string) $state['published_revision']) {
+                    return null;
+                }
+                // Порядок и LIMIT определяются живыми событиями, а не порядком UID индекса.
+                // Обе стороны ограничены владельцем; заголовок повторно проверяется в источнике.
+                $rows = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'e.uid')
+                    ->joinTable('calendar_events', 'e', 'i.resource_uid', 'e.uid')
+                    ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
+                    ->where('i.generation', '=', $state['published_generation'])
+                    ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')
+                    ->whereContainsLiteral('i.title', $query)->whereContainsLiteral('e.title', $query)
+                    ->orderBy('e.id', 'DESC')->limit($limit)->rows();
+            } finally {
+                $db->endTransaction(false);
+            }
+            // Не использовать результат снимка, если писатель успел инвалидировать указатель.
+            return $this->searchRevisionRow($db, $actor)->firstRow() === $state ? $rows : null;
+        } catch (\PDOException | \LogicException) {
+            // Отсутствие таблиц, ошибка проекции или неподдерживаемый снимок не ломают прямой поиск.
+            return null;
+        }
     }
 
     public function resolveSearchResults(int $actor, array $uids): array
@@ -145,7 +189,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
             throw new InvalidArgumentException('Некорректный пакет поиска событий');
         }
-        $this->requireAccess($actor);
+        $this->requireAccess($actor, $this->searchDb);
         if ($uids === []) return [];
         foreach ($uids as $uid) {
             if (!self::isEventUid($uid)) throw new InvalidArgumentException('Некорректный идентификатор события');
@@ -624,7 +668,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     private function searchMetadata(int $actor, string ...$columns): ORM
     {
         // Та же область, что и у detailForUser; не читаем описание, место или повторы.
-        return ORM::fromTable(DatabaseManager::getInstance(), 'calendar_events', 'e', ...$columns)
+        return ORM::fromTable($this->searchDb ?? DatabaseManager::getInstance(), 'calendar_events', 'e', ...$columns)
             ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active');
     }
 
