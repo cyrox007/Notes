@@ -1,4 +1,5 @@
-import { chromium } from 'playwright';
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(import.meta.url)('playwright');
 
 function requiredEnv(name) {
   const value = process.env[name];
@@ -13,7 +14,10 @@ const password = requiredEnv('E2E_PASSWORD');
 const basePath = '/' + basePathRaw.replace(/^\/+|\/+$/g, '');
 const baseUrl = origin + basePath;
 
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({
+  headless: true,
+  executablePath: process.env.E2E_CHROMIUM_PATH || undefined,
+});
 const browserErrors = [];
 const escapedRequests = [];
 const unexpectedHttpErrors = [];
@@ -222,6 +226,8 @@ try {
     .waitFor({ state: 'visible', timeout: 10000 });
 
   await ownerPage.goto(`${baseUrl}/notes/`, { waitUntil: 'domcontentloaded' });
+  await ownerPage.setViewportSize({ width: 390, height: 844 });
+  await ownerPage.emulateMedia({ reducedMotion: 'reduce' });
   const listUrl = ownerPage.url();
   const notesRoot = ownerPage.locator('.notes');
   const listSentinel = `list-ajax-${stamp}`;
@@ -232,6 +238,49 @@ try {
   const deleteAction = await deleteRow.locator('.notes__delete-form').getAttribute('action');
   if (!deleteAction) throw new Error('У формы удаления отсутствует маршрут');
   const deletePath = new URL(deleteAction, listUrl).pathname;
+  const deleteButton = deleteRow.locator('.notes__btn--delete');
+  const matchesDelete = (url) => url.origin === origin && url.pathname === deletePath;
+  const otherNotes = await ownerPage.locator('#personal .notes__name a[href]').count() - 1;
+  if (process.env.E2E_NOTES_REQUIRE_EMPTY === '1' && otherNotes !== 0) {
+    throw new Error('Для проверки пустого списка нужна отдельная учётная запись без заметок');
+  }
+  let postCount = 0;
+  let releaseFirst;
+  const firstRelease = new Promise((resolve) => { releaseFirst = resolve; });
+  await ownerPage.route(matchesDelete, async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    if (++postCount > 1) return route.continue();
+    await firstRelease;
+    await route.abort('failed');
+  });
+  const firstRequest = ownerPage.waitForRequest(
+    (request) => request.method() === 'POST' && matchesDelete(new URL(request.url())),
+    { timeout: 5000 },
+  );
+  const firstDialog = acceptNextDialog(ownerPage, 'Вы уверены, что хотите удалить эту заметку?');
+  await deleteButton.focus();
+  await ownerPage.keyboard.press('Enter');
+  await firstDialog;
+  try {
+    await firstRequest;
+    if (!(await deleteButton.isDisabled()) || !(await deleteRow.isVisible())) {
+      throw new Error('Во время запроса кнопка не заблокирована или заметка скрылась раньше ответа');
+    }
+    await ownerPage.keyboard.press('Enter');
+  } finally {
+    releaseFirst();
+  }
+  const failureMessage = deleteRow.locator('.wspace-inline-feedback[role="alert"]');
+  await failureMessage.waitFor({ state: 'visible', timeout: 5000 });
+  if ((await failureMessage.textContent())?.trim() !==
+      'Не удалось удалить заметку. Проверьте подключение и повторите попытку.') {
+    throw new Error(`Непонятное сообщение при обрыве связи: ${await failureMessage.textContent()}`);
+  }
+  if (postCount !== 1 || await deleteButton.isDisabled() || !(await deleteRow.isVisible())) {
+    throw new Error('После сбоя заметка или доступность повтора не восстановились');
+  }
+  await ownerPage.waitForFunction(() => document.activeElement?.matches('.notes__btn--delete'));
+
   const deleteResponsePromise = ownerPage.waitForResponse((response) => {
     const url = new URL(response.url());
     return url.origin === origin && url.pathname === deletePath && response.request().method() === 'POST';
@@ -249,7 +298,13 @@ try {
   if (deleteResponse.status() >= 400) {
     throw new Error(`AJAX-удаление заметки завершилось с HTTP ${deleteResponse.status()}`);
   }
-  await deleteRow.waitFor({ state: 'detached', timeout: 15000 });
+  try {
+    await deleteRow.waitFor({ state: 'detached', timeout: 5000 });
+  } catch (error) {
+    console.error('delete status', deleteResponse.status(), 'redirect',
+      deleteResponse.headers().location, 'feedback', await failureMessage.allTextContents());
+    throw error;
+  }
   await ownerPage.waitForFunction((neighbors) => {
     const links = [...document.querySelectorAll('#personal .notes__name a[href]')];
     const target = neighbors.map((href) => links.find((item) => item.href === href)).find(Boolean) ||
@@ -267,6 +322,15 @@ try {
     throw new Error('Deleted note is still visible in the personal Notes list');
   }
 
+  if (postCount !== 2) throw new Error(`Ожидался один POST на попытку, получено: ${postCount}`);
+  if (otherNotes === 0) {
+    await ownerPage.locator('#personal').getByText('Здесь ничего нет', { exact: true })
+      .waitFor({ state: 'visible', timeout: 5000 });
+    if ((await ownerPage.locator('.notes__count').textContent())?.trim() !== '0') {
+      throw new Error('Пустой список заметок не обнулил счётчик');
+    }
+  }
+
   if (browserErrors.length) throw browserErrors[0];
   if (escapedRequests.length) {
     throw new Error(`Requests escaped BASE_PATH: ${[...new Set(escapedRequests)].join(', ')}`);
@@ -275,6 +339,7 @@ try {
     throw new Error(`Unexpected HTTP errors: ${unexpectedHttpErrors.join(', ')}`);
   }
 
+  if (otherNotes === 0) console.log('Пустой список, счётчик 0 и переход фокуса к созданию: OK');
   console.log('Жизненный цикл Notes и AJAX-действия редактора и списка: OK');
 
   await publicContext.close();

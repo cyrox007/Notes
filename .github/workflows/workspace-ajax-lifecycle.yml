@@ -452,6 +452,14 @@ jobs:
         if: env.E2E_BACKUP_FOCUSED != '1'
         run: node tests/e2e/ajax-navigation.mjs
 
+      - name: Проверить сбой и повтор удаления последней заметки
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        env:
+          E2E_NOTES_REQUIRE_EMPTY: '1'
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+        run: node tests/e2e/notes-lifecycle.mjs
+
       - name: Run all module AJAX lifecycle in Chromium
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
