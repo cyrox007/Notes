@@ -23,8 +23,14 @@ window.wspace.page.register('modules/admin/assets/notification-settings.js', (pa
                         credentials: 'same-origin',
                     });
                     const result = await response.json();
-                    if (!response.ok || result.status !== 'ok') {
-                        throw new Error(result.message || ('Ошибка запроса: ' + response.status));
+                    if (result?.status === 'error') {
+                        feedback.dataset.state = 'error';
+                        feedback.textContent = typeof result.message === 'string' && result.message
+                            ? result.message : 'Операцию отклонил сервер.';
+                        return;
+                    }
+                    if (!response.ok || result?.status !== 'ok') {
+                        throw new Error('Unconfirmed operation');
                     }
                     feedback.textContent = result.message || 'Операция выполнена.';
                     if (result.job_id) {
@@ -46,9 +52,10 @@ window.wspace.page.register('modules/admin/assets/notification-settings.js', (pa
                     feedback.dataset.state = indication;
                     const password = form.querySelector('[name="current_password"]');
                     if (password) password.value = '';
-                } catch (error) {
+                } catch {
+                    // Без ответа неизвестно, успел ли сервер выполнить POST.
                     feedback.dataset.state = 'error';
-                    feedback.textContent = error instanceof Error ? error.message : 'Не удалось выполнить операцию.';
+                    feedback.textContent = 'Не удалось получить подтверждение. Запрос мог выполниться. Перед повтором проверьте результат операции.';
                 } finally {
                     button.disabled = false;
                     form.removeAttribute('aria-busy');
