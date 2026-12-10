@@ -45,6 +45,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.dialogNextOffset = null;
             this.dialogFolderCounts = null;
             this.dialogOpenRequest = 0;
+            this.initialHistoryRequest = null;
             this.dialogSnapshotState = 'loading';
             this.dialogSnapshotTimer = null;
             this.currentDialog = null;
@@ -84,6 +85,9 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 chatSubtitle: document.getElementById('chat-subtitle'),
                 messageScroll: document.getElementById('message-scroll'),
                 messageList: document.getElementById('message-list'),
+                historyRecovery: document.getElementById('message-history-recovery'),
+                historyStatus: document.getElementById('message-history-status'),
+                historyRetry: document.getElementById('message-history-retry'),
                 loadOlder: document.getElementById('load-older-button'),
                 typingIndicator: document.getElementById('typing-indicator'),
                 typingText: document.getElementById('typing-text'),
@@ -184,6 +188,11 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 });
             });
             this.el.loadOlder?.addEventListener('click', () => this.loadOlder());
+            this.el.historyRetry?.addEventListener('click', () => {
+                if (this.currentDialog && !this.el.historyRecovery.hidden && !this.initialHistoryRequest) {
+                    this.loadInitialHistory(this.currentDialog.uid);
+                }
+            });
             this.el.send?.addEventListener('click', () => this.submitComposer());
             this.el.composeContextClose?.addEventListener('click', () => this.clearComposeContext());
 
@@ -413,14 +422,14 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.sendEvent('MessangerSocket:get_dialogs', {});
         }
 
-        sendEvent(action, data = {}) {
+        sendEvent(action, data = {}, onHttpFailure) {
             if (action === 'MessangerSocket:get_dialogs' && !data.scope) data = {...this.dialogPageRequest(), ...data};
             if (this.socket && this.socket.readyState === WebSocket.OPEN && this.socketAuthorized) {
                 this.socket.send(JSON.stringify({ action, data }));
                 return true;
             }
 
-            return this.sendHttpEvent(action, data);
+            return this.sendHttpEvent(action, data, onHttpFailure);
         }
 
         async sendEventConfirmed(action, data = {}) {
@@ -449,16 +458,18 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             }
         }
 
-        sendHttpEvent(action, data = {}) {
+        sendHttpEvent(action, data = {}, onFailure) {
             if (navigator.onLine === false) {
-                this.showToast('Нет подключения к интернету');
+                if (onFailure) onFailure();
+                else this.showToast('Нет подключения к интернету');
                 return false;
             }
 
             void this.performHttpEvent(action, data).catch((error) => {
                 if (error?.code === 'session_unavailable') return;
                 console.warn('Messenger HTTP fallback action failed', error);
-                this.showToast('Резервный канал временно недоступен');
+                if (onFailure) onFailure();
+                else this.showToast('Резервный канал временно недоступен');
             });
             return true;
         }
@@ -982,6 +993,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.clearComposeContext();
             if (this.el.input) this.el.input.value = '';
             this.el.messageList?.replaceChildren();
+            this.clearInitialHistory();
             if (this.el.chatActive) this.el.chatActive.hidden = true;
             if (this.el.chatEmpty) this.el.chatEmpty.hidden = false;
             this.root.classList.remove('messenger-app--chat-open');
@@ -1025,9 +1037,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.renderDialogs();
             this.renderChatHeader();
             this.el.messageList.replaceChildren();
-            this.el.messageList.dataset.loading = 'true';
-            this.el.messageList.setAttribute('aria-busy', 'true');
-            this.el.messageList.setAttribute('aria-label', 'Загружаем сообщения');
+            this.clearInitialHistory();
             this.keepHistoryAtBottom = true;
             if (!this.historyResizeObserver && typeof ResizeObserver === 'function') {
                 this.historyResizeObserver = pageScope.observer(ResizeObserver, () => {
@@ -1040,7 +1050,34 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 }, { passive: true });
             }
             this.el.loadOlder.hidden = true;
-            this.sendEvent('MessangerSocket:load', { dialog_uid: uid });
+            this.loadInitialHistory(uid);
+        }
+
+        loadInitialHistory(uid) {
+            const request = {};
+            this.initialHistoryRequest = request;
+            this.el.messageList.dataset.loading = 'true';
+            this.el.messageList.setAttribute('aria-busy', 'true');
+            this.el.messageList.setAttribute('aria-label', 'Загружаем сообщения');
+            if (!this.el.historyRecovery.hidden) {
+                this.el.historyRetry.setAttribute('aria-disabled', 'true');
+                this.el.historyStatus.textContent = '';
+            }
+            this.sendEvent('MessangerSocket:load', { dialog_uid: uid }, () => {
+                if (this.initialHistoryRequest !== request || this.currentDialog?.uid !== uid
+                    || this.sessionUnavailable || this.transportSuspended) return;
+                this.clearInitialHistory({ failed: true });
+            });
+        }
+
+        clearInitialHistory({ failed = false } = {}) {
+            this.initialHistoryRequest = null;
+            delete this.el.messageList.dataset.loading;
+            this.el.messageList.setAttribute('aria-busy', 'false');
+            this.el.messageList.setAttribute('aria-label', 'Сообщения');
+            this.el.historyRecovery.hidden = !failed;
+            this.el.historyStatus.textContent = failed ? 'Не удалось загрузить сообщения' : '';
+            this.el.historyRetry.removeAttribute('aria-disabled');
         }
 
         formatLastSeen(timestamp) {
@@ -1087,9 +1124,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         applyMessages(data) {
             if (!this.currentDialog || data.dialog_uid !== this.currentDialog.uid) return;
-            delete this.el.messageList.dataset.loading;
-            this.el.messageList.setAttribute('aria-busy', 'false');
-            this.el.messageList.setAttribute('aria-label', 'Сообщения');
+            const restoreHistoryFocus = !data.prepend && document.activeElement === this.el.historyRetry;
+            if (!data.prepend) this.clearInitialHistory();
 
             const incoming = Array.isArray(data.messages) ? data.messages : [];
             if (data.dialog) {
@@ -1112,6 +1148,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
             this.hasMore = Boolean(data.has_more);
             this.el.loadOlder.hidden = !this.hasMore;
+            if (restoreHistoryFocus) this.el.messageList.focus({ preventScroll: true });
             this.markCurrentRead();
             this.focusRequestedMessage();
         }

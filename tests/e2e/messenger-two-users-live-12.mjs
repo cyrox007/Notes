@@ -91,6 +91,58 @@ async function assertEmptyDialogSearch(page) {
     console.log('[OK] Пустой поиск чатов: понятное сообщение, восстановление списка без перезагрузки и потери фокуса');
 }
 
+async function assertInitialHistoryRetry(page, message) {
+    const original = page.viewportSize();
+    const uid = new URL(page.url()).searchParams.get('dialog');
+    assert.ok(uid);
+    const list = page.locator('#message-list');
+    const retry = page.getByRole('button', { name: 'Повторить загрузку сообщений', exact: true });
+    const recovery = page.locator('#message-history-recovery');
+    const card = page.locator('.messenger-dialog-item').filter({ hasText: message });
+    const endpoint = url => url.pathname.endsWith('/messenger/realtime/action');
+    let attempts = 0;
+    let fail;
+    const failure = new Promise(resolve => { fail = resolve; });
+    const intercept = async route => {
+        const form = new URLSearchParams(route.request().postData() || '');
+        const action = form.get('action');
+        const data = action === 'MessangerSocket:load' ? JSON.parse(form.get('data') || '{}') : {};
+        if (data.dialog_uid === uid && !data.before_id && ++attempts === 1) {
+            await failure;
+            return route.abort('failed');
+        }
+        return route.continue();
+    };
+    await page.route(endpoint, intercept);
+    try {
+        await page.setViewportSize({ width: 390, height: 900 });
+        await page.evaluate(() => { window.messengerHistoryRetryDocument = true; });
+        await page.getByRole('button', { name: 'Назад к диалогам' }).press('Enter');
+        await card.press('Enter');
+        await page.waitForFunction(() => document.querySelector('#message-list')?.getAttribute('aria-busy') === 'true');
+        fail();
+        await recovery.getByText('Не удалось загрузить сообщения', { exact: true }).waitFor();
+        assert.equal(await list.getAttribute('aria-busy'), 'false');
+        assert.equal(await list.getAttribute('data-loading'), null);
+        const input = page.locator('#message-input');
+        await input.fill('Неотправленный черновик');
+        await retry.press('Enter');
+        await displayed(page, message);
+        await recovery.waitFor({ state: 'hidden' });
+        assert.equal(await list.getAttribute('aria-busy'), 'false');
+        assert.equal(await list.evaluate(element => document.activeElement === element), true);
+        assert.equal(await input.inputValue(), 'Неотправленный черновик');
+        await input.fill('');
+        assert.equal(await page.evaluate(() => window.messengerHistoryRetryDocument), true);
+        assert.equal(attempts, 2);
+    } finally {
+        fail();
+        await page.unroute(endpoint, intercept);
+        await page.setViewportSize(original);
+    }
+    console.log('[OK] История Messenger: ошибка HTTP, повтор клавишей Enter, фокус и черновик без перезагрузки');
+}
+
 async function reloadAndVerifyHistory(selected, messages) {
     // Match the database browser test: reload each real session and wait for
     // app state, not for incidental assets across two concurrent reloads.
@@ -180,6 +232,7 @@ try {
     console.log('[OK] Двусторонний обмен подтверждён');
     await assertKeyboardSearch(alice);
     await assertEmptyDialogSearch(alice);
+    await assertInitialHistoryRetry(alice, second);
 
     if (textOnly) {
         const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
