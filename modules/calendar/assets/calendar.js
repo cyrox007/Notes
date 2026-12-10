@@ -91,8 +91,8 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
             const payload = await requestJson(url.href);
             state.events = Array.isArray(payload.events) ? payload.events : [];
             render();
-        } catch (error) {
-            showFeedback(refs.feedback, message(error, 'Не удалось загрузить календарь.'));
+        } catch {
+            showFeedback(refs.feedback, 'Не удалось загрузить календарь.');
             refs.surface.replaceChildren(emptyState('Не удалось открыть расписание.'));
         } finally {
             setLoading(false);

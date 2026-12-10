@@ -121,6 +121,55 @@ async function waitForCalendarIdle(page) {
   await page.locator('[data-calendar-loading]').waitFor({ state: 'hidden', timeout: 10000 });
 }
 
+async function verifyDayReadRecovery(page) {
+  const day = page.locator('[data-calendar-view="day"]');
+  const next = page.locator('[data-calendar-next]');
+  const period = page.locator('[data-calendar-period]');
+  const feedback = page.locator('[data-calendar-feedback]');
+  await day.press('Enter');
+  await waitForCalendarIdle(page);
+  const oldPeriod = await period.textContent();
+  await page.evaluate(() => { document.documentElement.dataset.calendarReadRecovery = 'same-document'; });
+  const endpoint = url => url.origin === origin && url.pathname === basePath + '/api/calendar/events'
+    && url.searchParams.has('from') && url.searchParams.has('to');
+  let failureUrl, release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const failFirstRead = async route => {
+    failureUrl = route.request().url();
+    await wait;
+    await route.abort('failed');
+  };
+  await page.route(endpoint, failFirstRead, { times: 1 });
+  try {
+    await next.press('Enter');
+    await page.locator('[data-calendar-loading]').waitFor({ state: 'visible', timeout: 10000 });
+    assert.notEqual(await period.textContent(), oldPeriod);
+    assert.equal(await next.evaluate(button => button === document.activeElement), true);
+    release();
+    await feedback.filter({ hasText: /^Не удалось загрузить календарь\.$/ })
+      .waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByText('Не удалось открыть расписание.', { exact: true }).waitFor();
+    await waitForCalendarIdle(page);
+    assert.equal(await next.evaluate(button => button === document.activeElement), true);
+    const selectedPeriod = await period.textContent();
+    const [response] = await Promise.all([
+      page.waitForResponse(item => item.url() === failureUrl && item.request().method() === 'GET', { timeout: 10000 }),
+      day.press('Enter'),
+    ]);
+    assert.equal(response.status(), 200);
+    await waitForCalendarIdle(page);
+    await feedback.waitFor({ state: 'hidden', timeout: 10000 });
+    assert.equal(await period.textContent(), selectedPeriod);
+    assert.equal(await day.evaluate(button => button === document.activeElement), true);
+    assert.equal(await page.locator('html').getAttribute('data-calendar-read-recovery'), 'same-document');
+  } finally {
+    release();
+    await page.unroute(endpoint, failFirstRead);
+  }
+  await page.locator('[data-calendar-today]').press('Enter');
+  await waitForCalendarIdle(page);
+}
+
 async function waitForEditorEvent(page, editor, uid, expectedTitle = '') {
   await editor.waitFor({ state: 'visible', timeout: 10000 });
   await page.waitForFunction(
@@ -182,6 +231,9 @@ try {
   const location = 'Переговорная A';
   const updatedLocation = 'Переговорная B';
   const timing = localDateParts(1);
+
+  stage('локализованная ошибка чтения дня и клавиатурный повтор без перезагрузки');
+  await verifyDayReadRecovery(alicePage);
 
   stage('переключение месяц/неделя/день');
   for (const view of ['week', 'day', 'month']) {
