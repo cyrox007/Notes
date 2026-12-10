@@ -866,6 +866,143 @@ try {
     };
     $lifecycleOwner = $makeOwner('1');
     $lifecycleOther = $makeOwner('2');
+
+    // Notes: реальный отзыв роли между фазами поиска, не подмена поставщика.
+    require_once $root . '/modules/notes/NotesCalendarLinkProvider.php';
+    $noteSearch = new Modules\Notes\NotesCalendarLinkProvider($indexDb);
+    $indexDb->beginTransaction();
+    try {
+        $noteUid = 'acl-search-note-13';
+        $otherNoteUid = 'acl-search-other-note-13';
+        foreach ([$lifecycleOwner => $noteUid, $lifecycleOther => $otherNoteUid] as $noteOwner => $candidateUid) {
+            Core\ORM::insertRow($indexDb, 'notes', [
+                'uid' => $candidateUid, 'user_id' => $noteOwner,
+                'notename' => 'Проверка ACL заметки', 'content' => 'Закрытый текст',
+            ]);
+        }
+        $candidatesBeforeRevoke = $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
+        checkUpgrade($candidatesBeforeRevoke === [$noteUid]
+            && $noteSearch->resolveSearchResults($lifecycleOwner, [$noteUid, $otherNoteUid]) === [
+                $noteUid => ['uid' => $noteUid, 'title' => 'Проверка ACL заметки',
+                    'href' => '/notes/' . $noteUid . '/edit'],
+            ], 'Notes не ограничил исходную выдачу владельцем и метаданными');
+        checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
+            ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
+            'Не выполнен отзыв ролей тестового владельца');
+        foreach ([
+            fn () => $noteSearch->resolveSearchResults($lifecycleOwner, $candidatesBeforeRevoke),
+            fn () => $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Notes выдал метаданные после отзыва роли');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ Notes после отзыва роли');
+            }
+        }
+        checkUpgrade($noteSearch->searchCandidateIds($lifecycleOther, 'Проверка ACL', 50) === [$otherNoteUid]
+            && array_keys($noteSearch->resolveSearchResults($lifecycleOther, [$noteUid, $otherNoteUid])) === [$otherNoteUid],
+            'Отзыв роли затронул независимого владельца');
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'notes.use'),
+        'Тест Notes не восстановил права после отката');
+
+    // Tasks: отзыв полномочий после выдачи UID и повторная проверка живого объекта.
+    require_once $root . '/modules/tasks/TasksCalendarLinkProvider.php';
+    $taskSearch = new Modules\Tasks\TasksCalendarLinkProvider($indexDb);
+    $indexDb->beginTransaction();
+    try {
+        $taskUid = '00000000000040008000000000001351';
+        $otherTaskUid = '00000000000040008000000000001352';
+        foreach ([$lifecycleOwner => $taskUid, $lifecycleOther => $otherTaskUid] as $taskOwner => $candidateUid) {
+            Core\ORM::insertRow($indexDb, 'tasks', [
+                'uid' => $candidateUid, 'user_id' => $taskOwner,
+                'title' => 'Проверка ACL задачи', 'description' => 'Закрытое описание',
+            ]);
+        }
+        $taskCandidates = $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
+        checkUpgrade($taskCandidates === [$taskUid]
+            && $taskSearch->resolveSearchResults($lifecycleOwner, [$taskUid, $otherTaskUid]) === [
+                $taskUid => ['uid' => $taskUid, 'title' => 'Проверка ACL задачи',
+                    'href' => Core\RouteTemplate::normalize('/tasks') . '?task=' . $taskUid],
+            ], 'Tasks не ограничил выдачу владельцем и разрешёнными метаданными');
+        checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
+            ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
+            'Не выполнен отзыв ролей владельца задачи');
+        foreach ([
+            fn () => $taskSearch->resolveSearchResults($lifecycleOwner, $taskCandidates),
+            fn () => $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Tasks выдал метаданные после отзыва роли');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ Tasks после отзыва роли');
+            }
+        }
+        checkUpgrade($taskSearch->searchCandidateIds($lifecycleOther, 'Проверка ACL', 50) === [$otherTaskUid]
+            && array_keys($taskSearch->resolveSearchResults($lifecycleOther, [$taskUid, $otherTaskUid])) === [$otherTaskUid],
+            'Отзыв роли Tasks затронул независимого владельца');
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'tasks.use'),
+        'Тест Tasks не восстановил права после отката');
+
+    // Files: недоступный предок должен скрыть даже сохранившуюся активную запись файла.
+    require_once $root . '/modules/files/services/FileShareService.php';
+    $fileSearch = new App\Services\FileShareService($indexDb);
+    $indexDb->beginTransaction();
+    try {
+        $insertFile = static function (array $data) use ($indexDb, $lifecycleOwner): int {
+            Core\ORM::insertRow($indexDb, 'user_files', $data + ['user_id' => $lifecycleOwner]);
+            return (int) $indexDb->lastInsertId();
+        };
+        $rootFolder = $insertFile(['uid' => 'acl-search-root-13', 'name' => 'Корневая папка', 'type' => 'folder']);
+        $nestedFolder = $insertFile(['uid' => 'acl-search-nested-13', 'name' => 'Вложенная папка',
+            'type' => 'folder', 'parent_id' => $rootFolder]);
+        $hiddenUid = 'acl-search-nested-file-13';
+        $hiddenId = $insertFile(['uid' => $hiddenUid, 'name' => 'ACL поиск вложенный',
+            'type' => 'file', 'extension' => 'txt', 'parent_id' => $nestedFolder]);
+        $controlUid = 'acl-search-control-file-13';
+        $insertFile(['uid' => $controlUid, 'name' => 'ACL поиск независимый',
+            'type' => 'file', 'extension' => 'txt']);
+        $fileCandidates = $fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50);
+        $expectedHidden = ['uid' => $hiddenUid, 'title' => 'ACL поиск вложенный.txt',
+            'href' => Core\RouteTemplate::normalize('/files') . '?file=' . $hiddenUid];
+        $expectedControl = ['uid' => $controlUid, 'title' => 'ACL поиск независимый.txt',
+            'href' => Core\RouteTemplate::normalize('/files') . '?file=' . $controlUid];
+        $before = $fileSearch->resolveSearchResults($lifecycleOwner, $fileCandidates);
+        checkUpgrade($fileCandidates === [$controlUid, $hiddenUid] && count($before) === 2
+            && ($before[$hiddenUid] ?? null) === $expectedHidden
+            && ($before[$controlUid] ?? null) === $expectedControl
+            && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) !== null,
+            'Files не вернул исходные разрешённые метаданные');
+
+        $rootRow = Core\ORM::fromTable($indexDb, 'user_files', 'f')
+            ->where('f.id', '=', $rootFolder)->where('f.user_id', '=', $lifecycleOwner);
+        checkUpgrade($rootRow->updateMatchingRows(['is_deleted' => 1]) === 1,
+            'Не выполнено удаление верхней папки');
+        checkUpgrade((int) $indexDb->fetchValue('SELECT is_deleted FROM user_files WHERE id=:id',
+            [':id' => $hiddenId]) === 0, 'Сценарий должен сохранить активную запись дочернего файла');
+        checkUpgrade($fileSearch->resolveSearchResults($lifecycleOwner, $fileCandidates) === [
+                $controlUid => $expectedControl,
+            ] && $fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50) === [$controlUid]
+            && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) === null,
+            'Недоступный предок раскрыл название, ссылку или карточку файла');
+
+        checkUpgrade($rootRow->updateMatchingRows(['is_deleted' => 0]) === 1,
+            'Не восстановлена верхняя папка');
+        $restored = $fileSearch->resolveSearchResults($lifecycleOwner, $fileCandidates);
+        checkUpgrade($fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50) === $fileCandidates
+            && $restored == $before && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) !== null,
+            'Files не восстановил разрешённый доступ после восстановления папки');
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+
     $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
     $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',
         'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
@@ -877,7 +1014,12 @@ try {
             's.revision', 's.published_generation', 's.published_revision')
             ->where('s.owner_user_id', '=', $owner)->where('s.module_id', '=', 'calendar')->firstRow();
     $revision = static fn (int $owner): int => (int) ($readRevision($owner)['revision'] ?? 0);
+    $directSearch = new Modules\Calendar\CalendarCapability(searchDb: $indexDb);
+    $indexedSearch = new Modules\Calendar\CalendarCapability(searchDb: $indexDb, usePublishedSearchIndex: true);
     putenv($draftEnv);
+    checkUpgrade($directSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === []
+        && $indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === []
+        && !$indexDb->inTransaction(), 'Отсутствующее состояние не переключилось на прямой поиск');
     checkUpgrade($readRevision($lifecycleOwner) === null, 'У нового владельца уже есть состояние индекса');
     checkUpgrade($calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOwner, 7)
         === ['status' => 'matched', 'revision' => null] && $readRevision($lifecycleOwner) === null,
@@ -886,6 +1028,8 @@ try {
         && $readRevision($lifecycleOwner) === null, 'Публикация создала отсутствующее состояние');
     $oldEvent = $events->createForUser($lifecycleOwner, $payload);
     checkUpgrade($revision($lifecycleOwner) === 1, 'Создание без пилота не увеличило ревизию');
+    checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === [$oldEvent['uid']],
+        'Неопубликованный источник пропал из резервного поиска');
     checkUpgrade($draft($lifecycleOwner, 7) === [], 'Выключенный пилот создал проекцию');
     $events->cancelForUser($lifecycleOwner, $oldEvent['uid']);
     checkUpgrade($revision($lifecycleOwner) === 2, 'Отмена без пилота не увеличила ревизию');
@@ -972,20 +1116,23 @@ try {
     checkUpgrade($revision($lifecycleOther) === 1 && $revision($lifecycleOwner) === 9,
         'Повтор после отката не сохранил независимые ревизии владельцев');
     $large = static fn (int $i): string => sprintf('20000000-0000-4000-8000-%012d', $i);
-    $lastUid = $large(1201);
+    $largeCount = 8000;
+    $lastUid = $large($largeCount);
     $largeTitle = 'Город %_ Case';
     $indexDb->beginTransaction();
     try {
-        for ($i = 1; $i <= 1201; $i++) {
+        for ($i = 1; $i <= $largeCount; $i++) {
             $largeUid = $large($i);
+            $title = $i > $largeCount - 100 || $i % 100 === 0 ? $largeTitle : 'Город обычный';
+            if ($i < $largeCount - 100 && $i % 1000 === 0) $title .= ' редкий';
             Core\ORM::insertRow($indexDb, 'calendar_events', [
-                'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $largeTitle,
+                'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $title,
                 'starts_at_utc' => '2027-01-08 10:00:00',
             ]);
             Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
                 'owner_user_id' => $lifecycleOwner, 'module_id' => 'calendar', 'generation' => 9,
-                'resource_uid' => $largeUid, 'title' => $largeTitle,
-                'source_fingerprint' => hash('sha256', $largeUid . ':' . $largeTitle, true),
+                'resource_uid' => $largeUid, 'title' => $title,
+                'source_fingerprint' => hash('sha256', $largeUid . ':' . $title, true),
             ]);
         }
         $indexDb->endTransaction(true);
@@ -999,7 +1146,7 @@ try {
             === ['status' => 'matched', 'revision' => 9]
         && $calendar->verifySearchMetadataDraftSnapshotWithRevision($indexDb, $lifecycleOther, 9)
             === ['status' => 'matched', 'revision' => 1]
-        && !$indexDb->inTransaction(), 'Полная сверка не обработала 1201 событие или оставила транзакцию');
+        && !$indexDb->inTransaction(), 'Полная сверка не обработала 8000 событий или оставила транзакцию');
     $snapshotPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
     $snapshotPdo->exec('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
     $snapshotDb = Core\DatabaseManager::forConnection($snapshotPdo);
@@ -1120,6 +1267,160 @@ try {
             && (int) $publishedState['published_revision'] === $publishedRevision
             && $revision($lifecycleOther) === $publishedRevision && !$indexDb->inTransaction(),
             'Публикация не сохранила обе части указателя атомарно');
+
+        // Восстановить последнюю строку большого черновика и проверить порядок и LIMIT
+        // на существующих 8000 событиях, не меняя схему или исходные данные.
+        $indexDb->beginTransaction();
+        try {
+            checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $lastUid, 9) === 'written',
+                'Не восстановлена последняя строка большого черновика');
+            $indexDb->endTransaction(true);
+        } catch (Throwable $e) {
+            $indexDb->endTransaction(false);
+            throw $e;
+        }
+        checkUpgrade($publisher->publishSearchMetadataDraft($indexDb, $lifecycleOwner, 9) === 'published',
+            'Не опубликован большой черновик для проверки поиска');
+        $readIndexed = new ReflectionMethod(Modules\Calendar\CalendarCapability::class, 'indexedSearchCandidates');
+        foreach (['Город', 'город', '%_', '%', '_', 'case', 'несуществующий маркер'] as $term) {
+            foreach ([1, 50] as $limit) {
+                $expected = $directSearch->searchCandidateIds($lifecycleOwner, $term, $limit);
+                $actualRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
+                checkUpgrade(is_array($actualRows) && array_column($actualRows, 'uid') === $expected
+                    && $indexedSearch->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
+                    && !$indexDb->inTransaction(), 'Индекс и прямой поиск расходятся: ' . $term . '/' . $limit);
+            }
+        }
+        checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOwner, '%_', 50)
+            === array_map($large, range($largeCount, $largeCount - 49)), 'Индекс нарушил исходный порядок или LIMIT');
+        checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOther, '%_', 50) === []
+            && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
+            && $indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === [],
+            'Индекс раскрыл чужих кандидатов');
+        // Измеряем штатные две фазы поставщика, а не упрощённый SQL.
+        // SHOW STATUS выполняется вне таймера и не увеличивает Com_select.
+        $selectCount = static function () use ($pdo): int {
+            $stmt = $pdo->query("SHOW SESSION STATUS LIKE 'Com_select'");
+            $value = $stmt->fetchColumn(1);
+            $stmt->closeCursor();
+            checkUpgrade(is_numeric($value), 'Не доступен счётчик SELECT соединения');
+            return (int) $value;
+        };
+        $percentile = static function (array $samples, float $p): float {
+            sort($samples, SORT_NUMERIC);
+            return round($samples[(int) ceil(count($samples) * $p) - 1], 3);
+        };
+        $profileSearch = static function ($provider, string $query, int $limit) use ($lifecycleOwner): array {
+            $ids = $provider->searchCandidateIds($lifecycleOwner, $query, $limit);
+            $resolved = $ids === [] ? [] : $provider->resolveSearchResults($lifecycleOwner, $ids);
+            $ordered = [];
+            foreach ($ids as $id) {
+                checkUpgrade(isset($resolved[$id]), 'Кандидат потерян при разрешении');
+                $ordered[] = $resolved[$id];
+            }
+            return $ordered;
+        };
+        $profileResults = [];
+        foreach (['wide' => 'Город', 'literal' => '%_', 'rare' => 'редкий', 'miss' => 'несуществующий маркер'] as $case => $term) {
+            foreach ([1, 50] as $limit) {
+                $reference = $profileSearch($directSearch, $term, $limit);
+                $freshRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
+                checkUpgrade(is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
+                    'Профиль не подтвердил реальный индексный путь');
+                checkUpgrade(count(array_unique(array_column($reference, 'uid'))) === count($reference),
+                    'Дубли в контрольной выдаче');
+                $samples = ['direct' => [], 'indexed' => []];
+                $sql = $orm = $samples;
+                $providers = ['direct' => $directSearch, 'indexed' => $indexedSearch];
+                for ($sample = -4; $sample < 30; $sample++) {
+                    $order = $sample % 2 === 0 ? ['direct', 'indexed'] : ['indexed', 'direct'];
+                    foreach ($order as $mode) {
+                        $beforeSelect = $selectCount();
+                        $beforeOrm = Core\ORM::getQueryStats();
+                        $started = hrtime(true);
+                        $actual = $profileSearch($providers[$mode], $term, $limit);
+                        $elapsed = (hrtime(true) - $started) / 1e6;
+                        $ormDelta = Core\ORM::getQueryStats() - $beforeOrm;
+                        $selectDelta = $selectCount() - $beforeSelect;
+                        checkUpgrade($actual === $reference && !$indexDb->inTransaction(),
+                            'Расхождение результатов или незакрытая транзакция в профиле');
+                        if ($sample < 0) continue;
+                        $samples[$mode][] = $elapsed;
+                        $sql[$mode][] = $selectDelta;
+                        $orm[$mode][] = $ormDelta;
+                    }
+                }
+                $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30];
+                foreach (['direct', 'indexed'] as $mode) {
+                    checkUpgrade(min($sql[$mode]) === max($sql[$mode]) && min($orm[$mode]) === max($orm[$mode]),
+                        'Нестабильное число SQL/ORM обращений в неизменном наборе');
+                    $row[$mode] = ['p50_ms' => $percentile($samples[$mode], 0.50),
+                        'p95_ms' => $percentile($samples[$mode], 0.95),
+                        'selects' => max($sql[$mode]), 'orm_queries' => max($orm[$mode])];
+                }
+                // Шум общего CI не должен ломать функциональный тест. Порог оценки —
+                // одновременно +25% и +1 мс; не разрешает включение индекса автоматически.
+                $row['regression'] = $row['indexed']['p95_ms'] > max(
+                    $row['direct']['p95_ms'] * 1.25, $row['direct']['p95_ms'] + 1.0);
+                $profileResults[$case][$limit] = $row;
+            }
+        }
+        foreach ($profileResults as $case => $limits) {
+            foreach (['direct', 'indexed'] as $mode) {
+                checkUpgrade($limits[1][$mode]['selects'] === $limits[50][$mode]['selects']
+                    && $limits[1][$mode]['orm_queries'] === $limits[50][$mode]['orm_queries'],
+                    'Рост числа запросов при увеличении LIMIT: ' . $case . '/' . $mode);
+            }
+        }
+        echo 'CALENDAR_SEARCH_PROFILE ' . json_encode([
+            'schema' => 1, 'db' => $pdo->getAttribute(PDO::ATTR_SERVER_VERSION),
+            'php' => PHP_VERSION, 'prefix' => $prefix, 'composition' => getenv('UPGRADE_COMPOSITION'),
+            'active_events' => $largeCount, 'warmups_per_mode' => 4,
+            'scope' => 'provider_candidates_and_resolution_without_http',
+            'results' => array_merge(...array_map('array_values', array_values($profileResults))),
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+
+        $resolved = $indexedSearch->resolveSearchResults($lifecycleOther, [$lastUid, $protectedUid]);
+        checkUpgrade(array_keys($resolved) === [$protectedUid] && $resolved[$protectedUid]['title'] === $payload['title'],
+            'Повторная проверка не исключила чужое событие');
+        // Занятая транзакция не должна закрываться резервным поиском.
+        $indexDb->beginTransaction();
+        try {
+            checkUpgrade($readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOther, 'заголовок', 50) === null
+                && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
+                && $indexDb->inTransaction(), 'Резервный поиск изменил чужую транзакцию');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        // Имитируем недоступную таблицу только в одноразовой БД и возвращаем её до дальнейших тестов.
+        $indexTable = chr(96) . $prefix . 'workspace_search_metadata' . chr(96);
+        $hiddenTable = chr(96) . $prefix . 'workspace_search_metadata_test_hidden' . chr(96);
+        $raw->query('RENAME TABLE ' . $indexTable . ' TO ' . $hiddenTable);
+        try {
+            checkUpgrade($readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOther, 'заголовок', 50) === null
+                && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
+                && !$indexDb->inTransaction(), 'Ошибка индекса не переключила поиск на источник');
+        } finally {
+            $raw->query('RENAME TABLE ' . $hiddenTable . ' TO ' . $indexTable);
+        }
+        $indexDb->execute("UPDATE users SET is_active=0, account_status='inactive', updated_at=updated_at WHERE id=:id",
+            [':id' => $lifecycleOther]);
+        try {
+            foreach ([
+                fn () => $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50),
+                fn () => $indexedSearch->resolveSearchResults($lifecycleOther, [$protectedUid]),
+            ] as $denied) {
+                try {
+                    $denied();
+                    checkUpgrade(false, 'Поиск обошёл отзыв доступа');
+                } catch (DomainException $error) {
+                    checkUpgrade($error->getCode() === 403, 'Неверный отказ после отзыва доступа');
+                }
+            }
+        } finally {
+            $indexDb->execute("UPDATE users SET is_active=1, account_status='active', updated_at=updated_at WHERE id=:id",
+                [':id' => $lifecycleOther]);
+        }
     } finally {
         if ($publicationTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
         $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
@@ -1151,6 +1452,10 @@ try {
     checkUpgrade($events->detailForUser($lifecycleOther, $protectedUid)['title'] === $new['title']
         && $revision($lifecycleOther) === $publishedRevision + 1
         && $draft($lifecycleOther, 7) === $protectedRows, 'CRUD не инвалидировал опубликованный индекс без его изменения');
+    checkUpgrade($readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOther, $new['title'], 50) === null
+        && $indexedSearch->searchCandidateIds($lifecycleOther, $new['title'], 50) === [$protectedUid]
+        && $indexedSearch->searchCandidateIds($lifecycleOther, $payload['title'], 50) === [],
+        'Устаревший указатель скрыл новое название или вернул старое');
     $indexDb->beginTransaction();
     try {
         checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOther, $protectedUid, 7, skipPublished: true) === 'unchanged',
@@ -1175,6 +1480,9 @@ try {
         && (int) $protectedAfter['published_revision'] === $publishedRevision
         && $draft($lifecycleOther, 7) === $protectedRows,
         'Отмена изменила опубликованный снимок или не инвалидировала его');
+    checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOther, $new['title'], 50) === []
+        && $indexedSearch->resolveSearchResults($lifecycleOther, [$protectedUid]) === [],
+        'Поиск вернул отменённое событие');
 
     // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
     $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
