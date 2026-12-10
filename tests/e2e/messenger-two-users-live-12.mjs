@@ -46,6 +46,43 @@ async function displayed(page, text) {
         .first().waitFor({ timeout: 30000 });
 }
 
+async function assertSearchMenuDuringResize(page) {
+    const original = page.viewportSize();
+    try {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        const result = await page.locator('.messenger-chat__header').evaluate(async header => {
+            const toggle = header.querySelector('.messenger-chat-actions-toggle');
+            const panel = document.getElementById(toggle.getAttribute('aria-controls'));
+            const nextLayout = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const originalWidth = header.style.width;
+            try {
+                header.style.width = '900px';
+                await nextLayout();
+                const startsWide = toggle.getClientRects().length === 0;
+                // Activate in the same frame as the width change, ahead of the observer.
+                header.style.width = '390px';
+                const becomesCompact = toggle.getClientRects().length > 0;
+                toggle.click();
+                await nextLayout();
+                return {
+                    startsWide,
+                    becomesCompact,
+                    expanded: toggle.getAttribute('aria-expanded'),
+                    inert: panel.inert,
+                };
+            } finally {
+                header.style.width = originalWidth;
+                await nextLayout();
+            }
+        });
+        assert.deepEqual(result, { startsWide: true, becomesCompact: true, expanded: 'true', inert: false },
+            'Меню чата должно оставаться открытым после сужения панели');
+    } finally {
+        await page.setViewportSize(original);
+    }
+    console.log('[OK] Меню чата остаётся доступным при открытии сразу после сужения панели');
+}
+
 async function assertKeyboardSearch(page) {
     const original = page.viewportSize();
     const menu = page.getByRole('button', { name: 'Действия с чатом', exact: true });
@@ -230,6 +267,7 @@ try {
     await displayed(bob, second);
     await displayed(alice, second);
     console.log('[OK] Двусторонний обмен подтверждён');
+    await assertSearchMenuDuringResize(alice);
     await assertKeyboardSearch(alice);
     await assertEmptyDialogSearch(alice);
     await assertInitialHistoryRetry(alice, second);
