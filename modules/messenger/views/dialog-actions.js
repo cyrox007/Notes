@@ -14,8 +14,6 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
         const archiveTab = document.getElementById('chat-folder-archive');
         const activeCount = document.getElementById('chat-folder-active-count');
         const archiveCount = document.getElementById('chat-folder-archive-count');
-        const emptyTitle = document.getElementById('dialog-list-empty-title');
-        const emptyText = document.getElementById('dialog-list-empty-text');
 
         if (!pinButton || !muteButton || !archiveButton || !activeTab || !archiveTab) return;
 
@@ -92,12 +90,6 @@ window.wspace.page.register('modules/messenger/views/dialog-actions.js', (pageSc
             const archiveMode = folder === 'archive';
             activeTab.setAttribute('aria-selected', archiveMode ? 'false' : 'true');
             archiveTab.setAttribute('aria-selected', archiveMode ? 'true' : 'false');
-            if (emptyTitle) emptyTitle.textContent = archiveMode ? 'Архив пуст' : 'Диалогов пока нет';
-            if (emptyText) {
-                emptyText.textContent = archiveMode
-                    ? 'Архивированные чаты появятся здесь.'
-                    : 'Создайте первый чат с коллегой.';
-            }
         };
 
         const decorateDialogs = (visibleDialogs) => {
