@@ -216,7 +216,10 @@ ob_start();
                                         </form>
 
                                         <?php if ($statusCode !== 'inactive'): ?>
-                                            <form action="<?= $view->e($view->route('admin_delete_user')) ?>" method="post" data-confirm-deactivate="@<?= $view->e($listedUser['username'] ?? '') ?>">
+                                            <form action="<?= $view->e($view->route('admin_delete_user')) ?>" method="post"
+                                                  data-confirm-title="Деактивация пользователя"
+                                                  data-confirm-message="Деактивировать @<?= $view->e($listedUser['username'] ?? '') ?>? Вход будет заблокирован, место лицензии освободится. Данные сохранятся."
+                                                  data-confirm-text="Деактивировать">
                                                 <?= $view->csrfInput() ?>
                                                 <input type="hidden" name="user_id" value="<?= $view->e($listedUser['id'] ?? '') ?>">
                                                 <button type="submit" class="admin-action admin-action--secondary" title="Запрещает вход и освобождает место лицензии, данные сохраняются"><i class="fa fa-pause-circle" aria-hidden="true"></i> Деактивировать</button>

@@ -432,7 +432,7 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Проверить назначение роли после потери ответа
+      - name: Проверить назначение роли после потери ответа и подтверждение деактивации
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         env:
