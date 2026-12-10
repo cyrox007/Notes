@@ -909,6 +909,48 @@ try {
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'notes.use'),
         'Тест Notes не восстановил права после отката');
 
+    // Tasks: отзыв полномочий после выдачи UID и повторная проверка живого объекта.
+    require_once $root . '/modules/tasks/TasksCalendarLinkProvider.php';
+    $taskSearch = new Modules\Tasks\TasksCalendarLinkProvider($indexDb);
+    $indexDb->beginTransaction();
+    try {
+        $taskUid = '00000000000040008000000000001351';
+        $otherTaskUid = '00000000000040008000000000001352';
+        foreach ([$lifecycleOwner => $taskUid, $lifecycleOther => $otherTaskUid] as $taskOwner => $candidateUid) {
+            Core\ORM::insertRow($indexDb, 'tasks', [
+                'uid' => $candidateUid, 'user_id' => $taskOwner,
+                'title' => 'Проверка ACL задачи', 'description' => 'Закрытое описание',
+            ]);
+        }
+        $taskCandidates = $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
+        checkUpgrade($taskCandidates === [$taskUid]
+            && $taskSearch->resolveSearchResults($lifecycleOwner, [$taskUid, $otherTaskUid]) === [
+                $taskUid => ['uid' => $taskUid, 'title' => 'Проверка ACL задачи',
+                    'href' => Core\RouteTemplate::normalize('/tasks') . '?task=' . $taskUid],
+            ], 'Tasks не ограничил выдачу владельцем и разрешёнными метаданными');
+        checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
+            ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
+            'Не выполнен отзыв ролей владельца задачи');
+        foreach ([
+            fn () => $taskSearch->resolveSearchResults($lifecycleOwner, $taskCandidates),
+            fn () => $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Tasks выдал метаданные после отзыва роли');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ Tasks после отзыва роли');
+            }
+        }
+        checkUpgrade($taskSearch->searchCandidateIds($lifecycleOther, 'Проверка ACL', 50) === [$otherTaskUid]
+            && array_keys($taskSearch->resolveSearchResults($lifecycleOther, [$taskUid, $otherTaskUid])) === [$otherTaskUid],
+            'Отзыв роли Tasks затронул независимого владельца');
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'tasks.use'),
+        'Тест Tasks не восстановил права после отката');
+
     $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
     $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',
         'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
