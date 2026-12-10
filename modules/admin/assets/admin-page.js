@@ -75,13 +75,5 @@ pageScope.onInit( function () {
         }
     });
 
-    document.querySelectorAll('[data-confirm-deactivate]').forEach(function (form) {
-        form.addEventListener('submit', function (event) {
-            const username = form.dataset.confirmDeactivate || 'этого пользователя';
-            if (!window.confirm(`Деактивировать ${username}? Данные сохранятся, но вход будет заблокирован.`)) {
-                event.preventDefault();
-            }
-        });
-    });
 });
 });

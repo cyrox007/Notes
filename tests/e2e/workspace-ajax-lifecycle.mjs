@@ -148,6 +148,45 @@ try {
         assert.equal(await role(page).isChecked(),false);
         assert.deepEqual(errors,[]);
         console.log('Admin role recovery: committed response lost, no false success, retry and cleanup without document reload.');
+
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/'));
+        const deactivate = row(page).getByRole('button',{name:'Деактивировать',exact:true});
+        const deactivateDialog = page.getByRole('dialog',{name:'Деактивация пользователя',exact:true});
+        const focusIsOn = control => control.evaluate(element => element === document.activeElement);
+        const status = row(page).locator('.admin-status');
+        let deactivationPosts = 0;
+        let nativeDialogs = 0;
+        page.on('dialog', async native => { nativeDialogs++; await native.dismiss(); });
+        const deactivationPath = new URL(await deactivate.locator('xpath=ancestor::form').getAttribute('action'), page.url())
+            .pathname.replace(/\/+$/, '');
+        page.on('request', req => {
+            if (req.method() === 'POST' && new URL(req.url()).pathname.replace(/\/+$/, '') === deactivationPath) {
+                deactivationPosts++;
+            }
+        });
+        for (const key of ['Escape', 'Enter']) {
+            await deactivate.press('Enter');
+            await deactivateDialog.waitFor({timeout:4000});
+            assert.match(await deactivateDialog.innerText(), /Данные сохранятся/);
+            const cancel = deactivateDialog.getByRole('button',{name:'Отмена',exact:true});
+            // Общий диалог устанавливает начальный фокус в следующей задаче браузера.
+            await cancel.and(page.locator(':focus')).waitFor({timeout:4000});
+            await page.keyboard.press(key);
+            await deactivateDialog.waitFor({state:'hidden'});
+            assert.ok(await focusIsOn(deactivate), 'После отмены фокус не вернулся к кнопке');
+            assert.equal(deactivationPosts,0);
+            assert.equal(await status.innerText(),'Активен');
+        }
+        await deactivate.press('Enter');
+        await action(() => deactivateDialog.getByRole('button',{name:'Деактивировать',exact:true}).press('Enter'));
+        await page.getByText('Пользователь деактивирован, связанные данные сохранены',{exact:true}).waitFor();
+        assert.equal(await status.innerText(),'Деактивирован');
+        assert.equal(deactivationPosts,1);
+        assert.equal(nativeDialogs,0,'Деактивация вызвала отдельный системный диалог');
+        await action(() => row(page).getByRole('button',{name:'Активировать',exact:true}).click());
+        assert.equal(await status.innerText(),'Активен');
+        assert.deepEqual(errors,[]);
+        console.log('Admin deactivation: mobile keyboard confirmation, zero writes on cancel and one AJAX POST on consent.');
     } else if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
         await page.setViewportSize({width:360,height:800});
         await page.emulateMedia({reducedMotion:'reduce'});
