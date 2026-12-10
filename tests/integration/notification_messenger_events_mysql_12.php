@@ -435,7 +435,39 @@ try {
         );
         $caption = 'Приватная подпись к вложению';
         if ($kind === 'file') {
-            $message = $media->send($userUids['recipient'], $attachmentUid, $caption);
+            $before = (int) $db->fetchValue('SELECT COUNT(*) FROM messages WHERE dialog_id=:dialog',
+                [':dialog' => $targetId]);
+            // The first attachment update fails after the message INSERT in a real disposable transaction.
+            $retryConnection = new class($host, $port, (string) getenv("DBNAME"), $user, $pass) extends PDO {
+                private \Core\DatabasePrefix $prefix;
+                public int $attachmentWrites = 0;
+
+                public function __construct(string $host, int $port, string $db, string $user, string $pass)
+                {
+                    $this->prefix = new \Core\DatabasePrefix();
+                    parent::__construct("mysql:host=$host;port=$port;dbname=$db;charset=utf8mb4", $user, $pass,
+                        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                }
+
+                public function prepare(string $query, array $options = []): PDOStatement|false
+                {
+                    if (str_starts_with($query, 'UPDATE messenger_attachments') && ++$this->attachmentWrites === 1) {
+                        $error = new PDOException('Тестовый сбой записи вложения', 40001);
+                        $error->errorInfo = ['40001', 1213, 'Тестовый сбой записи вложения'];
+                        throw $error;
+                    }
+                    return parent::prepare($this->prefix->sql($query), $options);
+                }
+            };
+            $retryDb = \Core\DatabaseManager::forConnection($retryConnection);
+            $message = (new \App\Services\MessengerMediaService($retryDb))
+                ->send($userUids['recipient'], $attachmentUid, $caption);
+            messengerNoticeCheck($retryConnection->attachmentWrites === 2 && !$retryDb->inTransaction()
+                && (int) $db->fetchValue('SELECT COUNT(*) FROM messages WHERE dialog_id=:dialog',
+                    [':dialog' => $targetId]) === $before + 1
+                && (int) $db->fetchValue('SELECT message_id FROM messenger_attachments WHERE uid=:uid',
+                    [':uid' => $attachmentUid]) === (int) $message['id'],
+                'после полного отката повтор обязан сохранить только одно сообщение и одну привязку');
         } else {
             $sent = $media->sendRecorded($ids['recipient'], $attachmentUid);
             messengerNoticeCheck(!$sent['already_sent'] && $media->sendRecorded($ids['recipient'], $attachmentUid)['already_sent'],

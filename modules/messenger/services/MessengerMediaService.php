@@ -256,39 +256,78 @@ final class MessengerMediaService
             throw new DomainException('Пользователь не найден или заблокирован');
         }
 
+        $checked = $this->attachmentForSend((int) $user['id'], $attachmentUid, false);
+        if (!$checked) {
+            throw new DomainException('Вложение не найдено или недоступно');
+        }
+        if (!empty($checked['message_id'])) {
+            throw new InvalidArgumentException('Вложение уже отправлено');
+        }
+        $checkedPath = (string) $checked['stored_path'];
+        if ($this->resolveStoredPath($checkedPath) === null) {
+            throw new RuntimeException('Файл вложения отсутствует в защищённом хранилище');
+        }
+
         $publisher = new MessengerMessageNotificationPublisher($this->db);
+        [$message, $notify] = $this->db->retryRolledBackWrite(fn (): array => $this->storeAttachmentMessage(
+            $user, $attachmentUid, $checkedPath, $caption, $replyToUid, $publisher
+        ));
+        if ($notify) {
+            try {
+                $publisher->drain(20, $message['id']);
+            } catch (\Throwable) {
+                error_log('Публикация уведомления Messenger отложена');
+            }
+        }
+        return $message;
+    }
+
+    /** @return array<string,mixed>|null */
+    private function attachmentForSend(int $userId, string $attachmentUid, bool $lock): ?array
+    {
+        return $this->db->fetchOne(
+            'SELECT
+                a.id, a.uid, a.dialog_id, a.uploader_user_id, a.message_id,
+                a.original_name, a.stored_path, a.mime_type, a.extension,
+                a.media_kind, a.size, d.uid AS dialog_uid, d.encryption_mode
+             FROM messenger_attachments a
+             INNER JOIN dialogs d ON d.id = a.dialog_id
+             INNER JOIN user_to_dialogs utd
+                ON utd.dialog_id = a.dialog_id
+               AND utd.user_id = :user_id
+               AND utd.is_deleted = 0
+             WHERE a.uid = :attachment_uid
+               AND a.uploader_user_id = :uploader_user_id
+               AND a.is_deleted = 0
+             LIMIT 1' . ($lock ? ' FOR UPDATE' : ''),
+            [
+                ':user_id' => $userId,
+                ':attachment_uid' => $attachmentUid,
+                ':uploader_user_id' => $userId,
+            ]
+        );
+    }
+
+    /** @return array{array<string,mixed>,bool} */
+    private function storeAttachmentMessage(
+        array $user,
+        string $attachmentUid,
+        string $checkedPath,
+        string $caption,
+        ?string $replyToUid,
+        MessengerMessageNotificationPublisher $publisher
+    ): array {
         $this->db->beginTransaction();
         try {
-            $attachment = $this->db->fetchOne(
-                'SELECT
-                    a.id, a.uid, a.dialog_id, a.uploader_user_id, a.message_id,
-                    a.original_name, a.stored_path, a.mime_type, a.extension,
-                    a.media_kind, a.size, d.uid AS dialog_uid, d.encryption_mode
-                 FROM messenger_attachments a
-                 INNER JOIN dialogs d ON d.id = a.dialog_id
-                 INNER JOIN user_to_dialogs utd
-                    ON utd.dialog_id = a.dialog_id
-                   AND utd.user_id = :user_id
-                   AND utd.is_deleted = 0
-                 WHERE a.uid = :attachment_uid
-                   AND a.uploader_user_id = :uploader_user_id
-                   AND a.is_deleted = 0
-                 LIMIT 1
-                 FOR UPDATE',
-                [
-                    ':user_id' => (int) $user['id'],
-                    ':attachment_uid' => $attachmentUid,
-                    ':uploader_user_id' => (int) $user['id'],
-                ]
-            );
-
+            // Validate ownership, membership and single use again in each attempt.
+            $attachment = $this->attachmentForSend((int) $user['id'], $attachmentUid, true);
             if (!$attachment) {
                 throw new DomainException('Вложение не найдено или недоступно');
             }
             if (!empty($attachment['message_id'])) {
                 throw new InvalidArgumentException('Вложение уже отправлено');
             }
-            if ($this->resolveStoredPath((string) $attachment['stored_path']) === null) {
+            if ((string) $attachment['stored_path'] !== $checkedPath) {
                 throw new RuntimeException('Файл вложения отсутствует в защищённом хранилище');
             }
 
@@ -387,17 +426,14 @@ final class MessengerMediaService
             if ($notify) {
                 $publisher->enqueue($messageId);
             }
-            $this->db->endTransaction(true);
-
-            if ($notify) {
-                try {
-                    $publisher->drain(20, $messageId);
-                } catch (\Throwable) {
-                    error_log('Публикация уведомления Messenger отложена');
-                }
+            try {
+                $this->db->endTransaction(true);
+            } catch (\PDOException $e) {
+                // A failed COMMIT is not a known rollback and must not be replayed.
+                throw new RuntimeException('Не удалось подтвердить запись вложения', 0, $e);
             }
 
-            return [
+            return [[
                 'id' => $messageId,
                 'uid' => $messageUid,
                 'dialog_id' => (int) $attachment['dialog_id'],
@@ -419,7 +455,7 @@ final class MessengerMediaService
                 ],
                 'reply' => $replyPayload,
                 'dialog_uid' => (string) $attachment['dialog_uid'],
-            ];
+            ], $notify];
         } catch (\Throwable $e) {
             $this->db->endTransaction(false);
             throw $e;
