@@ -108,7 +108,10 @@ ob_start();
                             <td data-label="Статус"><?= $view->e($statusLabels[$status] ?? 'Исчерпан') ?></td>
                             <td data-label="Действие">
                                 <?php if ($status === 'active'): ?>
-                                    <form action="<?= $view->e($view->route('admin_registration_invite_revoke')) ?>" method="post">
+                                    <form action="<?= $view->e($view->route('admin_registration_invite_revoke')) ?>" method="post"
+                                          data-confirm-message="После отзыва этот код больше не позволит зарегистрироваться. Уже созданные аккаунты сохранятся."
+                                          data-confirm-title="Отзыв инвайта"
+                                          data-confirm-text="Отозвать">
                                         <?= $view->csrfInput() ?>
                                         <input type="hidden" name="invite_id" value="<?= $view->e($invite['id'] ?? '') ?>">
                                         <button type="submit" class="admin-action admin-action--danger">Отозвать</button>

@@ -187,6 +187,39 @@ try {
         assert.equal(await status.innerText(),'Активен');
         assert.deepEqual(errors,[]);
         console.log('Admin deactivation: mobile keyboard confirmation, zero writes on cancel and one AJAX POST on consent.');
+
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/registration/'));
+        await page.locator('#invite_label').fill('Browser invite to revoke');
+        const creation = await page.locator('#invite_label').evaluate(input => ({
+            url: input.form.action,
+            form: Object.fromEntries(new FormData(input.form))
+        }));
+        const created = await page.request.post(creation.url,{form:creation.form,maxRedirects:0});
+        assert.ok([302,303].includes(created.status()));
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/registration/'));
+        const invite = page.getByRole('row').filter({hasText:'Browser invite to revoke'});
+        const revoke = invite.getByRole('button',{name:'Отозвать',exact:true});
+        const inviteDialog = page.getByRole('dialog',{name:'Отзыв инвайта',exact:true});
+        const cancel = inviteDialog.getByRole('button',{name:'Отмена',exact:true});
+        const revokePath = new URL(await invite.locator('form').getAttribute('action'),page.url())
+            .pathname.replace(/\/+$/,'');
+        let revocations = 0;
+        page.on('request',req => {
+            if (req.method() === 'POST' && new URL(req.url()).pathname.replace(/\/+$/,'') === revokePath) revocations++;
+        });
+        await revoke.press('Enter');
+        await cancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await page.keyboard.press('Escape');
+        await revoke.and(page.locator(':focus')).waitFor({timeout:4000});
+        assert.equal(revocations,0);
+        assert.equal(await revoke.isVisible(),true);
+        await revoke.press('Enter');
+        await cancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => inviteDialog.getByRole('button',{name:'Отозвать',exact:true}).press('Enter'));
+        await invite.getByText('Отозван',{exact:true}).waitFor();
+        assert.equal(revocations,1);
+        assert.deepEqual(errors,[]);
+        console.log('Registration invite revocation: one confirmed AJAX POST, none on cancel.');
     } else if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
         await page.setViewportSize({width:360,height:800});
         await page.emulateMedia({reducedMotion:'reduce'});
