@@ -96,7 +96,18 @@ try {
             const feedback = page.locator('[data-notification-feedback]');
             const other = page.locator('input[name="host"]');
             const action = await form.evaluate(element => element.action);
-            const scenarios = [{ error: false, moved: false }, { error: true, moved: false }, { error: true, moved: true }];
+            const unknownMessage = 'Не удалось получить подтверждение. Запрос мог выполниться. Перед повтором проверьте результат операции.';
+            const rejectedMessage = 'Операцию отклонил сервер.';
+            const successMessage = 'Тестовый ответ, отправки не было.';
+            const scenarios = [
+                { kind: 'network', message: unknownMessage },
+                { kind: 'network', message: unknownMessage, moved: true },
+                { kind: 'html', message: unknownMessage },
+                { kind: 'rejected', message: rejectedMessage },
+                { kind: 'success', message: successMessage },
+            ];
+            let documentRequests = 0;
+            page.on('request', request => { if (request.resourceType() === 'document') documentRequests++; });
             let requests = 0;
             for (const [index, scenario] of scenarios.entries()) {
                 let allowResponse;
@@ -107,10 +118,14 @@ try {
                     requests++;
                     observed();
                     await hold;
-                    if (scenario.error) {
+                    if (scenario.kind === 'network') {
                         await route.abort('failed');
+                    } else if (scenario.kind === 'html') {
+                        await route.fulfill({ status: 502, contentType: 'text/html', body: '<html>Gateway error</html>' });
+                    } else if (scenario.kind === 'rejected') {
+                        await route.fulfill({ status: 422, json: { status: 'error', message: rejectedMessage } });
                     } else {
-                        await route.fulfill({ json: { status: 'ok', message: 'Тестовый ответ, отправки не было.' } });
+                        await route.fulfill({ json: { status: 'ok', message: successMessage } });
                     }
                 }, { times: 1 });
                 await button.focus();
@@ -130,14 +145,16 @@ try {
                     const state = document.querySelector('[data-notification-feedback]')?.dataset.state;
                     return state === 'success' || state === 'error';
                 });
-                assert.equal(await feedback.getAttribute('data-state'), scenario.error ? 'error' : 'success');
+                assert.equal(await feedback.getAttribute('data-state'), scenario.kind === 'success' ? 'success' : 'error');
+                assert.equal(await feedback.textContent(), scenario.message, `${scenario.kind} at ${width}px`);
                 assert.equal(await button.isEnabled(), true);
                 assert.equal(await form.getAttribute('aria-busy'), null);
                 const expectedFocus = scenario.moved ? other : button;
                 assert.equal(await expectedFocus.evaluate(element => element === document.activeElement), true,
-                    `Keyboard focus after ${scenario.error ? 'network error' : 'success'} at ${width}px`);
+                    `Keyboard focus after ${scenario.kind} at ${width}px`);
             }
             assert.equal(requests, scenarios.length);
+            assert.equal(documentRequests, 0, 'Notification actions must not reload the document');
         }
         if (process.env.E2E_SCREENSHOT_DIR) {
             mkdirSync(process.env.E2E_SCREENSHOT_DIR, { recursive: true });
@@ -147,7 +164,7 @@ try {
         await page.close();
     }
     assert.equal(writes, 0);
-    console.log('Notification layout: desktop/tablet/mobile, light/dark, pinned shell, direct/AJAX/history navigation and contained fields passed');
+    console.log('Notification layout: desktop/tablet/mobile, light/dark, pinned shell, direct/AJAX/history navigation, contained fields and notification POST feedback passed');
 } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
