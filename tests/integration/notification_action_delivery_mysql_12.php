@@ -46,6 +46,7 @@ deliveryActionSchema($mysql, $root . '/database/migrations/20260915_role_module_
 deliveryActionSchema($mysql, $root . '/database/migrations/20261017_mutation_commands.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261020_notifications_max_channel.sql');
 deliveryActionSchema($mysql, $root . '/database/migrations/20261021_notification_action_tokens.sql');
+deliveryActionSchema($mysql, $root . '/database/migrations/20261201_notification_sms_quota.sql');
 
 $suffix = bin2hex(random_bytes(5));
 $uid = sprintf('eeeeeeee-eeee-4eee-8eee-%012d', random_int(1, 999999999999));
@@ -128,6 +129,11 @@ $ownerId = null;
 $assignedUid = null;
 $scheduledUid = null;
 $scheduledEventPrefix = null;
+$configLabel = 'smoke-' . $suffix;
+$personalChannels = ['email', 'browser', 'telegram', 'max', 'sms'];
+$channelNames = [...$personalChannels, 'webhook'];
+$previousSmsLimit = getenv('NOTIFICATION_SMS_DAILY_LIMIT');
+putenv('NOTIFICATION_SMS_DAILY_LIMIT=100000');
 try {
     $db->execute(
         "INSERT IGNORE INTO user_roles (user_id, role_id)
@@ -139,22 +145,24 @@ try {
         'INSERT INTO tasks (uid, user_id, title, version) VALUES (:uid, :user, :title, 7)',
         [':uid' => $taskUid, ':user' => $userId, ':title' => 'Версионная задача']
     );
-    foreach (['telegram', 'max'] as $channel) {
+    foreach ($channelNames as $channel) {
         $db->execute(
             'INSERT INTO notification_channel_configs
              (channel, owner_user_id, owner_scope, label, enabled, config_json)
              VALUES (:channel, :user, :scope, :label, 1, :config)',
             [
-                ':channel' => $channel, ':user' => $userId, ':scope' => $userId,
-                ':label' => 'smoke-' . $suffix,
+                ':channel' => $channel,
+                ':user' => $channel === 'webhook' ? null : $userId,
+                ':scope' => $channel === 'webhook' ? 0 : $userId,
+                ':label' => $configLabel,
                 ':config' => json_encode(['recipient' => 'test'], JSON_THROW_ON_ERROR),
             ]
         );
     }
     $db->execute(
         'INSERT INTO notification_subscriptions
-         (user_id, category, enabled, telegram_enabled, max_enabled)
-         VALUES (:user, :category, 1, 1, 1)',
+         (user_id, category, enabled, email_enabled, browser_enabled, telegram_enabled, max_enabled, sms_enabled, webhook_enabled)
+         VALUES (:user, :category, 1, 1, 1, 1, 1, 1, 1)',
         [':user' => $userId, ':category' => 'tasks.action_smoke']
     );
 
@@ -180,15 +188,18 @@ try {
          WHERE n.event_id = :event ORDER BY j.id',
         [':event' => $eventId]
     );
-    deliveryActionAssert(count($rows) === 2, 'для двух персональных каналов нужны два задания');
+    deliveryActionAssert(count($rows) === count($channelNames), 'для каждого канала нужно одно задание');
 
-    $telegram = new DeliveryActionCaptureChannel('telegram');
-    $max = new DeliveryActionCaptureChannel('max');
+    $captures = [];
+    foreach ($channelNames as $channel) {
+        $captures[$channel] = new DeliveryActionCaptureChannel($channel);
+    }
+    $telegram = $captures['telegram'];
     $telegram->failOnce = true;
     $tokens = new NotificationActionTokenStore($db);
     $worker = new NotificationDeliveryWorker(
         new DatabaseNotificationDeliveryQueue($db),
-        [$telegram, $max],
+        array_values($captures),
         new NotificationDeliveryActionLinks($tokens, 'https://notes.example.test')
     );
 
@@ -200,8 +211,14 @@ try {
 
     $first = $worker->runJob('smoke-telegram', $ids['telegram']);
     deliveryActionAssert($first['retry'] === 1, 'первый временный отказ должен дать повтор');
-    $sent = $worker->runJob('smoke-max', $ids['max']);
-    deliveryActionAssert($sent['sent'] === 1, 'независимый канал должен отправиться');
+    foreach ($channelNames as $channel) {
+        if ($channel === 'telegram') {
+            continue;
+        }
+        deliveryActionAssert(isset($ids[$channel]), 'очередь не создала задание для ' . $channel);
+        $sent = $worker->runJob('smoke-' . $channel, $ids[$channel]);
+        deliveryActionAssert($sent['sent'] === 1, 'тестовый транспорт не принял задание ' . $channel);
+    }
 
     // Отдельно проверяем, что очередь захватывает и возвращает notification_id,
     // а адаптер получает именно URL подтверждения для того же уведомления.
@@ -213,14 +230,26 @@ try {
     $retry = $worker->runJob('smoke-telegram-retry', $ids['telegram']);
     deliveryActionAssert($retry['sent'] === 1, 'повторная отправка должна завершиться');
 
-    $firstJob = $telegram->received[0] ?? [];
-    $retryJob = $telegram->received[1] ?? [];
-    $maxJob = $max->received[0] ?? [];
     $expectedNotice = (int) $rows[0]['notification_id'];
+    $webhookJob = $captures['webhook']->received[0] ?? [];
+    deliveryActionAssert((int) ($webhookJob['notification_id'] ?? 0) === $expectedNotice
+        && !array_key_exists('action_url', $webhookJob)
+        && !array_key_exists('open_url', $webhookJob)
+        && ($webhookJob['target_path'] ?? null) === '/tasks',
+        'общий Webhook не получает персональных ссылок и сохраняет общий путь');
+    $personalJobs = [];
+    foreach ($personalChannels as $channel) {
+        deliveryActionAssert(count($captures[$channel]->received) === ($channel === 'telegram' ? 2 : 1),
+            'неверное количество попыток для ' . $channel);
+        array_push($personalJobs, ...$captures[$channel]->received);
+    }
     $urls = [];
-    foreach ([$firstJob, $retryJob, $maxJob] as $job) {
+    foreach ($personalJobs as $job) {
         deliveryActionAssert((int) ($job['notification_id'] ?? 0) === $expectedNotice,
             'канал получил неверный идентификатор уведомления');
+        deliveryActionAssert(($job['open_url'] ?? null)
+            === 'https://notes.example.test/tasks/notification/' . $expectedNotice . '/preview?open=1',
+            'персональный канал не получил ссылку просмотра');
         $url = (string) ($job['action_url'] ?? '');
         deliveryActionAssert(str_starts_with(
             $url, 'https://notes.example.test/tasks/notification/' . $expectedNotice . '/preview#token='
@@ -230,7 +259,8 @@ try {
             'выданная ссылка не открывается для получателя');
         $urls[] = $secret;
     }
-    deliveryActionAssert(count(array_unique($urls)) === 3, 'повтор и два канала должны иметь независимые ссылки');
+    deliveryActionAssert(count(array_unique($urls)) === count($personalChannels) + 1,
+        'пять персональных каналов и повтор должны иметь независимые ссылки');
     deliveryActionAssert($tokens->inspect($userId + 1, $urls[0], NotificationActionTokenStore::TASK_ACTIONS, 7) === null,
         'ссылка недоступна другому пользователю');
     deliveryActionAssert($tokens->consume($userId, $expectedNotice, $urls[0], NotificationActionTokenStore::TASK_ACTIONS, 7),
@@ -252,10 +282,11 @@ try {
         'UPDATE tasks SET version = version + 1 WHERE uid = :uid AND user_id = :user',
         [':uid' => $taskUid, ':user' => $userId]
     );
-    deliveryActionAssert($tokens->inspect($userId, $urls[1], NotificationActionTokenStore::TASK_ACTIONS, 8) === null
-        && !$tokens->consume($userId, $expectedNotice, $urls[1], NotificationActionTokenStore::TASK_ACTIONS, 8)
-        && !$tokens->consume($userId, $expectedNotice, $urls[2], NotificationActionTokenStore::TASK_ACTIONS, 8),
-        'ссылки двух каналов должны устареть после изменения задачи');
+    foreach (array_slice($urls, 1) as $secret) {
+        deliveryActionAssert($tokens->inspect($userId, $secret, NotificationActionTokenStore::TASK_ACTIONS, 8) === null
+            && !$tokens->consume($userId, $expectedNotice, $secret, NotificationActionTokenStore::TASK_ACTIONS, 8),
+            'любая выданная ссылка должна устареть после изменения задачи');
+    }
     $fresh = $tokens->issueForTask($userId, $expectedNotice, $taskUid);
     deliveryActionAssert(is_string($fresh) && $tokens->inspect($userId, $fresh, NotificationActionTokenStore::TASK_ACTIONS, 8) === $expectedNotice
         && $tokens->consume($userId, $expectedNotice, $fresh, NotificationActionTokenStore::TASK_ACTIONS, 8)
@@ -310,16 +341,18 @@ try {
     $attempts = $db->fetchAll(
         'SELECT a.result_code, a.error_summary
          FROM notification_delivery_attempts a
-         WHERE a.job_id IN (:a, :b)',
-        [':a' => $ids['telegram'], ':b' => $ids['max']]
+         JOIN notification_delivery_jobs j ON j.id=a.job_id
+         WHERE j.notification_id=:notification',
+        [':notification' => $expectedNotice]
     );
-    deliveryActionAssert(count($attempts) === 3, 'нужна история всех трёх попыток');
+    deliveryActionAssert(count($attempts) === count($channelNames) + 1, 'нужна история всех семи попыток');
     foreach ($attempts as $attempt) {
         $logged = json_encode($attempt, JSON_THROW_ON_ERROR);
         foreach ($urls as $secret) {
             deliveryActionAssert(!str_contains($logged, $secret), 'секрет попал в журнал доставки');
         }
     }
+    echo "Пять персональных каналов и Webhook: выдача, устаревание и журнал проверены без внешней доставки\n";
     // Командное уведомление с тем же UID, что и у личной задачи:
     // область действия должна определяться событием, а не наличием UID в таблице tasks.
     $db->execute(
@@ -610,6 +643,7 @@ try {
         'персональное напоминание поддерживает существующие действия');
     echo "Сквозная MySQL-проверка: назначение и запланированные напоминания, очередь и действия успешно\n";
 } finally {
+    putenv($previousSmsLimit === false ? 'NOTIFICATION_SMS_DAILY_LIMIT' : 'NOTIFICATION_SMS_DAILY_LIMIT=' . $previousSmsLimit);
     if ($eventId !== null) {
         $db->execute('DELETE FROM notification_events WHERE id = :id', [':id' => $eventId]);
     }
@@ -629,5 +663,7 @@ try {
     }
     $db->execute('DELETE FROM mutation_commands WHERE actor_key = :actor', [':actor' => 'user:' . $userId]);
     $db->execute('DELETE FROM users WHERE id = :id', [':id' => $userId]);
+    $db->execute("DELETE FROM notification_channel_configs WHERE channel='webhook' AND owner_user_id IS NULL AND label=:label",
+        [':label' => $configLabel]);
     \Core\DatabaseManager::resetInstance();
 }
