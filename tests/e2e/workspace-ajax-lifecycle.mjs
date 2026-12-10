@@ -169,7 +169,8 @@ try {
             await deactivateDialog.waitFor({timeout:4000});
             assert.match(await deactivateDialog.innerText(), /Данные сохранятся/);
             const cancel = deactivateDialog.getByRole('button',{name:'Отмена',exact:true});
-            assert.ok(await focusIsOn(cancel), 'Фокус должен начинаться с безопасного действия');
+            // Общий диалог устанавливает начальный фокус в следующей задаче браузера.
+            await cancel.and(page.locator(':focus')).waitFor({timeout:4000});
             await page.keyboard.press(key);
             await deactivateDialog.waitFor({state:'hidden'});
             assert.ok(await focusIsOn(deactivate), 'После отмены фокус не вернулся к кнопке');
