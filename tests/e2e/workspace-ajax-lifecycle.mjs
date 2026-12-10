@@ -1548,6 +1548,12 @@ try {
     await calendarEditor.locator('[data-calendar-save]').click();
     await calendarEditor.waitFor({ state: 'hidden' });
     await visit('files');
+    const uploadButton = page.locator('#btn-upload-file');
+    await uploadButton.waitFor();
+    assert.equal(await uploadButton.evaluate(button => getComputedStyle(button).filter), 'none');
+    await uploadButton.hover();
+    assert.equal(await uploadButton.evaluate(button => getComputedStyle(button).filter), 'brightness(0.96)',
+        'Светлая кнопка загрузки должна показывать состояние наведения');
     await page.locator('#btn-create-folder').click();
     await page.locator('#folder-name-input').fill(`AJAX folder ${stamp}`);
     await page.locator('#modal-create-folder .modal-ok').click();
