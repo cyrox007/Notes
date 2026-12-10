@@ -40,6 +40,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.dialogSearch = '';
             this.dialogHistory = [];
             this.dialogRequestId = 0;
+            this.emptyDialogSearch = null;
             this.dialogPageMode = false;
             this.dialogNextOffset = null;
             this.dialogFolderCounts = null;
@@ -149,8 +150,11 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             let searchTimer;
             this.el.dialogSearch?.addEventListener('input', () => {
                 clearTimeout(searchTimer);
+                if (this.emptyDialogSearch && this.emptyDialogSearch.search !== this.dialogSearchInput()) {
+                    this.hideEmptyDialogSearch();
+                }
                 searchTimer = setTimeout(() => {
-                    this.dialogSearch = this.el.dialogSearch.value.trim().slice(0,160);
+                    this.dialogSearch = this.dialogSearchInput();
                     this.resetDialogPage();
                 }, 250);
             });
@@ -374,6 +378,16 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             }
         }
 
+        dialogSearchInput() {
+            return (this.el.dialogSearch?.value || '').trim().slice(0, 160);
+        }
+
+        hideEmptyDialogSearch() {
+            if (this.dialogSnapshotState === 'loaded' && this.emptyDialogSearch && this.el.dialogEmpty) {
+                this.el.dialogEmpty.hidden = true;
+            }
+        }
+
         dialogPageRequest() {
             return {scope:'page', folder:this.dialogFolder, offset:this.dialogOffset, search:this.dialogSearch, request_id:this.dialogRequestId, current_dialog_uid:this.currentDialog?.uid || ''};
         }
@@ -391,6 +405,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
         }
 
         refreshDialogPage() {
+            this.hideEmptyDialogSearch();
             this.dialogRequestId++;
             this.dialogNextOffset = null;
             if (this.el.dialogPrevious) this.el.dialogPrevious.disabled = true;
@@ -742,6 +757,10 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         applyDialogs(dialogs, snapshot = {}) {
             this.dialogPageMode = snapshot.scope === 'page';
+            // Пустой результат относится только к подтверждённому поиску, не к сохранённому списку.
+            this.emptyDialogSearch = this.dialogPageMode && snapshot.search && Array.isArray(snapshot.dialogs) && dialogs.length === 0
+                ? { search: snapshot.search, requestId: snapshot.request_id }
+                : null;
             this.dialogFolderCounts = this.dialogPageMode ? snapshot.folder_counts : null;
             this.dialogNextOffset = this.dialogPageMode && Number.isInteger(snapshot.next_offset) ? snapshot.next_offset : null;
             if (this.el.dialogPagination) this.el.dialogPagination.hidden = !this.dialogPageMode || (!this.dialogHistory.length && this.dialogNextOffset === null);
@@ -867,13 +886,21 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.el.dialogList.replaceChildren();
 
             const confirmed = this.dialogSnapshotState === 'loaded';
-            const showEmptyState = confirmed && this.dialogs.length === 0 && query === '';
+            const noSearchMatches = confirmed && this.emptyDialogSearch?.search === this.dialogSearchInput()
+                && this.emptyDialogSearch?.requestId === this.dialogRequestId;
+            const showEmptyState = noSearchMatches || (
+                confirmed && this.dialogs.length === 0 && query === '' && !this.emptyDialogSearch
+            );
             this.el.dialogList.hidden = this.dialogs.length === 0;
             if (this.el.dialogEmpty) {
                 this.el.dialogEmpty.hidden = !showEmptyState;
                 if (showEmptyState) {
-                    if (this.el.dialogEmptyTitle) this.el.dialogEmptyTitle.textContent = 'Диалогов пока нет';
-                    if (this.el.dialogEmptyText) this.el.dialogEmptyText.textContent = 'Создайте первый чат с коллегой.';
+                    const archive = this.dialogFolder === 'archive';
+                    if (this.el.dialogEmptyTitle) this.el.dialogEmptyTitle.textContent = noSearchMatches
+                        ? 'Чаты не найдены' : (archive ? 'Архив пуст' : 'Диалогов пока нет');
+                    if (this.el.dialogEmptyText) this.el.dialogEmptyText.textContent = noSearchMatches
+                        ? 'Попробуйте изменить поисковый запрос.'
+                        : (archive ? 'Архивированные чаты появятся здесь.' : 'Создайте первый чат с коллегой.');
                     if (this.el.dialogRetry) this.el.dialogRetry.hidden = true;
                 }
             }

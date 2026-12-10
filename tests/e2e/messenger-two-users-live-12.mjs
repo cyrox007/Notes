@@ -74,6 +74,23 @@ async function assertKeyboardSearch(page) {
     console.log('[OK] Поиск Messenger: имя окна, выбор области и возврат фокуса на 390/1440 px');
 }
 
+async function assertEmptyDialogSearch(page) {
+    const search = page.locator('#dialog-search');
+    const active = page.locator('.messenger-dialog-item--active');
+    await active.waitFor();
+    await page.evaluate(() => { window.messengerDialogSearchDocument = true; });
+    await search.fill(marker + '-без-совпадений');
+    await page.locator('#dialog-list-empty').getByText('Чаты не найдены', { exact: true }).waitFor();
+    assert.equal(await search.evaluate(element => document.activeElement === element), true);
+    assert.equal(await page.locator('#dialog-list-retry').isVisible(), false);
+    await search.fill('');
+    await active.waitFor();
+    await page.locator('#dialog-list-empty').waitFor({ state: 'hidden' });
+    assert.equal(await search.evaluate(element => document.activeElement === element), true);
+    assert.equal(await page.evaluate(() => window.messengerDialogSearchDocument), true);
+    console.log('[OK] Пустой поиск чатов: понятное сообщение, восстановление списка без перезагрузки и потери фокуса');
+}
+
 async function reloadAndVerifyHistory(selected, messages) {
     // Match the database browser test: reload each real session and wait for
     // app state, not for incidental assets across two concurrent reloads.
@@ -162,6 +179,7 @@ try {
     await displayed(alice, second);
     console.log('[OK] Двусторонний обмен подтверждён');
     await assertKeyboardSearch(alice);
+    await assertEmptyDialogSearch(alice);
 
     if (textOnly) {
         const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));
