@@ -107,7 +107,14 @@ ob_start();
                 </div>
             </header>
 
-            <div class="messenger-history" id="message-scroll"><button class="messenger-history__older" id="load-older-button" type="button" hidden>Показать более ранние сообщения</button><div class="messenger-messages" id="message-list" aria-live="polite"></div></div>
+            <div class="messenger-history" id="message-scroll">
+                <button class="messenger-history__older" id="load-older-button" type="button" hidden>Показать более ранние сообщения</button>
+                <div class="messenger-list__empty" id="message-history-recovery" hidden>
+                    <span id="message-history-status" role="status"></span>
+                    <button class="messenger-secondary-button" id="message-history-retry" type="button">Повторить загрузку сообщений</button>
+                </div>
+                <div class="messenger-messages" id="message-list" aria-live="polite" tabindex="-1"></div>
+            </div>
             <div class="messenger-typing" id="typing-indicator" hidden><span></span><span></span><span></span><em id="typing-text">печатает…</em></div>
             <div class="messenger-compose-context" id="compose-context" hidden><div><strong id="compose-context-title"></strong><span id="compose-context-text"></span></div><button class="messenger-icon-button" id="compose-context-close" type="button" aria-label="Отменить"><i class="fa fa-times" aria-hidden="true"></i></button></div>
             <div class="messenger-upload-status" id="messenger-upload-status" hidden aria-live="polite"><span id="messenger-upload-text">Загрузка вложения…</span><span id="messenger-upload-percent">0%</span><progress id="messenger-upload-progress" max="100" value="0"></progress></div>
