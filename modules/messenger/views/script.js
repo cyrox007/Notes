@@ -118,7 +118,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             const host = this.root.querySelector('.messenger-chat__actions');
             if (!host || host.querySelector('.messenger-chat-actions-toggle')) return;
             const header = host.closest('.messenger-chat__header');
-            let compact = header.getBoundingClientRect().width <= 680;
+            const isCompact = () => header.getBoundingClientRect().width <= 680;
+            let compact = isCompact();
             const toggle = document.createElement('button');
             toggle.type = 'button';toggle.className = 'messenger-icon-button messenger-chat-actions-toggle';
             toggle.textContent = '⋯';toggle.setAttribute('aria-label', 'Действия с чатом');toggle.setAttribute('aria-expanded', 'false');
@@ -127,12 +128,27 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             while(host.firstChild) panel.append(host.firstChild);
             host.append(toggle,panel);
             const close = () => {host.classList.remove('is-expanded');toggle.setAttribute('aria-expanded','false');panel.inert = compact;};
+            const syncCompact = () => {
+                const next = isCompact();
+                if (next !== compact) {
+                    compact = next;
+                    close();
+                }
+            };
             close();
-            toggle.addEventListener('click', () => {const open = toggle.getAttribute('aria-expanded') !== 'true';host.classList.toggle('is-expanded',open);toggle.setAttribute('aria-expanded',String(open));panel.inert = !open && compact;});
+            toggle.addEventListener('click', () => {
+                // A click can arrive after layout changes but before ResizeObserver runs.
+                syncCompact();
+                if (!compact) return;
+                const open = toggle.getAttribute('aria-expanded') !== 'true';
+                host.classList.toggle('is-expanded', open);
+                toggle.setAttribute('aria-expanded', String(open));
+                panel.inert = !open;
+            });
             host.addEventListener('keydown', event => {if(event.key==='Escape'){close();toggle.focus();event.stopPropagation();}});
             panel.addEventListener('click', event => {if(event.target.closest('button')) close();});
             pageScope.listen(document, 'click', event => {if(!host.contains(event.target)) close();});
-            pageScope.observer(ResizeObserver, () => {const next = header.getBoundingClientRect().width <= 680;if(next !== compact){compact = next;close();}}).observe(header);
+            pageScope.observer(ResizeObserver, syncCompact).observe(header);
             // Search and call modules add their actions after the main app starts.
             pageScope.observer(MutationObserver, () => {for(const child of Array.from(host.childNodes)) if(child!==toggle && child!==panel) panel.append(child);}).observe(host,{childList:true});
         }
