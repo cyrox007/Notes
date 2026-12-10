@@ -951,6 +951,58 @@ try {
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'tasks.use'),
         'Тест Tasks не восстановил права после отката');
 
+    // Files: недоступный предок должен скрыть даже сохранившуюся активную запись файла.
+    require_once $root . '/modules/files/services/FileShareService.php';
+    $fileSearch = new App\Services\FileShareService($indexDb);
+    $indexDb->beginTransaction();
+    try {
+        $insertFile = static function (array $data) use ($indexDb, $lifecycleOwner): int {
+            Core\ORM::insertRow($indexDb, 'user_files', $data + ['user_id' => $lifecycleOwner]);
+            return (int) $indexDb->lastInsertId();
+        };
+        $rootFolder = $insertFile(['uid' => 'acl-search-root-13', 'name' => 'Корневая папка', 'type' => 'folder']);
+        $nestedFolder = $insertFile(['uid' => 'acl-search-nested-13', 'name' => 'Вложенная папка',
+            'type' => 'folder', 'parent_id' => $rootFolder]);
+        $hiddenUid = 'acl-search-nested-file-13';
+        $hiddenId = $insertFile(['uid' => $hiddenUid, 'name' => 'ACL поиск вложенный',
+            'type' => 'file', 'extension' => 'txt', 'parent_id' => $nestedFolder]);
+        $controlUid = 'acl-search-control-file-13';
+        $insertFile(['uid' => $controlUid, 'name' => 'ACL поиск независимый',
+            'type' => 'file', 'extension' => 'txt']);
+        $fileCandidates = $fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50);
+        $expectedHidden = ['uid' => $hiddenUid, 'title' => 'ACL поиск вложенный.txt',
+            'href' => Core\RouteTemplate::normalize('/files') . '?file=' . $hiddenUid];
+        $expectedControl = ['uid' => $controlUid, 'title' => 'ACL поиск независимый.txt',
+            'href' => Core\RouteTemplate::normalize('/files') . '?file=' . $controlUid];
+        $before = $fileSearch->resolveSearchResults($lifecycleOwner, $fileCandidates);
+        checkUpgrade($fileCandidates === [$controlUid, $hiddenUid] && count($before) === 2
+            && ($before[$hiddenUid] ?? null) === $expectedHidden
+            && ($before[$controlUid] ?? null) === $expectedControl
+            && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) !== null,
+            'Files не вернул исходные разрешённые метаданные');
+
+        $rootRow = Core\ORM::fromTable($indexDb, 'user_files', 'f')
+            ->where('f.id', '=', $rootFolder)->where('f.user_id', '=', $lifecycleOwner);
+        checkUpgrade($rootRow->updateMatchingRows(['is_deleted' => 1]) === 1,
+            'Не выполнено удаление верхней папки');
+        checkUpgrade((int) $indexDb->fetchValue('SELECT is_deleted FROM user_files WHERE id=:id',
+            [':id' => $hiddenId]) === 0, 'Сценарий должен сохранить активную запись дочернего файла');
+        checkUpgrade($fileSearch->resolveSearchResults($lifecycleOwner, $fileCandidates) === [
+                $controlUid => $expectedControl,
+            ] && $fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50) === [$controlUid]
+            && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) === null,
+            'Недоступный предок раскрыл название, ссылку или карточку файла');
+
+        checkUpgrade($rootRow->updateMatchingRows(['is_deleted' => 0]) === 1,
+            'Не восстановлена верхняя папка');
+        $restored = $fileSearch->resolveSearchResults($lifecycleOwner, $fileCandidates);
+        checkUpgrade($fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50) === $fileCandidates
+            && $restored == $before && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) !== null,
+            'Files не восстановил разрешённый доступ после восстановления папки');
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+
     $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
     $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',
         'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
