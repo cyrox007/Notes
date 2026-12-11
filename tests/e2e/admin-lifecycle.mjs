@@ -78,11 +78,12 @@ try {
   instrument(page);
   await login(page);
 
+  const desktopViewport = page.viewportSize();
+  // Проверяем открытие на узком экране, а не промежуточную анимацию сдвига боковой панели.
+  await page.setViewportSize({ width: 320, height: 780 });
   const adminResponse = await page.goto(`${baseUrl}/admin/`, { waitUntil: 'domcontentloaded' });
   if (!adminResponse || adminResponse.status() !== 200) throw new Error(`Admin page returned ${adminResponse?.status()}`);
 
-  const desktopViewport = page.viewportSize();
-  await page.setViewportSize({ width: 320, height: 780 });
   const narrowLayout = await page.locator('.admin-page').evaluate((admin) => ({
     noPageOverflow: document.documentElement.scrollWidth <= innerWidth,
     linksFit: [...admin.querySelectorAll('.admin-page__hero > a, :scope > p > a')].every((link) => {
