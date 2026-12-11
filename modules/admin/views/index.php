@@ -47,18 +47,18 @@ $fieldTypes = [
 
 ob_start();
 ?>
-<section class="admin-page">
+<section class="admin-page admin-users-page">
     <header class="admin-page__hero">
         <div>
             <h1>Админпанель</h1>
         </div>
         <?php if ($canViewAudit): ?>
-            <a class="admin-action admin-action--secondary" href="<?= $view->e($view->route('admin_audit')) ?>"><i class="fa fa-history" aria-hidden="true"></i> Журнал действий</a>
+            <a class="admin-action admin-action--secondary admin-action--wrap" href="<?= $view->e($view->route('admin_audit')) ?>"><i class="fa fa-history" aria-hidden="true"></i> Журнал действий</a>
         <?php endif; ?>
     </header>
 
     <?php if (\Core\ModuleRuntimeLoader::getInstance()->capabilities()->has('workspace.files')): ?>
-        <p><a class="admin-action admin-action--secondary" href="<?= $view->e($view->route('files_admin')) ?>">Общее файловое хранилище — группы и права</a></p>
+        <p><a class="admin-action admin-action--secondary admin-action--wrap" href="<?= $view->e($view->route('files_admin')) ?>">Общее файловое хранилище — группы и права</a></p>
     <?php endif; ?>
 
     <?php if ($flash !== null): ?>
