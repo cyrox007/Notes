@@ -195,6 +195,62 @@ try {
     await page.setViewportSize(initialViewport);
   }
 
+  // Удаляем только созданную тестом прикладную роль; не используем назначенную роль.
+  const roleCode = 'e2e-delete-' + Date.now();
+  await page.locator('#role_code').fill(roleCode);
+  await page.locator('#role_name').fill('Одноразовая роль браузерного теста');
+  await page.getByRole('button', { name: 'Создать роль', exact: true }).click();
+  const deletionForm = page.locator('.admin-panel-card').filter({
+    has: page.getByRole('heading', { name: new RegExp('@' + roleCode + '$') }),
+  }).locator('form[action*="/roles/delete"]');
+  await deletionForm.waitFor({ state: 'visible' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  try {
+    const endpoint = new URL(await deletionForm.getAttribute('action'), page.url()).href;
+    const input = deletionForm.getByLabel('Текущий пароль', { exact: true });
+    const csrf = await deletionForm.locator('[name="csrf_token"]').inputValue();
+    const id = await deletionForm.locator('[name="role_id"]').inputValue();
+    const headers = { 'X-Requested-With': 'XMLHttpRequest' };
+    const missing = await page.request.post(endpoint, { headers, form: { csrf_token: csrf, role_id: id } });
+    if (missing.status() !== 422) throw new Error('Без пароля удаление роли должно отклоняться');
+    const invalid = await page.request.post(endpoint, {
+      headers, form: { csrf_token: csrf, role_id: id, current_password: 'Не пароль тестовой учётной записи' },
+    });
+    if (invalid.status() !== 403) throw new Error('Неверный пароль не отклонён');
+    const button = deletionForm.getByRole('button', { name: 'Удалить', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Удаление роли', exact: true });
+    await page.evaluate(() => { window.roleDeletionDocument = true; });
+    const requests = [];
+    const deletes = (request) => request.method() === 'POST' && request.url() === endpoint;
+    const observe = (request) => { if (deletes(request)) requests.push(request); };
+    page.on('request', observe);
+    try {
+      await input.fill(password);
+      await button.click();
+      await dialog.waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      if (requests.length || await input.inputValue() !== '') {
+        throw new Error('Отмена отправила удаление или оставила пароль в форме');
+      }
+      await input.fill(password);
+      await button.click();
+      const responsePromise = page.waitForResponse((response) => deletes(response.request()));
+      await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
+      const response = await responsePromise;
+      if (!response.ok() && ![302, 303].includes(response.status())) throw new Error('Верный пароль не принят');
+      await page.getByText('Роль удалена', { exact: true }).waitFor({ state: 'visible' });
+      await deletionForm.waitFor({ state: 'detached' });
+      if (requests.length !== 1 || !await page.evaluate(() => window.roleDeletionDocument)) {
+        throw new Error('Удаление отправилось повторно или перезагрузило страницу');
+      }
+    } finally {
+      page.off('request', observe);
+    }
+  } finally {
+    await page.setViewportSize(initialViewport);
+  }
+
   // Управление модулями должно менять весь runtime, а не только пункт меню.
   const modulesLink = page
     .getByRole('navigation', { name: 'Разделы админпанели' })
