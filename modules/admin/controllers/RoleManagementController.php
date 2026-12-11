@@ -79,12 +79,16 @@ final class RoleManagementController extends Controller
     public function update(Request $request): void
     {
         try {
+            $actorId = (int) $request->session('user_id', 0);
+            if (!$this->confirmCurrentPassword($request, $actorId)) {
+                return;
+            }
             $permissions = $request->post('permission_codes', []);
             if (!is_array($permissions)) {
                 throw new InvalidArgumentException('Некорректный набор разрешений', 422);
             }
             (new RoleManagementService())->updateRole(
-                (int) $request->session('user_id', 0),
+                $actorId,
                 (int) $request->post('role_id', 0),
                 (string) $request->post('name', ''),
                 (string) $request->post('description', ''),
