@@ -90,16 +90,23 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
         const managerMore = manager?.querySelector('[data-wp-management-more]');
         let managerCursor = null;
         let managerLoading = false;
+        let managerRetry = null;
         const loadManager = async (reset = false) => {
             if (!manager || managerLoading) return;
             managerLoading = true;
             managerList.setAttribute('aria-busy', 'true');
             managerMore.disabled = true;
+            managerRetry?.setAttribute('aria-disabled', 'true');
             try {
                 const query = new URLSearchParams({ state: managerState.value, limit: '20' });
                 if (!reset && managerCursor) query.set('before_id', String(managerCursor));
                 const result = await request('/management?' + query);
-                if (reset) managerList.replaceChildren();
+                if (reset) {
+                    const restoreFocus = managerRetry && document.activeElement === managerRetry;
+                    managerList.replaceChildren();
+                    managerRetry = null;
+                    if (restoreFocus) managerState.focus();
+                }
                 for (const item of result.items || []) {
                     const row = document.createElement('article');
                     row.className = 'wp-journal__row';
@@ -189,16 +196,26 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
                     managerList.append(empty);
                 }
             } catch (error) {
-                if (!managerList.querySelector('article')) {
-                    const message = document.createElement('p');
-                    message.textContent = 'Не удалось загрузить журнал. Обновите страницу.';
-                    managerList.replaceChildren(message);
+                if (error?.name === 'AbortError') return;
+                if (reset && !managerList.querySelector('article')) {
+                    if (!managerRetry) {
+                        const message = document.createElement('p');
+                        message.textContent = 'Не удалось загрузить журнал.';
+                        managerRetry = document.createElement('button');
+                        managerRetry.type = 'button';
+                        managerRetry.className = 'ui-button ui-button--secondary';
+                        managerRetry.textContent = 'Повторить загрузку журнала';
+                        pageScope.listen(managerRetry, 'click', () => void loadManager(true));
+                        managerList.replaceChildren(message, managerRetry);
+                    }
+                } else {
+                    alert(error.message, true);
                 }
-                alert(error.message, true);
             } finally {
                 managerLoading = false;
                 managerList.removeAttribute('aria-busy');
                 managerMore.disabled = false;
+                managerRetry?.removeAttribute('aria-disabled');
             }
         };
         if (manager) {
