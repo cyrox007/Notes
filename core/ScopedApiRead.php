@@ -81,7 +81,7 @@ final class ScopedApiRead
                 401 => 'unauthorized',
                 403 => 'forbidden',
                 404 => 'not_found',
-                409 => $command ? 'workspace_conflict' : throw $error,
+                409 => $command ? 'state_conflict' : throw $error,
                 default => throw $error,
             }];
         }
