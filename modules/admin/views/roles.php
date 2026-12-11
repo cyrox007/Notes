@@ -223,14 +223,18 @@ ob_start();
                         <td data-label="Роли">
                             <form action="<?= $view->e($view->route('admin_roles_assign')) ?>" method="post" class="admin-user-actions"
                                   data-confirm-title="Изменение ролей" data-confirm-message="Применить выбранные роли для @<?= $view->e($listedUser['username'] ?? '') ?>? Это может изменить доступ пользователя."
-                                  data-confirm-text="Применить роли">
+                                  data-confirm-text="Применить роли" data-clear-current-password>
                                 <?= $view->csrfInput() ?>
                                 <input type="hidden" name="user_id" value="<?= $view->e($listedUser['id'] ?? '') ?>">
                                 <?php foreach ($choices as $assignableRole): ?>
                                     <?php if (!is_array($assignableRole)) { continue; } ?>
                                     <label class="custom-field__required"><input type="checkbox" name="role_ids[]" value="<?= $view->e($assignableRole['id'] ?? '') ?>"<?= !empty($assignableRole['checked']) ? ' checked' : '' ?><?= $isSelf ? ' disabled' : '' ?>> <?= $view->e($assignableRole['name'] ?? '') ?></label>
                                 <?php endforeach; ?>
-                                <?php if (!$isSelf): ?><button type="submit" class="admin-action admin-action--secondary">Применить</button><?php else: ?><span class="admin-user-actions__locked">Текущий аккаунт защищён</span><?php endif; ?>
+                                <?php if (!$isSelf): ?>
+                                    <label class="custom-field__control">Текущий пароль
+                                        <input type="password" name="current_password" required autocomplete="current-password">
+                                    </label>
+                                    <button type="submit" class="admin-action admin-action--secondary">Применить</button><?php else: ?><span class="admin-user-actions__locked">Текущий аккаунт защищён</span><?php endif; ?>
                             </form>
                         </td>
                         <td data-label="Действие"><?= $isSelf ? '—' : 'Сохранение в строке' ?></td>

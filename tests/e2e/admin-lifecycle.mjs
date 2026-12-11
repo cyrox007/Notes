@@ -149,6 +149,7 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   try {
     const form = targetRow(page).locator('form[action*="/roles/assign"]');
+    const credential = form.getByLabel('Текущий пароль', { exact: true });
     const apply = form.getByRole('button', { name: 'Применить', exact: true });
     const dialog = page.locator('.wspace-dialog').filter({ hasText: 'Изменение ролей' });
     const isAssignment = (request) => request.method() === 'POST'
@@ -157,6 +158,7 @@ try {
     const onAssignment = (request) => { if (isAssignment(request)) assignmentPosts.push(request); };
     page.on('request', onAssignment);
     try {
+      await credential.fill(password);
       await apply.focus();
       await page.keyboard.press('Enter');
       const namedDialog = page.getByRole('dialog', { name: 'Изменение ролей', exact: true });
@@ -175,6 +177,8 @@ try {
         throw new Error('Фокус не вернулся к кнопке назначения ролей');
       }
       if (assignmentPosts.length !== 0) throw new Error('Отмена отправила изменение ролей');
+      if (await credential.inputValue() !== '') throw new Error('Пароль остался после отмены');
+      await credential.fill(password);
       await apply.click();
       const request = page.waitForResponse((response) => isAssignment(response.request()));
       await dialog.getByRole('button', { name: 'Применить роли', exact: true }).click();
