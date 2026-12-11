@@ -127,9 +127,12 @@ ob_start();
                     <p><?= $view->e(($role['description'] ?? '') !== '' ? $role['description'] : 'Без описания') ?> · назначено пользователям: <?= $view->e($role['assigned_users'] ?? 0) ?></p>
                 </div>
                 <?php if (!$isSystem): ?>
-                    <form action="<?= $view->e($view->route('admin_roles_delete')) ?>" method="post" data-confirm-message="Удалить эту роль?" data-confirm-title="Удаление роли" data-confirm-text="Удалить">
+                    <form action="<?= $view->e($view->route('admin_roles_delete')) ?>" method="post" class="admin-user-actions" data-confirm-message="Удалить эту роль?" data-confirm-title="Удаление роли" data-confirm-text="Удалить" data-clear-current-password>
                         <?= $view->csrfInput() ?>
                         <input type="hidden" name="role_id" value="<?= $view->e($roleId) ?>">
+                        <label class="custom-field__control">Текущий пароль
+                            <input type="password" name="current_password" required autocomplete="current-password">
+                        </label>
                         <button type="submit" class="admin-action admin-action--danger"><i class="fa fa-trash" aria-hidden="true"></i> Удалить</button>
                     </form>
                 <?php endif; ?>
