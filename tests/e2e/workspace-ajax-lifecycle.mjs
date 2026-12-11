@@ -86,6 +86,7 @@ try {
         const row = tab => tab.locator('.admin-users-table tbody tr').filter({hasText:'@' + target});
         const form = row(page).locator('form[action*="/roles/assign"]');
         const role = tab => row(tab).getByRole('checkbox',{name:'Проверочная роль',exact:true});
+        const credential = form.getByLabel('Текущий пароль',{exact:true});
         const apply = form.getByRole('button',{name:'Применить',exact:true});
         const confirm = page.getByRole('dialog',{name:'Изменение ролей',exact:true})
             .getByRole('button',{name:'Применить роли',exact:true});
@@ -93,6 +94,15 @@ try {
         const assignment = new URL(await form.getAttribute('action'), page.url());
         const isAssignment = url => url.origin === assignment.origin && url.pathname === assignment.pathname;
         assert.equal(await role(page).isChecked(),false);
+        await role(page).check();
+
+        // A wrong password uses the normal form and must not apply the selected role.
+        await credential.fill('Неверный пароль стенда');
+        await apply.click();
+        await action(() => confirm.click());
+        await page.getByText('Неверный текущий пароль',{exact:true}).waitFor();
+        assert.equal(await role(page).isChecked(),false);
+        assert.equal(await credential.inputValue(),'');
         await role(page).check();
 
         let attempts = 0;
@@ -107,6 +117,7 @@ try {
         };
         await page.route(isAssignment,loseResponse);
         try {
+            await credential.fill(process.env.E2E_PASSWORD);
             await apply.click();
             const failed = page.waitForEvent('requestfailed',{
                 predicate: request => request.method() === 'POST' && isAssignment(new URL(request.url())),
@@ -116,6 +127,7 @@ try {
             await failed;
             await form.locator('button[type=submit]:enabled').waitFor();
             assert.equal(attempts,1);
+            assert.equal(await credential.inputValue(),'');
             assert.ok([302,303].includes(ignoredResponse?.status));
             assert.equal(new URL(ignoredResponse.location,rolesUrl).pathname.replace(/\/+$/,''),new URL(rolesUrl).pathname);
             assert.equal(await success.count(),0,'При потерянном ответе показан ложный успех');
@@ -133,6 +145,7 @@ try {
             },{html:await fresh.text(),target});
             assert.equal(assigned,true,'Свежий GET не увидел назначение после записи');
 
+            await credential.fill(process.env.E2E_PASSWORD);
             await apply.click();
             await action(() => confirm.click());
             await success.waitFor();
@@ -142,6 +155,7 @@ try {
 
         // Вернуть одноразовую учётку к исходному набору ролей для остальных тестов.
         await role(page).uncheck();
+        await credential.fill(process.env.E2E_PASSWORD);
         await apply.click();
         await action(() => confirm.click());
         await success.waitFor();

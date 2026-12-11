@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Controllers\Admin;
 
+use App\Helpers\CryptMethods;
 use App\Models\UserModel;
+use App\Services\RequestRateLimiter;
 use App\Services\RoleManagementService;
 use App\Services\RolePolicyService;
 use Core\Controller;
@@ -121,12 +123,37 @@ final class RoleManagementController extends Controller
     public function assign(Request $request): void
     {
         try {
+            $actorId = (int) $request->session('user_id', 0);
+            $password = $request->rawPost('current_password');
+            if ($actorId < 1 || !is_string($password) || $password === '') {
+                $this->respond($request, false, 'Введите текущий пароль', 422);
+                return;
+            }
+
+            try {
+                $limit = RequestRateLimiter::consume('admin-role-reauth', (string) $actorId, 30, 60);
+            } catch (Throwable $e) {
+                error_log('Role reauthentication limiter unavailable: ' . $e::class);
+                $this->respond($request, false, 'Проверка пароля временно недоступна', 503);
+                return;
+            }
+            if (!$limit['allowed']) {
+                header('Retry-After: ' . (int) $limit['retry_after']);
+                $this->respond($request, false, 'Слишком много попыток. Повторите позже.', 429);
+                return;
+            }
+
+            $user = UserModel::select()->where('id', '=', $actorId)->first();
+            if (!$user || !CryptMethods::verifyPassword($password, (string) $user->password_hash)) {
+                $this->respond($request, false, 'Неверный текущий пароль', 403);
+                return;
+            }
             $roleIds = $request->post('role_ids', []);
             if (!is_array($roleIds)) {
                 throw new InvalidArgumentException('Некорректный список ролей', 422);
             }
             (new RoleManagementService())->assignRoles(
-                (int) $request->session('user_id', 0),
+                $actorId,
                 (int) $request->post('user_id', 0),
                 array_values($roleIds)
             );
