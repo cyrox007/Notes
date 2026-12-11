@@ -102,12 +102,16 @@ final class RoleManagementController extends Controller
     public function savePolicies(Request $request): void
     {
         try {
+            $actorId = (int) $request->session('user_id', 0);
+            if (!$this->confirmCurrentPassword($request, $actorId)) {
+                return;
+            }
             $policies = $request->post('policies', []);
             if (!is_array($policies)) {
                 throw new InvalidArgumentException('Некорректный набор политик', 422);
             }
             (new RolePolicyService())->replaceRolePolicies(
-                (int) $request->session('user_id', 0),
+                $actorId,
                 (int) $request->post('role_id', 0),
                 $policies
             );
