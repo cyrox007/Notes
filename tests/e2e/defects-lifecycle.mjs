@@ -399,6 +399,38 @@ try {
     observe(mobile);
     await login(mobile, required('E2E_USER'));
     await openWorkspace(mobile);
+
+    const registryLoading = mobile.locator('[data-defects-loading]');
+    const registryRefresh = mobile.locator('[data-defects-refresh]');
+    const registryFeedback = mobile.locator('[data-defects-feedback]');
+    const registryList = url => url.pathname === new URL(base + '/api/defects/').pathname
+        && url.searchParams.get('limit') === '40';
+    let interruptRead;
+    const pendingRead = new Promise(resolve => { interruptRead = resolve; });
+    await mobile.route(registryList, async route => {
+        await pendingRead;
+        await route.abort('failed');
+    }, { times: 1 });
+    const documentBefore = await mobile.evaluate(() => performance.timeOrigin);
+    try {
+        await registryRefresh.press('Enter');
+        await registryLoading.waitFor({ state: 'visible' });
+        check(await registryRefresh.isDisabled(), 'Обновление реестра доступно во время загрузки');
+    } finally { interruptRead(); }
+    await registryFeedback.waitFor({ state: 'visible' });
+    check((await registryFeedback.innerText()).includes('Проверьте подключение'),
+        'Ошибка чтения реестра не объясняет сбой сети');
+    await registryLoading.waitFor({ state: 'hidden' });
+    check(await registryRefresh.isEnabled(), 'После ошибки реестр нельзя обновить повторно');
+    const retry = mobile.waitForResponse(response => registryList(new URL(response.url()))
+        && response.request().method() === 'GET');
+    await registryRefresh.press('Enter');
+    check((await retry).status() === 200, 'Повторное чтение реестра не удалось');
+    await registryLoading.waitFor({ state: 'hidden' });
+    await registryFeedback.waitFor({ state: 'hidden' });
+    check(documentBefore === await mobile.evaluate(() => performance.timeOrigin),
+        'Повторное чтение реестра перезагрузило документ');
+
     await mobile.locator('[data-defects-create-open]').click();
     await mobile.locator('[data-defects-create-overlay] .defects-panel').waitFor({ state: 'visible' });
     const dimensions = await mobile.evaluate(() => ({
