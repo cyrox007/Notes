@@ -46,6 +46,9 @@ ob_start();
                         <?php if (!empty($can_issue_board_metadata_key)): ?>
                             <option value="boards.metadata.read">Только названия визуальных досок</option>
                         <?php endif ?>
+                        <?php if (!empty($can_issue_file_metadata_key)): ?>
+                            <option value="files.metadata.read">Только названия личных файлов</option>
+                        <?php endif; ?>
                         <?php if (!empty($can_issue_auto_metadata_key)): ?>
                             <option value="auto.metadata.read">Только названия доступных машин</option>
                         <?php endif; ?>
