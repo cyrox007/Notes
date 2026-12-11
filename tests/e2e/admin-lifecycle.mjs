@@ -206,61 +206,78 @@ try {
   await deletionForm.waitFor({ state: 'visible' });
   await page.setViewportSize({ width: 390, height: 844 });
   try {
-    const policyForm = page.locator('.admin-panel-card').filter({
+    const roleCard = page.locator('.admin-panel-card').filter({
       has: page.getByRole('heading', { name: new RegExp('@' + roleCode + '$') }),
-    }).locator('form[action*="/roles/policies"]');
-    const policyEndpoint = new URL(await policyForm.getAttribute('action'), page.url()).href;
-    const policyPassword = policyForm.getByLabel('Текущий пароль', { exact: true });
+    });
     const quotaName = 'policies[files][max_file_bytes]';
-    const quota = policyForm.locator(`[name="${quotaName}"]`);
-    const originalQuota = await quota.inputValue();
-    const policyData = {
-      csrf_token: await policyForm.locator('[name="csrf_token"]').inputValue(),
-      role_id: await policyForm.locator('[name="role_id"]').inputValue(),
-      [quotaName]: '4096',
-    };
-    for (const [extra, expected] of [[{}, 422], [{ current_password: 'Не пароль тестовой учётной записи' }, 403]]) {
-      const result = await page.request.post(policyEndpoint, {
-        headers: { 'X-Requested-With': 'XMLHttpRequest' }, form: { ...policyData, ...extra },
-      });
-      if (result.status() !== expected) throw new Error('Изменение ограничений без верного пароля должно отклоняться');
-    }
-    await page.reload();
-    if (await quota.inputValue() !== originalQuota) throw new Error('Отклонённый запрос изменил квоту роли');
-
-    const save = policyForm.getByRole('button', { name: 'Сохранить ограничения', exact: true });
-    const confirm = page.getByRole('dialog', { name: 'Изменение ограничений роли', exact: true });
-    const isPolicyPost = (request) => request.method() === 'POST' && request.url() === policyEndpoint;
-    const policyPosts = [];
-    const observePolicy = (request) => { if (isPolicyPost(request)) policyPosts.push(request); };
-    page.on('request', observePolicy);
-    try {
-      await page.evaluate(() => { window.rolePoliciesDocument = true; });
-      await quota.fill('4096');
-      await policyPassword.fill(password);
-      await save.click();
-      await confirm.waitFor({ state: 'visible' });
-      await page.keyboard.press('Escape');
-      await confirm.waitFor({ state: 'hidden' });
-      if (policyPosts.length || await policyPassword.inputValue() !== '' || await quota.inputValue() !== '4096') {
-        throw new Error('Отмена отправила запрос, оставила пароль или потеряла правку');
-      }
-      await policyPassword.fill(password);
-      await save.click();
-      const saved = page.waitForResponse((response) => isPolicyPost(response.request()));
-      await confirm.getByRole('button', { name: 'Сохранить ограничения', exact: true }).click();
-      const policyResponse = await saved;
-      if (!policyResponse.ok() && ![302, 303].includes(policyResponse.status())) {
-        throw new Error('Ограничение не сохранилось: HTTP ' + policyResponse.status());
-      }
-      await page.getByText('Ограничения модулей сохранены', { exact: true }).waitFor({ state: 'visible' });
-      if (policyPosts.length !== 1 || !await page.evaluate(() => window.rolePoliciesDocument)) {
-        throw new Error('Изменение ограничений отправилось повторно или перезагрузило страницу');
+    const quota = roleCard.locator(`[name="${quotaName}"]`);
+    const rolePermission = roleCard.locator('[name="permission_codes[]"][value="files.use"]');
+    for (const change of [
+      {
+        path: '/roles/policies', title: 'Изменение ограничений роли', button: 'Сохранить ограничения',
+        message: 'Ограничения модулей сохранены', payload: { [quotaName]: '4096' },
+        read: () => quota.inputValue(), edit: () => quota.fill('4096'), value: '4096',
+      },
+      {
+        path: '/roles/update', title: 'Изменение разрешений роли', button: 'Сохранить разрешения',
+        message: 'Роль и разрешения сохранены',
+        payload: { name: 'Одноразовая роль браузерного теста', 'permission_codes[]': 'files.use' },
+        read: () => rolePermission.isChecked(), edit: () => rolePermission.check(), value: true,
+      },
+    ]) {
+      const form = roleCard.locator(`form[action*="${change.path}"]`);
+      const action = new URL(await form.getAttribute('action'), page.url()).href;
+      const credential = form.getByLabel('Текущий пароль', { exact: true });
+      const original = await change.read();
+      if (original === change.value) throw new Error('В тестовой роли изменение уже применено');
+      const data = {
+        csrf_token: await form.locator('[name="csrf_token"]').inputValue(),
+        role_id: await form.locator('[name="role_id"]').inputValue(),
+        ...change.payload,
+      };
+      for (const [extra, expected] of [[{}, 422], [{ current_password: 'Не пароль тестовой учётной записи' }, 403]]) {
+        const result = await page.request.post(action, {
+          headers: { 'X-Requested-With': 'XMLHttpRequest' }, form: { ...data, ...extra },
+        });
+        if (result.status() !== expected) throw new Error(change.title + ': неверный ответ без подходящего пароля');
       }
       await page.reload();
-      if (await quota.inputValue() !== '4096') throw new Error('Квота роли не сохранилась после обновления');
-    } finally {
-      page.off('request', observePolicy);
+      if (await change.read() !== original) throw new Error(change.title + ': отклонённый запрос изменил роль');
+
+      const save = form.getByRole('button', { name: change.button, exact: true });
+      const confirm = page.getByRole('dialog', { name: change.title, exact: true });
+      const isChange = (request) => request.method() === 'POST' && request.url() === action;
+      const posts = [];
+      const observeChange = (request) => { if (isChange(request)) posts.push(request); };
+      page.on('request', observeChange);
+      try {
+        await page.evaluate(() => { window.roleEditDocument = true; });
+        await change.edit();
+        await credential.fill(password);
+        await save.click();
+        await confirm.waitFor({ state: 'visible' });
+        await page.keyboard.press('Escape');
+        await confirm.waitFor({ state: 'hidden' });
+        if (posts.length || await credential.inputValue() !== '' || await change.read() !== change.value) {
+          throw new Error(change.title + ': отмена отправила запрос, оставила пароль или потеряла правку');
+        }
+        await credential.fill(password);
+        await save.click();
+        const saved = page.waitForResponse((response) => isChange(response.request()));
+        await confirm.getByRole('button', { name: change.button, exact: true }).click();
+        const response = await saved;
+        if (!response.ok() && ![302, 303].includes(response.status())) {
+          throw new Error(change.title + ': не сохранилось, HTTP ' + response.status());
+        }
+        await page.getByText(change.message, { exact: true }).waitFor({ state: 'visible' });
+        if (posts.length !== 1 || !await page.evaluate(() => window.roleEditDocument)) {
+          throw new Error(change.title + ': повторный POST или перезагрузка страницы');
+        }
+        await page.reload();
+        if (await change.read() !== change.value) throw new Error(change.title + ': результат не сохранился');
+      } finally {
+        page.off('request', observeChange);
+      }
     }
 
     const endpoint = new URL(await deletionForm.getAttribute('action'), page.url()).href;

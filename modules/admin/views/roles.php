@@ -141,7 +141,9 @@ ob_start();
             <?php if ($roleCode === 'superadmin'): ?>
                 <div class="custom-fields-list"><div class="custom-fields-empty">Суперадминистратор всегда имеет полный доступ. Его разрешения и политики модулей намеренно не редактируются.</div></div>
             <?php else: ?>
-                <form action="<?= $view->e($view->route('admin_roles_update')) ?>" method="post" class="custom-fields-form">
+                <form action="<?= $view->e($view->route('admin_roles_update')) ?>" method="post" class="custom-fields-form"
+                      data-confirm-title="Изменение разрешений роли" data-confirm-message="Сохранить разрешения для этой роли? Это может изменить доступ пользователей."
+                      data-confirm-text="Сохранить разрешения" data-clear-current-password>
                     <?= $view->csrfInput() ?>
                     <input type="hidden" name="role_id" value="<?= $view->e($roleId) ?>">
                     <div class="custom-fields-list">
@@ -162,6 +164,9 @@ ob_start();
                             </div>
                         </div>
                     </div>
+                    <label class="custom-field__control">Текущий пароль
+                        <input type="password" name="current_password" required autocomplete="current-password">
+                    </label>
                     <div class="custom-fields-form__footer"><small>Изменения разрешений начинают действовать при следующей серверной проверке доступа.</small><button type="submit" class="admin-action admin-action--primary"><i class="fa fa-save" aria-hidden="true"></i> Сохранить разрешения</button></div>
                 </form>
 
