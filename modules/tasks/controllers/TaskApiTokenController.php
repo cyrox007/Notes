@@ -37,6 +37,7 @@ final class TaskApiTokenController extends Controller
         $this->render_template('@tasks/api-tokens', [
             'user' => $user,
             'can_issue_workspace_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_WORKSPACES_READ),
+            'can_issue_workspace_archive_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_WORKSPACES_ARCHIVE),
             'can_issue_note_metadata_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_NOTES_METADATA_READ),
             'can_issue_board_metadata_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_BOARDS_METADATA_READ),
             'can_issue_auto_metadata_key' => $this->canIssueScope($userId, TaskApiTokenService::SCOPE_AUTO_METADATA_READ),
@@ -106,7 +107,7 @@ final class TaskApiTokenController extends Controller
     private function canIssueScope(int $userId, string $scope): bool
     {
         $modulePolicy = match ($scope) {
-            TaskApiTokenService::SCOPE_WORKSPACES_READ => ['workspace.workspaces', 'workspaces.use'],
+            TaskApiTokenService::SCOPE_WORKSPACES_READ, TaskApiTokenService::SCOPE_WORKSPACES_ARCHIVE => ['workspace.workspaces', 'workspaces.use'],
             TaskApiTokenService::SCOPE_NOTES_METADATA_READ => ['workspace.notes.calendar-links', 'notes.use'],
             TaskApiTokenService::SCOPE_BOARDS_METADATA_READ => ['workspace.boards', 'boards.use'],
             TaskApiTokenService::SCOPE_CALENDAR_METADATA_READ => ['workspace.calendar', 'calendar.use'],
