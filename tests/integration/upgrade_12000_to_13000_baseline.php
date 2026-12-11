@@ -866,6 +866,49 @@ try {
     };
     $lifecycleOwner = $makeOwner('1');
     $lifecycleOther = $makeOwner('2');
+    // Внешний контракт Files использует те же живые проверки, что и карточка.
+    require_once $root . '/modules/files/services/FileShareService.php';
+    $fileMetadata = new App\Services\FileShareService($indexDb);
+    $indexDb->beginTransaction();
+    try {
+        $folderUid = 'api-file-parent-13';
+        Core\ORM::insertRow($indexDb, 'user_files', ['uid' => $folderUid, 'user_id' => $lifecycleOwner,
+            'name' => 'Папка', 'type' => 'folder']);
+        $folderId = (int) $indexDb->lastInsertId();
+        $fileUid = 'api-file-metadata-13';
+        Core\ORM::insertRow($indexDb, 'user_files', ['uid' => $fileUid, 'user_id' => $lifecycleOwner,
+            'name' => 'Документ', 'type' => 'file', 'extension' => 'txt', 'parent_id' => $folderId,
+            'path' => 'private-fixture/secret.txt', 'size' => 42]);
+        checkUpgrade($fileMetadata->readFileMetadata($lifecycleOwner, $fileUid)
+            === ['uid' => $fileUid, 'title' => 'Документ.txt'], 'API Files раскрыл лишние поля');
+        $rejectFile = static function (int $status, int $actor, string $uid) use ($fileMetadata): void {
+            try {
+                $fileMetadata->readFileMetadata($actor, $uid);
+                checkUpgrade(false, 'API Files выдал недоступный объект');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === $status, 'Неверный отказ API Files');
+            }
+        };
+        $rejectFile(404, $lifecycleOther, $fileUid);
+        $rejectFile(404, $lifecycleOwner, 'api-file-absent-13');
+        $rejectFile(404, $lifecycleOwner, $folderUid);
+        $folder = Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.id', '=', $folderId);
+        $folder->updateMatchingRows(['is_deleted' => 1]);
+        $rejectFile(404, $lifecycleOwner, $fileUid);
+        $folder->updateMatchingRows(['is_deleted' => 0]);
+        Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.uid', '=', $fileUid)
+            ->updateMatchingRows(['is_deleted' => 1]);
+        $rejectFile(404, $lifecycleOwner, $fileUid);
+        Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.uid', '=', $fileUid)
+            ->updateMatchingRows(['is_deleted' => 0]);
+        checkUpgrade($fileMetadata->readFileMetadata($lifecycleOwner, $fileUid)['title'] === 'Документ.txt',
+            'API Files не восстановил доступ');
+        Core\ORM::fromTable($indexDb, 'user_roles', 'ur')->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows();
+        $rejectFile(403, $lifecycleOwner, $fileUid);
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+
     $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
     $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',
         'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
