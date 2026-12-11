@@ -206,6 +206,63 @@ try {
   await deletionForm.waitFor({ state: 'visible' });
   await page.setViewportSize({ width: 390, height: 844 });
   try {
+    const policyForm = page.locator('.admin-panel-card').filter({
+      has: page.getByRole('heading', { name: new RegExp('@' + roleCode + '$') }),
+    }).locator('form[action*="/roles/policies"]');
+    const policyEndpoint = new URL(await policyForm.getAttribute('action'), page.url()).href;
+    const policyPassword = policyForm.getByLabel('Текущий пароль', { exact: true });
+    const quotaName = 'policies[files][max_file_bytes]';
+    const quota = policyForm.locator(`[name="${quotaName}"]`);
+    const originalQuota = await quota.inputValue();
+    const policyData = {
+      csrf_token: await policyForm.locator('[name="csrf_token"]').inputValue(),
+      role_id: await policyForm.locator('[name="role_id"]').inputValue(),
+      [quotaName]: '4096',
+    };
+    for (const [extra, expected] of [[{}, 422], [{ current_password: 'Не пароль тестовой учётной записи' }, 403]]) {
+      const result = await page.request.post(policyEndpoint, {
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }, form: { ...policyData, ...extra },
+      });
+      if (result.status() !== expected) throw new Error('Изменение ограничений без верного пароля должно отклоняться');
+    }
+    await page.reload();
+    if (await quota.inputValue() !== originalQuota) throw new Error('Отклонённый запрос изменил квоту роли');
+
+    const save = policyForm.getByRole('button', { name: 'Сохранить ограничения', exact: true });
+    const confirm = page.getByRole('dialog', { name: 'Изменение ограничений роли', exact: true });
+    const isPolicyPost = (request) => request.method() === 'POST' && request.url() === policyEndpoint;
+    const policyPosts = [];
+    const observePolicy = (request) => { if (isPolicyPost(request)) policyPosts.push(request); };
+    page.on('request', observePolicy);
+    try {
+      await page.evaluate(() => { window.rolePoliciesDocument = true; });
+      await quota.fill('4096');
+      await policyPassword.fill(password);
+      await save.click();
+      await confirm.waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+      await confirm.waitFor({ state: 'hidden' });
+      if (policyPosts.length || await policyPassword.inputValue() !== '' || await quota.inputValue() !== '4096') {
+        throw new Error('Отмена отправила запрос, оставила пароль или потеряла правку');
+      }
+      await policyPassword.fill(password);
+      await save.click();
+      const saved = page.waitForResponse((response) => isPolicyPost(response.request()));
+      await confirm.getByRole('button', { name: 'Сохранить ограничения', exact: true }).click();
+      const policyResponse = await saved;
+      if (!policyResponse.ok() && ![302, 303].includes(policyResponse.status())) {
+        throw new Error('Ограничение не сохранилось: HTTP ' + policyResponse.status());
+      }
+      await page.getByText('Ограничения модулей сохранены', { exact: true }).waitFor({ state: 'visible' });
+      if (policyPosts.length !== 1 || !await page.evaluate(() => window.rolePoliciesDocument)) {
+        throw new Error('Изменение ограничений отправилось повторно или перезагрузило страницу');
+      }
+      await page.reload();
+      if (await quota.inputValue() !== '4096') throw new Error('Квота роли не сохранилась после обновления');
+    } finally {
+      page.off('request', observePolicy);
+    }
+
     const endpoint = new URL(await deletionForm.getAttribute('action'), page.url()).href;
     const input = deletionForm.getByLabel('Текущий пароль', { exact: true });
     const csrf = await deletionForm.locator('[name="csrf_token"]').inputValue();

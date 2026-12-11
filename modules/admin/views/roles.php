@@ -165,7 +165,9 @@ ob_start();
                     <div class="custom-fields-form__footer"><small>Изменения разрешений начинают действовать при следующей серверной проверке доступа.</small><button type="submit" class="admin-action admin-action--primary"><i class="fa fa-save" aria-hidden="true"></i> Сохранить разрешения</button></div>
                 </form>
 
-                <form action="<?= $view->e($view->route('admin_roles_policies')) ?>" method="post" class="custom-fields-form">
+                <form action="<?= $view->e($view->route('admin_roles_policies')) ?>" method="post" class="custom-fields-form"
+                      data-confirm-title="Изменение ограничений роли" data-confirm-message="Сохранить ограничения модулей для этой роли?"
+                      data-confirm-text="Сохранить ограничения" data-clear-current-password>
                     <?= $view->csrfInput() ?>
                     <input type="hidden" name="role_id" value="<?= $view->e($roleId) ?>">
                     <div class="custom-fields-list">
@@ -205,6 +207,9 @@ ob_start();
                             </div>
                         <?php endforeach; ?>
                     </div>
+                    <label class="custom-field__control">Текущий пароль
+                        <input type="password" name="current_password" required autocomplete="current-password">
+                    </label>
                     <div class="custom-fields-form__footer"><small>Пустое значение означает наследование платформенного значения. Для числовых политик 0 означает отсутствие дополнительного ограничения роли.</small><button type="submit" class="admin-action admin-action--primary"><i class="fa fa-sliders" aria-hidden="true"></i> Сохранить ограничения</button></div>
                 </form>
             <?php endif; ?>
