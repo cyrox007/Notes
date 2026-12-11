@@ -112,6 +112,8 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
             return id;
         }
 
+        const engineUnavailable = 'Криптодвижок недоступен. Отправка заблокирована.';
+
         async function loadEngine() {
             if (state.sdk) return;
             if (!window.isSecureContext || !window.indexedDB || !window.crypto?.subtle) {
@@ -127,7 +129,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 import(clientModule('matrix-http-transport.mjs')),
                 import(clientModule('matrix-device-trust.mjs')),
                 import(clientModule('matrix-conversation.mjs'))
-            ]);
+            ]).catch((cause) => { throw new Error(engineUnavailable, { cause }); });
             const [sdk, bootstrap, sessions, pairing, archiveApi, http, trust, conversations] = modules;
             if (!sdk.OlmMachine?.initialize) throw new Error('Локальный криптодвижок не установлен.');
             state.sdk = sdk;
@@ -237,7 +239,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                     state.lease = null;
                 }
                 if (!state.disposed) {
-                    status(error?.message || 'Криптодвижок недоступен. Отправка заблокирована.', true);
+                    status(error?.message || engineUnavailable, true);
                 }
             } finally {
                 // Парольная фраза не хранится в DOM после попытки открытия.
