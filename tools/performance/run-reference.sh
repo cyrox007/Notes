@@ -64,22 +64,28 @@ $total=(int)$p["ramp_seconds"]+(int)$p["steady_seconds"]+(int)$p["soak_seconds"]
 echo $total;
 ' "$PROFILE")"
 
+COLLECTOR_STATE="$(mktemp -d "$OUTPUT_DIR/.collector.XXXXXXXX")"
+METRICS_PID=''
+cleanup() {
+  if [[ -n "$METRICS_PID" ]] && kill -0 "$METRICS_PID" 2>/dev/null; then
+    kill "$METRICS_PID" 2>/dev/null || true
+    wait "$METRICS_PID" 2>/dev/null || true
+  fi
+  rm -f "$COLLECTOR_STATE/runner-finished"
+  rmdir "$COLLECTOR_STATE" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 php tools/performance/sample-metrics.php \
-  --duration="$TOTAL_SECONDS" \
+  --duration=14400 \
+  --until-file="$COLLECTOR_STATE/runner-finished" \
   --interval="${PERF_METRICS_INTERVAL:-5}" \
   --output="$METRICS_FILE" \
   --commit="$COMMIT_SHA" \
   --environment="$PERF_ENVIRONMENT_NAME" \
   >"$METRICS_LOG" 2>&1 &
 METRICS_PID=$!
-
-cleanup() {
-  if kill -0 "$METRICS_PID" 2>/dev/null; then
-    kill "$METRICS_PID" 2>/dev/null || true
-    wait "$METRICS_PID" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT INT TERM
 
 set +e
 node tools/performance/load-runner.mjs \
@@ -89,8 +95,11 @@ node tools/performance/load-runner.mjs \
 RUNNER_STATUS=$?
 set -e
 
+touch "$COLLECTOR_STATE/runner-finished"
 METRICS_STATUS=0
 wait "$METRICS_PID" || METRICS_STATUS=$?
+METRICS_PID=''
+cleanup
 trap - EXIT INT TERM
 
 SQL_STATUS=0
