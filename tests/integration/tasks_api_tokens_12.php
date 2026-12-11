@@ -287,7 +287,7 @@ try {
                 'маршрут внешнего API отсутствует в общем лимитере');
         }
     }
-    apiTokenCheck($routes === 11, 'не все действующие операции внешнего API учтены');
+    apiTokenCheck($routes === 12, 'не все внешние операции Tasks, Notes и Workspaces учтены');
 } finally {
     $_SERVER = $savedServer;
     foreach ($rateEnvironment as $name => $value) {
