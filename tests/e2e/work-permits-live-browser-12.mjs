@@ -143,6 +143,20 @@ try {
     check(await http(worker, 'GET', '/management'), 'Управление работнику', 403);
 
     // Три самостоятельных раздела ЖНДР должны быть доступны по разным URL.
+    await first.waitForFunction(() => {
+        const list = document.querySelector('[data-wp-management-list]');
+        return list && !list.hasAttribute('aria-busy');
+    });
+    const journalApi = '**/api/work-permits/management?*';
+    let journalReads = 0;
+    const interceptJournal = async route => {
+        if (route.request().method() === 'GET') {
+            journalReads++;
+            if (journalReads === 1) return route.abort('failed');
+        }
+        return route.continue();
+    };
+    await first.route(journalApi, interceptJournal);
     const journalPage = await first.goto(base + '/work-permits/journal', {
         waitUntil: 'domcontentloaded',
     });
@@ -151,6 +165,23 @@ try {
     assert.equal(await first.locator('[data-wp-nav="journal"]').getAttribute('aria-current'), 'page');
     assert.equal(await first.locator('[data-wp-management]').isVisible(), true);
     assert.equal(await first.locator('[data-wp-create-panel]').isVisible(), false);
+
+    const journalList = first.locator('[data-wp-management-list]');
+    await journalList.getByText('Не удалось загрузить журнал.').waitFor();
+    const retryJournal = journalList.getByRole('button', { name: 'Повторить загрузку журнала' });
+    await retryJournal.waitFor({ timeout: 5000 });
+    await first.evaluate(() => { window.__workPermitsJournalDocument = true; });
+    await retryJournal.focus();
+    await retryJournal.press('Enter');
+    await journalList.getByText('Документов в выбранном состоянии нет.').waitFor();
+    assert.equal(journalReads, 2, 'Повтор журнала должен отправить один GET');
+    assert.equal(await retryJournal.count(), 0, 'Успешный повтор оставил кнопку ошибки');
+    assert.equal(await journalList.getAttribute('aria-busy'), null);
+    assert.equal(await first.evaluate(() => window.__workPermitsJournalDocument), true,
+        'Повтор журнала перезагрузил документ');
+    assert.equal(await first.locator('[data-wp-management-state]').evaluate(el => el === document.activeElement),
+        true, 'После успешного повтора фокус остался в журнале');
+    await first.unroute(journalApi, interceptJournal);
 
     const referencesPage = await first.goto(base + '/work-permits/references', {
         waitUntil: 'domcontentloaded',
