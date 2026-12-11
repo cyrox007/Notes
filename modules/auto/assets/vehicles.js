@@ -720,7 +720,9 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             pending = {key, uid:create ? id() : selected.vehicle.uid,
                 body:{...fields, action, expected_version:create ? 0 : selected.vehicle.version, command_id:id()}};
         }
-        busy = true;
+        const uidBefore = selected?.vehicle.uid;
+        const restoreFocus = document.activeElement === stateButton;
+        busy = stateButton.disabled = true;
         notify('Сохраняем…');
         try {
             const {uid} = await request(route('commandUrl', pending.uid), pending.body);
@@ -737,7 +739,11 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
             }
             notify(error.message);
         } finally {
-            busy = false;
+            busy = stateButton.disabled = false;
+            if (restoreFocus && root.isConnected && selected?.vehicle.uid === uidBefore
+                && document.activeElement === document.body && !stateButton.closest('[hidden]')) {
+                stateButton.focus({preventScroll: true});
+            }
         }
     }
 

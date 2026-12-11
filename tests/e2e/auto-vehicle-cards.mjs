@@ -159,13 +159,54 @@ try {
     assert.doesNotMatch(await driverEntry.textContent(), /1200\.5000/);
     await owner.locator('[data-auto-list]').getByRole('button',{name:'Тестовый автопарк'}).click();
     await owner.locator('[data-auto-maintenance-rows]').getByText(/1200\.5000/).waitFor();
-    await owner.getByRole('button', {name:'Архивировать'}).click();
-    await owner.getByRole('button', {name:'Вернуть из архива'}).waitFor();
-    await owner.locator('[data-auto-members]').getByRole('button', {name:'Отозвать'}).click();
-    await owner.locator('[data-auto-history]').getByText(/Доступ отозван/).waitFor();
-    assert.equal((await driver.request.get(origin + '/api/auto/' + card.uid)).status(), 404);
-    await owner.getByRole('button', {name:'Вернуть из архива'}).click();
-    await owner.locator('[data-auto-history]').getByText(/Машина восстановлена/).waitFor();
+    const stateButton = owner.locator('[data-auto-change-state]');
+    const maintenanceRead = r => r.request().method() === 'GET' && maintenancePath.test(new URL(r.url()).pathname);
+    await Promise.all([owner.waitForResponse(maintenanceRead),
+        owner.getByRole('button', {name:'Архивировать'}).click()]);
+    const restore = owner.getByRole('button', {name:'Вернуть из архива'});
+    await restore.waitFor();
+    await owner.waitForFunction(() => !document.querySelector('[data-auto-change-state]').disabled);
+
+    let releaseRead;
+    const gate = new Promise(resolve => { releaseRead = resolve; });
+    const pauseMaintenance = async route => {
+        if (route.request().method() === 'GET') await gate;
+        await route.continue();
+    };
+    await owner.route(maintenancePath, pauseMaintenance);
+    try {
+        const refresh = owner.waitForRequest(r => r.method() === 'GET' && maintenancePath.test(new URL(r.url()).pathname));
+        await owner.locator('[data-auto-members]').getByRole('button', {name:'Отозвать'}).click();
+        await refresh;
+        await owner.locator('[data-auto-history]').getByText(/Доступ отозван/).waitFor();
+        assert.equal(await restore.isDisabled(), true, 'Восстановление недоступно, пока карточка обновляется');
+        assert.equal((await driver.request.get(origin + '/api/auto/' + card.uid)).status(), 404);
+    } finally {
+        releaseRead();
+        await owner.unroute(maintenancePath, pauseMaintenance);
+    }
+    await owner.waitForFunction(() => !document.querySelector('[data-auto-change-state]').disabled);
+
+    let restorePosts = 0;
+    const isRestore = r => r.method() === 'POST' && r.postDataJSON()?.action === 'restore';
+    const countRestore = r => { if (isRestore(r)) restorePosts++; };
+    owner.on('request', countRestore);
+    try {
+        const [restored] = await Promise.all([
+            owner.waitForResponse(r => isRestore(r.request())),
+            restore.press('Enter'),
+        ]);
+        assert.equal(restored.status(), 200);
+        await owner.locator('[data-auto-history]').getByText(/Машина восстановлена/).waitFor();
+        await owner.waitForFunction(() => {
+            const button = document.querySelector('[data-auto-change-state]');
+            return !button.disabled && document.activeElement === button;
+        });
+        assert.equal(await stateButton.innerText(), 'Архивировать');
+        assert.equal(restorePosts, 1);
+    } finally {
+        owner.off('request', countRestore);
+    }
     assert.equal((await driver.request.get(origin + '/api/auto/' + card.uid)).status(), 404);
     await driver.goto(origin + carSearch);
     await driver.locator('[data-search-empty]').waitFor();
