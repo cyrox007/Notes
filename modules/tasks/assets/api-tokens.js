@@ -24,7 +24,8 @@
         'notes.metadata.read': 'Только названия личных заметок',
         'boards.metadata.read': 'Только названия визуальных досок',
         'calendar.metadata.read': 'Только названия личных событий календаря',
-        'auto.metadata.read': 'Только названия доступных машин'
+        'auto.metadata.read': 'Только названия доступных машин',
+        'files.metadata.read': 'Только названия личных файлов'
     };
     let busy = false;
 
@@ -161,7 +162,8 @@
         'notes.metadata.read': 'Просмотр названия личной заметки',
         'boards.metadata.read': 'Просмотр названия визуальной доски',
         'calendar.metadata.read': 'Просмотр названия личного события календаря',
-        'auto.metadata.read': 'Просмотр названия машины'
+        'auto.metadata.read': 'Просмотр названия машины',
+        'files.metadata.read': 'Просмотр названия личного файла'
     };
 
     function showAudit(entries) {
