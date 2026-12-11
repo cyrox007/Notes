@@ -1679,6 +1679,43 @@ try {
     assert.equal(await renamedItem.getAttribute('data-id'), fileId);
     assert.equal(await renamedItem.getAttribute('data-uid'), fileUid);
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
+    // Внешний ключ читает только метаданные личного файла, без сессии и скачивания.
+    const fileKeyPage = await page.context().newPage();
+    await fileKeyPage.goto(base + '/tasks/api-tokens/manage/');
+    const fileKeyForm = fileKeyPage.locator('[data-token-create]');
+    await fileKeyPage.getByText('Список подключений обновлён', {exact:true}).waitFor();
+    await fileKeyForm.locator('[name="name"]').fill('Стенд: название личного файла');
+    await fileKeyForm.locator('[name="scope"]').selectOption('files.metadata.read');
+    const fileKeyCsrf = await fileKeyForm.locator('input[name="csrf_token"]').inputValue();
+    const issuedFileKey = fileKeyPage.waitForResponse(resp => resp.request().method()==='POST'
+        && new URL(resp.url()).pathname.replace(/\/$/,'').endsWith('/tasks/api-tokens'));
+    await fileKeyForm.locator('button[type="submit"]').click();
+    const fileKeyResponse = await issuedFileKey;
+    assert.equal(fileKeyResponse.status(), 201);
+    const {created: fileKey} = await fileKeyResponse.json();
+    assert.equal(fileKey.scope, 'files.metadata.read');
+    const fileExternal = base + '/api/v1/files/' + encodeURIComponent(fileUid);
+    const fileAuth = {headers:{Authorization:'Bearer ' + fileKey.token}};
+    const readFileExternal = async (status, url=fileExternal) => {
+        const response = await fetch(url, fileAuth);
+        assert.equal(response.status, status);
+        assert.match(response.headers.get('cache-control') || '', /no-store/);
+        return response.json();
+    };
+    assert.equal((await page.request.get(fileExternal)).status(), 401, 'Сессия не заменяет Bearer');
+    assert.deepEqual(await readFileExternal(200), {api_version:'v1', uid:fileUid, title:renamedName});
+    assert.deepEqual(await readFileExternal(404, base + '/api/v1/files/absent-' + stamp), {error:'not_found'});
+    assert.equal((await readFileExternal(401, base + '/api/v1/notes/absent-' + stamp)).error, 'invalid_token');
+    const fileAudit = await fileKeyPage.request.get(base + '/tasks/api-tokens/history/');
+    assert.equal(fileAudit.status(),200);
+    assert.ok((await fileAudit.json()).items.some(item => item.action==='files.metadata.read' && Number(item.status_code)===200));
+    const revokeFileKey = await fileKeyPage.request.post(base + '/tasks/api-tokens/' + fileKey.id + '/revoke/', {
+        headers:{'X-CSRF-Token':fileKeyCsrf},
+    });
+    assert.equal(revokeFileKey.status(),200);
+    assert.equal((await readFileExternal(401)).error,'invalid_token');
+    await fileKeyPage.close();
+
     await visit('search');
     await search.getByRole('searchbox').fill(`ajax-${stamp}`);
     await search.locator('[name="module"]').selectOption('files');
