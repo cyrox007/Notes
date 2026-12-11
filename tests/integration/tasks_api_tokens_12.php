@@ -164,6 +164,17 @@ apiTokenCheck($service->authenticate($autoAuth, $autoScope)['token_id'] === $aut
 apiTokenCheck($service->revoke(11, $autoKey['id'])
     && $service->authenticate($autoAuth, $autoScope) === null, 'Отозванный ключ машин больше не действует');
 
+$filesScope = ScopedApiTokenProvider::SCOPE_FILES_METADATA_READ;
+$filesKey = $service->issue(11, 'Названия файлов', 1, $filesScope);
+$filesAuth = 'Bearer ' . $filesKey['token'];
+apiTokenCheck($service->authenticate($filesAuth, $filesScope)['token_id'] === $filesKey['id']
+    && $service->authenticate($filesAuth, $autoScope) === null
+    && $service->authenticate($filesAuth, TaskApiTokenService::SCOPE_WRITE) === null
+    && $service->authenticate('Bearer ' . $write['token'], $filesScope) === null,
+    'Область названий файлов изолирована от других ключей');
+apiTokenCheck($service->revoke(11, $filesKey['id'])
+    && $service->authenticate($filesAuth, $filesScope) === null, 'Отозванный ключ файлов больше не действует');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {
