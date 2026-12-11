@@ -363,6 +363,14 @@ final class FileShareService
         return $result;
     }
 
+    /** @return array{uid:string,title:string} */
+    public function readFileMetadata(int $actor, string $uid): array
+    {
+        $item = $this->resolveSearchResults($actor, [$uid])[$uid]
+            ?? throw new DomainException('Файл не найден или недоступен', 404);
+        return ['uid' => $item['uid'], 'title' => $item['title']];
+    }
+
     private static function displayFileName(array $row): string
     {
         $extension = (string) ($row['extension'] ?? '');
