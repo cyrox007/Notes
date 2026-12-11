@@ -1680,7 +1680,8 @@ try {
     assert.equal(await renamedItem.getAttribute('data-uid'), fileUid);
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
     // Внешний ключ читает только метаданные личного файла, без сессии и скачивания.
-    const fileKeyPage = await page.context().newPage();
+    const fileKeyContext = await browser.newContext({storageState: await page.context().storageState()});
+    const fileKeyPage = await fileKeyContext.newPage();
     await fileKeyPage.goto(base + '/tasks/api-tokens/manage/');
     const fileKeyForm = fileKeyPage.locator('[data-token-create]');
     await fileKeyPage.getByText('Список подключений обновлён', {exact:true}).waitFor();
@@ -1714,7 +1715,7 @@ try {
     });
     assert.equal(revokeFileKey.status(),200);
     assert.equal((await readFileExternal(401)).error,'invalid_token');
-    await fileKeyPage.close();
+    await fileKeyContext.close();
 
     await visit('search');
     await search.getByRole('searchbox').fill(`ajax-${stamp}`);
