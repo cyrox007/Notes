@@ -1715,6 +1715,69 @@ try {
     });
     assert.equal(revokeFileKey.status(),200);
     assert.equal((await readFileExternal(401)).error,'invalid_token');
+    // Изменяющий API Workspaces: отдельная область, квитанция и версия.
+    const workspaceArchiveUid = crypto.randomUUID().replaceAll('-', '');
+    const workspaceSession = base + '/api/workspaces/' + workspaceArchiveUid;
+    const archiveUrl = base + '/api/v1/workspaces/' + workspaceArchiveUid + '/archive';
+    const csrfHeaders = {'X-CSRF-Token':fileKeyCsrf};
+    const createdWorkspace = await fileKeyPage.request.post(base + '/api/workspaces/', {
+        headers:csrfHeaders, data:{uid:workspaceArchiveUid,name:'Стенд архивирования '+stamp,command_id:'archive-create-'+stamp},
+    });
+    assert.equal(createdWorkspace.status(),201);
+    assert.equal((await createdWorkspace.json()).version,1);
+    const issueWorkspaceKey = async scope => {
+        const response = await fileKeyPage.request.post(base + '/tasks/api-tokens/', {
+            headers:csrfHeaders, form:{name:'Стенд '+scope,days:'1',scope},
+        });
+        assert.equal(response.status(),201);
+        const {created} = await response.json();
+        assert.equal(created.scope,scope);
+        return created;
+    };
+    assert.equal(await fileKeyForm.locator('[name="scope"] option[value="workspaces.archive"]').count(),1);
+    const readKey = await issueWorkspaceKey('workspaces.read');
+    const archiveKey = await issueWorkspaceKey('workspaces.archive');
+    const command = {expected_version:1,command_id:'archive-external-'+stamp};
+    const archiveRequest = async (key, data, status, url=archiveUrl) => {
+        const response = await fetch(url,{method:'POST',
+            headers:{Authorization:'Bearer '+key.token,'Content-Type':'application/json'},body:JSON.stringify(data)});
+        assert.equal(response.status,status);
+        assert.match(response.headers.get('cache-control') || '',/no-store/);
+        return response.json();
+    };
+    assert.equal((await fileKeyPage.request.post(archiveUrl,{headers:csrfHeaders,data:command})).status(),401);
+    assert.equal((await archiveRequest(readKey,command,401)).error,'invalid_token');
+    assert.equal((await archiveRequest(archiveKey,{...command,unexpected:true},422)).error,'invalid_command');
+    const stale = {expected_version:2,command_id:'archive-stale-'+stamp};
+    assert.deepEqual(await archiveRequest(archiveKey,stale,409),{
+        api_version:'v1',success:false,error:'version_conflict',current_version:1,
+    });
+    assert.deepEqual(await archiveRequest(archiveKey,stale,409),{
+        api_version:'v1',success:false,error:'version_conflict',current_version:1,replayed:true,
+    });
+    const archiveReceipt = {api_version:'v1',success:true,uid:workspaceArchiveUid,state:'archived',version:2};
+    assert.deepEqual(await archiveRequest(archiveKey,command,200),archiveReceipt);
+    assert.deepEqual(await archiveRequest(archiveKey,command,200),{...archiveReceipt,replayed:true});
+    assert.equal((await archiveRequest(archiveKey,{...command,expected_version:2},422)).error,'invalid_command');
+    assert.deepEqual(await archiveRequest(archiveKey,{expected_version:2,command_id:'archive-again-'+stamp},409),
+        {error:'state_conflict'});
+    const workspaceState = await fileKeyPage.request.get(workspaceSession);
+    assert.equal(workspaceState.status(),200);
+    const state = await workspaceState.json();
+    assert.equal(state.state,'archived');
+    assert.equal(state.version,2);
+    assert.equal((await fetch(base+'/api/v1/workspaces/'+workspaceArchiveUid,{
+        headers:{Authorization:'Bearer '+archiveKey.token},
+    })).status,401,'Ключ архивирования не разрешает чтение');
+    const workspaceAudit = await fileKeyPage.request.get(base+'/tasks/api-tokens/history/');
+    assert.equal(workspaceAudit.status(),200);
+    const archiveAudit = (await workspaceAudit.json()).items.filter(item=>item.action==='workspaces.archive');
+    assert.ok(archiveAudit.some(item=>Number(item.status_code)===200) && archiveAudit.some(item=>Number(item.status_code)===409));
+    for (const key of [archiveKey,readKey]) {
+        const revokedKey = await fileKeyPage.request.post(base+'/tasks/api-tokens/'+key.id+'/revoke/',{headers:csrfHeaders});
+        assert.equal(revokedKey.status(),200);
+    }
+    assert.equal((await archiveRequest(archiveKey,command,401)).error,'invalid_token');
     await fileKeyContext.close();
 
     await visit('search');
