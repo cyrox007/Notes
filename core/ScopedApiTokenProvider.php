@@ -9,6 +9,7 @@ interface ScopedApiTokenProvider
 {
     public const CAPABILITY = 'platform.api-token-authentication';
     public const SCOPE_WORKSPACES_READ = 'workspaces.read';
+    public const SCOPE_WORKSPACES_ARCHIVE = 'workspaces.archive';
     public const SCOPE_NOTES_METADATA_READ = 'notes.metadata.read';
     public const SCOPE_BOARDS_METADATA_READ = 'boards.metadata.read';
     public const SCOPE_CALENDAR_METADATA_READ = 'calendar.metadata.read';
