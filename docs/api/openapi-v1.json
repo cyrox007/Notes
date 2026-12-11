@@ -1026,6 +1026,71 @@
         }
       }
     },
+    "/api/v1/files/{uid}": {
+      "get": {
+        "tags": [
+          "Files"
+        ],
+        "operationId": "readFileMetadata",
+        "summary": "Прочитать название личного файла",
+        "description": "Область ключа: `files.metadata.read`. Только Bearer. Требуются `files.use`, принадлежность файла владельцу ключа и активная цепочка родительских папок. Общие пространства, содержимое, путь хранения и ссылки не возвращаются.",
+        "x-token-scope": "files.metadata.read",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "Идентификатор объекта.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9._:-]{1,64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UID и имя доступного личного файла с расширением.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["api_version", "uid", "title"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "api_version": {"type": "string", "enum": ["v1"]},
+                    "uid": {"type": "string", "pattern": "^[a-zA-Z0-9._:-]{1,64}$"},
+                    "title": {"type": "string"}
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "uid": "4be6a698df6d475f9809034be15a9fa1",
+                  "title": "Документ.txt"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/boards/{uid}": {
       "get": {
         "tags": [
