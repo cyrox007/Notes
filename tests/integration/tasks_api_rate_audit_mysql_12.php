@@ -53,11 +53,11 @@ try {
     for ($i = 0; $i < TaskApiTrafficService::WRITE_PER_MINUTE; ++$i) {
         trafficCheck($traffic->consume(31, 'create', $minute)['allowed'], 'запрос отклонён до квоты');
     }
-    $blocked = $traffic->consume(31, 'update', $minute + 12);
+    $blocked = $traffic->consume(31, 'workspaces.archive', $minute + 12);
     trafficCheck(!$blocked['allowed'] && $blocked['retry_after'] === 48,
         'квота записи не блокирует 31-й запрос или неверен Retry-After');
     trafficCheck($traffic->consume(32, 'create', $minute)['allowed'], 'лимиты разных ключей смешаны');
-    trafficCheck($traffic->consume(31, 'create', $minute + 60)['allowed'],
+    trafficCheck($traffic->consume(31, 'workspaces.archive', $minute + 60)['allowed'],
         'лимит не сброшен в следующем минутном окне');
 
     for ($i = 0; $i < TaskApiTrafficService::READ_PER_MINUTE; ++$i) {
@@ -133,6 +133,10 @@ try {
         'SELECT COUNT(*) FROM task_api_rate_buckets WHERE window_start=:old',
         [':old' => $oldWindow]
     ) === 0, 'старые окна не удалены при повторной очистке');
+
+    $traffic->record(31, 11, 'workspaces.archive', 409);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.archive'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 409, 'Конфликт архивирования отсутствует в журнале');
 
     echo "Квоты и журнал Tasks API: раздельные ключи, пределы, окна, 429 и владельцы проверены\n";
 } finally {
