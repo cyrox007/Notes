@@ -175,6 +175,20 @@ apiTokenCheck($service->authenticate($filesAuth, $filesScope)['token_id'] === $f
 apiTokenCheck($service->revoke(11, $filesKey['id'])
     && $service->authenticate($filesAuth, $filesScope) === null, 'Отозванный ключ файлов больше не действует');
 
+$archiveScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE;
+$archiveKey = $service->issue(11, 'Архивирование пространств', 1, $archiveScope);
+$archiveAuth = 'Bearer ' . $archiveKey['token'];
+apiTokenCheck($service->authenticate($archiveAuth, $archiveScope)['token_id'] === $archiveKey['id']
+    && $service->authenticate($archiveAuth, $workspaceScope) === null
+    && $service->authenticate($archiveAuth, TaskApiTokenService::SCOPE_WRITE) === null
+    && $service->authenticate('Bearer ' . $write['token'], $archiveScope) === null,
+    'Ключ архивирования не расширяет права других областей');
+$workspaceReadKey = $service->issue(11, 'Чтение без архивирования', 1, $workspaceScope);
+apiTokenCheck($service->authenticate('Bearer ' . $workspaceReadKey['token'], $archiveScope) === null,
+    'Ключ чтения не разрешает архивирование');
+apiTokenCheck($service->revoke(11, $archiveKey['id'])
+    && $service->authenticate($archiveAuth, $archiveScope) === null, 'Отзыв ключа архивирования не применился');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {
