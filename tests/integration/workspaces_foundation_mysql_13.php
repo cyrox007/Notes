@@ -148,6 +148,23 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             } finally {
                 $pdo->exec("UPDATE users SET account_status='active' WHERE id=1");
             }
+            // Право на предметный объект не расширяется даже специальным ключом записи.
+            $archiveScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE;
+            $archiveOwner = $keys->issue(1, 'Архивирование владельцем', 1, $archiveScope);
+            $archiveOutsider = $keys->issue(4, 'Архивирование чужого пространства', 1, $archiveScope);
+            $archivePath = $roleWorkspace . '/archive';
+            $archiveInput = ['expected_version' => $metadata['version'], 'command_id' => 'http-archive-acl'];
+            $call(404, 'POST', $archivePath, payload: $archiveInput, bearer: $archiveOutsider['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', $archivePath, payload: $archiveInput, bearer: $archiveOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $keys->revoke(4, $archiveOutsider['id']);
+            $keys->revoke(1, $archiveOwner['id']);
+
             $minute = (int) (floor(time() / 60) * 60);
             $bucket = $pdo->prepare("UPDATE task_api_rate_buckets SET requests=120 WHERE token_id=?");
             $bucket->execute([$reader['id']]);
@@ -1325,6 +1342,8 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Снятие связи удалило исходную задачу');
         $pdo->exec('UPDATE tasks SET is_deleted=0');
         $linked->changeResourceLink(1,$uid,'task',$taskUid,true,9,'archive-link-attach');
+        wsDenied(fn() => $linked->changeArchiveState(2,$uid,true,10,'archive-denied-member'));
+        wsDenied(fn() => $linked->changeArchiveState(4,$uid,true,10,'archive-denied-viewer'));
         $linked->changeArchiveState(1,$uid,true,10,'archive-linked-space');
         wsAssert(count($linked->resourceLinks(1,$uid)) === 1 && $linked->resourceLinks(2,$uid) === [],
             'Архив не скрывает разрешённую связь и не расширяет права исходной задачи');
