@@ -40,6 +40,20 @@ final class WorkspaceApiController
         });
     }
 
+    /** Внешний ключ разрешает только архивирование, не восстановление и не удаление. */
+    public function archiveExternal(Request $request, string $uid): void
+    {
+        ScopedApiRead::runCommand($request, ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE,
+            function (int $actor) use ($request, $uid): array {
+                $input = $this->command($request, ['expected_version', 'command_id']);
+                if (!is_int($input['expected_version']) || $input['expected_version'] < 1) {
+                    throw new InvalidArgumentException('Некорректная версия пространства');
+                }
+                return (new WorkspaceService())->changeArchiveState($actor, $uid, true,
+                    $input['expected_version'], $input['command_id']);
+            });
+    }
+
     public function resourceLinks(Request $request, string $uid): void
     {
         $this->run(static function (WorkspaceService $service) use ($request, $uid): array {
