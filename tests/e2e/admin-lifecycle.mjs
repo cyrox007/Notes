@@ -81,6 +81,20 @@ try {
   const adminResponse = await page.goto(`${baseUrl}/admin/`, { waitUntil: 'domcontentloaded' });
   if (!adminResponse || adminResponse.status() !== 200) throw new Error(`Admin page returned ${adminResponse?.status()}`);
 
+  const desktopViewport = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 780 });
+  const narrowLayout = await page.locator('.admin-page').evaluate((admin) => ({
+    noPageOverflow: document.documentElement.scrollWidth <= innerWidth,
+    linksFit: [...admin.querySelectorAll('.admin-page__hero > a, :scope > p > a')].every((link) => {
+      const bounds = link.getBoundingClientRect();
+      return bounds.left >= 0 && bounds.right <= innerWidth;
+    }),
+  }));
+  if (!narrowLayout.linksFit || !narrowLayout.noPageOverflow) {
+    throw new Error('Верхние ссылки растягивают админпанель на ширине 320 px');
+  }
+  await page.setViewportSize(desktopViewport);
+
   // Admin owns its user-list controls server-side; generic findability JS must not build this surface.
   await page.locator('.admin-toolbar').waitFor({ state: 'visible', timeout: 10000 });
   await page.locator('#admin-search').waitFor({ state: 'visible', timeout: 10000 });
