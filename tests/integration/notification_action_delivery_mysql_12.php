@@ -330,6 +330,8 @@ try {
         $denied = $error->getCode() === 403;
     }
     deliveryActionAssert($denied, 'после отзыва права перенос запрещён');
+    deliveryActionAssert($tokens->issueForTask($userId, $expectedNotice, $taskUid) === null,
+        'после отзыва права нельзя выдать новую ссылку даже для активной личной задачи');
     $db->execute(
         "UPDATE tasks SET status = 'completed', version = version + 1 WHERE uid = :uid AND user_id = :user",
         [':uid' => $taskUid, ':user' => $userId]
@@ -385,22 +387,40 @@ try {
         payload: ['task_uid' => $taskUid], targetPath: '/tasks/boards'
     ));
     $boardEventId = (int) $boardEvent['event_id'];
-    $boardJob = $db->fetchOne(
-        "SELECT j.id,j.notification_id FROM notification_delivery_jobs j
-         JOIN notifications n ON n.id=j.notification_id WHERE n.event_id=:event AND j.channel='telegram'",
+    $boardJobs = $db->fetchAll(
+        "SELECT j.id,j.notification_id,j.channel FROM notification_delivery_jobs j
+         JOIN notifications n ON n.id=j.notification_id WHERE n.event_id=:event",
         [':event' => $boardEventId]
     );
-    deliveryActionAssert($boardJob !== null, 'командное событие должно попасть в очередь');
-    $boardNotice = (int) $boardJob['notification_id'];
-    $sentBoard = $worker->runJob('board-accept', (int) $boardJob['id']);
-    $outbound = end($telegram->received);
-    $link = (string) ($outbound['action_url'] ?? '');
-    $boardToken = substr($link, strrpos($link, '=') + 1);
+    deliveryActionAssert(count($boardJobs) === count($channelNames), 'командное событие должно попасть во все каналы');
+    $boardNotice = (int) $boardJobs[0]['notification_id'];
     $scope = NotificationActionTokenStore::BOARD_ACCEPT;
-    deliveryActionAssert($sentBoard['sent'] === 1 && strlen($boardToken) === 64
-        && $actions->boardVersion($userId, $boardNotice) === 7
-        && $tokens->inspect($userId, $boardToken, $scope, 7) === $boardNotice,
-        'очередь выдаёт версионную командную ссылку назначенному исполнителю');
+    $boardTokens = [];
+    foreach ($boardJobs as $boardJob) {
+        $channel = $boardJob['channel'];
+        $sentBoard = $worker->runJob('board-accept-' . $channel, (int) $boardJob['id']);
+        $outbound = end($captures[$channel]->received);
+        deliveryActionAssert($sentBoard['sent'] === 1 && (int) $outbound['notification_id'] === $boardNotice,
+            'командная доставка не завершена: ' . $channel);
+        if ($channel === 'webhook') {
+            deliveryActionAssert(!array_key_exists('action_url', $outbound) && !array_key_exists('open_url', $outbound),
+                'общий Webhook не получает командные ссылки');
+            continue;
+        }
+        $link = (string) ($outbound['action_url'] ?? '');
+        $secret = substr($link, strrpos($link, '=') + 1);
+        deliveryActionAssert(strlen($secret) === 64
+            && $actions->boardVersion($userId, $boardNotice) === 7
+            && $tokens->inspect($userId, $secret, $scope, 7) === $boardNotice
+            && $tokens->inspect($ownerId, $secret, $scope, 7) === null,
+            'командная ссылка привязана к получателю и версии: ' . $channel);
+        $boardTokens[$channel] = $secret;
+    }
+    deliveryActionAssert(count($boardTokens) === count($personalChannels)
+        && count(array_unique($boardTokens)) === count($personalChannels),
+        'каждый персональный канал получает отдельный командный токен');
+    $outbound = end($telegram->received);
+    $boardToken = $boardTokens['telegram'];
     deliveryActionAssert($tokens->inspect($ownerId, $boardToken, $scope, 7) === null
         && !$tokens->consume($userId, $expectedNotice, $boardToken, $scope, 7)
         && !$tokens->consume($userId, $boardNotice, $boardToken, NotificationActionTokenStore::TASK_ACTIONS, 7)
@@ -409,8 +429,10 @@ try {
     $deniedPersonal = false;
     try { $actions->currentVersion($userId, $boardNotice); }
     catch (DomainException $error) { $deniedPersonal = $error->getCode() === 422; }
-    deliveryActionAssert($deniedPersonal && $actions->boardVersion($userId, $expectedNotice) === null,
-        'совпадение UID не смешивает личные и командные задачи');
+    deliveryActionAssert($deniedPersonal && $actions->boardVersion($userId, $expectedNotice) === null
+        && $tokens->issueForTask($userId, $boardNotice, $taskUid) === null
+        && $tokens->issueForTask($userId, $expectedNotice, str_repeat('f', 32)) === null,
+        'совпадение UID не смешивает личные и командные задачи при выдаче и исполнении');
 
     $membership = [':board' => $boardId, ':user' => $userId];
     $db->execute("UPDATE task_board_members SET role='viewer' WHERE board_id=:board AND user_id=:user", $membership);
@@ -429,8 +451,11 @@ try {
         'отзыв назначения блокирует предпросмотр и выдачу');
     $db->execute('INSERT INTO task_board_assignees (task_id,user_id) VALUES (:item,:user)', $assignment);
     $db->execute('UPDATE task_board_items SET version=8 WHERE id=:id', [':id' => $itemId]);
-    deliveryActionAssert(!$tokens->consume($userId, $boardNotice, $boardToken, $scope, 8),
-        'ссылка предыдущей версии отклоняется');
+    foreach ($boardTokens as $channel => $secret) {
+        deliveryActionAssert($tokens->inspect($userId, $secret, $scope, 8) === null
+            && !$tokens->consume($userId, $boardNotice, $secret, $scope, 8),
+            'командная ссылка предыдущей версии отклоняется: ' . $channel);
+    }
     $racingToken = $tokens->issueForBoardTask($userId, $boardNotice);
     deliveryActionAssert(is_string($racingToken) && $tokens->consume($userId, $boardNotice, $racingToken, $scope, 8),
         'актуальный токен погашается');
