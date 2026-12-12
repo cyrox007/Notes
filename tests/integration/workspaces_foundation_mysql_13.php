@@ -430,18 +430,21 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             echo "[OK] Квоты записи четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
 
             // Изолированная БД стенда: проверяем отказ каждого звена API и восстановление.
-            $diagnosticKey = $keys->issue(1, 'Ключ для проверки отказа БД', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
-            foreach (['task_api_tokens', 'task_api_rate_buckets', 'task_api_access_log'] as $table) {
+            $withoutTable = static function (string $table, callable $operation) use ($pdo, $prefix): void {
                 $active = $prefix . $table;
                 $offline = $active . '_offline';
                 $pdo->exec("RENAME TABLE `$active` TO `$offline`");
                 try {
-                    $failure = $call(503, 'GET', $roleWorkspace, bearer: $diagnosticKey['token'], base: $external);
-                    wsAssert($failure === ['error' => 'service_unavailable'],
-                        'При отказе БД не возвращаются данные или подробности исключения');
+                    wsAssert($operation() === ['error' => 'service_unavailable'],
+                        'При отказе БД не возвращаются данные или подробности исключения: ' . $table);
                 } finally {
                     $pdo->exec("RENAME TABLE `$offline` TO `$active`");
                 }
+            };
+            $diagnosticKey = $keys->issue(1, 'Ключ для проверки отказа БД', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
+            foreach (['task_api_tokens', 'task_api_rate_buckets', 'task_api_access_log'] as $table) {
+                $withoutTable($table, fn () => $call(503, 'GET', $roleWorkspace,
+                    bearer: $diagnosticKey['token'], base: $external));
             }
             $faultLog = (string) file_get_contents($serviceLog);
             $faults = array_filter(array_map(
@@ -452,6 +455,83 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 && !str_contains($faultLog, 'SQLSTATE'), 'Журнал отказов должен быть доступен без ключей и SQL-деталей');
             $call(200, 'GET', $roleWorkspace, bearer: $diagnosticKey['token'], base: $external);
             $keys->revoke(1, $diagnosticKey['id']);
+
+            // Запись: отказ ключа/квоты до команды, отказ аудита после фиксации квитанции.
+            $faultUid = bin2hex(random_bytes(16));
+            $faultWorkspace = $pdo->prepare('SELECT owner_user_id,version,lifecycle_state FROM project_workspaces WHERE uid=?');
+            $faultMembers = $pdo->prepare('SELECT user_id,role FROM project_workspace_members WHERE workspace_uid=? ORDER BY user_id');
+            $faultReceipt = $pdo->prepare("SELECT status,result_version,response_json FROM mutation_commands
+                WHERE actor_key='user:1' AND command_id=?");
+            $snapshot = static function () use ($faultUid, $faultWorkspace, $faultMembers): array {
+                $faultWorkspace->execute([$faultUid]);
+                $faultMembers->execute([$faultUid]);
+                return [$faultWorkspace->fetch(PDO::FETCH_ASSOC), $faultMembers->fetchAll(PDO::FETCH_ASSOC)];
+            };
+            $faultTokens = [];
+            $faultScopes = [];
+            foreach ($quotaCases as [$scope, $method, $path, $payload, $status, $receiptFields]) {
+                $path = str_replace($quotaUid, $faultUid, $path);
+                $payload['command_id'] = str_replace('http-quota-', 'http-fault-', $payload['command_id']);
+                if (isset($payload['uid'])) {
+                    $payload['uid'] = $faultUid;
+                    $payload['name'] = 'Проверка отказа БД';
+                }
+                $key = $keys->issue(1, 'Диагностика записи ' . $scope, 1, $scope);
+                $faultTokens[] = $key['token'];
+                $faultScopes[$scope] = 3;
+                $fail = fn () => $call(503, $method, $path, payload: $payload,
+                    bearer: $key['token'], base: $external);
+                $before = $snapshot();
+                foreach (['task_api_tokens', 'task_api_rate_buckets'] as $table) {
+                    $withoutTable($table, $fail);
+                    $faultReceipt->execute([$payload['command_id']]);
+                    wsAssert($faultReceipt->fetch(PDO::FETCH_ASSOC) === false && $snapshot() === $before,
+                        'Отказ до команды создал квитанцию или изменил объект: ' . $scope);
+                }
+                $withoutTable('task_api_access_log', $fail);
+                $expected = ['success' => true, 'uid' => $faultUid] + $receiptFields;
+                $faultReceipt->execute([$payload['command_id']]);
+                $saved = $faultReceipt->fetch(PDO::FETCH_ASSOC);
+                wsAssert(is_array($saved) && $saved['status'] === \Core\MutationCommandStore::STATUS_APPLIED
+                    && (int) $saved['result_version'] === $receiptFields['version']
+                    && json_decode($saved['response_json'], true, 512, JSON_THROW_ON_ERROR) == $expected,
+                    'При отказе аудита потеряна совершённая команда: ' . $scope);
+                $committed = $snapshot();
+                wsAssert(is_array($committed[0]) && (int) $committed[0]['owner_user_id'] === 1
+                    && (int) $committed[0]['version'] === $receiptFields['version']
+                    && $committed[0]['lifecycle_state'] === ($receiptFields['state'] ?? 'active'),
+                    'Неверное состояние после отказа аудита: ' . $scope);
+                if ($scope === $memberScope) {
+                    wsAssert(count($committed[1]) === 1 && (int) $committed[1][0]['user_id'] === 2
+                        && $committed[1][0]['role'] === 'viewer', 'Членство не зафиксировано при отказе аудита');
+                }
+                $retry = $call(200, $method, $path, payload: $payload, bearer: $key['token'], base: $external);
+                wsAssert($retry == (['api_version' => 'v1'] + $expected + ['replayed' => true])
+                    && $snapshot() === $committed, 'Повтор после 503 изменил уже совершённую команду: ' . $scope);
+                $faultReceipt->execute([$payload['command_id']]);
+                wsAssert($faultReceipt->fetch(PDO::FETCH_ASSOC) === $saved, 'Повтор изменил сохранённую квитанцию: ' . $scope);
+                $quotaAudit->execute([$key['id'], $scope]);
+                wsAssert(array_map('intval', $quotaAudit->fetchAll(PDO::FETCH_COLUMN)) === [200],
+                    'После восстановления аудит должен содержать один успешный повтор: ' . $scope);
+                $keys->revoke(1, $key['id']);
+            }
+            $faultLog = (string) file_get_contents($serviceLog);
+            $commandFaults = array_filter(array_map(
+                static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR),
+                explode("\n", trim($faultLog))
+            ), static fn (array $entry): bool => $entry['event'] === 'api.scoped_command.database_unavailable');
+            $actualScopes = [];
+            foreach ($commandFaults as $entry) {
+                $scope = $entry['context']['scope'] ?? '';
+                $actualScopes[$scope] = ($actualScopes[$scope] ?? 0) + 1;
+                wsAssert($entry['component'] === 'scoped-api-command', 'Неверный компонент диагностики записи');
+            }
+            wsAssert($actualScopes == $faultScopes && !str_contains($faultLog, 'SQLSTATE'),
+                'Диагностика должна различать области команд без SQL-деталей');
+            foreach ($faultTokens as $secret) {
+                wsAssert(!str_contains($faultLog, $secret), 'Секрет ключа попал в журнал диагностики');
+            }
+            echo "[OK] Отказ БД и безопасный повтор четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
 
             $keys->revoke(1, $reader['id']);
             $call(401, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
