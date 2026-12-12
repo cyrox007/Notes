@@ -14,14 +14,25 @@ final class WorkspaceApiController
 {
     public function create(Request $request): void
     {
-        $this->run(function (WorkspaceService $service) use ($request): array {
-            $input = $this->command($request, ['uid', 'name', 'command_id']);
-            if (!is_string($input['uid']) || !is_string($input['name'])) {
-                throw new InvalidArgumentException('Некорректные данные пространства');
-            }
+        $this->run(fn (WorkspaceService $service): array =>
+            $this->createCommand($service, $request, (int) $request->session('user_id')), 201);
+    }
 
-            return $service->create((int) $request->session('user_id'), $input['uid'], $input['name'], $input['command_id']);
-        }, 201);
+    /** Внешнее создание от имени владельца Bearer-ключа, без выбора другого владельца. */
+    public function createExternal(Request $request): void
+    {
+        ScopedApiRead::runCommand($request, ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE,
+            fn (int $actor): array => $this->createCommand(new WorkspaceService(), $request, $actor), 201);
+    }
+
+    private function createCommand(WorkspaceService $service, Request $request, int $actor): array
+    {
+        $input = $this->command($request, ['uid', 'name', 'command_id']);
+        if (!is_string($input['uid']) || !is_string($input['name'])) {
+            throw new InvalidArgumentException('Некорректные данные пространства');
+        }
+
+        return $service->create($actor, $input['uid'], $input['name'], $input['command_id']);
     }
 
     public function show(Request $request, string $uid): void
