@@ -72,6 +72,8 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 'WORKSPACE_HTTP_TEST' => '1', 'WORKSPACE_HTTP_WORK_ROLES' => $workRoles ? '1' : '0', 'BASE_PATH' => '/notes-test/', 'DBDRIVER' => 'mysql',
                 'DBNAME' => $name, 'DBUSER' => $user, 'DBPASS' => $pass, 'DBPREFIX' => $prefix,
                 'SERVICE_LOG_PATH' => $serviceLog,
+                'RATE_LIMIT_STORAGE_PATH' => $dir, 'API_V1_CREDENTIAL_ATTEMPTS_PER_MINUTE' => '600',
+                'TRUSTED_PROXY_IPS' => '',
                 'DBHOST' => getenv('TEST_DB_HOST') ?: '127.0.0.1', 'DBPORT' => getenv('TEST_DB_PORT') ?: '3306',
             ]));
         wsAssert(is_resource($process), 'Не удалось запустить HTTP-сервер');
@@ -536,6 +538,61 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             }
             echo "[OK] Отказ БД и безопасный повтор четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
 
+            // Общий бюджет предъявления ключей действует до проверки токена и не зависит от маршрута.
+            $credentialFiles = glob($dir . '/rate-limit/api-v1-credential-*.json') ?: [];
+            wsAssert(count($credentialFiles) === 1, 'Маршруты должны использовать единый счётчик клиента');
+            $credentialFile = $credentialFiles[0];
+            // Оставляем четыре обращения из 600; штатный HTTP-ограничитель расходует остаток.
+            wsAssert(file_put_contents($credentialFile, json_encode(['started_at' => time(), 'count' => 596],
+                JSON_THROW_ON_ERROR), LOCK_EX) !== false, 'Не удалось подготовить границу общего бюджета');
+            $probeUid = bin2hex(random_bytes(16));
+            $probeSnapshot = $snapshot();
+            $probeQuota = $pdo->prepare('SELECT COUNT(*) FROM task_api_rate_buckets WHERE token_id=?');
+            $probeToken = $pdo->prepare('SELECT last_used_at FROM task_api_tokens WHERE id=?');
+            $probeKeys = [];
+            try {
+                foreach ($quotaCases as [$scope, $method, $path, $payload]) {
+                    $path = str_replace($quotaUid, $faultUid, $path);
+                    $payload['command_id'] = str_replace('http-quota-', 'http-credential-', $payload['command_id']);
+                    if (isset($payload['uid'])) {
+                        $payload['uid'] = $probeUid;
+                    } else {
+                        $payload['expected_version'] = 4;
+                    }
+                    $key = $keys->issue(1, 'Контроль общего бюджета ' . $scope, 1, $scope);
+                    $probeKeys[] = [$key, $scope, $method, $path, $payload];
+                    $invalid = $call(401, $method, $path, payload: $payload,
+                        bearer: bin2hex(random_bytes(32)), base: $external);
+                    wsAssert($invalid === ['error' => 'invalid_token'], 'Неверный ответ до исчерпания общего бюджета: ' . $scope);
+                }
+                foreach ($probeKeys as [$key, $scope, $method, $path, $payload]) {
+                    $blocked = $call(429, $method, $path, payload: $payload, bearer: $key['token'], base: $external);
+                    wsAssert($blocked === ['error' => 'rate_limited'], 'Общий бюджет обходится сменой маршрута: ' . $scope);
+                    $probeToken->execute([$key['id']]);
+                    wsAssert($probeToken->fetchColumn() === null, 'Отклонённый ключ прошёл авторизацию: ' . $scope);
+                    $probeQuota->execute([$key['id']]);
+                    wsAssert((int) $probeQuota->fetchColumn() === 0, 'Общий отказ расходует личную квоту: ' . $scope);
+                    $quotaAudit->execute([$key['id'], $scope]);
+                    wsAssert($quotaAudit->fetchAll(PDO::FETCH_COLUMN) === [], 'Отклонение до авторизации попало в аудит ключа');
+                    $faultReceipt->execute([$payload['command_id']]);
+                    wsAssert($faultReceipt->fetch(PDO::FETCH_ASSOC) === false, 'Отклонение создало квитанцию: ' . $scope);
+                }
+                $probeState = json_decode((string) file_get_contents($credentialFile), true, 512, JSON_THROW_ON_ERROR);
+                wsAssert($probeState['count'] === 604
+                    && count(glob($dir . '/rate-limit/api-v1-credential-*.json') ?: []) === 1,
+                    'Обращения четырёх маршрутов не расходуют единый бюджет');
+                $faultWorkspace->execute([$probeUid]);
+                wsAssert($faultWorkspace->fetch(PDO::FETCH_ASSOC) === false && $snapshot() === $probeSnapshot,
+                    'Отклонение до авторизации изменило рабочие пространства');
+            } finally {
+                foreach ($probeKeys as [$key]) {
+                    $keys->revoke(1, $key['id']);
+                }
+                // Другие сценарии не должны наследовать искусственно исчерпанный бюджет.
+                unlink($credentialFile);
+            }
+            echo "[OK] Общий бюджет предъявления ключей четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
+
             $keys->revoke(1, $reader['id']);
             $call(401, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
             $keys->revoke(4, $outsider['id']);
@@ -810,6 +867,10 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         if (is_resource($process)) {
             proc_terminate($process);
             proc_close($process);
+        }
+        if (is_dir($dir . '/rate-limit')) {
+            foreach (glob($dir . '/rate-limit/*') ?: [] as $file) unlink($file);
+            rmdir($dir . '/rate-limit');
         }
         foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
         rmdir($dir);
