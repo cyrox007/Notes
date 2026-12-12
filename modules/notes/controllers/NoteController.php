@@ -10,6 +10,7 @@ use App\Services\ListQuery;
 use App\Services\PermissionService;
 use Core\Controller;
 use Core\DatabaseManager;
+use Core\ORM;
 use Core\Request;
 use Core\Router;
 use Core\ScopedApiRead;
@@ -165,15 +166,14 @@ final class NoteController extends Controller
             return;
         }
 
-        if ((int) $note['is_encrypted'] === 1) {
-            try {
-                $note['content'] = CryptMethods::decrypt((string) $note['content'], (string) $note['uid']);
-            } catch (\Throwable $e) {
-                error_log('Note decrypt failed for ' . $uid . ': ' . $e->getMessage());
-                http_response_code(500);
-                echo 'Содержимое заметки временно недоступно';
-                return;
-            }
+        try {
+            $note['revision'] = $this->textRevision($note);
+            $note['content'] = $this->readText($note);
+        } catch (\Throwable $e) {
+            error_log('Note decrypt failed for ' . $uid . ': ' . $e->getMessage());
+            http_response_code(500);
+            echo 'Содержимое заметки временно недоступно';
+            return;
         }
 
         $attachments = $db->fetchAll(
@@ -213,49 +213,96 @@ final class NoteController extends Controller
         ]);
     }
 
+    /** Включаем зашифрованное состояние, а не только время с точностью до секунды. */
+    private function textRevision(#[\SensitiveParameter] array $note): string
+    {
+        return CryptMethods::revisionToken(serialize([
+            'notes:text', (int) $note['id'], (string) $note['uid'], (int) $note['user_id'],
+            (string) $note['notename'], (string) $note['content'], (string) $note['content_type'],
+            (int) $note['is_encrypted'], (string) $note['updated_note'],
+        ]));
+    }
+
+    private function readText(#[\SensitiveParameter] array $note): string
+    {
+        return (int) $note['is_encrypted'] === 1
+            ? CryptMethods::decrypt((string) $note['content'], (string) $note['uid'])
+            : (string) $note['content'];
+    }
+
     public function update(Request $request, string $uid): void
     {
         $ajax = $this->expectsJsonResponse($request);
         $user = $this->currentUser($request);
         $db = DatabaseManager::getInstance();
-        $note = $db->fetchOne(
-            'SELECT id,uid FROM notes
-             WHERE uid = :uid AND user_id = :user_id AND is_deleted = 0
-             LIMIT 1',
-            [':uid' => $uid, ':user_id' => (int) $user->id]
-        );
-        if (!$note) {
-            if ($ajax) {
-                $this->respondJsonError('Заметка не найдена или недоступна', 404);
-                return;
-            }
-            Router::getInstance()->redirect('notes', 'name');
-            return;
-        }
+        $revision = (string) $request->post('revision', '');
 
         try {
             $name = $this->noteName((string) $request->post('notename', ''));
             $content = (string) $request->post('content', '');
             $this->assertContentLength($content);
-            $encrypted = CryptMethods::encrypt($content, (string) $note['uid']);
-            $updatedAt = date('Y-m-d H:i:s');
+            $noteQuery = ORM::fromTable(
+                $db, 'notes', 'n', 'n.id', 'n.uid', 'n.user_id', 'n.notename', 'n.content',
+                'n.content_type', 'n.is_encrypted', 'n.updated_note'
+            )->where('n.uid', '=', $uid)->where('n.user_id', '=', (int) $user->id)
+                ->where('n.is_deleted', '=', 0);
+            if (!$db->beginTransaction()) {
+                throw new RuntimeException('Не удалось начать сохранение заметки');
+            }
 
-            $db->execute(
-                'UPDATE notes
-                 SET notename = :notename,
-                     content = :content,
-                     content_type = "text",
-                     is_encrypted = 1,
-                     updated_note = :updated_note
-                 WHERE id = :id AND user_id = :user_id AND is_deleted = 0',
-                [
-                    ':notename' => $name,
-                    ':content' => $encrypted,
-                    ':updated_note' => $updatedAt,
-                    ':id' => (int) $note['id'],
-                    ':user_id' => (int) $user->id,
-                ]
-            );
+            try {
+                $note = $noteQuery->firstRowForUpdate();
+                if ($note === null) {
+                    $db->endTransaction(false);
+                    if ($ajax) {
+                        $this->respondJsonError('Заметка не найдена или недоступна', 404);
+                        return;
+                    }
+                    Router::getInstance()->redirect('notes', 'name');
+                    return;
+                }
+
+                $currentRevision = $this->textRevision($note);
+                if (!hash_equals($currentRevision, $revision)) {
+                    $db->endTransaction(false);
+                    if ($ajax) {
+                        $currentContent = $this->readText($note);
+                        header('Cache-Control: no-store');
+                        http_response_code(409);
+                        $this->responseJson([
+                            'success' => false,
+                            'code' => 'version_conflict',
+                            'error' => 'Сохранена другая версия заметки. Ваша правка не сохранена.',
+                            'current' => [
+                                'revision' => $currentRevision,
+                                'notename' => (string) $note['notename'],
+                                'content' => $currentContent,
+                                'updated_note' => (string) $note['updated_note'],
+                            ],
+                        ]);
+                    } else {
+                        http_response_code(409);
+                        header('Cache-Control: no-store');
+                        echo 'Сохранена другая версия заметки. Вернитесь в редактор и сравните правки.';
+                    }
+                    return;
+                }
+
+                $updated = [
+                    'notename' => $name,
+                    'content' => CryptMethods::encrypt($content, (string) $note['uid']),
+                    'content_type' => 'text',
+                    'is_encrypted' => 1,
+                    'updated_note' => date('Y-m-d H:i:s'),
+                ];
+                $newRevision = $this->textRevision(array_replace($note, $updated));
+                if ($noteQuery->updateMatchingRows($updated) !== 1) {
+                    throw new RuntimeException('Не удалось обновить заметку');
+                }
+                $db->endTransaction();
+            } finally {
+                $db->endTransaction(false);
+            }
         } catch (InvalidArgumentException $e) {
             if (!$ajax) throw $e;
             $this->respondJsonError($e->getMessage(), 422);
@@ -275,7 +322,8 @@ final class NoteController extends Controller
                 'note' => [
                     'uid' => (string) $note['uid'],
                     'notename' => $name,
-                    'updated_note' => $updatedAt,
+                    'updated_note' => $updated['updated_note'],
+                    'revision' => $newRevision,
                 ],
             ]);
             return;

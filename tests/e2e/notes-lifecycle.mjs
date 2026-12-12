@@ -22,7 +22,7 @@ const browserErrors = [];
 const escapedRequests = [];
 const unexpectedHttpErrors = [];
 
-function instrumentPage(page, { allow404 = () => false } = {}) {
+function instrumentPage(page, { allow404 = () => false, allowConflict = () => false } = {}) {
   page.on('pageerror', (error) => browserErrors.push(error));
   page.on('request', (request) => {
     const url = new URL(request.url());
@@ -32,7 +32,8 @@ function instrumentPage(page, { allow404 = () => false } = {}) {
   });
   page.on('response', (response) => {
     const url = new URL(response.url());
-    if (url.origin !== origin || response.status() < 400 || allow404(url, response)) return;
+    if (url.origin !== origin || response.status() < 400 || allow404(url, response)
+      || (response.status() === 409 && allowConflict(url, response))) return;
     unexpectedHttpErrors.push(`${response.status()} ${url.pathname}`);
   });
 }
@@ -82,7 +83,8 @@ async function acceptNextDialog(page, expectedText) {
 try {
   const ownerContext = await browser.newContext();
   const ownerPage = await ownerContext.newPage();
-  instrumentPage(ownerPage);
+  let conflictPath = '';
+  instrumentPage(ownerPage, { allowConflict: (url, response) => url.pathname === conflictPath && response.request().method() === 'POST' });
   await login(ownerPage);
 
   const stamp = Date.now();
@@ -111,6 +113,7 @@ try {
   const updateAction = await ownerPage.locator('.note__edit').getAttribute('action');
   if (!updateAction) throw new Error('У формы редактирования отсутствует маршрут сохранения');
   const updatePath = new URL(updateAction, editUrl).pathname;
+  conflictPath = updatePath;
 
   await ownerPage.locator('.note__edit input[name="notename"]').fill(updatedName);
   await ownerPage.locator('.note__edit textarea[name="content"]').fill(updatedContent);
@@ -135,6 +138,71 @@ try {
   if (ownerPage.url() !== editUrl) {
     throw new Error(`AJAX-сохранение изменило URL редактора: ${ownerPage.url()}`);
   }
+
+  // Две независимые сессии того же владельца, без подмены ответа сервера.
+  const secondContext = await browser.newContext();
+  const secondPage = await secondContext.newPage();
+  await login(secondPage);
+  await secondPage.goto(editUrl);
+  const textBox = (page) => page.locator('.note__edit textarea[name="content"]');
+  const saveButton = (page) => page.getByRole('button', { name: 'Сохранить текст', exact: true });
+  const isSave = (request) => new URL(request.url()).pathname === updatePath && request.method() === 'POST';
+  const saveText = (page, button = saveButton(page)) => Promise.all([
+    page.waitForResponse((response) => isSave(response.request())), button.press('Enter'),
+  ]).then(([response]) => response);
+  let ownerWrites = 0;
+  ownerPage.on('request', (request) => { if (isSave(request)) ownerWrites++; });
+  const conflictHeading = ownerPage.getByRole('heading', { name: 'Заметка изменилась в другой вкладке' });
+  const serverText = ownerPage.getByRole('textbox', { name: 'Текст на сервере' });
+  const ownerDraft = 'Правка без сети ' + stamp;
+  const remoteText = 'Сохранено в другой вкладке ' + stamp;
+  await ownerPage.setViewportSize({ width: 320, height: 800 });
+  await ownerContext.setOffline(true);
+  await textBox(ownerPage).fill(ownerDraft);
+  await Promise.all([ownerPage.waitForEvent('requestfailed', { predicate: isSave }), saveButton(ownerPage).press('Enter')]);
+  await ownerPage.locator('.note__edit').getByRole('alert').filter({ hasText: 'Не удалось связаться с сервером' }).waitFor();
+  await textBox(secondPage).fill(remoteText);
+  if ((await saveText(secondPage)).status() !== 200) throw new Error('Вторая вкладка не сохранила версию');
+  await ownerContext.setOffline(false);
+  if (ownerWrites !== 1) throw new Error('Заметка отправилась без действия пользователя');
+  const conflictResponse = await saveText(ownerPage);
+  if (conflictResponse.status() !== 409 || (await conflictResponse.json()).code !== 'version_conflict') {
+    throw new Error('Устаревшая версия заметки должна быть отклонена');
+  }
+  await conflictHeading.waitFor();
+  const checks = {
+    focused: await conflictHeading.evaluate((element) => document.activeElement === element),
+    localPreserved: (await textBox(ownerPage).inputValue()) === ownerDraft,
+    remoteDisplayed: (await serverText.inputValue()) === remoteText,
+    ordinarySaveDisabled: !await saveButton(ownerPage).isEnabled(),
+    panelFits: await ownerPage.locator('[data-note-conflict]').evaluate((panel) => panel.scrollWidth <= panel.clientWidth + 1),
+  };
+  if (!Object.values(checks).every(Boolean)) throw new Error('Состояние конфликта: ' + JSON.stringify(checks));
+  await secondPage.reload();
+  if ((await textBox(secondPage).inputValue()) !== remoteText) throw new Error('Конфликт изменил версию на сервере');
+
+  // Выбор версии сервера не отправляет запись. Затем проверяем второй выбор.
+  await ownerPage.getByRole('button', { name: 'Оставить версию с сервера' }).press('Enter');
+  await conflictHeading.waitFor({ state: 'hidden' });
+  if (ownerWrites !== 2 || (await textBox(ownerPage).inputValue()) !== remoteText) {
+    throw new Error('Чтение выбранной версии не должно отправлять запись');
+  }
+  const newerText = 'Ещё одна правка с сервера ' + stamp;
+  await textBox(secondPage).fill(newerText);
+  if ((await saveText(secondPage)).status() !== 200) throw new Error('Не сохранена следующая версия');
+  await textBox(ownerPage).fill(updatedContent);
+  if ((await saveText(ownerPage)).status() !== 409) throw new Error('Второй конфликт не обнаружен');
+  await conflictHeading.waitFor();
+  const keepDraft = ownerPage.getByRole('button', { name: 'Сохранить мой текст' });
+  if ((await saveText(ownerPage, keepDraft)).status() !== 200) throw new Error('Явный выбор локальной версии не сохранён');
+  await conflictHeading.waitFor({ state: 'hidden' });
+  await ownerPage.getByText('Все изменения сохранены на сервере', { exact: true }).waitFor();
+  if (ownerWrites !== 4 || (await saveEditorRoot.getAttribute('data-ajax-sentinel')) !== saveSentinel) {
+    throw new Error('Сравнение версий вызвало повторную запись или перезагрузку');
+  }
+  console.log('Notes stale revision: offline preserves both versions; both keyboard choices verified without reload.');
+  await secondContext.close();
+  await ownerPage.setViewportSize({ width: 1280, height: 720 });
 
   await ownerPage.reload({ waitUntil: 'domcontentloaded' });
   await assertEditPage(ownerPage, 'after AJAX save reload');
