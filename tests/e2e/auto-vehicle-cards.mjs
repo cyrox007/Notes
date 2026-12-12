@@ -13,6 +13,51 @@ async function login(username, width) {
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
     await Promise.all([page.waitForURL(u => !u.pathname.includes('/auth/login')),
         page.locator('button[type=submit]').first().click()]);
+    if (username === 'auto-e2e-owner') {
+        const scope = page.locator('[data-auto-vehicles]');
+        await page.setViewportSize({width:320,height:900});
+        await page.emulateMedia({reducedMotion:'reduce'});
+        const match = input => input.pathname.replace(/\/$/,'') === '/workspace/api/auto';
+        const retry = scope.getByRole('button',{name:'Повторить загрузку списка'});
+        let reads = 0, release;
+        const held = new Promise(resolve => { release = resolve; });
+        await page.route(match, async route => {
+            if (route.request().method() !== 'GET') return route.continue();
+            reads++;
+            if (reads === 1) return route.abort('failed');
+            if (reads === 2) await held;
+            return route.continue();
+        });
+        try {
+            assert.equal((await page.goto(origin + '/auto/')).status(), 200);
+            await page.evaluate(() => { window.__autoListDocument = true; });
+            await retry.waitFor({timeout:3500});
+            assert.match(await scope.locator('[data-auto-list-status]').textContent(), /Не удалось загрузить список машин/);
+            assert.equal(reads, 1, 'Нельзя повторять первый запрос автоматически');
+            const retryStarted = page.waitForRequest(r => r.method() === 'GET' && match(new URL(r.url())), {timeout:8000});
+            await retry.press('Enter');
+            await page.waitForFunction(() => document.querySelector('[data-auto-list-retry]').disabled
+                && document.querySelector('[data-auto-list]').getAttribute('aria-busy') === 'true');
+            await retryStarted;
+            await page.keyboard.press('Enter');
+            assert.equal(reads, 2, 'Повторное нажатие не должно дублировать GET');
+            release();
+            await retry.waitFor({state:'hidden',timeout:8000});
+            await scope.locator('[data-auto-list]').getByText('Нет активных машин.',{exact:true}).waitFor();
+            assert.equal(await scope.locator('[data-auto-list]').getAttribute('aria-busy'), 'false');
+            assert.equal(await scope.locator('[data-auto-list-status]').textContent(), '');
+            assert.equal(await scope.locator('[data-auto-list]').evaluate(element => element === document.activeElement), true);
+            assert.equal(await page.evaluate(() => window.__autoListDocument), true);
+            assert.equal(reads, 2);
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth+2));
+            console.log('Авто: первый GET оборван, один повтор с клавиатуры восстановил список без перезагрузки');
+        } finally {
+            release();
+            await page.unroute(match);
+        }
+        await page.setViewportSize({width,height:900});
+        return page;
+    }
     assert.equal((await page.goto(origin + '/auto/')).status(), 200);
     return page;
 }

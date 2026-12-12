@@ -770,13 +770,50 @@ window.wspace.page.register('modules/auto/assets/vehicles.js', (scope) => {
     scope.listen(historyMore, 'click', () => {
         if (selected && historyCursor) void show(selected.vehicle.uid, historyCursor).catch(e => notify(e.message));
     });
-    scope.listen(archive, 'change', () => void load().catch(e => notify(e.message)));
+    const listStatus = find('list-status'), retryList = find('list-retry');
+    const fromReminder = new URLSearchParams(location.search).get('vehicle') || '';
+    let reminderVehicle = /^[a-f0-9]{32}$/.test(fromReminder) ? fromReminder : '';
+    let refreshingList = false;
+
+    async function refreshList() {
+        if (refreshingList) return;
+        const restoreFocus = document.activeElement === retryList;
+        refreshingList = archive.disabled = retryList.disabled = true;
+        list.setAttribute('aria-busy','true');
+        listStatus.textContent = 'Загружаем машины…';
+        try {
+            await load();
+            if (scope.disposed) return;
+            listStatus.textContent = '';
+            retryList.hidden = true;
+        } catch (error) {
+            if (scope.disposed || error.name === 'AbortError') return;
+            listStatus.textContent = 'Не удалось загрузить список машин.';
+            retryList.hidden = false;
+            return;
+        } finally {
+            refreshingList = archive.disabled = retryList.disabled = false;
+            list.setAttribute('aria-busy','false');
+            if (restoreFocus && root.isConnected && !scope.disposed
+                && (document.activeElement === document.body || document.activeElement === retryList)) {
+                (retryList.hidden ? list : retryList).focus({preventScroll: true});
+            }
+        }
+        if (reminderVehicle) {
+            const uid = reminderVehicle;
+            reminderVehicle = '';
+            await show(uid).catch(e => { if (!scope.disposed) notify(e.message); });
+        }
+    }
+
+    scope.listen(archive, 'change', () => {
+        reminderVehicle = '';
+        list.replaceChildren();
+        more.hidden = true;
+        void refreshList();
+    });
+    scope.listen(retryList, 'click', () => void refreshList());
     scope.listen(more, 'click', () => void load(true).catch(e => notify(e.message)));
     find('create').querySelector('fieldset').disabled = false;
-    notify('Загружаем машины…');
-    const fromReminder = new URLSearchParams(location.search).get('vehicle') || '';
-    void load().then(async () => {
-        if (/^[a-f0-9]{32}$/.test(fromReminder)) await show(fromReminder);
-        notify('');
-    }).catch(e => notify(e.message));
+    void refreshList();
 });
