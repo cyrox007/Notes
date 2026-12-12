@@ -18,15 +18,15 @@ final class ScopedApiRead
     }
 
     /** @param callable(int):array<string,mixed> $command */
-    public static function runCommand(Request $request, string $scope, callable $command): void
+    public static function runCommand(Request $request, string $scope, callable $command, int $successStatus = 200): void
     {
-        self::runScoped($request, $scope, $command, true);
+        self::runScoped($request, $scope, $command, true, $successStatus);
     }
 
-    private static function runScoped(Request $request, string $scope, callable $operation, bool $command): void
+    private static function runScoped(Request $request, string $scope, callable $operation, bool $command, int $successStatus = 200): void
     {
         try {
-            self::runWithProviders($request, $scope, $operation, $command);
+            self::runWithProviders($request, $scope, $operation, $command, $successStatus);
         } catch (PDOException) {
             ServiceLog::emit($command ? 'api.scoped_command.database_unavailable' : 'api.scoped_read.database_unavailable',
                 'error', $command ? 'scoped-api-command' : 'scoped-api-read', ['scope' => $scope]);
@@ -35,7 +35,7 @@ final class ScopedApiRead
     }
 
     /** @param callable(int):array<string,mixed> $operation */
-    private static function runWithProviders(Request $request, string $scope, callable $operation, bool $command): void
+    private static function runWithProviders(Request $request, string $scope, callable $operation, bool $command, int $successStatus = 200): void
     {
         $authorization = $request->server('HTTP_AUTHORIZATION', '');
         $authorization = is_string($authorization) ? trim($authorization) : '';
@@ -71,7 +71,11 @@ final class ScopedApiRead
 
         try {
             $result = ['api_version' => 'v1'] + $operation($actor);
-            $status = $command && ($result['error'] ?? null) === 'version_conflict' ? 409 : 200;
+            $status = match (true) {
+                $command && ($result['error'] ?? null) === 'version_conflict' => 409,
+                $command && ($result['replayed'] ?? false) === true => 200,
+                default => $successStatus,
+            };
         } catch (InvalidArgumentException $error) {
             $status = 422;
             $result = ['error' => $command ? 'invalid_command' : 'invalid_parameter', 'message' => $error->getMessage()];
