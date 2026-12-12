@@ -548,7 +548,6 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $probeUid = bin2hex(random_bytes(16));
             $probeSnapshot = $snapshot();
             $probeQuota = $pdo->prepare('SELECT COUNT(*) FROM task_api_rate_buckets WHERE token_id=?');
-            $probeToken = $pdo->prepare('SELECT last_used_at FROM task_api_tokens WHERE id=?');
             $probeKeys = [];
             try {
                 foreach ($quotaCases as [$scope, $method, $path, $payload]) {
@@ -562,14 +561,22 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                     $key = $keys->issue(1, 'Контроль общего бюджета ' . $scope, 1, $scope);
                     $probeKeys[] = [$key, $scope, $method, $path, $payload];
                     $invalid = $call(401, $method, $path, payload: $payload,
-                        bearer: bin2hex(random_bytes(32)), base: $external);
+                        bearer: 'ntk1_' . bin2hex(random_bytes(32)), base: $external);
                     wsAssert($invalid === ['error' => 'invalid_token'], 'Неверный ответ до исчерпания общего бюджета: ' . $scope);
                 }
+                // Даже недоступность таблицы ключей не меняет 429: отказ происходит до авторизации.
+                $active = $prefix . 'task_api_tokens';
+                $offline = $active . '_offline';
+                $pdo->exec("RENAME TABLE `$active` TO `$offline`");
+                try {
+                    foreach ($probeKeys as [$key, $scope, $method, $path, $payload]) {
+                        $blocked = $call(429, $method, $path, payload: $payload, bearer: $key['token'], base: $external);
+                        wsAssert($blocked === ['error' => 'rate_limited'], 'Общий бюджет обходится сменой маршрута: ' . $scope);
+                    }
+                } finally {
+                    $pdo->exec("RENAME TABLE `$offline` TO `$active`");
+                }
                 foreach ($probeKeys as [$key, $scope, $method, $path, $payload]) {
-                    $blocked = $call(429, $method, $path, payload: $payload, bearer: $key['token'], base: $external);
-                    wsAssert($blocked === ['error' => 'rate_limited'], 'Общий бюджет обходится сменой маршрута: ' . $scope);
-                    $probeToken->execute([$key['id']]);
-                    wsAssert($probeToken->fetchColumn() === null, 'Отклонённый ключ прошёл авторизацию: ' . $scope);
                     $probeQuota->execute([$key['id']]);
                     wsAssert((int) $probeQuota->fetchColumn() === 0, 'Общий отказ расходует личную квоту: ' . $scope);
                     $quotaAudit->execute([$key['id'], $scope]);
