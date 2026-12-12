@@ -157,13 +157,19 @@ try {
   const ownerDraft = 'Правка без сети ' + stamp;
   const remoteText = 'Сохранено в другой вкладке ' + stamp;
   await ownerPage.setViewportSize({ width: 320, height: 800 });
+  const draftStatus = ownerPage.locator('.note-draft-status');
+  const statusText = (message) => draftStatus.and(ownerPage.getByText(message, { exact: true }));
   await ownerContext.setOffline(true);
+  await statusText('Нет подключения. Все изменения сохранены на сервере').waitFor({ timeout: 5000 });
   await textBox(ownerPage).fill(ownerDraft);
+  await statusText('Нет подключения. Есть несохранённые изменения (только в открытом редакторе)').waitFor();
   await Promise.all([ownerPage.waitForEvent('requestfailed', { predicate: isSave }), saveButton(ownerPage).press('Enter')]);
   await ownerPage.locator('.note__edit').getByRole('alert').filter({ hasText: 'Не удалось связаться с сервером' }).waitFor();
   await textBox(secondPage).fill(remoteText);
   if ((await saveText(secondPage)).status() !== 200) throw new Error('Вторая вкладка не сохранила версию');
+  await statusText('Нет подключения. Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
   await ownerContext.setOffline(false);
+  await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
   if (ownerWrites !== 1) throw new Error('Заметка отправилась без действия пользователя');
   const conflictResponse = await saveText(ownerPage);
   if (conflictResponse.status() !== 409 || (await conflictResponse.json()).code !== 'version_conflict') {
