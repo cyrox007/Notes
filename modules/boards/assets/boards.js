@@ -2080,7 +2080,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             return;
         }
         run(async () => {
-            const key = JSON.stringify([action,board?.uid,board?.version,title,fields]);
+            // Повтор копирования той же точки не создаёт вторую копию,
+            // даже если синхронизация уже показала версию после первого запроса.
+            const intentVersion = action === 'checkpoint_copy' ? null : board?.version;
+            const key = JSON.stringify([action,board?.uid,intentVersion,title,fields]);
             if (pending?.key !== key) {
                 const payload = {action,command_id:id(),...fields};
                 if (board) payload.expected_version = board.version;
