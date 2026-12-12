@@ -119,8 +119,13 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
                     body: formData,
                 });
                 const result = await parseJson(response);
-                if (result.code === 'version_conflict') {
-                    current = result.current;
+                const serverSnapshot = result.code === 'version_conflict' ? result.current : null;
+                // После потери ответа сервер может уже хранить именно отправленный текст.
+                const alreadySaved = serverSnapshot !== null
+                    && serverSnapshot.notename === submitted.title
+                    && serverSnapshot.content === submitted.content;
+                if (serverSnapshot !== null && !alreadySaved) {
+                    current = serverSnapshot;
                     serverTitle.textContent = current.notename;
                     serverContent.value = current.content;
                     conflict.hidden = false;
@@ -129,7 +134,7 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
                     conflict.querySelector('h2')?.focus();
                     return;
                 }
-                const note = result.note;
+                const note = alreadySaved ? serverSnapshot : result.note;
                 if (!validRevision(note?.revision)) {
                     throw new Error('Сервер не подтвердил версию заметки. Ваша правка осталась в редакторе.');
                 }
@@ -148,7 +153,7 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
                 feedback?.toast?.(
                     hasNewerChanges
                         ? 'Отправленная версия сохранена. Новые изменения ещё не сохранены.'
-                        : 'Заметка сохранена',
+                        : (alreadySaved ? 'Эта версия уже сохранена на сервере' : 'Заметка сохранена'),
                     'success'
                 );
             } catch (error) {

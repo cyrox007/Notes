@@ -207,6 +207,34 @@ try {
     throw new Error('Сравнение версий вызвало повторную запись или перезагрузку');
   }
   console.log('Notes stale revision: offline preserves both versions; both keyboard choices verified without reload.');
+  // The actual server commits, but the first response is lost before the editor sees it.
+  const lostResponseText = 'Сохранено, но ответ потерян ' + stamp;
+  const lostResponseRoute = (url) => url.pathname === updatePath;
+  let committedResponse;
+  await ownerPage.route(lostResponseRoute, async (route) => {
+    committedResponse = (await route.fetch()).status();
+    await route.abort('failed');
+  }, { times: 1 });
+  await textBox(ownerPage).fill(lostResponseText);
+  await Promise.all([ownerPage.waitForEvent('requestfailed', { predicate: isSave }), saveButton(ownerPage).press('Enter')]);
+  await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
+  if (committedResponse !== 200 || ownerWrites !== 5) throw new Error('Стенд не воспроизвёл сохранение с потерей ответа');
+  await secondPage.reload();
+  if ((await textBox(secondPage).inputValue()) !== lostResponseText) throw new Error('Запись после потери ответа не сохранилась');
+  const sameTextResponse = await saveText(ownerPage);
+  if (sameTextResponse.status() !== 409) throw new Error('Повтор должен получить текущий снимок, а не записать новый');
+  await statusText('Все изменения сохранены на сервере').waitFor({ timeout: 5000 });
+  if (await conflictHeading.isVisible() || ownerWrites !== 6) throw new Error('Совпавший снимок показал конфликт или отправил лишнюю запись');
+  if ((await ownerPage.locator('.note__edit input[name="revision"]').inputValue()) !== (await secondPage.locator('.note__edit input[name="revision"]').inputValue())) {
+    throw new Error('Редактор не принял подтверждённую ревизию');
+  }
+  await textBox(ownerPage).fill(updatedContent);
+  if ((await saveText(ownerPage)).status() !== 200) throw new Error('Новая правка не сохранилась после подтверждения версии');
+  await statusText('Все изменения сохранены на сервере').waitFor();
+  if (ownerWrites !== 7 || (await saveEditorRoot.getAttribute('data-ajax-sentinel')) !== saveSentinel) {
+    throw new Error('Подтверждение версии вызвало повторную запись или перезагрузку');
+  }
+  console.log('Notes lost save response: matching snapshot confirms saved text; real conflicts still require user choice.');
   await secondContext.close();
   await ownerPage.setViewportSize({ width: 1280, height: 720 });
 
