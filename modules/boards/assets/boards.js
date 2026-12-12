@@ -1473,11 +1473,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const threadCreate = find('thread-create');
     const threadReply = find('thread-reply');
     const threadStatus = find('discussion-status');
+    const threadRetry = find('discussion-retry');
     const threadDetail = find('thread-detail');
     const threadToggle = find('thread-toggle');
     const boardUidPattern = /^[a-f0-9]{32}$/;
     let discussionBoard = null, threadListPage = 1, replyPage = 1, activeThread = null, threadEpoch = 0;
-    let pendingDiscussion = null, ignoreDiscussionToggle = false;
+    let pendingDiscussion = null, ignoreDiscussionToggle = false, retryDiscussionRead = null;
 
     function canDiscuss() {
         return selected?.state === 'active' && ['owner','commenter','editor'].includes(selected.access_role);
@@ -1515,6 +1516,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         find('thread-anchor').textContent = '';
         find('thread-state').textContent = '';
         threadStatus.textContent = '';
+        retryDiscussionRead = null;
+        threadRetry.hidden = true;
+        threadRetry.removeAttribute('aria-disabled');
         threadCreate.reset();
         threadReply.reset();
     }
@@ -1551,6 +1555,15 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const board = selected;
         if (!board || !discussions.open) return;
         const epoch = ++threadEpoch;
+        retryDiscussionRead = null;
+        threadRetry.hidden = document.activeElement !== threadRetry;
+        threadRetry.setAttribute('aria-disabled','true');
+        threadStatus.textContent = 'Загрузка обсуждений…';
+        const showReadError = error => {
+            if (error.name === 'AbortError') { threadStatus.textContent = ''; return; }
+            threadStatus.textContent = error.status ? error.message : 'Нет связи. Повторите загрузку обсуждений.';
+            retryDiscussionRead = () => readDiscussions(page,thread,replies);
+        };
         try {
             const [listing, result] = await Promise.all([request(threadUrl(board.uid,page)),
                 thread ? request(threadUrl(board.uid,replies,thread)) : null]);
@@ -1596,11 +1609,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             else if (error.status === 404) {
                 try { await request(root.dataset.showUrl.replace('BOARD_UID',board.uid)); }
                 catch (accessError) {
-                    if (epoch === threadEpoch && selected?.uid===board.uid && [401,403,404].includes(accessError.status)) removeBoardAccess(accessError);
+                    if (scope.disposed || epoch !== threadEpoch || selected?.uid !== board.uid) return;
+                    if ([401,403,404].includes(accessError.status)) removeBoardAccess(accessError);
+                    else showReadError(accessError);
                     return;
                 }
                 if (epoch === threadEpoch && selected?.uid===board.uid) threadStatus.textContent = 'Обсуждение не найдено или недоступно.';
-            } else threadStatus.textContent = error.message || 'Не удалось загрузить обсуждения.';
+            } else showReadError(error);
+        } finally {
+            if (epoch === threadEpoch) {
+                if (!retryDiscussionRead && document.activeElement === threadRetry) discussions.querySelector('summary').focus();
+                threadRetry.hidden = !retryDiscussionRead;
+                threadRetry.removeAttribute('aria-disabled');
+            }
         }
     }
 
@@ -1662,6 +1683,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         }
         readDiscussions(threadListPage,target,1);
     });
+    scope.listen(threadRetry,'click',()=>retryDiscussionRead?.());
     scope.listen(find('thread-prev'),'click',()=>readDiscussions(threadListPage-1));
     scope.listen(find('thread-next'),'click',()=>readDiscussions(threadListPage+1));
     scope.listen(find('reply-prev'),'click',()=>readDiscussions(threadListPage,activeThread?.uid,replyPage-1));

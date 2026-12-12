@@ -1293,7 +1293,39 @@ try {
             console.log('Visual Boards history: owner/editor, attributed metadata, checkpoint and private copy without overwriting; Chromium '+browser.version());
         } else if (testDiscussions) {
             const opened = guestBoards.locator('[data-board-discussions]');
-            await opened.locator('summary').click();
+            const summary = opened.locator('summary');
+            const loadUrl = target => target.pathname.replace(/\/$/,'')===new URL(url).pathname+'/discussions'
+                && !target.searchParams.has('thread');
+            let reads = 0;
+            let releaseRead;
+            const retryGate = new Promise(resolve=>{ releaseRead = resolve; });
+            const intercept = async route=>{
+                if (route.request().method()!=='GET') return route.continue();
+                if (++reads===1) return route.abort('failed');
+                await retryGate;
+                return route.continue();
+            };
+            await guest.route(loadUrl,intercept);
+            try {
+                await summary.press('Enter');
+                await opened.getByText('Нет связи. Повторите загрузку обсуждений.',{exact:true}).waitFor({timeout:5000});
+                const retry = opened.getByRole('button',{name:'Повторить загрузку обсуждений'});
+                assert.equal(reads,1);
+                await retry.press('Enter');
+                await opened.getByText('Загрузка обсуждений…',{exact:true}).waitFor();
+                assert.equal(await retry.getAttribute('aria-disabled'),'true');
+                await retry.press('Enter');
+                releaseRead();
+                await opened.getByText('Обсуждений пока нет.',{exact:true}).waitFor();
+                assert.equal(await retry.isVisible(),false);
+                assert.equal(await summary.evaluate(node=>document.activeElement===node),true);
+                assert.equal(reads,2);
+                assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
+            } finally {
+                releaseRead();
+                await guest.unroute(loadUrl,intercept);
+            }
+            console.log('Boards discussions: first read interrupted, one explicit retry, empty state and keyboard focus restored');
             const creation = opened.locator('[data-board-thread-create]');
             const objects = (await (await page.request.get(url)).json()).objects;
             assert.equal(objects[0].type,'area');
