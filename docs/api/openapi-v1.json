@@ -23,7 +23,7 @@
     },
     {
       "name": "Workspaces",
-      "description": "Чтение метаданных, архивирование и восстановление собственных рабочих пространств."
+      "description": "Создание, чтение метаданных, архивирование и восстановление рабочих пространств в пределах действующих прав."
     },
     {
       "name": "Notes",
@@ -829,6 +829,197 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspaces": {
+      "post": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "createWorkspace",
+        "summary": "Создать своё рабочее пространство",
+        "description": "Область `workspaces.create`. Только Bearer. Требуется текущее право `workspaces.use`. Владелец определяется ключом, UID задаёт клиент. Повтор исходной команды возвращает сохранённую квитанцию (200). Ключ не разрешает читать, архивировать, восстанавливать или изменять участников.",
+        "x-token-scope": "workspaces.create",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "uid",
+                  "name",
+                  "command_id"
+                ],
+                "properties": {
+                  "uid": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{32}$"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "description": "Название после удаления пробелов по краям."
+                  },
+                  "command_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,95}$"
+                  }
+                }
+              },
+              "example": {
+                "uid": "7aea7800b998421d91b2e29a8acd316b",
+                "name": "Проект",
+                "command_id": "workspace-create-001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Сохранённая квитанция первоначального создания.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "version": 1,
+                  "replayed": true
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Создано пространство.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "version": 1
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "UID уже занят собственным пространством другой команды.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "enum": [
+                        "state_conflict"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           },
           "422": {
             "$ref": "#/components/responses/Invalid"
