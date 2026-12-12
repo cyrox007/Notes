@@ -23,7 +23,7 @@
     },
     {
       "name": "Workspaces",
-      "description": "Чтение метаданных рабочих пространств."
+      "description": "Создание, чтение метаданных, архивирование и восстановление рабочих пространств в пределах действующих прав."
     },
     {
       "name": "Notes",
@@ -842,6 +842,197 @@
         }
       }
     },
+    "/api/v1/workspaces": {
+      "post": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "createWorkspace",
+        "summary": "Создать своё рабочее пространство",
+        "description": "Область `workspaces.create`. Только Bearer. Требуется текущее право `workspaces.use`. Владелец определяется ключом, UID задаёт клиент. Повтор исходной команды возвращает сохранённую квитанцию (200). Ключ не разрешает читать, архивировать, восстанавливать или изменять участников.",
+        "x-token-scope": "workspaces.create",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "uid",
+                  "name",
+                  "command_id"
+                ],
+                "properties": {
+                  "uid": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{32}$"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "description": "Название после удаления пробелов по краям."
+                  },
+                  "command_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,95}$"
+                  }
+                }
+              },
+              "example": {
+                "uid": "7aea7800b998421d91b2e29a8acd316b",
+                "name": "Проект",
+                "command_id": "workspace-create-001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Сохранённая квитанция первоначального создания.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "version": 1,
+                  "replayed": true
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Создано пространство.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "enum": [
+                        1
+                      ]
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "version": 1
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "UID уже занят собственным пространством другой команды.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "enum": [
+                        "state_conflict"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/workspaces/{uid}": {
       "get": {
         "tags": [
@@ -890,6 +1081,623 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspaces/{uid}/archive": {
+      "post": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "archiveWorkspace",
+        "summary": "Архивировать своё рабочее пространство",
+        "description": "Область `workspaces.archive`. Только Bearer. Требуются `workspaces.use` и текущее владение. Команда выполняется существующим версионным сервисом; повтор с тем же command_id возвращает сохранённый результат. Не разрешает чтение, восстановление, удаление или управление участниками.",
+        "x-token-scope": "workspaces.archive",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "UID рабочего пространства.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "expected_version",
+                  "command_id"
+                ],
+                "properties": {
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "command_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,95}$"
+                  }
+                }
+              },
+              "example": {
+                "expected_version": 1,
+                "command_id": "workspace-archive-001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Архивирование выполнено или возвращена сохранённая квитанция.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "state",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "archived"
+                      ]
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "state": "archived",
+                  "version": 2
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Конфликт версии или состояния. Повтор квитанции конфликта также возвращает 409.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "api_version",
+                        "success",
+                        "error",
+                        "current_version"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "api_version": {
+                          "type": "string",
+                          "enum": [
+                            "v1"
+                          ]
+                        },
+                        "success": {
+                          "type": "boolean",
+                          "enum": [
+                            false
+                          ]
+                        },
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "version_conflict"
+                          ]
+                        },
+                        "current_version": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "replayed": {
+                          "type": "boolean"
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "error"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "state_conflict"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": false,
+                  "error": "version_conflict",
+                  "current_version": 2
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspaces/{uid}/restore-archive": {
+      "post": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "restoreArchivedWorkspace",
+        "summary": "Восстановить своё рабочее пространство из архива",
+        "description": "Область `workspaces.restore_archive`. Только Bearer. Требуются `workspaces.use` и текущее владение. Разрешён только переход из архива в активное состояние. Повтор с тем же command_id возвращает сохранённый результат. Не разрешает чтение, архивирование, восстановление из корзины или управление участниками.",
+        "x-token-scope": "workspaces.restore_archive",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "UID рабочего пространства.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "expected_version",
+                  "command_id"
+                ],
+                "properties": {
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "command_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,95}$"
+                  }
+                }
+              },
+              "example": {
+                "expected_version": 2,
+                "command_id": "workspace-restore-001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Пространство восстановлено из архива или возвращена сохранённая квитанция.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "state",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "active"
+                      ]
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "state": "active",
+                  "version": 3
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Конфликт версии или состояния. Повтор квитанции конфликта также возвращает 409.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "api_version",
+                        "success",
+                        "error",
+                        "current_version"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "api_version": {
+                          "type": "string",
+                          "enum": [
+                            "v1"
+                          ]
+                        },
+                        "success": {
+                          "type": "boolean",
+                          "enum": [
+                            false
+                          ]
+                        },
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "version_conflict"
+                          ]
+                        },
+                        "current_version": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "replayed": {
+                          "type": "boolean"
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "error"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "state_conflict"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": false,
+                  "error": "version_conflict",
+                  "current_version": 3
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspaces/{uid}/members/{userId}": {
+      "patch": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "changeWorkspaceMember",
+        "summary": "Изменить членство в рабочем пространстве",
+        "description": "Область `workspaces.members.write`. Только Bearer. Требуется текущее право `workspaces.use` и предметное полномочие. Владелец управляет участниками, руководитель не назначает и не изменяет руководителей; выход из пространства допускается по штатным правилам. null отзывает членство. Владение не изменяется. Архив допускает только понижение роли или отзыв, удалённое пространство — только отзыв в рамках текущих прав. Повтор исходной команды использует существующую квитанцию после перепроверки полномочий.",
+        "x-token-scope": "workspaces.members.write",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "UID рабочего пространства.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "description": "ID участника.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "role",
+                  "expected_version",
+                  "command_id"
+                ],
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "nullable": true,
+                    "enum": [
+                      "manager",
+                      "member",
+                      "viewer",
+                      null
+                    ]
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "command_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,95}$"
+                  }
+                }
+              },
+              "example": {
+                "role": "member",
+                "expected_version": 1,
+                "command_id": "workspace-member-001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Членство изменено или возвращена сохранённая квитанция.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "archived"
+                      ]
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "version": 2
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Конфликт версии или состояния. Повтор квитанции конфликта также возвращает 409.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "api_version",
+                        "success",
+                        "error",
+                        "current_version"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "api_version": {
+                          "type": "string",
+                          "enum": [
+                            "v1"
+                          ]
+                        },
+                        "success": {
+                          "type": "boolean",
+                          "enum": [
+                            false
+                          ]
+                        },
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "version_conflict"
+                          ]
+                        },
+                        "current_version": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "replayed": {
+                          "type": "boolean"
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "archived"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "error"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "state_conflict"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": false,
+                  "error": "version_conflict",
+                  "current_version": 2
+                }
+              }
+            }
           },
           "422": {
             "$ref": "#/components/responses/Invalid"
@@ -1001,6 +1809,71 @@
                   "api_version": "v1",
                   "uid": "4be6a698df6d475f9809034be15a9fa1",
                   "title": "Машина №1"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/files/{uid}": {
+      "get": {
+        "tags": [
+          "Files"
+        ],
+        "operationId": "readFileMetadata",
+        "summary": "Прочитать название личного файла",
+        "description": "Область ключа: `files.metadata.read`. Только Bearer. Требуются `files.use`, принадлежность файла владельцу ключа и активная цепочка родительских папок. Общие пространства, содержимое, путь хранения и ссылки не возвращаются.",
+        "x-token-scope": "files.metadata.read",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "Идентификатор объекта.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9._:-]{1,64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UID и имя доступного личного файла с расширением.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["api_version", "uid", "title"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "api_version": {"type": "string", "enum": ["v1"]},
+                    "uid": {"type": "string", "pattern": "^[a-zA-Z0-9._:-]{1,64}$"},
+                    "title": {"type": "string"}
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "uid": "4be6a698df6d475f9809034be15a9fa1",
+                  "title": "Документ.txt"
                 }
               }
             }

@@ -217,10 +217,15 @@ if ($composition === $expected) {
         'api_v1_tasks_create' => TaskApiTokenService::SCOPE_WRITE,
         'api_v1_tasks_update' => TaskApiTokenService::SCOPE_WRITE,
         'api_v1_workspace_read' => ScopedApiTokenProvider::SCOPE_WORKSPACES_READ,
+        'api_v1_workspace_archive' => ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE,
+        'api_v1_workspace_restore_archive' => ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE,
+        'api_v1_workspace_create' => ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE,
+        'api_v1_workspace_member_change' => ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE,
         'api_v1_note_metadata' => ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ,
         'boards_external_metadata' => ScopedApiTokenProvider::SCOPE_BOARDS_METADATA_READ,
         'calendar_external_metadata' => ScopedApiTokenProvider::SCOPE_CALENDAR_METADATA_READ,
         'auto_external_metadata' => ScopedApiTokenProvider::SCOPE_AUTO_METADATA_READ,
+        'files_external_metadata' => ScopedApiTokenProvider::SCOPE_FILES_METADATA_READ,
     ];
     $registeredApi = [];
     foreach ($routes as $route) {

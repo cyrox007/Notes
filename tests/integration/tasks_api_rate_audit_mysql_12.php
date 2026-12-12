@@ -49,15 +49,18 @@ foreach (explode(';', $sql) as $statement) {
 
 try {
     $traffic = new TaskApiTrafficService($db);
-    $minute = strtotime('2026-10-22 11:00:00 UTC');
+    // Квота проверяется в актуальном окне, очистка — на отдельных исторических строках.
+    $minute = intdiv(time(), 60) * 60;
     for ($i = 0; $i < TaskApiTrafficService::WRITE_PER_MINUTE; ++$i) {
         trafficCheck($traffic->consume(31, 'create', $minute)['allowed'], 'запрос отклонён до квоты');
     }
-    $blocked = $traffic->consume(31, 'update', $minute + 12);
-    trafficCheck(!$blocked['allowed'] && $blocked['retry_after'] === 48,
-        'квота записи не блокирует 31-й запрос или неверен Retry-After');
+    foreach (['workspaces.archive', 'workspaces.restore_archive', 'workspaces.create', 'workspaces.members.write'] as $action) {
+        trafficCheck($traffic->consume(31, $action, $minute + 12)
+            === ['allowed' => false, 'retry_after' => 48, 'limit' => 30],
+            'Квота записи или Retry-After неверны: ' . $action);
+    }
     trafficCheck($traffic->consume(32, 'create', $minute)['allowed'], 'лимиты разных ключей смешаны');
-    trafficCheck($traffic->consume(31, 'create', $minute + 60)['allowed'],
+    trafficCheck($traffic->consume(31, 'workspaces.archive', $minute + 60)['allowed'],
         'лимит не сброшен в следующем минутном окне');
 
     for ($i = 0; $i < TaskApiTrafficService::READ_PER_MINUTE; ++$i) {
@@ -133,6 +136,31 @@ try {
         'SELECT COUNT(*) FROM task_api_rate_buckets WHERE window_start=:old',
         [':old' => $oldWindow]
     ) === 0, 'старые окна не удалены при повторной очистке');
+
+    $traffic->record(31, 11, 'workspaces.archive', 409);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.archive'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 409, 'Конфликт архивирования отсутствует в журнале');
+
+    trafficCheck($traffic->consume(31, 'workspaces.restore_archive', $minute + 240)['allowed'],
+        'Восстановление не использует квоту записи');
+    $traffic->record(31, 11, 'workspaces.restore_archive', 200);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.restore_archive'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 200, 'Восстановление отсутствует в журнале');
+
+    trafficCheck($traffic->consume(31, 'workspaces.create', $minute + 12)
+        === ['allowed' => false, 'retry_after' => 48, 'limit' => 30],
+        'Очистка исторических окон сбросила актуальную квоту записи');
+    trafficCheck($traffic->consume(31, 'workspaces.create', $minute + 300)['allowed'],
+        'Создание не использует общую квоту');
+    $traffic->record(31, 11, 'workspaces.create', 201);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.create'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 201, 'Создание отсутствует в журнале');
+
+    trafficCheck($traffic->consume(31, 'workspaces.members.write', $minute + 360)['allowed'],
+        'Членство не использует общую квоту записи');
+    $traffic->record(31, 11, 'workspaces.members.write', 200);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.members.write'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 200, 'Членство отсутствует в журнале');
 
     echo "Квоты и журнал Tasks API: раздельные ключи, пределы, окна, 429 и владельцы проверены\n";
 } finally {

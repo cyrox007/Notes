@@ -40,12 +40,27 @@ ob_start();
                         <?php if (!empty($can_issue_workspace_key)): ?>
                             <option value="workspaces.read">Только просмотр рабочих пространств</option>
                         <?php endif ?>
+                        <?php if (!empty($can_issue_workspace_create_key)): ?>
+                            <option value="workspaces.create">Создание своих рабочих пространств</option>
+                        <?php endif; ?>
+                        <?php if (!empty($can_issue_workspace_members_key)): ?>
+                            <option value="workspaces.members.write">Управление участниками рабочих пространств</option>
+                        <?php endif; ?>
+                        <?php if (!empty($can_issue_workspace_restore_archive_key)): ?>
+                            <option value="workspaces.restore_archive">Восстановление своих рабочих пространств из архива</option>
+                        <?php endif; ?>
+                        <?php if (!empty($can_issue_workspace_archive_key)): ?>
+                            <option value="workspaces.archive">Архивирование своих рабочих пространств</option>
+                        <?php endif; ?>
                         <?php if (!empty($can_issue_note_metadata_key)): ?>
                             <option value="notes.metadata.read">Только названия личных заметок</option>
                         <?php endif ?>
                         <?php if (!empty($can_issue_board_metadata_key)): ?>
                             <option value="boards.metadata.read">Только названия визуальных досок</option>
                         <?php endif ?>
+                        <?php if (!empty($can_issue_file_metadata_key)): ?>
+                            <option value="files.metadata.read">Только названия личных файлов</option>
+                        <?php endif; ?>
                         <?php if (!empty($can_issue_auto_metadata_key)): ?>
                             <option value="auto.metadata.read">Только названия доступных машин</option>
                         <?php endif; ?>
