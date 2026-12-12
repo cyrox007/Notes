@@ -136,6 +136,14 @@ jobs:
           node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium firefox
           node "$TOOLS/node_modules/playwright/cli.js" install chrome msedge
 
+      - name: Проверить интерфейс обновления при потере ответа
+        if: env.E2E_BACKUP_FOCUSED != '1' && matrix.prefix == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          php tests/integration/admin_update_ui_contract.php
+          NODE_PATH="$RUNNER_TEMP/workspace-browser-tools/node_modules" node tests/e2e/updater-single-start.mjs
+
       - name: Установить только Chromium для проверки резервирования
         if: env.E2E_BACKUP_FOCUSED == '1'
         shell: bash
