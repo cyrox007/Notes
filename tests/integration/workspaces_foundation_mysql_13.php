@@ -162,8 +162,86 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             } finally {
                 $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
             }
+
+            // Отдельное пространство: полный HTTP-цикл с обеими независимыми областями.
+            $cycleUid = bin2hex(random_bytes(16));
+            $cyclePath = '/' . $cycleUid;
+            $cycleArchive = $cyclePath . '/archive';
+            $cycleRestore = $cyclePath . '/restore-archive';
+            $restoreScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE;
+            $restoreForm = ['name' => 'Восстановление пространства', 'days' => '1', 'scope' => $restoreScope];
+            $restoreOwner = $call(201, 'POST', '/', 1, $restoreForm, base: $keyBase, form: true)['created'];
+            wsAssert($restoreOwner['scope'] === $restoreScope, 'Неверная область ключа восстановления');
+            $restoreOther = $keys->issue(4, 'Чужое восстановление', 1, $restoreScope);
+            $call(201, 'POST', '/', 1, ['uid' => $cycleUid, 'name' => 'Внешний архив и восстановление',
+                'command_id' => 'http-cycle-create-' . $cycleUid]);
+            $archiveCommand = ['expected_version' => 1, 'command_id' => 'http-cycle-archive'];
+            $restoreCommand = ['expected_version' => 2, 'command_id' => 'http-cycle-restore'];
+            $call(401, 'POST', $cycleArchive, 1, $archiveCommand, base: $external);
+            $call(401, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $reader['token'], base: $external);
+            $call(401, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $restoreOwner['token'], base: $external);
+            $call(422, 'POST', $cycleArchive, payload: $archiveCommand + ['extra' => true], bearer: $archiveOwner['token'], base: $external);
+            $archiveStale = ['expected_version' => 2, 'command_id' => 'http-cycle-archive-stale'];
+            $conflict = ['api_version' => 'v1', 'success' => false, 'error' => 'version_conflict', 'current_version' => 1];
+            wsAssert($call(409, 'POST', $cycleArchive, payload: $archiveStale, bearer: $archiveOwner['token'], base: $external)
+                === $conflict, 'Конфликт архивирования');
+            wsAssert($call(409, 'POST', $cycleArchive, payload: $archiveStale, bearer: $archiveOwner['token'], base: $external)
+                === $conflict + ['replayed' => true], 'Повтор конфликта архивирования');
+            $receipt = ['api_version' => 'v1', 'success' => true, 'uid' => $cycleUid, 'state' => 'archived', 'version' => 2];
+            wsAssert($call(200, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $archiveOwner['token'], base: $external)
+                === $receipt, 'Архивирование через внешний API');
+            wsAssert($call(200, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $archiveOwner['token'], base: $external)
+                === $receipt + ['replayed' => true], 'Повтор архивирования');
+            $call(422, 'POST', $cycleArchive, payload: array_replace($archiveCommand, ['expected_version' => 2]),
+                bearer: $archiveOwner['token'], base: $external);
+            wsAssert($call(409, 'POST', $cycleArchive, payload: ['expected_version' => 2, 'command_id' => 'http-cycle-archive-again'],
+                bearer: $archiveOwner['token'], base: $external) === ['error' => 'state_conflict'], 'Повтор перехода в архив');
+            $call(401, 'GET', $cyclePath, bearer: $archiveOwner['token'], base: $external);
+
+            $call(401, 'POST', $cycleRestore, 1, $restoreCommand, base: $external);
+            foreach ([$reader, $archiveOwner, $taskKey] as $wrongKey) {
+                $call(401, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $wrongKey['token'], base: $external);
+            }
+            $call(404, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOther['token'], base: $external);
+            $call(422, 'POST', $cycleRestore, payload: $restoreCommand + ['extra' => true], bearer: $restoreOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $staleRestore = ['expected_version' => 1, 'command_id' => 'http-cycle-restore-stale'];
+            $restoreConflict = array_replace($conflict, ['current_version' => 2]);
+            wsAssert($call(409, 'POST', $cycleRestore, payload: $staleRestore, bearer: $restoreOwner['token'], base: $external)
+                === $restoreConflict, 'Конфликт версии восстановления');
+            wsAssert($call(409, 'POST', $cycleRestore, payload: $staleRestore, bearer: $restoreOwner['token'], base: $external)
+                === $restoreConflict + ['replayed' => true], 'Повтор конфликта восстановления');
+            $restored = array_replace($receipt, ['state' => 'active', 'version' => 3]);
+            wsAssert($call(200, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external)
+                === $restored, 'Восстановление через внешний API');
+            wsAssert($call(200, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external)
+                === $restored + ['replayed' => true], 'Повтор восстановления');
+            $call(422, 'POST', $cycleRestore, payload: array_replace($restoreCommand, ['expected_version' => 3]),
+                bearer: $restoreOwner['token'], base: $external);
+            wsAssert($call(409, 'POST', $cycleRestore, payload: ['expected_version' => 3, 'command_id' => 'http-cycle-restore-again'],
+                bearer: $restoreOwner['token'], base: $external) === ['error' => 'state_conflict'], 'Активный объект нельзя восстановить повторно');
+            $current = $call(200, 'GET', $cyclePath, 1);
+            wsAssert($current['state'] === 'active' && $current['version'] === 3, 'Изменение версии должно быть однократным');
+            $call(401, 'GET', $cyclePath, bearer: $restoreOwner['token'], base: $external);
+            $auditCycle = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id");
+            $auditCycle->execute([$archiveOwner['id'], $archiveScope]);
+            wsAssert(array_map('intval', $auditCycle->fetchAll(PDO::FETCH_COLUMN)) === [403,422,409,409,200,200,422,409],
+                'Аудит архивирования');
+            $auditCycle->execute([$restoreOwner['id'], $restoreScope]);
+            wsAssert(array_map('intval', $auditCycle->fetchAll(PDO::FETCH_COLUMN)) === [422,403,409,409,200,200,422,409],
+                'Аудит восстановления');
+            $keys->revoke(1, $restoreOwner['id']);
+            $keys->revoke(4, $restoreOther['id']);
+            $call(401, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external);
             $keys->revoke(4, $archiveOutsider['id']);
             $keys->revoke(1, $archiveOwner['id']);
+            $call(401, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $archiveOwner['token'], base: $external);
 
             $minute = (int) (floor(time() / 60) * 60);
             $bucket = $pdo->prepare("UPDATE task_api_rate_buckets SET requests=120 WHERE token_id=?");
