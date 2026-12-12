@@ -220,6 +220,73 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $keys->revoke(4, $createOther['id']);
             $call(401, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external);
 
+            // Членство: сессионная и внешняя команды используют один предметный контракт.
+            $memberScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE;
+            $memberForm = ['name' => 'Управление участниками', 'days' => '1', 'scope' => $memberScope];
+            $memberOwner = $call(201, 'POST', '/', 1, $memberForm, base: $keyBase, form: true)['created'];
+            wsAssert($memberOwner['scope'] === $memberScope, 'Неверная область ключа членства');
+            $memberManager = $keys->issue(2, 'Руководитель', 1, $memberScope);
+            $memberViewer = $keys->issue(3, 'Наблюдатель', 1, $memberScope);
+            $memberOther = $keys->issue(4, 'Посторонний', 1, $memberScope);
+            $memberPath = '/' . $externalUid . '/members/2';
+            $memberInput = ['role' => 'manager', 'expected_version' => 1, 'command_id' => 'http-external-member'];
+            $call(401, 'PATCH', $memberPath, 1, $memberInput, base: $external);
+            foreach ([$reader, $archiveOwner, $taskKey] as $wrongKey) {
+                $call(401, 'PATCH', $memberPath, payload: $memberInput, bearer: $wrongKey['token'], base: $external);
+            }
+            $call(404, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOther['token'], base: $external);
+            $call(422, 'PATCH', $memberPath, payload: $memberInput + ['actor_id' => 2], bearer: $memberOwner['token'], base: $external);
+            $call(422, 'PATCH', $memberPath, payload: array_replace($memberInput, ['role' => 'owner']),
+                bearer: $memberOwner['token'], base: $external);
+            $call(422, 'PATCH', '/' . $externalUid . '/members/0', payload: $memberInput,
+                bearer: $memberOwner['token'], base: $external);
+            $call(403, 'PATCH', '/' . $externalUid . '/members/1', payload: $memberInput,
+                bearer: $memberOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $memberStale = array_replace($memberInput, ['expected_version' => 2, 'command_id' => 'http-member-stale']);
+            $memberConflict = ['api_version' => 'v1', 'success' => false, 'error' => 'version_conflict', 'current_version' => 1];
+            wsAssert($call(409, 'PATCH', $memberPath, payload: $memberStale, bearer: $memberOwner['token'], base: $external)
+                === $memberConflict, 'Конфликт членства');
+            wsAssert($call(409, 'PATCH', $memberPath, payload: $memberStale, bearer: $memberOwner['token'], base: $external)
+                === $memberConflict + ['replayed' => true], 'Повтор конфликта членства');
+            $memberReceipt = ['api_version' => 'v1', 'success' => true, 'uid' => $externalUid, 'version' => 2];
+            wsAssert($call(200, 'PATCH', $memberPath, payload: $memberInput, csrf: false,
+                bearer: $memberOwner['token'], base: $external) === $memberReceipt, 'Внешняя команда членства');
+            wsAssert($call(200, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOwner['token'], base: $external)
+                === $memberReceipt + ['replayed' => true], 'Повтор членства');
+            wsAssert($call(200, 'PATCH', $memberPath, 1, $memberInput)
+                === ['success' => true, 'uid' => $externalUid, 'version' => 2, 'replayed' => true],
+                'Сессионный и внешний маршруты не используют одну квитанцию членства');
+            $call(422, 'PATCH', $memberPath, payload: array_replace($memberInput, ['role' => 'viewer']),
+                bearer: $memberOwner['token'], base: $external);
+            $viewerPath = '/' . $externalUid . '/members/3';
+            $viewerInput = ['role' => 'viewer', 'expected_version' => 2, 'command_id' => 'http-member-viewer'];
+            $call(403, 'PATCH', $viewerPath, payload: array_replace($viewerInput, ['role' => 'manager']),
+                bearer: $memberManager['token'], base: $external);
+            $call(200, 'PATCH', $viewerPath, payload: $viewerInput, bearer: $memberManager['token'], base: $external);
+            $call(403, 'PATCH', $viewerPath, payload: ['role' => 'manager', 'expected_version' => 3, 'command_id' => 'http-member-promote'],
+                bearer: $memberViewer['token'], base: $external);
+            $call(200, 'PATCH', $viewerPath, payload: ['role' => null, 'expected_version' => 3, 'command_id' => 'http-member-remove'],
+                bearer: $memberOwner['token'], base: $external);
+            $call(404, 'PATCH', $viewerPath, payload: $viewerInput, bearer: $memberViewer['token'], base: $external);
+            $memberCurrent = $call(200, 'GET', '/' . $externalUid, 1);
+            wsAssert($memberCurrent['version'] === 4, 'Версия членства изменена повтором или отказом');
+            $call(401, 'GET', '/' . $externalUid, bearer: $memberOwner['token'], base: $external);
+            $memberAudit = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id");
+            $memberAudit->execute([$memberOwner['id'], $memberScope]);
+            wsAssert(array_map('intval', $memberAudit->fetchAll(PDO::FETCH_COLUMN)) === [422,422,422,403,403,409,409,200,200,422,200],
+                'Аудит членства');
+            foreach ([[1, $memberOwner], [2, $memberManager], [3, $memberViewer], [4, $memberOther]] as [$ownerId, $memberKey]) {
+                $keys->revoke($ownerId, $memberKey['id']);
+            }
+            $call(401, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOwner['token'], base: $external);
+
             // Отдельное пространство: полный HTTP-цикл с обеими независимыми областями.
             $cycleUid = bin2hex(random_bytes(16));
             $cyclePath = '/' . $cycleUid;

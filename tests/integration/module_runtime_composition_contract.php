@@ -220,6 +220,7 @@ if ($composition === $expected) {
         'api_v1_workspace_archive' => ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE,
         'api_v1_workspace_restore_archive' => ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE,
         'api_v1_workspace_create' => ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE,
+        'api_v1_workspace_member_change' => ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE,
         'api_v1_note_metadata' => ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ,
         'boards_external_metadata' => ScopedApiTokenProvider::SCOPE_BOARDS_METADATA_READ,
         'calendar_external_metadata' => ScopedApiTokenProvider::SCOPE_CALENDAR_METADATA_READ,

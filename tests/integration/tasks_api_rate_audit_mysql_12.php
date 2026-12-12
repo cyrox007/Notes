@@ -53,6 +53,8 @@ try {
     for ($i = 0; $i < TaskApiTrafficService::WRITE_PER_MINUTE; ++$i) {
         trafficCheck($traffic->consume(31, 'create', $minute)['allowed'], 'запрос отклонён до квоты');
     }
+    trafficCheck(!$traffic->consume(31, 'workspaces.members.write', $minute + 12)['allowed'],
+        'Членство обошло общую квоту записи');
     $blocked = $traffic->consume(31, 'workspaces.archive', $minute + 12);
     trafficCheck(!$traffic->consume(31, 'workspaces.restore_archive', $minute + 12)['allowed'],
         'Восстановление обошло общую квоту записи');
@@ -153,6 +155,12 @@ try {
     $traffic->record(31, 11, 'workspaces.create', 201);
     trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.create'
         && (int) $traffic->recentForOwner(11)[0]['status_code'] === 201, 'Создание отсутствует в журнале');
+
+    trafficCheck($traffic->consume(31, 'workspaces.members.write', $minute + 360)['allowed'],
+        'Членство не использует общую квоту записи');
+    $traffic->record(31, 11, 'workspaces.members.write', 200);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.members.write'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 200, 'Членство отсутствует в журнале');
 
     echo "Квоты и журнал Tasks API: раздельные ключи, пределы, окна, 429 и владельцы проверены\n";
 } finally {

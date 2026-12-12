@@ -120,20 +120,29 @@ final class WorkspaceApiController
 
     public function changeMember(Request $request, string $uid, string $userId): void
     {
-        $this->run(function (WorkspaceService $service) use ($request, $uid, $userId): array {
-            $input = $this->command($request, ['role', 'expected_version', 'command_id']);
-            $targetId = filter_var($userId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-            if (preg_match('/^[1-9][0-9]*$/D', $userId) !== 1 || $targetId === false
-                || !is_int($input['expected_version']) || $input['expected_version'] < 1
-                || !in_array($input['role'], [null, 'manager', 'member', 'viewer'], true)) {
-                throw new InvalidArgumentException('Некорректные данные участника');
-            }
+        $this->run(fn (WorkspaceService $service): array =>
+            $this->memberCommand($service, $request, (int) $request->session('user_id'), $uid, $userId));
+    }
 
-            return $service->changeMember(
-                (int) $request->session('user_id'), $uid, $targetId, $input['role'],
-                $input['expected_version'], $input['command_id']
-            );
-        });
+    /** Внешний ключ меняет членство только в рамках текущих предметных полномочий. */
+    public function changeMemberExternal(Request $request, string $uid, string $userId): void
+    {
+        ScopedApiRead::runCommand($request, ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE,
+            fn (int $actor): array => $this->memberCommand(new WorkspaceService(), $request, $actor, $uid, $userId));
+    }
+
+    private function memberCommand(WorkspaceService $service, Request $request, int $actor, string $uid, string $userId): array
+    {
+        $input = $this->command($request, ['role', 'expected_version', 'command_id']);
+        $targetId = filter_var($userId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (preg_match('/^[1-9][0-9]*$/D', $userId) !== 1 || $targetId === false
+            || !is_int($input['expected_version']) || $input['expected_version'] < 1
+            || !in_array($input['role'], [null, 'manager', 'member', 'viewer'], true)) {
+            throw new InvalidArgumentException('Некорректные данные участника');
+        }
+
+        return $service->changeMember($actor, $uid, $targetId, $input['role'],
+            $input['expected_version'], $input['command_id']);
     }
 
     public function archive(Request $request, string $uid): void

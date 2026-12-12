@@ -43,6 +43,9 @@ ob_start();
                         <?php if (!empty($can_issue_workspace_create_key)): ?>
                             <option value="workspaces.create">Создание своих рабочих пространств</option>
                         <?php endif; ?>
+                        <?php if (!empty($can_issue_workspace_members_key)): ?>
+                            <option value="workspaces.members.write">Управление участниками рабочих пространств</option>
+                        <?php endif; ?>
                         <?php if (!empty($can_issue_workspace_restore_archive_key)): ?>
                             <option value="workspaces.restore_archive">Восстановление своих рабочих пространств из архива</option>
                         <?php endif; ?>

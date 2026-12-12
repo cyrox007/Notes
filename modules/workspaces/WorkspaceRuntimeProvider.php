@@ -33,6 +33,7 @@ final class WorkspaceRuntimeProvider implements ModuleRuntimeProvider
             ->add('GET', '/{str:uid}', [WorkspaceApiController::class, 'readExternal'], [ApiCredentialRateLimit::class], 'api_v1_workspace_read')
             ->add('POST', '/{str:uid}/archive', [WorkspaceApiController::class, 'archiveExternal'], [ApiCredentialRateLimit::class], 'api_v1_workspace_archive')
             ->add('POST', '/{str:uid}/restore-archive', [WorkspaceApiController::class, 'restoreArchiveExternal'], [ApiCredentialRateLimit::class], 'api_v1_workspace_restore_archive')
+            ->add('PATCH', '/{str:uid}/members/{str:userId}', [WorkspaceApiController::class, 'changeMemberExternal'], [ApiCredentialRateLimit::class], 'api_v1_workspace_member_change')
             ->endGroup();
 
         $router->group('/api/workspaces')

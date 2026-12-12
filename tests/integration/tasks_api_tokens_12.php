@@ -218,6 +218,21 @@ foreach ([$workspaceScope, $archiveScope, $restoreScope, TaskApiTokenService::SC
 apiTokenCheck($service->revoke(11, $createKey['id'])
     && $service->authenticate($createAuth, $createScope) === null, 'Отзыв ключа создания не применился');
 
+$memberScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE;
+$memberKey = $service->issue(11, 'Управление участниками', 1, $memberScope);
+$memberAuth = 'Bearer ' . $memberKey['token'];
+apiTokenCheck($service->authenticate($memberAuth, $memberScope)['token_id'] === $memberKey['id'],
+    'Ключ членства не аутентифицируется');
+foreach ([$workspaceScope, $archiveScope, $restoreScope, $createScope, TaskApiTokenService::SCOPE_WRITE] as $otherScope) {
+    apiTokenCheck($service->authenticate($memberAuth, $otherScope) === null,
+        'Ключ членства расширяет другую область');
+    $otherKey = $service->issue(11, 'Изоляция членства', 1, $otherScope);
+    apiTokenCheck($service->authenticate('Bearer ' . $otherKey['token'], $memberScope) === null,
+        'Другой ключ разрешает управление участниками');
+}
+apiTokenCheck($service->revoke(11, $memberKey['id'])
+    && $service->authenticate($memberAuth, $memberScope) === null, 'Отзыв ключа членства не применился');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {
@@ -316,7 +331,7 @@ try {
                 'маршрут внешнего API отсутствует в общем лимитере');
         }
     }
-    apiTokenCheck($routes === 14, 'не все внешние операции Tasks, Notes и Workspaces учтены');
+    apiTokenCheck($routes === 15, 'не все внешние операции Tasks, Notes и Workspaces учтены');
 } finally {
     $_SERVER = $savedServer;
     foreach ($rateEnvironment as $name => $value) {

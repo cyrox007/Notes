@@ -1488,6 +1488,229 @@
         }
       }
     },
+    "/api/v1/workspaces/{uid}/members/{userId}": {
+      "patch": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "changeWorkspaceMember",
+        "summary": "Изменить членство в рабочем пространстве",
+        "description": "Область `workspaces.members.write`. Только Bearer. Требуется текущее право `workspaces.use` и предметное полномочие. Владелец управляет участниками, руководитель не назначает и не изменяет руководителей; выход из пространства допускается по штатным правилам. null отзывает членство. Владение не изменяется. Архив допускает только понижение роли или отзыв, удалённое пространство — только отзыв в рамках текущих прав. Повтор исходной команды использует существующую квитанцию после перепроверки полномочий.",
+        "x-token-scope": "workspaces.members.write",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "description": "UID рабочего пространства.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "description": "ID участника.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "role",
+                  "expected_version",
+                  "command_id"
+                ],
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "nullable": true,
+                    "enum": [
+                      "manager",
+                      "member",
+                      "viewer",
+                      null
+                    ]
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "command_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,95}$"
+                  }
+                }
+              },
+              "example": {
+                "role": "member",
+                "expected_version": 1,
+                "command_id": "workspace-member-001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Членство изменено или возвращена сохранённая квитанция.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "api_version",
+                    "success",
+                    "uid",
+                    "version"
+                  ],
+                  "properties": {
+                    "api_version": {
+                      "type": "string",
+                      "enum": [
+                        "v1"
+                      ]
+                    },
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "uid": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{32}$"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "archived"
+                      ]
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": true,
+                  "uid": "7aea7800b998421d91b2e29a8acd316b",
+                  "version": 2
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Конфликт версии или состояния. Повтор квитанции конфликта также возвращает 409.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "api_version",
+                        "success",
+                        "error",
+                        "current_version"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "api_version": {
+                          "type": "string",
+                          "enum": [
+                            "v1"
+                          ]
+                        },
+                        "success": {
+                          "type": "boolean",
+                          "enum": [
+                            false
+                          ]
+                        },
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "version_conflict"
+                          ]
+                        },
+                        "current_version": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "replayed": {
+                          "type": "boolean"
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "archived"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "error"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "error": {
+                          "type": "string",
+                          "enum": [
+                            "state_conflict"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "api_version": "v1",
+                  "success": false,
+                  "error": "version_conflict",
+                  "current_version": 2
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimit"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/calendar/events/{uid}": {
       "get": {
         "tags": [
