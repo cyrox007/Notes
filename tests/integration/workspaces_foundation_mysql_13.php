@@ -163,6 +163,63 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
             }
 
+            // Создание через Bearer использует ту же предметную команду и квитанцию, что и сессия.
+            $createScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE;
+            $createForm = ['name' => 'Создание пространства', 'days' => '1', 'scope' => $createScope];
+            $createOwner = $call(201, 'POST', '/', 1, $createForm, base: $keyBase, form: true)['created'];
+            wsAssert($createOwner['scope'] === $createScope, 'Неверная область ключа создания');
+            $createOther = $keys->issue(4, 'Создание другим владельцем', 1, $createScope);
+            $externalUid = bin2hex(random_bytes(16));
+            $externalCreate = ['uid' => $externalUid, 'name' => 'Создание через API', 'command_id' => 'http-external-create'];
+            $call(401, 'POST', '/', 1, $externalCreate, base: $external);
+            foreach ([$reader, $archiveOwner, $taskKey] as $wrongKey) {
+                $call(401, 'POST', '/', payload: $externalCreate, bearer: $wrongKey['token'], base: $external);
+            }
+            $call(422, 'POST', '/', payload: $externalCreate + ['owner_user_id' => 4],
+                bearer: $createOwner['token'], base: $external);
+            $call(422, 'POST', '/', payload: array_replace($externalCreate, ['uid' => 'invalid']),
+                bearer: $createOwner['token'], base: $external);
+            $call(422, 'POST', '/', payload: array_replace($externalCreate, ['name' => ' ']),
+                bearer: $createOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $createReceipt = ['api_version' => 'v1', 'success' => true, 'uid' => $externalUid, 'version' => 1];
+            wsAssert($call(201, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external)
+                === $createReceipt, 'Внешнее создание не вернуло квитанцию 201');
+            wsAssert($call(200, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external)
+                === $createReceipt + ['replayed' => true], 'Повтор создания должен возвращать 200');
+            $sessionReplay = $call(200, 'POST', '/', 1, $externalCreate);
+            wsAssert($sessionReplay === ['success' => true, 'uid' => $externalUid, 'version' => 1, 'replayed' => true],
+                'Сессионный и внешний маршруты не используют одну квитанцию');
+            $call(422, 'POST', '/', payload: array_replace($externalCreate, ['name' => 'Другое имя']),
+                bearer: $createOwner['token'], base: $external);
+            $call(409, 'POST', '/', payload: array_replace($externalCreate, ['command_id' => 'http-external-duplicate']),
+                bearer: $createOwner['token'], base: $external);
+            $call(404, 'POST', '/', payload: $externalCreate, bearer: $createOther['token'], base: $external);
+            $currentCreate = $call(200, 'GET', '/' . $externalUid, 1);
+            wsAssert($currentCreate['role'] === 'owner' && $currentCreate['version'] === 1
+                && $currentCreate['name'] === $externalCreate['name'], 'Создание изменило владельца, имя или версию');
+            $call(401, 'GET', '/' . $externalUid, bearer: $createOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $createAudit = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id");
+            $createAudit->execute([$createOwner['id'], $createScope]);
+            wsAssert(array_map('intval', $createAudit->fetchAll(PDO::FETCH_COLUMN)) === [422,422,422,403,201,200,422,409,403],
+                'Аудит создания');
+            $keys->revoke(1, $createOwner['id']);
+            $keys->revoke(4, $createOther['id']);
+            $call(401, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external);
+
             // Отдельное пространство: полный HTTP-цикл с обеими независимыми областями.
             $cycleUid = bin2hex(random_bytes(16));
             $cyclePath = '/' . $cycleUid;
