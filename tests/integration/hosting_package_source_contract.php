@@ -120,4 +120,25 @@ foreach ([
     );
 }
 
+$rcBuilder = (string) file_get_contents($root . '/tools/release/build-rc-package.py');
+foreach ([
+    'core/ScopedApiRead.php',
+    'app/middlewares/ApiCredentialRateLimit.php',
+    'modules/workspaces/controllers/WorkspaceApiController.php',
+    'modules/workspaces/WorkspaceRuntimeProvider.php',
+    'modules/tasks/services/TaskApiTokenService.php',
+    'docs/api/openapi-v1.json',
+    'docs/api/tasks-v1-read.md',
+    'docs/OPERATIONS.md',
+] as $file) {
+    hostingPackageAssert(is_file($root . '/' . $file) && str_contains($workflow, $file),
+        'Не проверяется файл публичного API в пакете: ' . $file);
+    if (str_starts_with($file, 'docs/')) {
+        hostingPackageAssert(str_contains($rcBuilder, "'" . $file . "'"),
+            'RC-сборщик не включает документацию API: ' . $file);
+    }
+}
+hostingPackageAssert(str_contains($workflow, 'unzip -p "$BUNDLE" "${BUNDLE_NAME%.zip}/$file" | cmp - "$file"'),
+    'Содержимое файлов API должно совпадать с исходниками кандидата');
+
 fwrite(STDOUT, "[OK] hosting package source contract\n");
