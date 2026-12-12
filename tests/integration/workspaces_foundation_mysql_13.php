@@ -1429,6 +1429,8 @@ foreach (['', 'test_'] as $prefix) {
             $linked->changeResourceLink(1,$uid,'task',$taskUid,false,11,'archive-link-denied');
             throw new RuntimeException('Архив позволил изменить связь');
         } catch (DomainException $error) { wsAssert($error->getCode() === 409,'Изменение связи в архиве закрыто'); }
+        wsDenied(fn() => $linked->changeArchiveState(2,$uid,false,11,'restore-denied-member'));
+        wsDenied(fn() => $linked->changeArchiveState(4,$uid,false,11,'restore-denied-viewer'));
         $linked->changeArchiveState(1,$uid,false,11,'archive-linked-restore');
         $pdo->exec('UPDATE tasks SET is_deleted=1');
         wsAssert($linked->resourceLinks(1,$uid) === [],'После восстановления исходное право проверено заново');
