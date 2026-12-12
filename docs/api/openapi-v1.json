@@ -23,7 +23,7 @@
     },
     {
       "name": "Workspaces",
-      "description": "Создание, чтение метаданных, архивирование и восстановление рабочих пространств в пределах действующих прав."
+      "description": "Создание, чтение метаданных, архивирование, восстановление и управление участниками рабочих пространств в пределах действующих прав."
     },
     {
       "name": "Notes",
@@ -990,6 +990,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -1022,13 +1025,13 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/Invalid"
+            "$ref": "#/components/responses/InvalidCommand"
           },
           "429": {
-            "$ref": "#/components/responses/RateLimit"
+            "$ref": "#/components/responses/WorkspaceRateLimit"
           },
           "503": {
-            "$ref": "#/components/responses/Unavailable"
+            "$ref": "#/components/responses/WorkspaceCommandUnavailable"
           }
         }
       }
@@ -1201,6 +1204,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -1280,13 +1286,13 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/Invalid"
+            "$ref": "#/components/responses/InvalidCommand"
           },
           "429": {
-            "$ref": "#/components/responses/RateLimit"
+            "$ref": "#/components/responses/WorkspaceRateLimit"
           },
           "503": {
-            "$ref": "#/components/responses/Unavailable"
+            "$ref": "#/components/responses/WorkspaceCommandUnavailable"
           }
         }
       }
@@ -1398,6 +1404,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -1477,13 +1486,13 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/Invalid"
+            "$ref": "#/components/responses/InvalidCommand"
           },
           "429": {
-            "$ref": "#/components/responses/RateLimit"
+            "$ref": "#/components/responses/WorkspaceRateLimit"
           },
           "503": {
-            "$ref": "#/components/responses/Unavailable"
+            "$ref": "#/components/responses/WorkspaceCommandUnavailable"
           }
         }
       }
@@ -1615,6 +1624,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -1700,13 +1712,13 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/Invalid"
+            "$ref": "#/components/responses/InvalidCommand"
           },
           "429": {
-            "$ref": "#/components/responses/RateLimit"
+            "$ref": "#/components/responses/WorkspaceRateLimit"
           },
           "503": {
-            "$ref": "#/components/responses/Unavailable"
+            "$ref": "#/components/responses/WorkspaceCommandUnavailable"
           }
         }
       }
@@ -3147,7 +3159,7 @@
         }
       },
       "RateLimit": {
-        "description": "Превышен входной лимит на IP либо минутная квота действующего ключа.",
+        "description": "Превышен входной лимит на IP до авторизации либо минутная квота действующего ключа. Поле message необязательно; дождитесь Retry-After. Отказ входного лимита не расходует квоту ключа.",
         "content": {
           "application/json": {
             "schema": {
@@ -3168,8 +3180,70 @@
           }
         }
       },
+      "InvalidCommand": {
+        "description": "Некорректные поля, идентификатор или повтор command_id с изменёнными параметрами.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "invalid_command",
+              "message": "Некорректные данные пространства"
+            }
+          }
+        }
+      },
+      "WorkspaceRateLimit": {
+        "description": "Общий бюджет на IP проверяется до Bearer (600 обращений за 60 секунд по умолчанию); при отказе не расходуются личная квота и аудит ключа. После проверки ключа применяется персональная квота записи 30 за минутное окно, её отказ записывается в аудит. В обоих случаях дождитесь Retry-After.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "examples": {
+              "credentialBudget": {
+                "summary": "Исчерпан общий бюджет на IP",
+                "value": {
+                  "error": "rate_limited"
+                }
+              },
+              "keyQuota": {
+                "summary": "Исчерпана персональная квота записи",
+                "value": {
+                  "error": "rate_limited",
+                  "message": "Превышен лимит обращений"
+                }
+              }
+            }
+          }
+        },
+        "headers": {
+          "Retry-After": {
+            "description": "Секунд до обновления соответствующего окна.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            }
+          }
+        }
+      },
+      "WorkspaceCommandUnavailable": {
+        "description": "Временная недоступность лимитера, ключей, квот, БД или аудита. Отказ до команды не изменяет объект; отказ записи аудита после фиксации транзакции не отменяет изменение и квитанцию. После восстановления повторите тот же маршрут, команду с тем же command_id и неизменными параметрами (включая expected_version, если нужна). При сохранённом успехе и действующих полномочиях вернётся 200 с replayed: true; сохранённый конфликт версии остаётся 409. Текущие права и состояние проверяются заново. Не создавайте новый command_id для выяснения результата.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "service_unavailable"
+            }
+          }
+        }
+      },
       "Unavailable": {
-        "description": "Хранилище входного лимита, провайдер ключей либо квот временно недоступны.",
+        "description": "Временно недоступны хранилище входного лимита, провайдер API, БД или журнал. Для изменяющей команды 503 не гарантирует откат: повторяйте исходную команду с тем же command_id и телом.",
         "content": {
           "application/json": {
             "schema": {

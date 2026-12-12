@@ -258,9 +258,28 @@ if ($composition === $expected) {
                     && (!array_key_exists('security', $definition) || $definition['security'] === $bearerRequired),
                     "OpenAPI operation must require BearerKey: {$operation}");
                 $documentedApi[$operation] = $definition['x-token-scope'] ?? null;
+                if ($method !== 'get' && str_starts_with($path, '/api/v1/workspaces')) {
+                    $responses = $definition['responses'] ?? [];
+                    foreach (['400' => 'BadRequest', '422' => 'InvalidCommand', '429' => 'WorkspaceRateLimit',
+                        '503' => 'WorkspaceCommandUnavailable'] as $status => $response) {
+                        runtimeCompositionAssert(($responses[$status]['$ref'] ?? null) === '#/components/responses/' . $response
+                            && isset($schema['components']['responses'][$response]),
+                            "Не описан ответ {$status} команды Workspaces: {$operation}");
+                    }
+                }
             }
         }
     }
+
+    $workspaceRate = $schema['components']['responses']['WorkspaceRateLimit'] ?? [];
+    $rateExamples = $workspaceRate['content']['application/json']['examples'] ?? [];
+    runtimeCompositionAssert(($rateExamples['credentialBudget']['value'] ?? null) === ['error' => 'rate_limited']
+        && ($rateExamples['keyQuota']['value'] ?? null) === ['error' => 'rate_limited', 'message' => 'Превышен лимит обращений']
+        && ($workspaceRate['headers']['Retry-After']['schema'] ?? null) === ['type' => 'integer', 'minimum' => 1, 'maximum' => 60],
+        'Не совпадает контракт общего и персонального ограничения Workspaces');
+    $unavailable = $schema['components']['responses']['WorkspaceCommandUnavailable']['content']['application/json']['example'] ?? null;
+    runtimeCompositionAssert($unavailable === ['error' => 'service_unavailable'],
+        'Ответ 503 команды Workspaces не должен раскрывать внутренние данные');
 
     $missing = array_diff_key($registeredApi, $documentedApi);
     $extra = array_diff_key($documentedApi, $registeredApi);
