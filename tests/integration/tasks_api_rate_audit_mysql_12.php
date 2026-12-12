@@ -54,6 +54,8 @@ try {
         trafficCheck($traffic->consume(31, 'create', $minute)['allowed'], 'запрос отклонён до квоты');
     }
     $blocked = $traffic->consume(31, 'workspaces.archive', $minute + 12);
+    trafficCheck(!$traffic->consume(31, 'workspaces.restore_archive', $minute + 12)['allowed'],
+        'Восстановление обошло общую квоту записи');
     trafficCheck(!$blocked['allowed'] && $blocked['retry_after'] === 48,
         'квота записи не блокирует 31-й запрос или неверен Retry-After');
     trafficCheck($traffic->consume(32, 'create', $minute)['allowed'], 'лимиты разных ключей смешаны');
@@ -137,6 +139,12 @@ try {
     $traffic->record(31, 11, 'workspaces.archive', 409);
     trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.archive'
         && (int) $traffic->recentForOwner(11)[0]['status_code'] === 409, 'Конфликт архивирования отсутствует в журнале');
+
+    trafficCheck($traffic->consume(31, 'workspaces.restore_archive', $minute + 240)['allowed'],
+        'Восстановление не использует квоту записи');
+    $traffic->record(31, 11, 'workspaces.restore_archive', 200);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.restore_archive'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 200, 'Восстановление отсутствует в журнале');
 
     echo "Квоты и журнал Tasks API: раздельные ключи, пределы, окна, 429 и владельцы проверены\n";
 } finally {
