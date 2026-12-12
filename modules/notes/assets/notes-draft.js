@@ -11,6 +11,8 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
         // Черновик остаётся в открытом редакторе, а не в постоянном хранилище браузера.
         let initial = { title: title.value, content: content.value };
         let dirty = false;
+        let awaitingSave = false;
+        let unconfirmedSave = false;
 
         const status = document.createElement('div');
         status.className = 'note-draft-status';
@@ -39,7 +41,13 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
 
         function updateDirty() {
             dirty = title.value !== initial.title || content.value !== initial.content;
-            setStatus(dirty ? 'Есть несохранённые изменения (только в открытом редакторе)' : 'Все изменения сохранены на сервере', dirty);
+            if (awaitingSave) {
+                setStatus('Сохраняем…', dirty || unconfirmedSave);
+            } else if (unconfirmedSave) {
+                setStatus('Не удалось подтвердить сохранение. Черновик только в открытом редакторе', true);
+            } else {
+                setStatus(dirty ? 'Есть несохранённые изменения (только в открытом редакторе)' : 'Все изменения сохранены на сервере', dirty);
+            }
         }
 
         function savedStateFromEvent(event) {
@@ -55,24 +63,31 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
 
         function markServerSaved(event) {
             initial = savedStateFromEvent(event);
+            awaitingSave = unconfirmedSave = false;
             updateDirty();
         }
 
         function markServerSaveFailed() {
-            dirty = title.value !== initial.title || content.value !== initial.content;
-            setStatus('Не удалось подтвердить сохранение. Черновик только в открытом редакторе', true);
+            awaitingSave = false;
+            // После обрыва сервер мог сохранить отправленное. Совпадение с прежним
+            // текстом не подтверждает, что эта версия осталась на сервере.
+            unconfirmedSave = true;
+            updateDirty();
         }
 
         title.addEventListener('input', updateDirty);
         content.addEventListener('input', updateDirty);
-        form.addEventListener('submit', () => setStatus('Сохраняем…', dirty));
+        form.addEventListener('submit', () => {
+            awaitingSave = true;
+            updateDirty();
+        });
         form.addEventListener('notes:server-saved', markServerSaved);
         form.addEventListener('notes:server-save-failed', markServerSaveFailed);
         // Изменение сети меняет подпись, но не отправляет черновик и не скрывает ошибку.
         pageScope.listen(window, 'offline', renderStatus);
         pageScope.listen(window, 'online', renderStatus);
         pageScope.listen(window, 'beforeunload', (event) => {
-            if (!dirty) return;
+            if (!dirty && !awaitingSave && !unconfirmedSave) return;
             event.preventDefault();
             event.returnValue = '';
         });
