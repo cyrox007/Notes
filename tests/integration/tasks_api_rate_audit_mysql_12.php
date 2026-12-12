@@ -49,17 +49,16 @@ foreach (explode(';', $sql) as $statement) {
 
 try {
     $traffic = new TaskApiTrafficService($db);
-    $minute = strtotime('2026-10-22 11:00:00 UTC');
+    // Квота проверяется в актуальном окне, очистка — на отдельных исторических строках.
+    $minute = intdiv(time(), 60) * 60;
     for ($i = 0; $i < TaskApiTrafficService::WRITE_PER_MINUTE; ++$i) {
         trafficCheck($traffic->consume(31, 'create', $minute)['allowed'], 'запрос отклонён до квоты');
     }
-    trafficCheck(!$traffic->consume(31, 'workspaces.members.write', $minute + 12)['allowed'],
-        'Членство обошло общую квоту записи');
-    $blocked = $traffic->consume(31, 'workspaces.archive', $minute + 12);
-    trafficCheck(!$traffic->consume(31, 'workspaces.restore_archive', $minute + 12)['allowed'],
-        'Восстановление обошло общую квоту записи');
-    trafficCheck(!$blocked['allowed'] && $blocked['retry_after'] === 48,
-        'квота записи не блокирует 31-й запрос или неверен Retry-After');
+    foreach (['workspaces.archive', 'workspaces.restore_archive', 'workspaces.create', 'workspaces.members.write'] as $action) {
+        trafficCheck($traffic->consume(31, $action, $minute + 12)
+            === ['allowed' => false, 'retry_after' => 48, 'limit' => 30],
+            'Квота записи или Retry-After неверны: ' . $action);
+    }
     trafficCheck($traffic->consume(32, 'create', $minute)['allowed'], 'лимиты разных ключей смешаны');
     trafficCheck($traffic->consume(31, 'workspaces.archive', $minute + 60)['allowed'],
         'лимит не сброшен в следующем минутном окне');
@@ -148,8 +147,9 @@ try {
     trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.restore_archive'
         && (int) $traffic->recentForOwner(11)[0]['status_code'] === 200, 'Восстановление отсутствует в журнале');
 
-    trafficCheck(!$traffic->consume(31, 'workspaces.create', $minute + 12)['allowed'],
-        'Создание обошло квоту записи');
+    trafficCheck($traffic->consume(31, 'workspaces.create', $minute + 12)
+        === ['allowed' => false, 'retry_after' => 48, 'limit' => 30],
+        'Очистка исторических окон сбросила актуальную квоту записи');
     trafficCheck($traffic->consume(31, 'workspaces.create', $minute + 300)['allowed'],
         'Создание не использует общую квоту');
     $traffic->record(31, 11, 'workspaces.create', 201);

@@ -103,6 +103,11 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             if (in_array($base, ['/api/v1/workspaces', '/api/v1/notes'], true)) {
                 wsAssert(in_array('Cache-Control: no-store, private', $responseHeaders, true), 'Внешний ответ не кешируется');
             }
+            if ($status === 429) {
+                $retryHeaders = array_values(preg_grep('/^Retry-After: [0-9]+$/iD', $responseHeaders));
+                wsAssert(count($retryHeaders) === 1 && (int) substr($retryHeaders[0], strlen('Retry-After: ')) >= 1
+                    && (int) substr($retryHeaders[0], strlen('Retry-After: ')) <= 60, 'Неверный Retry-After');
+            }
             return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         };
 
@@ -377,6 +382,53 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $audit->execute([$reader['id']]);
             wsAssert(array_map('intval', $audit->fetchAll(PDO::FETCH_COLUMN)) === [200, 403, 429],
                 'В журнале только обращения ключа с отдельным действием Workspaces');
+            // Предел записи проверяется на каждом внешнем маршруте без ожидания смены минуты.
+            $quotaUid = bin2hex(random_bytes(16));
+            $quotaPath = '/' . $quotaUid;
+            $quotaCases = [
+                [$createScope, 'POST', '/', ['uid' => $quotaUid, 'name' => 'Проверка квоты',
+                    'command_id' => 'http-quota-create'], 201, ['version' => 1]],
+                [$archiveScope, 'POST', $quotaPath . '/archive', ['expected_version' => 1,
+                    'command_id' => 'http-quota-archive'], 200, ['state' => 'archived', 'version' => 2]],
+                [$restoreScope, 'POST', $quotaPath . '/restore-archive', ['expected_version' => 2,
+                    'command_id' => 'http-quota-restore'], 200, ['state' => 'active', 'version' => 3]],
+                [$memberScope, 'PATCH', $quotaPath . '/members/2', ['role' => 'viewer', 'expected_version' => 3,
+                    'command_id' => 'http-quota-member'], 200, ['version' => 4]],
+            ];
+            $seedQuota = $pdo->prepare('INSERT INTO task_api_rate_buckets(token_id,window_start,requests) VALUES (?,?,?)');
+            $quotaCounts = $pdo->prepare('SELECT requests FROM task_api_rate_buckets WHERE token_id=? ORDER BY requests');
+            $quotaAudit = $pdo->prepare('SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id');
+            foreach ($quotaCases as [$scope, $method, $path, $payload, $status, $receiptFields]) {
+                $exhausted = $keys->issue(1, 'Исчерпанная квота ' . $scope, 1, $scope);
+                $independent = $keys->issue(1, 'Независимая квота ' . $scope, 1, $scope);
+                $window = intdiv(time(), 60) * 60;
+                // Два соседних окна исключают случайный переход минуты между HTTP-запросами.
+                foreach ([$window, $window + 60] as $start) {
+                    $date = gmdate('Y-m-d H:i:s', $start);
+                    $seedQuota->execute([$exhausted['id'], $date, 30]);
+                    $seedQuota->execute([$independent['id'], $date, 29]);
+                }
+                $denied = $call(429, $method, $path, payload: $payload, bearer: $exhausted['token'], base: $external);
+                wsAssert($denied === ['error' => 'rate_limited', 'message' => 'Превышен лимит обращений'],
+                    'Неверный ответ квоты записи: ' . $scope);
+                $accepted = $call($status, $method, $path, payload: $payload, bearer: $independent['token'], base: $external);
+                wsAssert($accepted === ['api_version' => 'v1', 'success' => true, 'uid' => $quotaUid] + $receiptFields,
+                    'Исчерпанный ключ изменил объект или независимый ключ не выполнил команду: ' . $scope);
+                foreach ([[$exhausted, [30, 30], 429], [$independent, [29, 30], $status]] as [$key, $counts, $code]) {
+                    $quotaCounts->execute([$key['id']]);
+                    wsAssert(array_map('intval', $quotaCounts->fetchAll(PDO::FETCH_COLUMN)) === $counts,
+                        'Неверный счётчик квоты: ' . $scope);
+                    $quotaAudit->execute([$key['id'], $scope]);
+                    wsAssert(array_map('intval', $quotaAudit->fetchAll(PDO::FETCH_COLUMN)) === [$code],
+                        'Неверный аудит квоты: ' . $scope);
+                    $keys->revoke(1, $key['id']);
+                }
+            }
+            $quotaCurrent = $call(200, 'GET', $quotaPath, 1);
+            wsAssert($quotaCurrent['version'] === 4 && $quotaCurrent['state'] === 'active',
+                'Отказы квоты изменили версию или состояние пространства');
+            echo "[OK] Квоты записи четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
+
             // Изолированная БД стенда: проверяем отказ каждого звена API и восстановление.
             $diagnosticKey = $keys->issue(1, 'Ключ для проверки отказа БД', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
             foreach (['task_api_tokens', 'task_api_rate_buckets', 'task_api_access_log'] as $table) {
