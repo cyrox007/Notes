@@ -35,7 +35,7 @@ final class TaskApiTokenService implements ScopedApiTokenProvider
             throw new InvalidArgumentException('Недопустимый владелец или срок ключа');
         }
 
-        if (!in_array($scope, [self::SCOPE_READ, self::SCOPE_WRITE, self::SCOPE_WORKSPACES_READ, self::SCOPE_WORKSPACES_ARCHIVE, self::SCOPE_WORKSPACES_RESTORE_ARCHIVE, self::SCOPE_NOTES_METADATA_READ, self::SCOPE_BOARDS_METADATA_READ, self::SCOPE_CALENDAR_METADATA_READ, self::SCOPE_AUTO_METADATA_READ, self::SCOPE_FILES_METADATA_READ], true)) {
+        if (!in_array($scope, [self::SCOPE_READ, self::SCOPE_WRITE, self::SCOPE_WORKSPACES_READ, self::SCOPE_WORKSPACES_ARCHIVE, self::SCOPE_WORKSPACES_RESTORE_ARCHIVE, self::SCOPE_WORKSPACES_CREATE, self::SCOPE_NOTES_METADATA_READ, self::SCOPE_BOARDS_METADATA_READ, self::SCOPE_CALENDAR_METADATA_READ, self::SCOPE_AUTO_METADATA_READ, self::SCOPE_FILES_METADATA_READ], true)) {
             throw new InvalidArgumentException('Недопустимая область полномочий ключа');
         }
         $name = trim($name);
@@ -81,7 +81,7 @@ final class TaskApiTokenService implements ScopedApiTokenProvider
      */
     public function authenticate(#[\SensitiveParameter] string $authorization, string $neededScope = self::SCOPE_READ): ?array
     {
-        if (!in_array($neededScope, [self::SCOPE_READ, self::SCOPE_WRITE, self::SCOPE_WORKSPACES_READ, self::SCOPE_WORKSPACES_ARCHIVE, self::SCOPE_WORKSPACES_RESTORE_ARCHIVE, self::SCOPE_NOTES_METADATA_READ, self::SCOPE_BOARDS_METADATA_READ, self::SCOPE_CALENDAR_METADATA_READ, self::SCOPE_AUTO_METADATA_READ, self::SCOPE_FILES_METADATA_READ], true)
+        if (!in_array($neededScope, [self::SCOPE_READ, self::SCOPE_WRITE, self::SCOPE_WORKSPACES_READ, self::SCOPE_WORKSPACES_ARCHIVE, self::SCOPE_WORKSPACES_RESTORE_ARCHIVE, self::SCOPE_WORKSPACES_CREATE, self::SCOPE_NOTES_METADATA_READ, self::SCOPE_BOARDS_METADATA_READ, self::SCOPE_CALENDAR_METADATA_READ, self::SCOPE_AUTO_METADATA_READ, self::SCOPE_FILES_METADATA_READ], true)
             || preg_match('/^Bearer (ntk1_[0-9a-f]{64})$/D', $authorization, $matches) !== 1) {
             return null;
         }
