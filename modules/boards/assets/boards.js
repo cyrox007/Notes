@@ -1880,11 +1880,16 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         thread_resolve:'Закрытие обсуждения',thread_reopen:'Открытие обсуждения',
         checkpoint_create:'Точка восстановления',checkpoint_copy:'Восстановление в личную копию',
     };
+    const olderVersionsLabel = versionMore.textContent;
     let versionBoard = null, versionEpoch = 0, versionBefore = null;
+    let retryOlderVersions = null;
     function wipeVersions() {
         ++versionEpoch;
         versionBoard = null;
         versionBefore = null;
+        retryOlderVersions = null;
+        versionMore.textContent = olderVersionsLabel;
+        versionMore.removeAttribute('aria-disabled');
         versions.open = false;
         versions.hidden = true;
         versionMore.hidden = true;
@@ -1907,7 +1912,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         if (!board || !versions.open || versionBoard !== board.uid) return;
         const epoch = ++versionEpoch;
         const before = more ? versionBefore : null;
-        versionMore.hidden = true;
+        versionMore.hidden = document.activeElement !== versionMore;
+        versionMore.setAttribute('aria-disabled','true');
         versionStatus.textContent = 'Загрузка истории…';
         try {
             const url = root.dataset.historyUrl.replace('BOARD_UID',board.uid);
@@ -1933,16 +1939,28 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 versionList.append(item);
             }
             versionBefore = data.next_before;
+            retryOlderVersions = null;
+            versionMore.textContent = olderVersionsLabel;
+            if (versionBefore === null && document.activeElement === versionMore) versions.querySelector('summary').focus();
             versionMore.hidden = versionBefore === null;
             versionStatus.textContent = versionList.childElementCount ? '' : 'Записей пока нет.';
         } catch (error) {
             if (epoch !== versionEpoch || scope.disposed || selected?.uid !== board.uid) return;
             if ([401,403,404].includes(error.status)) removeBoardAccess(error);
-            else { versionStatus.textContent = error.message; versionMore.hidden = versionBefore === null; }
+            else if (error.name !== 'AbortError') {
+                versionStatus.textContent = error.status ? error.message : 'Нет связи. Повторите загрузку истории.';
+                retryOlderVersions = more;
+                versionMore.textContent = 'Повторить загрузку истории';
+                versionMore.hidden = false;
+            }
+        } finally {
+            if (epoch === versionEpoch) versionMore.removeAttribute('aria-disabled');
         }
     }
     scope.listen(versions,'toggle',()=>{ if (versions.open) readVersions(); else ++versionEpoch; });
-    scope.listen(versionMore,'click',()=>readVersions(true));
+    scope.listen(versionMore,'click',()=>{
+        if (versionMore.getAttribute('aria-disabled') !== 'true') readVersions(retryOlderVersions ?? true);
+    });
     scope.listen(find('checkpoint-create'),'click',()=>{ if (selected) mutate('checkpoint_create',selected); });
     scope.listen(pointList,'click',event=>{
         const checkpoint = event.target.closest('button[data-checkpoint]');

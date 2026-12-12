@@ -1183,8 +1183,39 @@ try {
             const waitRevision = (session,v) => session.waitForFunction(version =>
                 document.querySelector('[data-board-state]').textContent.includes('версия '+version+' ·'),v);
             await waitRevision(page,await readRevision());
-            await ownerPanel.locator('summary').click();
+            const summary = ownerPanel.locator('summary');
+            const status = ownerPanel.locator('[data-board-versions-status]');
+            const historyUrl = url + '/history/';
+            let attempted = 0, release;
+            const onFirst = page.waitForRequest(historyUrl);
+            const held = new Promise(resolve => { release = resolve; });
+            const handle = async route => {
+                if (++attempted !== 1) return route.continue();
+                await held;
+                return route.abort('failed');
+            };
+            await page.route(historyUrl,handle);
+            try {
+                await summary.press('Enter');
+                await onFirst;
+                const start = await status.innerText();
+                assert.equal(start,'Загрузка истории…');
+            } finally { release(); }
+            await page.waitForFunction(() => {
+                const text=document.querySelector('[data-board-versions-status]').textContent;
+                return text && text !== 'Загрузка истории…';
+            });
+            console.log('History first failure:',await status.innerText());
+            assert.equal(await status.innerText(),'Нет связи. Повторите загрузку истории.');
+            assert.equal(attempted,1);
+            const retry=ownerPanel.getByRole('button',{name:'Повторить загрузку истории'});
+            assert.equal(await retry.isVisible(),true);
+            await retry.press('Enter');
             await ownerPanel.getByText('Создание доски',{exact:false}).waitFor();
+            assert.equal(attempted,2);
+            assert.equal(await page.evaluate(()=>document.activeElement?.tagName),'SUMMARY');
+            await page.unroute(historyUrl,handle);
+            console.log('Boards history first failure and keyboard retry confirmed');
             const saving = page.waitForResponse(resp => resp.request().method()==='POST'
                 && resp.request().postDataJSON()?.action==='checkpoint_create');
             await ownerPanel.getByRole('button',{name:'Сохранить точку восстановления'}).click();
