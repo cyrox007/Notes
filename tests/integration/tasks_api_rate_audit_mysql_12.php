@@ -146,6 +146,14 @@ try {
     trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.restore_archive'
         && (int) $traffic->recentForOwner(11)[0]['status_code'] === 200, 'Восстановление отсутствует в журнале');
 
+    trafficCheck(!$traffic->consume(31, 'workspaces.create', $minute + 12)['allowed'],
+        'Создание обошло квоту записи');
+    trafficCheck($traffic->consume(31, 'workspaces.create', $minute + 300)['allowed'],
+        'Создание не использует общую квоту');
+    $traffic->record(31, 11, 'workspaces.create', 201);
+    trafficCheck($traffic->recentForOwner(11)[0]['action'] === 'workspaces.create'
+        && (int) $traffic->recentForOwner(11)[0]['status_code'] === 201, 'Создание отсутствует в журнале');
+
     echo "Квоты и журнал Tasks API: раздельные ключи, пределы, окна, 429 и владельцы проверены\n";
 } finally {
     $db->execute('DROP TABLE IF EXISTS task_api_access_log');
