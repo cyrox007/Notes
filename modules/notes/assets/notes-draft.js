@@ -24,8 +24,16 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
             (submit || form).appendChild(status);
         }
 
+        let statusMessage = '';
+
+        function renderStatus() {
+            const message = (navigator.onLine === false ? 'Нет подключения. ' : '') + statusMessage;
+            if (status.textContent !== message) status.textContent = message;
+        }
+
         function setStatus(message, isDirty) {
-            status.textContent = message;
+            statusMessage = message;
+            renderStatus();
             status.classList.toggle('is-dirty', Boolean(isDirty));
         }
 
@@ -60,6 +68,9 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
         form.addEventListener('submit', () => setStatus('Сохраняем…', dirty));
         form.addEventListener('notes:server-saved', markServerSaved);
         form.addEventListener('notes:server-save-failed', markServerSaveFailed);
+        // Изменение сети меняет подпись, но не отправляет черновик и не скрывает ошибку.
+        pageScope.listen(window, 'offline', renderStatus);
+        pageScope.listen(window, 'online', renderStatus);
         pageScope.listen(window, 'beforeunload', (event) => {
             if (!dirty) return;
             event.preventDefault();
