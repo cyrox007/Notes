@@ -203,6 +203,21 @@ apiTokenCheck($service->authenticate($restoreAuth, $restoreScope)['token_id'] ==
 apiTokenCheck($service->revoke(11, $restoreKey['id'])
     && $service->authenticate($restoreAuth, $restoreScope) === null, 'Отзыв ключа восстановления не применился');
 
+$createScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE;
+$createKey = $service->issue(11, 'Создание пространства', 1, $createScope);
+$createAuth = 'Bearer ' . $createKey['token'];
+apiTokenCheck($service->authenticate($createAuth, $createScope)['token_id'] === $createKey['id'],
+    'Ключ создания не аутентифицируется');
+foreach ([$workspaceScope, $archiveScope, $restoreScope, TaskApiTokenService::SCOPE_WRITE] as $otherScope) {
+    apiTokenCheck($service->authenticate($createAuth, $otherScope) === null,
+        'Ключ создания расширяет другую область');
+    $otherKey = $service->issue(11, 'Проверка изоляции', 1, $otherScope);
+    apiTokenCheck($service->authenticate('Bearer ' . $otherKey['token'], $createScope) === null,
+        'Другой ключ разрешает создание пространства');
+}
+apiTokenCheck($service->revoke(11, $createKey['id'])
+    && $service->authenticate($createAuth, $createScope) === null, 'Отзыв ключа создания не применился');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {
@@ -301,7 +316,7 @@ try {
                 'маршрут внешнего API отсутствует в общем лимитере');
         }
     }
-    apiTokenCheck($routes === 13, 'не все внешние операции Tasks, Notes и Workspaces учтены');
+    apiTokenCheck($routes === 14, 'не все внешние операции Tasks, Notes и Workspaces учтены');
 } finally {
     $_SERVER = $savedServer;
     foreach ($rateEnvironment as $name => $value) {
