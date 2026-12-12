@@ -42,6 +42,8 @@ window.wspace.page.register('modules/calendar/assets/calendar-planning.js', (pag
         links: []
     };
 
+    let agendaRequest = 0;
+
     init();
 
     function init() {
@@ -94,6 +96,8 @@ window.wspace.page.register('modules/calendar/assets/calendar-planning.js', (pag
     }
 
     async function refreshAgenda() {
+        const request = ++agendaRequest;
+        const isCurrent = () => request === agendaRequest && !pageScope.disposed;
         const from = startOfDay(state.date);
         const to = endOfDay(state.date);
         refs.title.textContent = state.date.toLocaleDateString('ru-RU', {
@@ -109,13 +113,15 @@ window.wspace.page.register('modules/calendar/assets/calendar-planning.js', (pag
             url.searchParams.set('from', from.toISOString());
             url.searchParams.set('to', to.toISOString());
             const payload = await requestJson(url.href);
+            if (!isCurrent()) return;
             state.items = Array.isArray(payload.items) ? payload.items : [];
             renderAgenda();
         } catch (error) {
+            if (!isCurrent()) return;
             showFeedback(refs.feedback, message(error, 'Не удалось загрузить план дня.'));
             refs.list.replaceChildren(emptyState('План дня временно недоступен.'));
         } finally {
-            refs.loading.hidden = true;
+            if (isCurrent()) refs.loading.hidden = true;
         }
     }
 
