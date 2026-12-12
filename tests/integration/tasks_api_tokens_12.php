@@ -189,6 +189,20 @@ apiTokenCheck($service->authenticate('Bearer ' . $workspaceReadKey['token'], $ar
 apiTokenCheck($service->revoke(11, $archiveKey['id'])
     && $service->authenticate($archiveAuth, $archiveScope) === null, 'Отзыв ключа архивирования не применился');
 
+$restoreScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE;
+$restoreKey = $service->issue(11, 'Восстановление пространства', 1, $restoreScope);
+$restoreAuth = 'Bearer ' . $restoreKey['token'];
+$archiveOnly = $service->issue(11, 'Только архивирование', 1, $archiveScope);
+apiTokenCheck($service->authenticate($restoreAuth, $restoreScope)['token_id'] === $restoreKey['id']
+    && $service->authenticate($restoreAuth, $archiveScope) === null
+    && $service->authenticate($restoreAuth, $workspaceScope) === null
+    && $service->authenticate('Bearer ' . $archiveOnly['token'], $restoreScope) === null
+    && $service->authenticate('Bearer ' . $workspaceReadKey['token'], $restoreScope) === null
+    && $service->authenticate('Bearer ' . $write['token'], $restoreScope) === null,
+    'Ключ восстановления не расширяет другие области');
+apiTokenCheck($service->revoke(11, $restoreKey['id'])
+    && $service->authenticate($restoreAuth, $restoreScope) === null, 'Отзыв ключа восстановления не применился');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {
@@ -287,7 +301,7 @@ try {
                 'маршрут внешнего API отсутствует в общем лимитере');
         }
     }
-    apiTokenCheck($routes === 12, 'не все внешние операции Tasks, Notes и Workspaces учтены');
+    apiTokenCheck($routes === 13, 'не все внешние операции Tasks, Notes и Workspaces учтены');
 } finally {
     $_SERVER = $savedServer;
     foreach ($rateEnvironment as $name => $value) {
