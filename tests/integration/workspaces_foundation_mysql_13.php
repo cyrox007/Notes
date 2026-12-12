@@ -478,7 +478,9 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 }
                 $key = $keys->issue(1, 'Диагностика записи ' . $scope, 1, $scope);
                 $faultTokens[] = $key['token'];
-                $faultScopes[$scope] = 3;
+                // Сервисный журнал скрывает и технические строки, содержащие пароль окружения.
+                $loggedScope = $pass !== '' && str_contains($scope, $pass) ? '[redacted]' : $scope;
+                $faultScopes[$loggedScope] = ($faultScopes[$loggedScope] ?? 0) + 3;
                 $fail = fn () => $call(503, $method, $path, payload: $payload,
                     bearer: $key['token'], base: $external);
                 $before = $snapshot();
@@ -526,8 +528,9 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 $actualScopes[$scope] = ($actualScopes[$scope] ?? 0) + 1;
                 wsAssert($entry['component'] === 'scoped-api-command', 'Неверный компонент диагностики записи');
             }
-            wsAssert($actualScopes == $faultScopes && !str_contains($faultLog, 'SQLSTATE'),
-                'Диагностика должна различать области команд без SQL-деталей');
+            wsAssert($actualScopes == $faultScopes,
+                'Неверное распределение диагностических событий по областям с учётом маскировки');
+            wsAssert(!str_contains($faultLog, 'SQLSTATE'), 'SQL-детали попали в журнал диагностики');
             foreach ($faultTokens as $secret) {
                 wsAssert(!str_contains($faultLog, $secret), 'Секрет ключа попал в журнал диагностики');
             }
