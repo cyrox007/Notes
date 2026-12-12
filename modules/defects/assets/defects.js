@@ -292,7 +292,7 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
     }));
     sortSelect.addEventListener('change', () => void loadRegistry());
 
-    const loadRegistry = async (reset = true) => {
+    const loadRegistry = async (reset = true, restoreRefreshFocus = false) => {
         if (state.busy && !reset) return;
         const sequence = reset ? ++state.sequence : state.sequence;
         const cursor = reset ? 0 : state.cursor;
@@ -342,6 +342,9 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
                 refreshButton.disabled = false;
                 moreButton.disabled = false;
                 results.removeAttribute('aria-busy');
+                if (restoreRefreshFocus && root.isConnected && document.activeElement === document.body) {
+                    refreshButton.focus({preventScroll: true});
+                }
             }
         }
     };
@@ -356,7 +359,9 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
         Object.values(filters).forEach(control => { control.value = ''; });
         void loadRegistry();
     });
-    refreshButton.addEventListener('click', () => void loadRegistry());
+    refreshButton.addEventListener('click', () => {
+        void loadRegistry(true, document.activeElement === refreshButton);
+    });
     moreButton.addEventListener('click', () => void loadRegistry(false));
 
     const openCreate = (opener) => {

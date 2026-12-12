@@ -422,12 +422,31 @@ try {
         'Ошибка чтения реестра не объясняет сбой сети');
     await registryLoading.waitFor({ state: 'hidden' });
     check(await registryRefresh.isEnabled(), 'После ошибки реестр нельзя обновить повторно');
+    check(await registryRefresh.evaluate(button => button === document.activeElement),
+        'После ошибки фокус не вернулся на кнопку обновления');
     const retry = mobile.waitForResponse(response => registryList(new URL(response.url()))
         && response.request().method() === 'GET');
-    await registryRefresh.press('Enter');
+    await mobile.keyboard.press('Enter');
     check((await retry).status() === 200, 'Повторное чтение реестра не удалось');
     await registryLoading.waitFor({ state: 'hidden' });
     await registryFeedback.waitFor({ state: 'hidden' });
+    check(await registryRefresh.evaluate(button => button === document.activeElement),
+        'После успешного чтения фокус не вернулся на кнопку обновления');
+    const registrySort = mobile.locator('[data-defects-sort]');
+    let finishRead;
+    const heldRead = new Promise(resolve => { finishRead = resolve; });
+    await mobile.route(registryList, async route => {
+        await heldRead;
+        await route.continue();
+    }, { times: 1 });
+    try {
+        await mobile.keyboard.press('Enter');
+        await registryLoading.waitFor({ state: 'visible' });
+        await registrySort.focus();
+    } finally { finishRead(); }
+    await registryLoading.waitFor({ state: 'hidden' });
+    check(await registrySort.evaluate(control => control === document.activeElement),
+        'Завершение обновления отобрало фокус у другого поля');
     check(documentBefore === await mobile.evaluate(() => performance.timeOrigin),
         'Повторное чтение реестра перезагрузило документ');
 
