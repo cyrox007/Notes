@@ -40,6 +40,9 @@ ob_start();
                         <?php if (!empty($can_issue_workspace_key)): ?>
                             <option value="workspaces.read">Только просмотр рабочих пространств</option>
                         <?php endif ?>
+                        <?php if (!empty($can_issue_workspace_restore_archive_key)): ?>
+                            <option value="workspaces.restore_archive">Восстановление своих рабочих пространств из архива</option>
+                        <?php endif; ?>
                         <?php if (!empty($can_issue_workspace_archive_key)): ?>
                             <option value="workspaces.archive">Архивирование своих рабочих пространств</option>
                         <?php endif; ?>
