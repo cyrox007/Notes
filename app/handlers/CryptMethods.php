@@ -77,6 +77,12 @@ class CryptMethods
         return password_needs_rehash($hash, PASSWORD_ARGON2ID);
     }
 
+    /** Непрозрачный идентификатор сохранённого состояния; не раскрывает исходные данные. */
+    public static function revisionToken(#[SensitiveParameter] string $state): string
+    {
+        return hash_hmac('sha256', $state, self::deriveKey('app-revision-token'));
+    }
+
     public static function encrypt(#[SensitiveParameter] string $plaintext, string $aad = ''): string
     {
         return self::encryptWithDerivedKey($plaintext, $aad, self::deriveKey('app-data-encryption'));

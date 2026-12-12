@@ -11,12 +11,22 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
         const contentInput = form.querySelector('textarea[name="content"]');
         if (!(nameInput instanceof HTMLInputElement) || !(contentInput instanceof HTMLTextAreaElement)) return;
 
+        const revision = form.querySelector('input[name="revision"]');
+        const conflict = form.querySelector('[data-note-conflict]');
+        const serverTitle = conflict?.querySelector('[data-note-server-title]');
+        const serverContent = conflict?.querySelector('[data-note-server-content]');
+        const keepDraft = conflict?.querySelector('[data-note-keep-draft]');
+        const keepServer = conflict?.querySelector('[data-note-keep-server]');
+        if (!revision || !conflict || !serverTitle || !serverContent || !keepDraft || !keepServer) return;
+
         const feedback = window.wspace?.feedback;
         const submit = form.querySelector('button[type="submit"]');
         let saving = false;
+        let current = null;
 
         async function parseJson(response) {
             const data = await response.json().catch(() => ({}));
+            if (response.status === 409 && data.code === 'version_conflict' && validSnapshot(data.current)) return data;
             if (!response.ok || !data.success) {
                 throw new Error(data.error || 'Не удалось сохранить заметку');
             }
@@ -26,7 +36,9 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
         function setBusy(value) {
             saving = value;
             form.toggleAttribute('aria-busy', value);
-            if (submit instanceof HTMLButtonElement) submit.disabled = value;
+            if (submit instanceof HTMLButtonElement) submit.disabled = value || current !== null;
+            keepDraft.disabled = value;
+            keepServer.disabled = value;
         }
 
         function applyServerState(note, submitted) {
@@ -49,8 +61,48 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
             };
         }
 
+        function validRevision(value) {
+            return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+        }
+
+        function validSnapshot(note) {
+            return note && validRevision(note.revision)
+                && typeof note.notename === 'string' && typeof note.content === 'string';
+        }
+
+        function hideConflict() {
+            current = null;
+            conflict.hidden = true;
+            serverTitle.textContent = '';
+            serverContent.value = '';
+            form.querySelector(':scope > .wspace-inline-feedback')?.remove();
+            setBusy(false);
+        }
+
+        keepDraft.addEventListener('click', () => {
+            if (saving || current === null) return;
+            revision.value = current.revision;
+            hideConflict();
+            submit?.focus();
+            form.requestSubmit();
+        });
+
+        keepServer.addEventListener('click', () => {
+            if (saving || current === null) return;
+            const selected = current;
+            const saved = { title: selected.notename, content: selected.content };
+            revision.value = selected.revision;
+            nameInput.value = saved.title;
+            contentInput.value = saved.content;
+            applyServerState(selected, saved);
+            hideConflict();
+            form.dispatchEvent(new CustomEvent('notes:server-saved', { detail: { note: selected, saved } }));
+            feedback?.toast?.('В редакторе открыта версия с сервера', 'info');
+            nameInput.focus();
+        });
+
         async function saveNote() {
-            if (saving) return;
+            if (saving || current !== null) return;
 
             const submitted = submittedState();
             const formData = new FormData(form);
@@ -67,7 +119,22 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
                     body: formData,
                 });
                 const result = await parseJson(response);
-                const note = result.note && typeof result.note === 'object' ? result.note : {};
+                if (result.code === 'version_conflict') {
+                    current = result.current;
+                    serverTitle.textContent = current.notename;
+                    serverContent.value = current.content;
+                    conflict.hidden = false;
+                    form.dispatchEvent(new CustomEvent('notes:server-save-failed', { detail: { message: result.error } }));
+                    feedback?.inline?.(form, result.error, 'error');
+                    conflict.querySelector('h2')?.focus();
+                    return;
+                }
+                const note = result.note;
+                if (!validRevision(note?.revision)) {
+                    throw new Error('Сервер не подтвердил версию заметки. Ваша правка осталась в редакторе.');
+                }
+                revision.value = note.revision;
+                form.querySelector(':scope > .wspace-inline-feedback')?.remove();
                 const saved = {
                     title: typeof note.notename === 'string' ? note.notename : submitted.title,
                     content: submitted.content,
@@ -85,7 +152,9 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
                     'success'
                 );
             } catch (error) {
-                const message = error instanceof Error ? error.message : 'Не удалось сохранить заметку';
+                const message = error instanceof TypeError
+                    ? 'Не удалось связаться с сервером. Ваша правка осталась в редакторе.'
+                    : (error instanceof Error ? error.message : 'Не удалось сохранить заметку');
                 form.dispatchEvent(new CustomEvent('notes:server-save-failed', {
                     detail: { message },
                 }));
