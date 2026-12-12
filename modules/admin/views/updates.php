@@ -228,6 +228,11 @@ ob_start();
                         <li>Проверка версии и работоспособности</li>
                     </ol>
                     <small>Страница обновится после подтверждённого результата. Повторно запускать установку не нужно.</small>
+                    <p data-update-review hidden>
+                        <a class="admin-action admin-action--secondary" href="<?= $view->e($view->route('admin_updates')) ?>">
+                            Проверить состояние установки
+                        </a>
+                    </p>
                 </div>
                 <?php if ($installMode === 'web'): ?>
                     <form
