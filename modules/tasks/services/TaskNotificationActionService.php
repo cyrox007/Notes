@@ -90,6 +90,18 @@ final class TaskNotificationActionService
         return (int) $this->loadTask($userId, $notificationId)['version'];
     }
 
+    /** Выдача ссылки использует те же права и источник, что и подтверждение. */
+    public function personalVersionForDelivery(int $userId, int $notificationId, string $uid): ?int
+    {
+        $task = $this->loadTask($userId, $notificationId);
+        $version = (int) $task['version'];
+        if ($task['uid'] !== $uid || $version < 1
+            || in_array($task['status'], ['completed', 'cancelled'], true)) {
+            return null;
+        }
+        return $version;
+    }
+
     public const BOARD_EVENT = 'tasks.board_overdue_repeat';
 
     public static function isBoardEvent(string $eventName): bool

@@ -184,6 +184,18 @@ jobs:
           test -f "$ROOT/core/UpdateReadiness.php"
           test -f "$ROOT/core/UpdateArtifactCleaner.php"
           test -f "$ROOT/database/migrations/manifest.json"
+          test -f "$ROOT/manifest.webmanifest"
+          test -f "$ROOT/service-worker.js"
+          test -f "$ROOT/docs/OPERATIONS.md"
+          test -f "$ROOT/docs/updates/1.2-notification-one-time-actions.md"
+          test -f "$ROOT/docs/updates/1.2-tasks-notification-e2e-acceptance.md"
+          test -f "$ROOT/bin/notifications_worker.php"
+          test -f "$ROOT/app/services/notifications/NotificationDeliveryRuntime.php"
+          test -f "$ROOT/app/services/notifications/NotificationActionTokenStore.php"
+          test -f "$ROOT/modules/tasks/views/notification-confirm.php"
+          test -f "$ROOT/modules/tasks/assets/notification-action-preview.js"
+          test -f "$ROOT/database/migrations/20261021_notification_action_tokens.sql"
+          test -f "$ROOT/database/migrations/20261201_notification_sms_quota.sql"
           test -f "$ROOT/assets/css/workspace.css"
           test -f "$ROOT/assets/img/workspace-brand-mark.svg"
           test -f "$ROOT/assets/img/workspace-brand-lockup.svg"
@@ -249,6 +261,18 @@ jobs:
           unzip -l "$BUNDLE" | grep -F 'core/UpdateReadiness.php'
           unzip -l "$BUNDLE" | grep -F 'core/UpdateArtifactCleaner.php'
           unzip -l "$BUNDLE" | grep -F 'database/migrations/manifest.json'
+          unzip -l "$BUNDLE" | grep -F 'manifest.webmanifest'
+          unzip -l "$BUNDLE" | grep -F 'service-worker.js'
+          unzip -l "$BUNDLE" | grep -F 'docs/OPERATIONS.md'
+          unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-notification-one-time-actions.md'
+          unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-tasks-notification-e2e-acceptance.md'
+          unzip -l "$BUNDLE" | grep -F 'bin/notifications_worker.php'
+          unzip -l "$BUNDLE" | grep -F 'app/services/notifications/NotificationDeliveryRuntime.php'
+          unzip -l "$BUNDLE" | grep -F 'app/services/notifications/NotificationActionTokenStore.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/tasks/views/notification-confirm.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/tasks/assets/notification-action-preview.js'
+          unzip -l "$BUNDLE" | grep -F 'database/migrations/20261021_notification_action_tokens.sql'
+          unzip -l "$BUNDLE" | grep -F 'database/migrations/20261201_notification_sms_quota.sql'
           unzip -l "$BUNDLE" | grep -F 'assets/css/workspace.css'
           unzip -l "$BUNDLE" | grep -F 'assets/img/workspace-brand-mark.svg'
           unzip -l "$BUNDLE" | grep -F 'assets/img/workspace-brand-lockup.svg'

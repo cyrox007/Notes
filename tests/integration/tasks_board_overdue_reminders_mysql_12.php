@@ -36,6 +36,10 @@ $db = DatabaseManager::forConnection(new PDO(
 ));
 foreach ([
     "CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',deletion_requested_at DATETIME NULL,anonymized_at DATETIME NULL)",
+    "CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32))",
+    "CREATE TABLE permissions(id INT PRIMARY KEY,code VARCHAR(96))",
+    "CREATE TABLE user_roles(user_id INT,role_id INT)",
+    "CREATE TABLE role_permissions(role_id INT,permission_id INT)",
     "CREATE TABLE task_user_preferences(user_id INT PRIMARY KEY,timezone VARCHAR(64))",
     "CREATE TABLE task_morning_digest_settings(user_id INT PRIMARY KEY,enabled TINYINT,repeat_interval_days TINYINT UNSIGNED NULL DEFAULT NULL)",
     "CREATE TABLE task_boards(id INT PRIMARY KEY,uid CHAR(32),owner_user_id INT,name VARCHAR(160),audience VARCHAR(32) DEFAULT 'members',is_archived TINYINT DEFAULT 0)",
@@ -45,6 +49,10 @@ foreach ([
 ] as $sql) $db->execute($sql);
 try {
     $db->execute("INSERT INTO users(id) VALUES (11),(12)");
+    $db->execute("INSERT INTO roles VALUES(1,'user')");
+    $db->execute("INSERT INTO permissions VALUES(1,'tasks.use')");
+    $db->execute("INSERT INTO user_roles VALUES(11,1),(12,1)");
+    $db->execute("INSERT INTO role_permissions VALUES(1,1)");
     $db->execute("INSERT INTO task_user_preferences VALUES (11,'Europe/Amsterdam'),(12,'Europe/Amsterdam')");
     $db->execute("INSERT INTO task_morning_digest_settings (user_id,enabled) VALUES (11,1),(12,0)");
     $db->execute("INSERT INTO task_boards(id,uid,owner_user_id,name) VALUES (1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',12,'Доска')");
@@ -80,10 +88,17 @@ try {
     $db->execute("UPDATE task_morning_digest_settings SET enabled=0,repeat_interval_days=1 WHERE user_id=11");
     boardCheck($publisher->run(new DateTimeImmutable('2026-10-27 08:20:00+00:00'),1)['published'] === 1,
         'Независимые командные повторы должны работать без утренней сводки');
-    echo "Командные напоминания: ACL, назначения, согласие и повторы проверены\n";
+    $before = count($store->events);
+    $db->execute("DELETE FROM user_roles WHERE user_id=11");
+    boardCheck($publisher->run(new DateTimeImmutable('2026-10-28 08:20:00+00:00'),1)['published'] === 0
+        && count($store->events) === $before, 'Отозванное tasks.use запрещает публикацию');
+    $db->execute("INSERT INTO user_roles VALUES(11,1)");
+    boardCheck($publisher->run(new DateTimeImmutable('2026-10-28 08:20:00+00:00'),1)['published'] === 1,
+        'Восстановленное право разрешает публикацию');
+    echo "Командные напоминания: ACL, назначения, согласие, отзыв права и повторы проверены\n";
 } finally {
     foreach (['task_board_assignees','task_board_items','task_board_members','task_boards',
-        'task_morning_digest_settings','task_user_preferences','users'] as $table) {
+        'task_morning_digest_settings','task_user_preferences','role_permissions','user_roles','permissions','roles','users'] as $table) {
         $db->execute('DROP TABLE IF EXISTS ' . $table);
     }
 }
