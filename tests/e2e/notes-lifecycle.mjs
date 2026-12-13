@@ -358,15 +358,18 @@ try {
   if (process.env.E2E_NOTES_REQUIRE_EMPTY === '1' && otherNotes !== 0) {
     throw new Error('Для проверки пустого списка нужна отдельная учётная запись без заметок');
   }
-  let postCount = 0;
+  const deleteRequests = [];
+  ownerPage.on('request', (request) => {
+    if (request.method() === 'POST' && matchesDelete(new URL(request.url()))) deleteRequests.push(request);
+  });
   let releaseFirst;
   const firstRelease = new Promise((resolve) => { releaseFirst = resolve; });
-  await ownerPage.route(matchesDelete, async (route) => {
-    if (route.request().method() !== 'POST') return route.continue();
-    if (++postCount > 1) return route.continue();
+  const injectOutage = async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
     await firstRelease;
     await route.abort('failed');
-  });
+  };
+  await ownerPage.route(matchesDelete, injectOutage);
   const firstRequest = ownerPage.waitForRequest(
     (request) => request.method() === 'POST' && matchesDelete(new URL(request.url())),
     { timeout: 5000 },
@@ -390,11 +393,26 @@ try {
       'Не удалось удалить заметку. Проверьте подключение и повторите попытку.') {
     throw new Error(`Непонятное сообщение при обрыве связи: ${await failureMessage.textContent()}`);
   }
-  if (postCount !== 1 || await deleteButton.isDisabled() || !(await deleteRow.isVisible())) {
+  if (deleteRequests.length !== 1 || await deleteButton.isDisabled() || !(await deleteRow.isVisible())) {
     throw new Error('После сбоя заметка или доступность повтора не восстановились');
   }
   await ownerPage.waitForFunction(() => document.activeElement?.matches('.notes__btn--delete'));
 
+  // Только первая попытка работает через сетевую заглушку. Повтор и его
+  // перенаправление должен обрабатывать сам браузер, без route.continue().
+  await ownerPage.unroute(matchesDelete, injectOutage);
+  let refreshResponse = null;
+  let refreshFailure = null;
+  const fromDelete = (request) => {
+    const source = request.redirectedFrom();
+    return request.method() === 'GET' && source?.method() === 'POST' && matchesDelete(new URL(source.url()));
+  };
+  ownerPage.on('response', (response) => {
+    if (fromDelete(response.request())) refreshResponse = response;
+  });
+  ownerPage.on('requestfailed', (request) => {
+    if (fromDelete(request)) refreshFailure = request.failure()?.errorText || 'unknown';
+  });
   const deleteResponsePromise = ownerPage.waitForResponse((response) => {
     const url = new URL(response.url());
     return url.origin === origin && url.pathname === deletePath && response.request().method() === 'POST';
@@ -416,7 +434,8 @@ try {
     await deleteRow.waitFor({ state: 'detached', timeout: 5000 });
   } catch (error) {
     console.error('delete status', deleteResponse.status(), 'redirect',
-      deleteResponse.headers().location, 'feedback', await failureMessage.allTextContents());
+      deleteResponse.headers().location, 'list response', refreshResponse?.status(),
+      'list transport failure', refreshFailure, 'feedback', await failureMessage.allTextContents());
     throw error;
   }
   await ownerPage.waitForFunction((neighbors) => {
@@ -436,7 +455,13 @@ try {
     throw new Error('Deleted note is still visible in the personal Notes list');
   }
 
-  if (postCount !== 2) throw new Error(`Ожидался один POST на попытку, получено: ${postCount}`);
+  if (deleteRequests.length !== 2) {
+    throw new Error(`Ожидался один POST на попытку, получено: ${deleteRequests.length}`);
+  }
+  if (deleteResponse.status() !== 302 || refreshResponse?.status() !== 200 || refreshFailure) {
+    throw new Error('Вторая попытка не получила штатный переход POST → список 200');
+  }
+  console.log('Повтор удаления: 2 POST, штатный переход к списку 200 без сетевой заглушки.');
   if (otherNotes === 0) {
     await ownerPage.locator('#personal').getByText('Здесь ничего нет', { exact: true })
       .waitFor({ state: 'visible', timeout: 5000 });
