@@ -211,6 +211,48 @@ try {
         deliveryActionAssert((int) $row['notification_id'] > 0, 'пустой идентификатор уведомления');
     }
 
+    // Профиль захвата пачки: один SELECT с блокировкой и один UPDATE вместо N UPDATE.
+    $queue = new DatabaseNotificationDeliveryQueue($db);
+    $noticeId = (int) $rows[0]['notification_id'];
+    $db->execute("UPDATE notification_delivery_jobs SET next_attempt_at='2000-01-01 00:00:00' WHERE notification_id=:notice",
+        [':notice' => $noticeId]);
+    $before = $db->getQueryStats()['total_queries'];
+    $claimed = $queue->claimBatch('batch-profile', count($rows));
+    $queries = $db->getQueryStats()['total_queries'] - $before;
+    deliveryActionAssert(array_map('intval', array_column($claimed, 'id')) === array_values($ids)
+        && $queries === 2, 'захват пачки должен выполнять два SQL и сохранять порядок заданий');
+    foreach ($claimed as $job) {
+        deliveryActionAssert($job['state'] === 'processing' && $job['attempt_no'] === 1
+            && $job['locked_by'] === 'batch-profile' && $job['recipient_eligible'] === true
+            && $job['channel_enabled'] === true, 'возвращённые данные захвата не соответствуют прежнему контракту');
+    }
+    $stored = $db->fetchAll('SELECT state,attempts,locked_by,locked_at,updated_at FROM notification_delivery_jobs WHERE notification_id=:notice',
+        [':notice' => $noticeId]);
+    deliveryActionAssert(count($stored) === count($rows), 'состав пачки изменился');
+    foreach ($stored as $job) {
+        deliveryActionAssert($job['state'] === 'processing' && (int) $job['attempts'] === 1
+            && $job['locked_by'] === 'batch-profile' && $job['locked_at'] !== null
+            && $job['locked_at'] === $job['updated_at'], 'захват не сохранён в БД');
+    }
+    $staleId = $ids['telegram'];
+    $before = $db->getQueryStats()['total_queries'];
+    deliveryActionAssert($queue->claimJob('other-worker', $staleId) === []
+        && $db->getQueryStats()['total_queries'] - $before === 1, 'активный захват нельзя повторить');
+    $db->execute("UPDATE notification_delivery_jobs SET locked_at='2000-01-01 00:00:00' WHERE id=:id", [':id' => $staleId]);
+    $before = $db->getQueryStats()['total_queries'];
+    $reclaimed = $queue->claimJob('recovery-worker', $staleId);
+    deliveryActionAssert(count($reclaimed) === 1 && $reclaimed[0]['attempt_no'] === 2
+        && $reclaimed[0]['locked_by'] === 'recovery-worker'
+        && $db->getQueryStats()['total_queries'] - $before === 3, 'прерванная попытка должна сохраняться при повторном захвате');
+    $history = $db->fetchAll('SELECT attempt_no,result_code FROM notification_delivery_attempts WHERE job_id=:id', [':id' => $staleId]);
+    deliveryActionAssert(count($history) === 1 && (int) $history[0]['attempt_no'] === 1
+        && $history[0]['result_code'] === 'worker_interrupted', 'утрачена история прерванной попытки');
+    echo 'Профиль SQL захвата ' . count($rows) . ' заданий: ' . $queries . " запроса, активная блокировка и восстановление подтверждены\n";
+    // Возвращаем только синтетическую пачку к исходному состоянию для штатного теста доставки.
+    $db->execute('DELETE FROM notification_delivery_attempts WHERE job_id=:id', [':id' => $staleId]);
+    $db->execute("UPDATE notification_delivery_jobs SET state='pending',attempts=0,locked_by=NULL,locked_at=NULL,next_attempt_at=UTC_TIMESTAMP() WHERE notification_id=:notice",
+        [':notice' => $noticeId]);
+
     $first = $worker->runJob('smoke-telegram', $ids['telegram']);
     deliveryActionAssert($first['retry'] === 1, 'первый временный отказ должен дать повтор');
     foreach ($channelNames as $channel) {
