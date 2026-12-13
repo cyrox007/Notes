@@ -70,9 +70,12 @@ pageScope.onInit( function () {
             return;
         }
         const field = button.closest('.custom-field');
-        if (field) {
-            field.remove();
-        }
+        if (!field) return;
+        const focusWasInside = field.contains(document.activeElement);
+        const adjacentInput = field.nextElementSibling?.querySelector('input[type="text"]')
+            || field.previousElementSibling?.querySelector('input[type="text"]');
+        field.remove();
+        if (focusWasInside) (adjacentInput || addButton).focus();
     });
 
 });
