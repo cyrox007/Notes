@@ -114,6 +114,13 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                 previewLink.href = api + '/' + Number(item.id) + '/pdf?layout=form';
                 section.append(previewLink);
             }
+            if (item.state === 'issued' || item.state === 'closed') {
+                const copy = node('button', 'Копировать в новый черновик');
+                copy.type = 'button';
+                copy.dataset.wpCopyDraft = String(item.id);
+                copy.dataset.version = String(item.version);
+                section.append(copy);
+            }
             if (item.state === 'draft') {
                 const edit = node('button', 'Открыть и изменить');
                 edit.type = 'button';
@@ -572,7 +579,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             for (const select of editRoles) select.disabled = select.closest('[data-wp-permit-role]')?.hidden === true;
         };
 
-        const openDraft = async (id) => {
+        const openDraft = async (id, fromCopy = false) => {
             if (editState.busy) return;
             editState.busy = true;
             notify('Загружаем черновик…');
@@ -612,6 +619,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                 root.querySelector('[data-wp-edit-title]').textContent =
                     (detail.kind === 'permit' ? 'Наряд-допуск ' : 'Распоряжение ') + '№' + id
                     + ' · черновик, версия ' + editState.version;
+                editor.toggleAttribute('data-wp-from-copy', fromCopy);
                 editor.hidden = false;
                 root.dispatchEvent(new CustomEvent('wp:draft-opened', { detail: { id: Number(detail.id) } }));
                 editor.scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -624,6 +632,44 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             }
         };
 
+        const pendingCopies = new Map();
+        let copyBusy = false;
+        pageScope.listen(root, 'click', async event => {
+            const button = event.target.closest('button[data-wp-copy-draft]');
+            if (!button || copyBusy || button.disabled || editState.busy) return;
+            if (!editor.hidden) {
+                notify('Сначала завершите или закройте редактирование открытого черновика.', true);
+                return;
+            }
+            const id = Number(button.dataset.wpCopyDraft);
+            const version = Number(button.dataset.version);
+            if (!Number.isSafeInteger(id) || !Number.isSafeInteger(version) || id < 1 || version < 1) return;
+            const key = id + ':' + version;
+            if (!pendingCopies.has(key)) pendingCopies.set(key, randomCommand());
+            copyBusy = true;
+            button.disabled = true;
+            notify('Копируем план в новый черновик…');
+            try {
+                const { document: draft } = await request('/' + id + '/copy-draft', {
+                    version, command_id: pendingCopies.get(key)
+                });
+                pendingCopies.delete(key);
+                await openDraft(Number(draft.id), true);
+                if (!editor.hidden && Number(editState.id) === Number(draft.id)) {
+                    const facts = root.querySelector('[data-wp-daily-panel]');
+                    if (facts && !facts.hidden) facts.querySelector('[data-wp-period-close]').click();
+                    root.querySelector('[data-wp-edit-title]').focus({ preventScroll: true });
+                    notify('Новый черновик №' + Number(draft.id) + '. Проверьте план и заполните даты и состав бригады.');
+                }
+                root.dispatchEvent(new CustomEvent('wp:lifecycle-recorded'));
+            } catch (error) {
+                button.disabled = false;
+                notify(error.message, true);
+            } finally {
+                copyBusy = false;
+            }
+        });
+
         pageScope.listen(editOrg, 'change', () => {
             editState.command = null;
             changePlanZone(editForm);
@@ -633,6 +679,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
         pageScope.listen(editForm, 'change', () => { editState.command = null; });
         pageScope.listen(editCancel, 'click', () => {
             editor.hidden = true;
+            editor.removeAttribute('data-wp-from-copy');
             editState.id = null;
             editState.command = null;
             notify('');

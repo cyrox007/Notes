@@ -141,7 +141,7 @@
     color: #fff;
 }
 .wp-journal[data-wp-section="documents"] > :is([data-wp-management], [data-wp-admin], [data-wp-template-admin]),
-.wp-journal[data-wp-section="journal"] > :is([data-wp-personal], [data-wp-create-panel], [data-wp-editor], [data-wp-admin], [data-wp-template-admin]),
+.wp-journal[data-wp-section="journal"] > :is([data-wp-personal], [data-wp-create-panel], [data-wp-editor]:not([data-wp-from-copy]), [data-wp-admin], [data-wp-template-admin]),
 .wp-journal[data-wp-section="references"] > section:not([data-wp-admin]):not([data-wp-template-admin]) {
     display: none !important;
 }

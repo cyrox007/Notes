@@ -423,11 +423,16 @@ try {
         kind: 'order', organization_id: org, facility_id: facility,
         roles: { issuer: a, producer: a }, member_ids: [],
         work_description: 'Проверить маркировку <условие>',
+        draft_plan: {
+            time_zone: 'UTC', planned_start: issuing.planned_start, planned_finish: issuing.planned_finish,
+            special_instructions: issuing.special_instructions, work_conditions: issuing.work_conditions,
+            measures: issuing.measures,
+        },
         command_id: cmd(),
     }), 'Регистрация распоряжения', 201).document;
     const orderId = Number(order.id);
     check(await http(first, 'POST', '/' + orderId + '/issue', {
-        ...issuing, version: 1, command_id: cmd(),
+        ...issuing, version: 1, command_id: cmd(), time_zone: 'UTC',
     }), 'Выдача распоряжения');
     const stateFilter = second.locator('[data-wp-management-state]');
     // После внешних операций существующий фильтр заново читает настоящий журнал.
@@ -468,6 +473,77 @@ try {
     await closeFacts(historicalOrder);
     check(await http(worker, 'GET', '/' + orderId), 'Факты чужого распоряжения', 404);
     console.log('[OK] Фактические события наряда и распоряжения: без перезагрузки, новые записи не создаются');
+
+    const copyRoute = '/' + orderId + '/copy-draft';
+    const snapshot = check(await http(first, 'GET', '/' + orderId), 'Исходное распоряжение').document;
+    const firstCommand = { version: 3, command_id: cmd() };
+    check(await http(worker, 'POST', copyRoute, firstCommand), 'Копирование чужого документа', 404);
+    const noCopyCsrf = await second.context().request.post(base + apiPath + copyRoute, {
+        data: firstCommand, headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    });
+    assert.equal(noCopyCsrf.status(), 403, 'Копирование прошло без CSRF');
+    check(await http(second, 'POST', copyRoute, { ...firstCommand, version: 2 }), 'Устаревшая версия', 409);
+    check(await http(second, 'POST', copyRoute, { ...firstCommand, roles: { issuer: a } }), 'Обход ограничений плана', 422);
+
+    const originButton = await openFacts(closedOrderRow, 'Фактические события', orderId);
+    const copyButton = factPanel.getByRole('button', { name: 'Копировать в новый черновик' });
+    const copyPattern = '**/api/work-permits/' + orderId + '/copy-draft';
+    let persisted;
+    let sent;
+    const dropResponse = async route => {
+        sent = route.request().postDataJSON();
+        const response = await route.fetch();
+        assert.equal(response.status(), 201);
+        persisted = (await response.json()).document;
+        assert.equal(persisted.replayed, false);
+        await route.abort('failed');
+    };
+    await second.route(copyPattern, dropResponse, { times: 1 });
+    await copyButton.press('Enter');
+    await second.locator('[data-wp-feedback][data-state="error"]').waitFor();
+    assert.equal(await originButton.isVisible(), true);
+    const replayResponse = second.waitForResponse(r => r.url().endsWith(copyRoute) && r.request().method() === 'POST');
+    await copyButton.press('Enter');
+    const replay = await replayResponse;
+    assert.equal(replay.status(), 201);
+    assert.equal(replay.request().postDataJSON().command_id, sent.command_id);
+    assert.equal((await replay.json()).document.replayed, true);
+    const copyId = Number(persisted.id);
+    assert.notEqual(copyId, orderId);
+    const editCopy = second.locator('[data-wp-editor]');
+    await editCopy.locator('[data-wp-edit-title]').filter({ hasText: new RegExp('№' + copyId + ' · черновик') }).waitFor();
+    assert.equal(await editCopy.locator('[data-wp-edit-title]').evaluate(el => document.activeElement === el), true);
+    assert.equal(await second.evaluate(() => window.__wpFactDocument), true, 'Копирование перезагрузило страницу');
+    assert.equal(await factPanel.isVisible(), false);
+    const copied = check(await http(second, 'GET', '/' + copyId), 'План нового черновика').document;
+    assert.equal(copied.state, 'draft');
+    assert.equal(Number(copied.version), 1);
+    assert.equal(copied.kind, 'order');
+    assert.equal(copied.work_description, snapshot.work_description);
+    assert.equal(Number(copied.organization_id), org);
+    assert.equal(Number(copied.facility_id), facility);
+    assert.deepEqual(copied.crew, []);
+    assert.equal(copied.draft_plan.planned_start, null);
+    assert.equal(copied.draft_plan.planned_finish, null);
+    assert.equal(copied.draft_plan.special_instructions, snapshot.draft_plan.special_instructions);
+    assert.equal(copied.draft_plan.work_conditions, snapshot.draft_plan.work_conditions);
+    assert.deepEqual(copied.draft_plan.measures, snapshot.draft_plan.measures);
+    assert.equal(copied.lifecycle.issuance, null);
+    assert.equal(copied.lifecycle.closure ?? null, null);
+    assert.deepEqual(check(await http(first, 'GET', '/' + orderId), 'Исходник после копирования').document, snapshot);
+    const legacyPermit = check(await http(first, 'GET', '/' + id), 'Исходный наряд').document;
+    check(await http(second, 'POST', '/' + id + '/copy-draft', {
+        command_id: sent.command_id, version: Number(legacyPermit.version),
+    }), 'Команда привязана к исходнику', 409);
+    const permitCopy = check(await http(first, 'POST', '/' + id + '/copy-draft', {
+        command_id: cmd(), version: Number(legacyPermit.version),
+    }), 'Копирование наряда без ранее сохранённого плана', 201).document;
+    const cleanPermit = check(await http(first, 'GET', '/' + permitCopy.id), 'Новый наряд').document;
+    assert.equal(cleanPermit.kind, 'permit');
+    assert.equal(cleanPermit.draft_plan, null, 'Нельзя копировать фактические параметры выдачи вместо плана');
+    assert.equal(cleanPermit.lifecycle.issuance, null);
+    assert.deepEqual(cleanPermit.crew, []);
+    console.log('[OK] Копия плана наряда и распоряжения, один черновик после потери ответа, факты не скопированы');
 
     const pdf = await first.evaluate(async ({ base, id }) => {
         const response = await fetch(base + '/api/work-permits/' + id + '/pdf');
