@@ -13,6 +13,9 @@
     "workspace.calendar.calendar-links",
     "workspace.search.calendar"
   ],
+  "automation": {
+    "events": [{"name": "reminder_due", "permission": "calendar.use"}]
+  },
   "package": {
     "bundled": true,
     "default_enabled": true

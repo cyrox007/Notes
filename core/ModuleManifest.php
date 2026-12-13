@@ -11,6 +11,7 @@ use RuntimeException;
 final class ModuleManifest
 {
     public const SCHEMA_VERSION = 1;
+    public const AUTOMATION_KINDS = ['events', 'conditions', 'actions'];
 
     /** @var list<string> */
     public const REQUIRED_SYSTEM_MODULES = ['admin'];
@@ -29,6 +30,7 @@ final class ModuleManifest
         private readonly string $coreMaxExclusive,
         private readonly array $dependencies,
         private readonly array $capabilities,
+        private readonly array $automation,
         private readonly bool $bundled,
         private readonly bool $defaultEnabled,
         private readonly bool $required,
@@ -135,6 +137,10 @@ final class ModuleManifest
             throw new RuntimeException("Module {$id} runtime mode must be legacy or isolated");
         }
         $runtimeEntrypoint = self::parseRuntimeEntrypoint($runtime, $id, $runtimeMode);
+        $automation = self::parseAutomation(
+            array_key_exists('automation', $data) ? $data['automation'] : [],
+            $id,
+        );
 
         $storageNamespaces = self::identifierList($data['storage_namespaces'] ?? [], "{$id}.storage_namespaces");
 
@@ -197,6 +203,7 @@ final class ModuleManifest
             $coreMaxExclusive,
             $dependencies,
             $capabilities,
+            $automation,
             $bundled,
             $defaultEnabled,
             $required,
@@ -255,6 +262,12 @@ final class ModuleManifest
     public function capabilities(): array
     {
         return $this->capabilities;
+    }
+
+    /** @return array<string,array<string,string>> kind => qualified id => required platform permission */
+    public function automation(): array
+    {
+        return $this->automation;
     }
 
     public function bundled(): bool
@@ -404,6 +417,40 @@ final class ModuleManifest
             throw new InvalidArgumentException("Invalid boolean field: {$key}");
         }
         return $value;
+    }
+
+    /** @return array<string,array<string,string>> */
+    private static function parseAutomation(mixed $value, string $moduleId): array
+    {
+        if (!is_array($value) || array_diff(array_keys($value), self::AUTOMATION_KINDS) !== []) {
+            throw new InvalidArgumentException("Invalid automation catalog for module {$moduleId}");
+        }
+
+        $result = array_fill_keys(self::AUTOMATION_KINDS, []);
+        foreach ($value as $kind => $entries) {
+            if (!is_array($entries) || !array_is_list($entries) || count($entries) > 32) {
+                throw new InvalidArgumentException("Invalid automation entries for {$moduleId}.{$kind}");
+            }
+            foreach ($entries as $entry) {
+                $name = $entry['name'] ?? null;
+                $permission = $entry['permission'] ?? null;
+                if (!is_array($entry) || count($entry) !== 2
+                    || !is_string($name) || preg_match('/^[a-z][a-z0-9_]{0,62}$/D', $name) !== 1
+                    || !is_string($permission)
+                    || preg_match('/^[a-z][a-z0-9_-]{1,63}\.[a-z][a-z0-9_.-]{0,95}$/D', $permission) !== 1
+                    || !str_starts_with($permission, $moduleId . '.')
+                ) {
+                    throw new InvalidArgumentException("Invalid automation descriptor for {$moduleId}.{$kind}");
+                }
+                $id = $moduleId . '.' . $name;
+                if (isset($result[$kind][$id])) {
+                    throw new InvalidArgumentException("Duplicate automation identifier: {$kind}.{$id}");
+                }
+                $result[$kind][$id] = $permission;
+            }
+            ksort($result[$kind], SORT_STRING);
+        }
+        return $result;
     }
 
     /** @return list<string> */

@@ -75,6 +75,32 @@ final class ModuleRuntimeLoader
         return $this->capabilityRegistry;
     }
 
+    /**
+     * Read-only catalog for the current composition. Permissions must come from
+     * the authenticated actor's server-side RBAC, not from rule or request input.
+     * Catalog visibility never authorizes an operation on a concrete object.
+     *
+     * @param list<string> $permissions
+     * @return array<string,array<string,string>> kind => qualified id => required platform permission
+     */
+    public function automationCatalog(array $permissions): array
+    {
+        $catalog = array_fill_keys(ModuleManifest::AUTOMATION_KINDS, []);
+        foreach (array_keys($this->providers) as $moduleId) {
+            foreach ($this->registry->get($moduleId)->automation() as $kind => $entries) {
+                foreach ($entries as $id => $permission) {
+                    if (in_array($permission, $permissions, true)) {
+                        $catalog[$kind][$id] = $permission;
+                    }
+                }
+            }
+        }
+        foreach (ModuleManifest::AUTOMATION_KINDS as $kind) {
+            ksort($catalog[$kind], SORT_STRING);
+        }
+        return $catalog;
+    }
+
     public function registerRoutes(Router $router): void
     {
         foreach ($this->runtimeComposition as $moduleId) {

@@ -31,6 +31,7 @@ function writeFixture(
     array $dependencies = [],
     ?string $capability = null,
     array $core = ['min' => '0.13.0-alpha', 'max_exclusive' => '2.0.0'],
+    array $automation = [],
 ): void {
     $dir = $root . '/' . $id;
     if (!mkdir($dir, 0700, true) && !is_dir($dir)) {
@@ -46,6 +47,7 @@ function writeFixture(
         'core' => $core,
         'dependencies' => $dependencies,
         'capabilities' => [$capability],
+        ...($automation === [] ? [] : ['automation' => $automation]),
         'package' => ['bundled' => false, 'default_enabled' => true],
         'license' => ['feature' => 'fixture.' . $id],
         'runtime' => ['mode' => 'isolated', 'entrypoint' => 'runtime.php'],
@@ -110,6 +112,19 @@ foreach ($registry->all() as $id => $manifest) {
     moduleAssert($manifest->runtimeEntrypoint() === 'runtime.php', "{$id} isolated entrypoint drifted");
 }
 
+moduleAssert(
+    $registry->get('calendar')->automation()['events'] === ['calendar.reminder_due' => 'calendar.use'],
+    'Calendar catalogue does not match the existing reminder event'
+);
+moduleAssert(
+    $registry->get('tasks')->automation() === [
+        'events' => [],
+        'conditions' => ['tasks.status_is' => 'tasks.use'],
+        'actions' => ['tasks.complete_personal' => 'tasks.use'],
+    ],
+    'Tasks catalogue drifted'
+);
+
 moduleAssert($registry->resolveComposition(['defects']) === ['defects'], 'Defects composition failed');
 moduleAssert($registry->resolveComposition(['auto']) === ['auto'], 'Auto must be independently composable');
 moduleAssert($registry->resolveComposition(['calendar']) === ['calendar'], 'Calendar composition failed');
@@ -122,8 +137,19 @@ moduleAssert($registry->resolveComposition($expected) === $expected, 'isolated c
 $tmp = sys_get_temp_dir() . '/workspace-module-contract-' . bin2hex(random_bytes(6));
 mkdir($tmp, 0700, true);
 try {
-    writeFixture($tmp, 'beta');
-    writeFixture($tmp, 'alpha', ['beta']);
+    writeFixture($tmp, 'beta', automation: [
+        'events' => [
+            ['name' => 'ready', 'permission' => 'beta.use'],
+            ['name' => 'changed', 'permission' => 'beta.use'],
+        ],
+    ]);
+    writeFixture($tmp, 'alpha', ['beta'], automation: [
+        'conditions' => [['name' => 'status_is', 'permission' => 'alpha.use']],
+        'actions' => [['name' => 'set_status', 'permission' => 'alpha.write']],
+    ]);
+    writeFixture($tmp, 'gamma', automation: [
+        'events' => [['name' => 'declared_only', 'permission' => 'gamma.use']],
+    ]);
     $fixtures = ModuleRegistry::discover($tmp, Version::VERSION);
     $composition = $fixtures->resolveComposition(['alpha']);
     moduleAssert($composition === ['beta', 'alpha'], 'dependency must load before consumer');
@@ -133,6 +159,25 @@ try {
     $runtime = ModuleRuntimeLoader::boot($fixtures, $composition);
     moduleAssert(array_keys($runtime->providers()) === ['beta', 'alpha'], 'provider load order drifted');
     moduleAssert($GLOBALS['moduleBoots'] === ['beta', 'alpha'], 'provider boot order drifted');
+
+    moduleAssert(
+        $runtime->automationCatalog(['alpha.use', 'beta.use', 'gamma.use', 'alpha.write']) === [
+            'events' => ['beta.changed' => 'beta.use', 'beta.ready' => 'beta.use'],
+            'conditions' => ['alpha.status_is' => 'alpha.use'],
+            'actions' => ['alpha.set_status' => 'alpha.write'],
+        ],
+        'catalog must list only loaded providers, in stable order'
+    );
+    moduleAssert(
+        $runtime->automationCatalog(['alpha.use']) === [
+            'events' => [], 'conditions' => ['alpha.status_is' => 'alpha.use'], 'actions' => [],
+        ],
+        'read permission must not expose write actions'
+    );
+    moduleAssert(
+        $runtime->automationCatalog([]) === ['events' => [], 'conditions' => [], 'actions' => []],
+        'no permissions must return an empty catalog'
+    );
 
     $capabilities = $runtime->capabilities();
     moduleAssert($capabilities->isSealed(), 'capability registry must seal after boot');
@@ -160,6 +205,29 @@ try {
 
     $runtime->registerRoutes(Router::getInstance());
     moduleAssert($GLOBALS['moduleRoutes'] === ['beta', 'alpha'], 'route provider order drifted');
+    $path = $tmp . '/alpha/module.json';
+    $manifest = json_decode((string) file_get_contents($path), true, 32, JSON_THROW_ON_ERROR);
+    $descriptor = ['name' => 'set_status', 'permission' => 'alpha.write'];
+    foreach ([
+        'unknown kind' => ['executors' => [$descriptor]],
+        'executable field' => ['actions' => [$descriptor + ['handler' => 'phpinfo']]],
+        'foreign permission' => ['actions' => [['name' => 'set_status', 'permission' => 'beta.use']]],
+        'duplicate id' => ['actions' => [$descriptor, $descriptor]],
+        'qualified input' => ['actions' => [['name' => 'beta.ready', 'permission' => 'alpha.write']]],
+        'object instead of list' => ['actions' => ['key' => $descriptor]],
+        'null' => null,
+    ] as $label => $invalid) {
+        $manifest['automation'] = $invalid;
+        file_put_contents($path, json_encode($manifest, JSON_THROW_ON_ERROR));
+        $rejected = false;
+        try {
+            ModuleRegistry::discover($tmp, Version::VERSION);
+        } catch (InvalidArgumentException) {
+            $rejected = true;
+        }
+        moduleAssert($rejected, "invalid automation declaration must fail closed: {$label}");
+    }
+
 } finally {
     unset($GLOBALS['moduleBoots'], $GLOBALS['moduleRoutes']);
     removeFixtureTree($tmp);
