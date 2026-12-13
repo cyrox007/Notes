@@ -218,13 +218,14 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
                         }));
                         row.append(button);
                     }
-                    if (item.state === 'issued' && item.kind === 'permit') {
+                    if (item.state === 'issued' || item.state === 'closed') {
                         const periods = document.createElement('button');
-            periods.className = 'ui-button ui-button--secondary';
+                        periods.className = 'ui-button ui-button--secondary';
                         periods.type = 'button';
-                        periods.textContent = 'Рабочие смены и перерывы';
+                        periods.textContent = item.kind === 'permit' && item.state === 'issued'
+                            ? 'Рабочие смены и перерывы' : 'Фактические события';
                         pageScope.listen(periods, 'click', () => root.dispatchEvent(
-                            new CustomEvent('wp:daily-open', { detail: { id: Number(item.id) } })
+                            new CustomEvent('wp:daily-open', { detail: { id: Number(item.id), trigger: periods } })
                         ));
                         row.append(periods);
                     }

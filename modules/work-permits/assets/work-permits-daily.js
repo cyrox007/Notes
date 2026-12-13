@@ -10,7 +10,9 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
         const rows = panel.querySelector('[data-wp-period-list]');
         const startForm = panel.querySelector('[data-wp-period-start]');
         const stopForm = panel.querySelector('[data-wp-period-stop]');
-        const state = { document: null, action: null, command: null, busy: false, sequence: 0 };
+        const title = panel.querySelector('[data-wp-daily-title]');
+        const work = panel.querySelector('[data-wp-daily-work]');
+        const state = { document: null, action: null, command: null, busy: false, sequence: 0, trigger: null };
 
         const feedback = (message, error = false) => {
             alertBox.hidden = !message;
@@ -64,7 +66,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
             throw new Error('Невозможно показать больше 500 сотрудников без уточнения справочника');
         };
         const render = async detail => {
-            const periods = detail.lifecycle?.periods || [];
+            const { periods = [], completion, closure } = detail.lifecycle || {};
             rows.replaceChildren();
             for (const [index, period] of periods.entries()) {
                 const item = document.createElement('article');
@@ -88,6 +90,19 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
             }
             startForm.hidden = true;
             stopForm.hidden = true;
+            state.action = null;
+            if (completion) {
+                line(rows, 'Работы завершены: ' + window.WorkPermitTime.display(completion.completed_at, detail)
+                    + ' · производитель: ' + completion.producer_name);
+            }
+            if (closure) {
+                line(rows, 'Документ закрыт: ' + window.WorkPermitTime.display(closure.closed_at, detail)
+                    + ' · закрыл: ' + closure.closer_name);
+            }
+            if (detail.state === 'closed' || detail.kind !== 'permit' || completion || closure) {
+                if (!rows.children.length) line(rows, 'Фактических событий пока нет.');
+                return;
+            }
             const last = periods[periods.length - 1];
             if (!last) {
                 line(rows, 'Сначала оформите первичный допуск к выданному наряду.');
@@ -113,7 +128,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
                 choices(select, all, 'Выберите работника', selected[select.name]);
             }
         };
-        const open = async id => {
+        const open = async (id, trigger = state.trigger) => {
             if (state.busy) return;
             state.busy = true;
             const sequence = ++state.sequence;
@@ -121,9 +136,10 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
             try {
                 const detail = (await request('/' + id)).document;
                 if (sequence !== state.sequence) return;
-                if (detail.kind !== 'permit' || detail.state !== 'issued') {
-                    throw new Error('Дневные допуски доступны только для выданного наряда');
+                if (detail.state !== 'issued' && detail.state !== 'closed') {
+                    throw new Error('Фактические события доступны только после выдачи документа');
                 }
+                state.trigger = trigger;
                 state.document = detail;
                 window.WorkPermitTime.context(panel, detail);
                 state.command = null;
@@ -131,9 +147,11 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
                 stopForm.reset();
                 await render(detail);
                 if (sequence !== state.sequence) return;
-                panel.querySelector('[data-wp-daily-title]').textContent =
-                    'Допуски и перерывы по наряду №' + detail.id + ' · версия ' + detail.version;
+                title.textContent = 'Фактические события: ' + (detail.kind === 'permit' ? 'наряд' : 'распоряжение')
+                    + ' №' + detail.id + ' · версия ' + detail.version;
+                work.textContent = detail.work_description;
                 panel.hidden = false;
+                if (document.activeElement === trigger) title.focus({ preventScroll: true });
                 panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
                 feedback('');
             } catch (error) {
@@ -142,17 +160,19 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
                 state.busy = false;
             }
         };
-        pageScope.listen(root, 'wp:daily-open', event => void open(event.detail.id));
+        pageScope.listen(root, 'wp:daily-open', event => void open(event.detail.id, event.detail.trigger));
         pageScope.listen(panel.querySelector('[data-wp-period-close]'), 'click', () => {
             panel.hidden = true;
             state.document = null;
             state.command = null;
             state.sequence += 1;
+            if (state.trigger?.isConnected) state.trigger.focus();
+            state.trigger = null;
         });
         pageScope.listen(panel, 'input', () => { state.command = null; });
         pageScope.listen(panel, 'change', () => { state.command = null; });
         const submit = async (form, action) => {
-            if (state.busy || !state.document) return;
+            if (state.busy || !state.document || action === null || state.action !== action) return;
             state.busy = true;
             const button = form.querySelector('[type="submit"]');
             button.disabled = true;

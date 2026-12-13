@@ -352,8 +352,12 @@ ob_start();
 
     <?php if (!empty($can_manage_references)): ?>
     <section class="calendar-shell wp-journal__editor" data-wp-daily-panel hidden>
-        <h2 data-wp-daily-title>Рабочие смены наряда</h2>
-        <p>Сведения отражают фактические допуски и остановки работ. Запись в Notes не заменяет подписи работников в официальном наряде.</p>
+        <h2 data-wp-daily-title tabindex="-1">Фактические события документа</h2>
+        <div class="wp-journal__row">
+            <strong>Задание</strong>
+            <p data-wp-daily-work></p>
+        </div>
+        <p>Сведения отражают уже зарегистрированные действия. Запись в Notes не заменяет обязательное оформление документа или подписи.</p>
         <div data-wp-period-list aria-live="polite"></div>
         <form data-wp-period-start hidden>
             <h3 data-wp-period-start-title>Повторный допуск</h3>
