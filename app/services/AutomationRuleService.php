@@ -15,6 +15,7 @@ final class AutomationRuleService
 {
     private const TABLE = 'automation_rules';
     private const PAGE_SIZE = 50;
+    private const MAX_ENABLED_PER_OWNER = 100;
     private readonly PermissionService $permissions;
     private readonly AccountStateTransaction $accounts;
 
@@ -64,6 +65,12 @@ final class AutomationRuleService
             $catalog = $this->catalog($actor);
             if (!self::allowed($catalog, $event, $condition, $action)) {
                 throw new DomainException('Один из компонентов правила недоступен', 403);
+            }
+            // Тот же замок владельца сериализует создание и отключение правил.
+            $quota = $this->owned($actor)->where('rule.enabled', '=', 1)
+                ->orderBy('rule.id')->offset(self::MAX_ENABLED_PER_OWNER - 1)->firstRow();
+            if ($quota !== null) {
+                throw new DomainException('Достигнут лимит включённых правил. Отключите одно из них.', 409);
             }
             $latestEvent = ORM::fromTable($this->db, 'notification_events', 'e', 'e.id')
                 ->orderBy('e.id', 'DESC')->firstRow();
