@@ -258,6 +258,7 @@ $newMigrations = [
     '20261108_auth_session_epoch.sql',
     '20261205_workspace_search_metadata.sql',
     '20261208_workspace_search_generation_state.sql',
+    '20261213_work_permits_draft_plan.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -337,6 +338,10 @@ foreach ($sourceOwnership->schemaFiles() as $file) {
     if ($file === 'database/file_spaces_schema.sql') {
         $targetSchema = str_replace("    KEY idx_file_space_nodes_trash (space_id,is_deleted,deleted_at,id),\n", '', $targetSchema, $changes);
         checkUpgrade($changes === 1, 'Новый индекс корзины отсутствует в канонической схеме');
+    }
+    if ($file === 'database/work_permits_schema.sql') {
+        $targetSchema = str_replace("    `draft_plan_json` JSON DEFAULT NULL,\n", '', $targetSchema, $changes);
+        checkUpgrade($changes === 1, 'Поле плана черновика отсутствует в канонической схеме');
     }
     checkUpgrade($sourceSchema === $targetSchema, 'Изменена исходная схема: ' . $file);
 }
@@ -509,6 +514,25 @@ foreach ($columnDefaults as $logical => $expectedColumns) {
         $allowedColumns[$physical][] = $column;
     }
 }
+$documentTable = $db->namespace->name('work_permit_documents');
+$readDraftPlanColumn = static function (mysqli $db) use ($documentTable): ?array {
+    $stmt = $db->prepare("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,COLLATION_NAME
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='draft_plan_json'");
+    $stmt->bind_param('s', $documentTable);
+    $stmt->execute();
+    $result = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    return $result;
+};
+$draftPlanColumn = $readDraftPlanColumn($raw);
+checkUpgrade(in_array($draftPlanColumn['COLUMN_TYPE'] ?? null, ['json', 'longtext'], true)
+    && ($draftPlanColumn['IS_NULLABLE'] ?? null) === 'YES'
+    && strtoupper((string) ($draftPlanColumn['COLUMN_DEFAULT'] ?? 'NULL')) === 'NULL',
+    'Неверное поле плана черновика после миграции');
+checkUpgrade((int) $raw->query("SELECT COUNT(*) FROM `{$documentTable}` WHERE draft_plan_json IS NOT NULL")->fetch_row()[0] === 0,
+    'Исторический наряд получил новый план без редактирования');
+$allowedColumns[$documentTable][] = 'draft_plan_json';
 $normalizedHistory = snapshotDatabase($raw, $allowedColumns, $allowedIndexes);
 $normalizedHistory[$ledger] = $tracked[$ledger];
 $keys = array_map($db->namespace->name(...), $newTables);
@@ -522,6 +546,8 @@ $reference->set_charset('utf8mb4');
 checkUpgrade($reference->query('SHOW FULL TABLES')->num_rows === 0, 'Целевой эталон не пуст');
 $targetSchemas = array_map(static fn (string $file): string => $root . '/' . $file, $targetOwnership->schemaFiles());
 (new InstallerDatabaseService())->importSchemas($host, $port, $targetReference, $user, $password, $targetSchemas);
+checkUpgrade($readDraftPlanColumn($reference) === $draftPlanColumn,
+    'Поле плана черновика отличается от чистой установки');
 $referenceSnapshot = snapshotDatabase($reference);
 $emptyRows = hash('sha256', serialize([]));
 foreach ($keys as $physical) {
