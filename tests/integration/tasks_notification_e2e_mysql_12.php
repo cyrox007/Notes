@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use App\Services\Notifications\DatabaseNotificationDeliveryQueue;
 use App\Services\Notifications\DatabaseNotificationStore;
+use App\Services\Notifications\DatabaseNotificationRecipientResolver;
 use App\Services\Notifications\NotificationDeliveryChannel;
 use App\Services\Notifications\NotificationDeliveryResult;
 use App\Services\Notifications\NotificationDeliveryWorker;
@@ -16,6 +17,7 @@ foreach ([
     '/core/DatabaseManager.php',
     '/app/services/notifications/NotificationEvent.php',
     '/app/services/notifications/DatabaseNotificationStore.php',
+    '/app/services/notifications/DatabaseNotificationRecipientResolver.php',
     '/app/services/notifications/NotificationService.php',
     '/app/services/notifications/NotificationDeliveryWorker.php',
     '/modules/tasks/services/TaskOverdueReminderPublisher.php',
@@ -76,6 +78,10 @@ acceptanceSchema($pdo, $root . '/database/core_identity_schema.sql');
 acceptanceSchema($pdo, $root . '/database/notifications_schema.sql');
 acceptanceSchema($pdo, $root . '/database/migrations/20261022_tasks_reminder_cycle_runs.sql');
 foreach ([
+    "CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32))",
+    "CREATE TABLE permissions(id INT PRIMARY KEY,code VARCHAR(96))",
+    "CREATE TABLE user_roles(user_id INT,role_id INT)",
+    "CREATE TABLE role_permissions(role_id INT,permission_id INT)",
     'CREATE TABLE task_user_preferences (user_id INT PRIMARY KEY,timezone VARCHAR(64) NOT NULL)',
     'CREATE TABLE task_morning_digest_settings (user_id INT PRIMARY KEY,enabled TINYINT NOT NULL DEFAULT 0,repeat_interval_days TINYINT UNSIGNED NULL DEFAULT NULL)',
     "CREATE TABLE tasks (id INT PRIMARY KEY,uid CHAR(32) NOT NULL,user_id INT NOT NULL,
@@ -88,6 +94,10 @@ try {
     $pdo->exec("INSERT INTO users(id,uid,username,email,password_hash,firstname,lastname)
       VALUES (11,'00000000-0000-4000-8000-000000000011','e2e-one','one@example.test','hash','Тест','Один'),
              (12,'00000000-0000-4000-8000-000000000012','e2e-two','two@example.test','hash','Тест','Два')");
+    $pdo->exec("INSERT INTO roles VALUES(1,'user')");
+    $pdo->exec("INSERT INTO permissions VALUES(1,'tasks.use')");
+    $pdo->exec("INSERT INTO user_roles VALUES(11,1),(12,1)");
+    $pdo->exec("INSERT INTO role_permissions VALUES(1,1)");
     $pdo->exec("INSERT INTO task_user_preferences VALUES (11,'Europe/Amsterdam'),(12,'Europe/Amsterdam')");
     $pdo->exec('INSERT INTO task_morning_digest_settings (user_id,enabled) VALUES (11,1),(12,0)');
     $pdo->exec("INSERT INTO tasks (id,uid,user_id,title,due_date)
@@ -105,7 +115,8 @@ try {
         $db, new NotificationService(new DatabaseNotificationStore($db)));
     $transport = new AcceptanceChannel();
     $queue = new DatabaseNotificationDeliveryQueue($db);
-    $worker = new NotificationDeliveryWorker($queue, [$transport]);
+    $worker = new NotificationDeliveryWorker($queue, [$transport], null,
+        (new DatabaseNotificationRecipientResolver($db))->canDeliver(...));
     $cycle = new TaskReminderCycle($db);
     $morning = new DateTimeImmutable('2026-10-22 07:20:00+00:00');
 
@@ -146,7 +157,8 @@ try {
     $reopened = DatabaseManager::forConnection(new PDO($dsn, $user, $password, $options));
     $transportAfterRestart = new AcceptanceChannel();
     $workerAfterRestart = new NotificationDeliveryWorker(
-        new DatabaseNotificationDeliveryQueue($reopened), [$transportAfterRestart]);
+        new DatabaseNotificationDeliveryQueue($reopened), [$transportAfterRestart], null,
+        (new DatabaseNotificationRecipientResolver($reopened))->canDeliver(...));
     $done = $workerAfterRestart->run('tasks-e2e-restarted', 10);
     acceptanceCheck($done === ['claimed' => 1, 'sent' => 1, 'retry' => 0, 'failed' => 0]
         && $transportAfterRestart->calls === 1, 'повтор после перезапуска не завершён');
@@ -180,7 +192,8 @@ try {
     // Третье подключение восстанавливает зависшее задание и историю отказа.
     $recovered = DatabaseManager::forConnection(new PDO($dsn, $user, $password, $options));
     $resumed = new NotificationDeliveryWorker(
-        new DatabaseNotificationDeliveryQueue($recovered), [new AcceptanceChannel()]);
+        new DatabaseNotificationDeliveryQueue($recovered), [new AcceptanceChannel()], null,
+        (new DatabaseNotificationRecipientResolver($recovered))->canDeliver(...));
     $stats = $resumed->run('tasks-e2e-recovery', 10);
     acceptanceCheck($stats['claimed'] === 1 && $stats['sent'] === 1,
         'истёкшая блокировка не восстановлена');
@@ -197,7 +210,39 @@ try {
     $diagnosis = (new TaskReminderCycle($recovered))->diagnose();
     acceptanceCheck((int) ($diagnosis['last']['personal_published'] ?? 0) === 1,
         'нет записи о публикации в журнале фонового цикла');
-    echo "Сквозная приёмка Tasks: публикация, очередь, временный отказ, перезапуск и восстановление проверены\n";
+    // Состояние меняется между публикацией и отправкой: старая просрочка не должна попасть в транспорт.
+    $publisher = new TaskOverdueReminderPublisher($recovered, new NotificationService(new DatabaseNotificationStore($recovered)));
+    $transport = new AcceptanceChannel();
+    $worker = new NotificationDeliveryWorker(new DatabaseNotificationDeliveryQueue($recovered), [$transport], null,
+        (new DatabaseNotificationRecipientResolver($recovered))->canDeliver(...));
+    $day = new DateTimeImmutable('2026-10-24 09:20:00', new DateTimeZone('Europe/Amsterdam'));
+    foreach ([
+        "status='completed'",
+        "status='cancelled'",
+        "due_date='2026-11-01 12:00:00'",
+        "due_date=NULL",
+    ] as $change) {
+        $recovered->execute("UPDATE tasks SET status='pending',due_date='2026-10-20 12:00:00' WHERE id=1");
+        acceptanceCheck($publisher->run($day, 1)['published'] === 1, 'не создана очередная просрочка');
+        $jobId = (int) $recovered->fetchValue("SELECT id FROM notification_delivery_jobs WHERE state='pending'");
+        acceptanceCheck($jobId > 0, 'нет задания для проверки устаревания');
+        $before = $recovered->fetchOne($sqlCounts);
+        acceptanceCheck($publisher->run($day, 1)['published'] === 1 && $recovered->fetchOne($sqlCounts) === $before,
+            'повтор создал дубликат');
+        $recovered->execute('UPDATE tasks SET ' . $change . ' WHERE id=1');
+        $stats = $worker->runJob('overdue-stale-' . $day->format('Ymd'), $jobId);
+        acceptanceCheck($stats === ['claimed'=>1,'sent'=>0,'retry'=>0,'failed'=>1] && $transport->calls === 0
+            && $recovered->fetchValue('SELECT last_result_code FROM notification_delivery_jobs WHERE id=:id',
+                [':id'=>$jobId]) === 'recipient_ineligible',
+            'устаревшая просрочка дошла до транспорта: ' . $change);
+        $day = $day->modify('+1 day');
+    }
+    $recovered->execute("UPDATE tasks SET status='pending',due_date='2026-10-20 12:00:00' WHERE id=1");
+    $recovered->execute('DELETE FROM user_roles WHERE user_id=11');
+    $before = $recovered->fetchOne($sqlCounts);
+    acceptanceCheck($publisher->run($day, 1)['published'] === 0 && $recovered->fetchOne($sqlCounts) === $before,
+        'после отзыва tasks.use создано уведомление или задание');
+    echo "Сквозная приёмка Tasks: публикация, очередь, временный отказ, перезапуск, восстановление, устаревание и отзыв права проверены\n";
 } finally {
     // Тестовая база создана специально для проверки; не используем рабочую БД.
     $pdo->exec('SET FOREIGN_KEY_CHECKS=0');

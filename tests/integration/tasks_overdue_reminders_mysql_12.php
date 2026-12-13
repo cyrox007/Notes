@@ -35,6 +35,10 @@ $db = DatabaseManager::forConnection(new PDO(
 ));
 foreach ([
     "CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',deletion_requested_at DATETIME NULL,anonymized_at DATETIME NULL)",
+    "CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32))",
+    "CREATE TABLE permissions(id INT PRIMARY KEY,code VARCHAR(96))",
+    "CREATE TABLE user_roles(user_id INT,role_id INT)",
+    "CREATE TABLE role_permissions(role_id INT,permission_id INT)",
     "CREATE TABLE task_user_preferences(user_id INT PRIMARY KEY,timezone VARCHAR(64))",
     "CREATE TABLE task_morning_digest_settings(user_id INT PRIMARY KEY,enabled TINYINT DEFAULT 0,repeat_interval_days TINYINT UNSIGNED NULL DEFAULT NULL)",
     "CREATE TABLE tasks(id INT PRIMARY KEY,uid CHAR(32),user_id INT,title VARCHAR(255),due_date DATETIME,status VARCHAR(24) DEFAULT 'pending',is_deleted TINYINT DEFAULT 0,archived_at DATETIME NULL)",
@@ -42,6 +46,10 @@ foreach ([
 ] as $sql) $db->execute($sql);
 try {
     $db->execute("INSERT INTO users(id) VALUES(11),(12)");
+    $db->execute("INSERT INTO roles VALUES(1,'user')");
+    $db->execute("INSERT INTO permissions VALUES(1,'tasks.use')");
+    $db->execute("INSERT INTO user_roles VALUES(11,1),(12,1)");
+    $db->execute("INSERT INTO role_permissions VALUES(1,1)");
     $db->execute("INSERT INTO task_user_preferences VALUES(11,'Europe/Amsterdam'),(12,'Europe/Amsterdam')");
     $db->execute("INSERT INTO task_morning_digest_settings (user_id,enabled) VALUES(11,1),(12,0)");
     $db->execute("INSERT INTO tasks(id,uid,user_id,title,due_date,status) VALUES
@@ -76,9 +84,12 @@ try {
     $db->execute("UPDATE task_morning_digest_settings SET enabled=0,repeat_interval_days=1 WHERE user_id=11");
     verify($publisher->run(new DateTimeImmutable('2026-10-27 08:20:00+00:00'))['published'] === 2,
         'Независимые повторы должны работать без утренней сводки');
-    echo "Напоминания Tasks: календарный день, согласие, завершение и повторобезопасность проверены\n";
+    $db->execute("DELETE FROM user_roles WHERE user_id=11");
+    verify($publisher->run(new DateTimeImmutable('2026-10-28 08:20:00+00:00'))['published'] === 0,
+        'Отозванное tasks.use запрещает публикацию');
+    echo "Напоминания Tasks: календарный день, согласие, завершение, права и повторобезопасность проверены\n";
 } finally {
-    foreach (['task_reminders','tasks','task_morning_digest_settings','task_user_preferences','users'] as $name) {
+    foreach (['task_reminders','tasks','task_morning_digest_settings','task_user_preferences','role_permissions','user_roles','permissions','roles','users'] as $name) {
         $db->execute('DROP TABLE IF EXISTS ' . $name);
     }
 }
