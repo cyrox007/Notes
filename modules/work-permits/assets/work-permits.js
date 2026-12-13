@@ -176,7 +176,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                 const select = label.querySelector('select');
                 label.hidden = kind === 'order' && !existing.some(person => 'role_' + person.role === select.name);
                 if (label.hidden) select.value = '';
-                select.disabled = label.hidden || !target.elements.namedItem('organization_id').value;
+                select.disabled = label.hidden || target.querySelector('[data-wp-members]').disabled;
             }
         };
         pageScope.listen(form, 'input', () => { state.command = null; });
