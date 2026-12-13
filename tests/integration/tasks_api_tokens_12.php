@@ -164,6 +164,75 @@ apiTokenCheck($service->authenticate($autoAuth, $autoScope)['token_id'] === $aut
 apiTokenCheck($service->revoke(11, $autoKey['id'])
     && $service->authenticate($autoAuth, $autoScope) === null, 'Отозванный ключ машин больше не действует');
 
+$filesScope = ScopedApiTokenProvider::SCOPE_FILES_METADATA_READ;
+$filesKey = $service->issue(11, 'Названия файлов', 1, $filesScope);
+$filesAuth = 'Bearer ' . $filesKey['token'];
+apiTokenCheck($service->authenticate($filesAuth, $filesScope)['token_id'] === $filesKey['id']
+    && $service->authenticate($filesAuth, $autoScope) === null
+    && $service->authenticate($filesAuth, TaskApiTokenService::SCOPE_WRITE) === null
+    && $service->authenticate('Bearer ' . $write['token'], $filesScope) === null,
+    'Область названий файлов изолирована от других ключей');
+apiTokenCheck($service->revoke(11, $filesKey['id'])
+    && $service->authenticate($filesAuth, $filesScope) === null, 'Отозванный ключ файлов больше не действует');
+
+$archiveScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE;
+$archiveKey = $service->issue(11, 'Архивирование пространств', 1, $archiveScope);
+$archiveAuth = 'Bearer ' . $archiveKey['token'];
+apiTokenCheck($service->authenticate($archiveAuth, $archiveScope)['token_id'] === $archiveKey['id']
+    && $service->authenticate($archiveAuth, $workspaceScope) === null
+    && $service->authenticate($archiveAuth, TaskApiTokenService::SCOPE_WRITE) === null
+    && $service->authenticate('Bearer ' . $write['token'], $archiveScope) === null,
+    'Ключ архивирования не расширяет права других областей');
+$workspaceReadKey = $service->issue(11, 'Чтение без архивирования', 1, $workspaceScope);
+apiTokenCheck($service->authenticate('Bearer ' . $workspaceReadKey['token'], $archiveScope) === null,
+    'Ключ чтения не разрешает архивирование');
+apiTokenCheck($service->revoke(11, $archiveKey['id'])
+    && $service->authenticate($archiveAuth, $archiveScope) === null, 'Отзыв ключа архивирования не применился');
+
+$restoreScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE;
+$restoreKey = $service->issue(11, 'Восстановление пространства', 1, $restoreScope);
+$restoreAuth = 'Bearer ' . $restoreKey['token'];
+$archiveOnly = $service->issue(11, 'Только архивирование', 1, $archiveScope);
+apiTokenCheck($service->authenticate($restoreAuth, $restoreScope)['token_id'] === $restoreKey['id']
+    && $service->authenticate($restoreAuth, $archiveScope) === null
+    && $service->authenticate($restoreAuth, $workspaceScope) === null
+    && $service->authenticate('Bearer ' . $archiveOnly['token'], $restoreScope) === null
+    && $service->authenticate('Bearer ' . $workspaceReadKey['token'], $restoreScope) === null
+    && $service->authenticate('Bearer ' . $write['token'], $restoreScope) === null,
+    'Ключ восстановления не расширяет другие области');
+apiTokenCheck($service->revoke(11, $restoreKey['id'])
+    && $service->authenticate($restoreAuth, $restoreScope) === null, 'Отзыв ключа восстановления не применился');
+
+$createScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE;
+$createKey = $service->issue(11, 'Создание пространства', 1, $createScope);
+$createAuth = 'Bearer ' . $createKey['token'];
+apiTokenCheck($service->authenticate($createAuth, $createScope)['token_id'] === $createKey['id'],
+    'Ключ создания не аутентифицируется');
+foreach ([$workspaceScope, $archiveScope, $restoreScope, TaskApiTokenService::SCOPE_WRITE] as $otherScope) {
+    apiTokenCheck($service->authenticate($createAuth, $otherScope) === null,
+        'Ключ создания расширяет другую область');
+    $otherKey = $service->issue(11, 'Проверка изоляции', 1, $otherScope);
+    apiTokenCheck($service->authenticate('Bearer ' . $otherKey['token'], $createScope) === null,
+        'Другой ключ разрешает создание пространства');
+}
+apiTokenCheck($service->revoke(11, $createKey['id'])
+    && $service->authenticate($createAuth, $createScope) === null, 'Отзыв ключа создания не применился');
+
+$memberScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE;
+$memberKey = $service->issue(11, 'Управление участниками', 1, $memberScope);
+$memberAuth = 'Bearer ' . $memberKey['token'];
+apiTokenCheck($service->authenticate($memberAuth, $memberScope)['token_id'] === $memberKey['id'],
+    'Ключ членства не аутентифицируется');
+foreach ([$workspaceScope, $archiveScope, $restoreScope, $createScope, TaskApiTokenService::SCOPE_WRITE] as $otherScope) {
+    apiTokenCheck($service->authenticate($memberAuth, $otherScope) === null,
+        'Ключ членства расширяет другую область');
+    $otherKey = $service->issue(11, 'Изоляция членства', 1, $otherScope);
+    apiTokenCheck($service->authenticate('Bearer ' . $otherKey['token'], $memberScope) === null,
+        'Другой ключ разрешает управление участниками');
+}
+apiTokenCheck($service->revoke(11, $memberKey['id'])
+    && $service->authenticate($memberAuth, $memberScope) === null, 'Отзыв ключа членства не применился');
+
 $rejected = 0;
 foreach ([0, 91] as $days) {
     try {
@@ -262,7 +331,7 @@ try {
                 'маршрут внешнего API отсутствует в общем лимитере');
         }
     }
-    apiTokenCheck($routes === 11, 'не все действующие операции внешнего API учтены');
+    apiTokenCheck($routes === 15, 'не все внешние операции Tasks, Notes и Workspaces учтены');
 } finally {
     $_SERVER = $savedServer;
     foreach ($rateEnvironment as $name => $value) {

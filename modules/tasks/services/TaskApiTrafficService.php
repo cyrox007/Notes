@@ -19,8 +19,8 @@ final class TaskApiTrafficService implements ApiTokenTrafficProvider
     public const READ_PER_MINUTE = 120;
     public const WRITE_PER_MINUTE = 30;
 
-    private const READ_ACTIONS = ['read', 'workspaces.read', 'notes.metadata.read', 'boards.metadata.read', 'calendar.metadata.read', 'auto.metadata.read'];
-    private const WRITE_ACTIONS = ['create', 'update'];
+    private const READ_ACTIONS = ['read', 'workspaces.read', 'notes.metadata.read', 'boards.metadata.read', 'calendar.metadata.read', 'auto.metadata.read', 'files.metadata.read'];
+    private const WRITE_ACTIONS = ['create', 'update', 'workspaces.archive', 'workspaces.restore_archive', 'workspaces.create', 'workspaces.members.write'];
 
     public function __construct(private ?DatabaseManager $db = null)
     {

@@ -16,6 +16,8 @@ use Core\Controller;
 use Core\DatabaseManager;
 use Core\Request;
 use Core\Router;
+use Core\ScopedApiRead;
+use Core\ScopedApiTokenProvider;
 use Exception;
 
 /**
@@ -25,6 +27,13 @@ use Exception;
  */
 class FileController extends Controller
 {
+    /** Только разрешённое имя личного файла, без пути и содержимого. */
+    public function readMetadataExternal(Request $request, string $uid): void
+    {
+        ScopedApiRead::run($request, ScopedApiTokenProvider::SCOPE_FILES_METADATA_READ, static fn (int $actor): array =>
+            (new FileShareService())->readFileMetadata($actor, $uid));
+    }
+
     public function index(Request $request): void
     {
         $user = $this->currentUser($request);

@@ -31,6 +31,7 @@ allowed_root = {'.htaccess', 'index.php', 'install.php', 'core.php', 'README.md'
                 'manifest.webmanifest', 'service-worker.js'}
 notification_docs = {'docs/OPERATIONS.md', 'docs/ADMIN_BACKUP_RESTORE.md', 'docs/updates/1.2-notification-one-time-actions.md',
                      'docs/updates/1.2-tasks-notification-e2e-acceptance.md'}
+api_docs = {'docs/api/openapi-v1.json', 'docs/api/tasks-v1-read.md'}
 count = 0
 with tarfile.open(fileobj=io.BytesIO(archive)) as source, zipfile.ZipFile(path, 'x', compression=zipfile.ZIP_DEFLATED) as target:
     for member in source:
@@ -39,7 +40,7 @@ with tarfile.open(fileobj=io.BytesIO(archive)) as source, zipfile.ZipFile(path, 
         name = PurePosixPath(member.name)
         if '..' in name.parts or name.is_absolute():
             raise SystemExit('Unsafe archive entry')
-        include = name.parts[0] in allowed_dirs or member.name in allowed_root or member.name.startswith('docs/releases/') or member.name in notification_docs or member.name in {'tools/release/bootstrap-1.0.16-updater.php', 'tools/release/prepare-1.1-updater-12.php'}
+        include = name.parts[0] in allowed_dirs or member.name in allowed_root or member.name.startswith('docs/releases/') or member.name in notification_docs or member.name in api_docs or member.name in {'tools/release/bootstrap-1.0.16-updater.php', 'tools/release/prepare-1.1-updater-12.php'}
         if not include:
             continue
         if name.name == '.env' or name.suffix in {'.log', '.key', '.pem', '.license-secret', '.update-secret'}:

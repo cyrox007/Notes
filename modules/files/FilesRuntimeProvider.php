@@ -11,6 +11,7 @@ use App\Controllers\FileSpaceController;
 use App\Controllers\FileSpaceAdminController;
 use App\Controllers\FileSpaceTransferController;
 use App\Controllers\FileSpaceObjectController;
+use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\RequireAdminSettingsManage;
 use App\Middlewares\EnforceFileFolderPolicy;
@@ -70,6 +71,8 @@ final class FilesRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSear
 
     public function registerRoutes(Router $router): void
     {
+        $router->add('GET', '/api/v1/files/{str:uid}', [FileController::class, 'readMetadataExternal'],
+            [ApiCredentialRateLimit::class], 'files_external_metadata');
         $router->group('/files')
             ->add('GET', '/', [FileController::class, 'index'], [LoginRequared::class, RequireFilesUse::class], 'files')
             ->add('GET', '/spaces/global/', [FileSpaceController::class, 'index'], [LoginRequared::class, RequireFilesUse::class], 'files_global')
