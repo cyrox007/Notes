@@ -47,7 +47,10 @@ final class AdminBackupController extends Controller
             $error = 'Приватное хранилище недоступно; создание и восстановление заблокированы';
         }
 
+        $operationToken = bin2hex(random_bytes(32));
+        $request->setSession('admin_backup_operation', $operationToken);
         $this->render_template('@admin/backups', [
+            'backup_operation_token' => $operationToken,
             'user' => $user,
             'backups' => $backups,
             'backup_error' => $error,
@@ -59,6 +62,7 @@ final class AdminBackupController extends Controller
     {
         $actor = $this->requireCurrentPassword($request);
         if ($actor === null) return;
+        if (!$this->consumeOperatorOperation($request)) return;
 
         try {
             $this->releaseOperatorSession();
@@ -105,6 +109,7 @@ final class AdminBackupController extends Controller
             $this->flash($request, false, 'Для восстановления введите слово ВОССТАНОВИТЬ');
             return;
         }
+        if (!$this->consumeOperatorOperation($request)) return;
         try {
             $id = (string) $request->post('backup_id', '');
             $this->releaseOperatorSession();
@@ -119,6 +124,20 @@ final class AdminBackupController extends Controller
             $message = 'Восстановление не завершено. Не повторяйте операцию до проверки журнала и режима обслуживания.';
         }
         $this->operatorFlash($request, $actor, $success, $message);
+    }
+
+    private function consumeOperatorOperation(Request $request): bool
+    {
+        $expected = $request->session('admin_backup_operation');
+        $submitted = $request->post('operation_token', '');
+        if (!is_string($expected) || $expected === '' || !is_string($submitted)
+            || !hash_equals($expected, $submitted)) {
+            $this->flash($request, false, 'Запрос уже использован или устарел. Проверьте историю копий и состояние установки перед новой операцией.');
+            return false;
+        }
+        // Сохраняется при закрытии сессии до начала операции, даже если ответ потерян.
+        $request->unsetSession('admin_backup_operation');
+        return true;
     }
 
     // Запрос уже прошёл проверку прав, пароля и CSRF. Нельзя удерживать

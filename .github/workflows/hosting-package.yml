@@ -187,6 +187,16 @@ jobs:
           test -f "$ROOT/manifest.webmanifest"
           test -f "$ROOT/service-worker.js"
           test -f "$ROOT/docs/OPERATIONS.md"
+          test -f "$ROOT/docs/ADMIN_BACKUP_RESTORE.md"
+          test -f "$ROOT/modules/admin/controllers/AdminBackupController.php"
+          test -f "$ROOT/modules/admin/services/RoleManagementService.php"
+          test -f "$ROOT/modules/admin/views/backups.php"
+          test -f "$ROOT/modules/admin/views/notifications.php"
+          test -f "$ROOT/modules/admin/assets/style.css"
+          test -f "$ROOT/modules/admin/assets/admin-updates.js"
+          test -f "$ROOT/assets/js/navigation.js"
+          test -f "$ROOT/assets/js/update-web-runner.js"
+          test -f "$ROOT/bin/recover-admin-backup.php"
           test -f "$ROOT/docs/updates/1.2-notification-one-time-actions.md"
           test -f "$ROOT/docs/updates/1.2-tasks-notification-e2e-acceptance.md"
           test -f "$ROOT/bin/notifications_worker.php"
@@ -264,6 +274,16 @@ jobs:
           unzip -l "$BUNDLE" | grep -F 'manifest.webmanifest'
           unzip -l "$BUNDLE" | grep -F 'service-worker.js'
           unzip -l "$BUNDLE" | grep -F 'docs/OPERATIONS.md'
+          unzip -l "$BUNDLE" | grep -F 'docs/ADMIN_BACKUP_RESTORE.md'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/controllers/AdminBackupController.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/services/RoleManagementService.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/views/backups.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/views/notifications.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/assets/style.css'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/assets/admin-updates.js'
+          unzip -l "$BUNDLE" | grep -F 'assets/js/navigation.js'
+          unzip -l "$BUNDLE" | grep -F 'assets/js/update-web-runner.js'
+          unzip -l "$BUNDLE" | grep -F 'bin/recover-admin-backup.php'
           unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-notification-one-time-actions.md'
           unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-tasks-notification-e2e-acceptance.md'
           unzip -l "$BUNDLE" | grep -F 'bin/notifications_worker.php'

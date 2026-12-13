@@ -29,7 +29,7 @@ allowed_dirs = {'app', 'assets', 'bin', 'config', 'core', 'database', 'modules',
 allowed_root = {'.htaccess', 'index.php', 'install.php', 'core.php', 'README.md', 'CHANGELOG.md',
                 'composer.json', 'composer.lock', 'robots.txt', '.env.example',
                 'manifest.webmanifest', 'service-worker.js'}
-notification_docs = {'docs/OPERATIONS.md', 'docs/updates/1.2-notification-one-time-actions.md',
+notification_docs = {'docs/OPERATIONS.md', 'docs/ADMIN_BACKUP_RESTORE.md', 'docs/updates/1.2-notification-one-time-actions.md',
                      'docs/updates/1.2-tasks-notification-e2e-acceptance.md'}
 count = 0
 with tarfile.open(fileobj=io.BytesIO(archive)) as source, zipfile.ZipFile(path, 'x', compression=zipfile.ZIP_DEFLATED) as target:

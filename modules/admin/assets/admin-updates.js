@@ -39,6 +39,8 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
     }
 
     function updateProgress(elements, result) {
+        // Завершённый откат не является успешной установкой.
+        if (result?.status === 'recovered') return;
         const progress = Math.max(0, Math.min(100, Number(result?.progress || 0)));
         const message = String(result?.message || 'Выполняется безопасное обновление…');
 
@@ -49,7 +51,7 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
             elements.message.textContent = message;
         }
         if (elements.title) {
-            elements.title.textContent = progress >= 100
+            elements.title.textContent = result?.status === 'committed'
                 ? 'Установка завершена'
                 : `Установка выполняется — ${progress}%`;
         }
