@@ -87,6 +87,44 @@ try {
     $db->execute("DELETE FROM user_roles WHERE user_id=11");
     verify($publisher->run(new DateTimeImmutable('2026-10-28 08:20:00+00:00'))['published'] === 0,
         'Отозванное tasks.use запрещает публикацию');
+    // Синтетическая нагрузка: у каждого получателя одна короткая страница задач.
+    $db->execute('UPDATE task_morning_digest_settings SET repeat_interval_days=0 WHERE user_id=11');
+    for ($id = 100; $id < 120; ++$id) {
+        $db->execute('INSERT INTO users(id) VALUES(:id)', [':id' => $id]);
+        $db->execute('INSERT INTO user_roles VALUES(:id,1)', [':id' => $id]);
+        $db->execute("INSERT INTO task_user_preferences VALUES(:id,'Europe/Amsterdam')", [':id' => $id]);
+        $db->execute('INSERT INTO task_morning_digest_settings(user_id,enabled,repeat_interval_days) VALUES(:id,0,1)', [':id' => $id]);
+        $db->execute("INSERT INTO tasks(id,uid,user_id,title,due_date) VALUES(:id,:uid,:user,'Тест','2026-10-20 12:00:00')",
+            [':id' => $id, ':uid' => sprintf('%032d', $id), ':user' => $id]);
+    }
+    $profileStore = new OverdueStore();
+    $profilePublisher = new TaskOverdueReminderPublisher($db, new NotificationService($profileStore));
+    $before = $db->getQueryStats()['total_queries'];
+    $profile = $profilePublisher->run($instant, 100);
+    $queries = $db->getQueryStats()['total_queries'] - $before;
+    verify($profile === ['users' => 20, 'published' => 20] && count($profileStore->events) === 20,
+        'Профиль должен обработать ровно 20 задач двадцати получателей');
+    verify($queries === 43, 'Профиль коротких страниц: ожидалось 43 SQL, получено ' . $queries);
+    foreach (range(100, 119) as $id) {
+        $key = 'tasks:overdue:' . $id . ':' . sprintf('%032d', $id) . ':2026-10-22';
+        verify(($profileStore->events[$key]->recipientUserIds ?? []) === [$id], 'Неверный получатель напоминания');
+    }
+    echo "Профиль напоминаний: 20 получателей, {$queries} SQL (ранее 63 по исходному алгоритму)\n";
+    $db->execute('UPDATE task_morning_digest_settings SET repeat_interval_days=0 WHERE user_id BETWEEN 101 AND 119');
+    foreach ([200, 201] as $id) {
+        $db->execute("INSERT INTO tasks(id,uid,user_id,title,due_date) VALUES(:id,:uid,100,'Тест','2026-10-20 12:00:00')",
+            [':id' => $id, ':uid' => sprintf('%032d', $id)]);
+    }
+    $tailStore = new OverdueStore();
+    $tailPublisher = new TaskOverdueReminderPublisher($db, new NotificationService($tailStore));
+    $before = $db->getQueryStats()['total_queries'];
+    $tail = $tailPublisher->run($instant, 2);
+    $queries = $db->getQueryStats()['total_queries'] - $before;
+    verify($tail === ['users' => 1, 'published' => 3] && count($tailStore->events) === 3 && $queries === 6,
+        'Полная страница и неполный хвост должны обработаться без пропуска и лишнего SQL');
+    $db->execute('DELETE FROM user_roles WHERE user_id=100');
+    verify($tailPublisher->run($instant, 2)['published'] === 0, 'Отзыв прав должен применяться при следующем проходе');
+    echo "Профиль страниц: 3 задачи, {$queries} SQL, отзыв прав подтверждён\n";
     echo "Напоминания Tasks: календарный день, согласие, завершение, права и повторобезопасность проверены\n";
 } finally {
     foreach (['task_reminders','tasks','task_morning_digest_settings','task_user_preferences','role_permissions','user_roles','permissions','roles','users'] as $name) {

@@ -164,7 +164,7 @@ final class TaskOverdueReminderPublisher
         $taskId = 0;
         while (true) {
             $tasks = $this->db->fetchAll(
-                "SELECT id,uid,title,due_date
+                "SELECT id,uid,due_date
                  FROM tasks
                  WHERE user_id=:user AND id>:after_id AND is_deleted=0
                    AND archived_at IS NULL AND due_date IS NOT NULL
@@ -197,6 +197,10 @@ final class TaskOverdueReminderPublisher
                     occurredAt: $instant
                 ));
                 ++$published;
+            }
+            // Неполная страница завершает текущий проход; новые задачи увидит следующий цикл.
+            if (count($tasks) < $pageSize) {
+                return;
             }
         }
     }
