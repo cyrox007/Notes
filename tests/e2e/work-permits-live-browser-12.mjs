@@ -456,6 +456,14 @@ try {
     await factPanel.getByText(/Документ закрыт: .*закрыл:/).waitFor();
     assert.equal(await factPanel.getByText(/первый допуск|Работы завершены:/).count(), 0);
     await expectReadOnlyFacts();
+    // При смене ширины боковая панель плавно освобождает место.
+    // Проверяем реальную геометрию после перехода, не отменяя саму анимацию.
+    await second.waitForFunction(() => {
+        const content = document.querySelector('.wrapper__content');
+        return content && window.matchMedia('(max-width:900px)').matches
+            && Math.abs(parseFloat(getComputedStyle(content).marginLeft)) <= 1
+            && content.getBoundingClientRect().width >= document.documentElement.clientWidth - 5;
+    }, null, { timeout: 3000 });
     await layout(second, 390);
     await closeFacts(historicalOrder);
     check(await http(worker, 'GET', '/' + orderId), 'Факты чужого распоряжения', 404);
