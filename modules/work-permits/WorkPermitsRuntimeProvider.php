@@ -50,6 +50,7 @@ final class WorkPermitsRuntimeProvider implements ModuleRuntimeProvider
             ->add('POST', '/{int:id}/preparation-permission', [WorkPermitController::class, 'preparationPermission'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_preparation_permission')
             ->add('POST', '/{int:id}/target-briefing', [WorkPermitController::class, 'targetBriefing'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_target_briefing')
             ->add('POST', '/{int:id}/first-admission', [WorkPermitController::class, 'firstAdmission'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_first_admission')
+            ->add('POST', '/{int:id}/copy-draft', [WorkPermitController::class, 'copyDraft'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_copy_draft')
             ->add('POST', '/{int:id}/work-period/{str:action}', [WorkPermitController::class, 'workPeriod'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_work_period')
             ->add('POST', '/{int:id}/change-crew', [WorkPermitController::class, 'changeCrew'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_change_crew')
             ->add('POST', '/{int:id}/extend', [WorkPermitController::class, 'extend'], [ApiLoginRequired::class, CSRFMiddleware::class], 'work_permits_extend')
