@@ -156,7 +156,7 @@ final class UserActionLog
     }
 
     /** @param array<string,mixed> $filters @return array{items:list<array<string,mixed>>,total:int} */
-    public function search(array $filters, int $limit, int $offset): array
+    public function search(array $filters, int $limit, int $offset, bool $clampToLastPage = false): array
     {
         $limit = max(1, min(100, $limit));
         $offset = max(0, $offset);
@@ -219,6 +219,9 @@ final class UserActionLog
 
         $whereSql = $where === [] ? '' : ' WHERE ' . implode(' AND ', $where);
         $total = (int) $this->db->fetchValue('SELECT COUNT(*) FROM user_action_log ual' . $whereSql, $params);
+        if ($clampToLastPage) {
+            $offset = min($offset, intdiv(max(0, $total - 1), $limit) * $limit);
+        }
         $items = $this->db->fetchAll(
             'SELECT ual.id,ual.occurred_at,ual.actor_id,ual.actor_uid,ual.actor_username,'
             . 'ual.module_id,ual.action,ual.transport,ual.outcome,ual.status_code,ual.details '
