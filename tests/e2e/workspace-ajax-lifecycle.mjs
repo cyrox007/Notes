@@ -164,6 +164,44 @@ try {
         console.log('Admin role recovery: committed response lost, no false success, retry and cleanup without document reload.');
 
         await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/'));
+        await page.setViewportSize({ width: 320, height: 780 });
+        const addField = page.locator('#add-field-btn');
+        const fieldRows = page.locator('#custom-fields-container .custom-field');
+        const initialFieldCount = await fieldRows.count();
+        const fieldName = (field) => field.locator('input[type="text"]').first();
+        const originalFocusTarget = initialFieldCount ? fieldName(fieldRows.nth(initialFieldCount - 1)) : addField;
+        const dynamicFields = fieldRows.filter({ has: page.locator('input[name^="fields[new_"]') });
+        let fieldPosts = 0;
+        let fieldNavigations = 0;
+        const onFieldRequest = (request) => {
+          if (request.method() === 'POST') fieldPosts++;
+          if (request.isNavigationRequest()) fieldNavigations++;
+        };
+        page.on('request', onFieldRequest);
+        try {
+          await addField.press('Enter');
+          await addField.press('Enter');
+          await dynamicFields.nth(1).waitFor({ state: 'visible' });
+          const firstKey = await dynamicFields.nth(0).getAttribute('data-field-key');
+          const secondKey = await dynamicFields.nth(1).getAttribute('data-field-key');
+          if (!firstKey || !secondKey || firstKey === secondKey) throw new Error('Invalid dynamic field keys');
+          const first = fieldRows.and(page.locator(`[data-field-key="${firstKey}"]`));
+          const second = fieldRows.and(page.locator(`[data-field-key="${secondKey}"]`));
+          await fieldName(second).fill('qa_unsaved_field');
+          await first.locator('.remove-field').press('Enter');
+          await first.waitFor({ state: 'detached' });
+          await fieldName(second).and(page.locator(':focus')).waitFor({ state: 'visible', timeout: 5000 });
+          if (await fieldName(second).inputValue() !== 'qa_unsaved_field') throw new Error('Sibling input was lost');
+          await second.locator('.remove-field').press('Space');
+          await second.waitFor({ state: 'detached' });
+          await originalFocusTarget.and(page.locator(':focus')).waitFor({ state: 'visible', timeout: 5000 });
+          if (fieldPosts || fieldNavigations) throw new Error('Local field editing sent a request or reloaded');
+        } finally {
+          page.off('request', onFieldRequest);
+        }
+        await page.setViewportSize({width:390,height:844});
+        console.log('Admin custom profile fields: keyboard removal retains focus and unsaved sibling without requests.');
+
         const deactivate = row(page).getByRole('button',{name:'Деактивировать',exact:true});
         const deactivateDialog = page.getByRole('dialog',{name:'Деактивация пользователя',exact:true});
         const focusIsOn = control => control.evaluate(element => element === document.activeElement);
