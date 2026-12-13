@@ -187,6 +187,8 @@ if ($phase === 'prepare') {
     $dialog = (int) $db->insert_id;
     $db->query("INSERT INTO user_to_dialogs (dialog_id,user_id,role) VALUES ({$dialog},{$id},'owner')");
     $db->query("INSERT INTO messages (uid,dialog_id,from_user_id,message,message_type,message_status) VALUES ('00000000-0000-4000-8000-000000001303',{$dialog},{$id},'Сохранено','text','sent')");
+    $db->query("INSERT INTO work_permit_documents (kind,state,organization,facility,work_description,created_by_user_id,creation_command_id,creation_request_hash)
+        VALUES ('permit','draft','Контрольная организация','Контрольный объект','Исторический черновик',{$id},REPEAT('a',32),REPEAT('b',64))");
     $db->query("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state) VALUES ('calendar','1.1.0',REPEAT('a',64),'disabled','disabled') ON DUPLICATE KEY UPDATE configured_state='disabled',effective_state='disabled'");
     checkUpgrade(!is_dir($storage) && mkdir($storage . '/file_manager', 0700, true), 'Не удалось создать изолированное хранилище');
     checkUpgrade(file_put_contents($storage . '/file_manager/probe.txt', 'sentinel!') === 9, 'Не удалось записать файл');
@@ -516,7 +518,7 @@ foreach ($columnDefaults as $logical => $expectedColumns) {
 }
 $documentTable = $db->namespace->name('work_permit_documents');
 $readDraftPlanColumn = static function (mysqli $db) use ($documentTable): ?array {
-    $stmt = $db->prepare("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,COLLATION_NAME
+    $stmt = $db->prepare("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,COLLATION_NAME,ORDINAL_POSITION
         FROM information_schema.COLUMNS
         WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='draft_plan_json'");
     $stmt->bind_param('s', $documentTable);
