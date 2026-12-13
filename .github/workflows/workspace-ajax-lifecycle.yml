@@ -458,6 +458,44 @@ jobs:
           $pdo = new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4', 'root', 'root');
           $pdo->exec("INSERT INTO roles(code,name,is_system) VALUES ('qa_role_recovery','Проверочная роль',0)");
           PHP
+          # Проверить отсутствие повторной записи после потерянного ответа на той же одноразовой БД.
+          php <<'PHP'
+          <?php
+          define('SITEPATH', getcwd());
+          require_once 'core/Environment.php';
+          Core\Environment::load(getcwd() . '/.env');
+          require_once 'core/RuntimeAutoloader.php';
+          Core\RuntimeAutoloader::register(getcwd());
+          $db = Core\DatabaseManager::getInstance();
+          $actor = (int) $db->fetchValue("SELECT id FROM users WHERE username = 'admin-lifecycle-user'");
+          $target = (int) $db->fetchValue("SELECT id FROM users WHERE username = 'admin-target-user'");
+          $role = (int) $db->fetchValue("SELECT id FROM roles WHERE code = 'qa_role_recovery'");
+          $snapshot = static fn () => $db->fetchAll(
+              'SELECT role_id,assigned_at,assigned_by FROM user_roles WHERE user_id = :id ORDER BY role_id',
+              [':id' => $target]
+          );
+          $original = array_map('intval', array_column($snapshot(), 'role_id'));
+          if ($actor < 1 || $target < 1 || $role < 1 || !$original || in_array($role, $original, true)) {
+              throw new RuntimeException('Не подготовлены тестовые назначения ролей');
+          }
+          $service = new App\Services\RoleManagementService($db);
+          $desired = [...$original, $role];
+          try {
+              $service->assignRoles($actor, $target, $desired);
+              $db->execute("UPDATE user_roles SET assigned_at = '2000-01-01 00:00:00' WHERE user_id = :id", [':id' => $target]);
+              $before = $snapshot();
+              if (count($before) !== count($desired)) {
+                  throw new RuntimeException('Первое назначение ролей не сохранено');
+              }
+              $service->assignRoles($actor, $target, [...array_reverse($desired), $role]);
+              if ($snapshot() !== $before) {
+                  throw new RuntimeException('Повтор изменил сохранённые назначения ролей');
+              }
+              echo "Повтор назначения ролей: дата и автор сохранены\n";
+          } finally {
+              $service->assignRoles($actor, $target, $original);
+          }
+          PHP
           node tests/e2e/workspace-ajax-lifecycle.mjs
 
       - name: Проверить восстановление AJAX после обрыва сети

@@ -316,6 +316,20 @@ final class RoleManagementService
 
         $this->db->beginTransaction();
         try {
+            // Повтор после потери ответа не должен заново записывать те же назначения.
+            if ($this->db->fetchValue('SELECT id FROM users WHERE id = :id FOR UPDATE', [':id' => $targetUserId]) === null) {
+                throw new DomainException('Пользователь не найден', 404);
+            }
+            $currentIds = array_map('intval', array_column($this->db->fetchAll(
+                'SELECT role_id FROM user_roles WHERE user_id = :user_id FOR UPDATE',
+                [':user_id' => $targetUserId]
+            ), 'role_id'));
+            sort($currentIds, SORT_NUMERIC);
+            sort($normalizedIds, SORT_NUMERIC);
+            if ($currentIds === $normalizedIds) {
+                $this->db->endTransaction(true);
+                return;
+            }
             $this->db->execute('DELETE FROM user_roles WHERE user_id = :user_id', [':user_id' => $targetUserId]);
             foreach ($normalizedIds as $roleId) {
                 $this->db->execute(
