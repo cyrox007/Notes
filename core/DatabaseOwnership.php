@@ -19,6 +19,7 @@ final class DatabaseOwnership
 {
     private const SEARCH_METADATA_MIGRATION = '20261205_workspace_search_metadata.sql';
     private const AUTOMATION_RULES_MIGRATION = '20261213_automation_rules.sql';
+    private const AUTOMATION_OPERATIONS_MIGRATION = '20261213_automation_operations.sql';
     private const SEARCH_STATE_MIGRATION = '20261208_workspace_search_generation_state.sql';
 
     /** @var list<string> */
@@ -87,6 +88,7 @@ final class DatabaseOwnership
         self::SEARCH_METADATA_MIGRATION,
         self::SEARCH_STATE_MIGRATION,
         self::AUTOMATION_RULES_MIGRATION,
+        self::AUTOMATION_OPERATIONS_MIGRATION,
     ];
 
     /**
@@ -175,6 +177,9 @@ final class DatabaseOwnership
         if (in_array('database/migrations/' . self::AUTOMATION_RULES_MIGRATION, $this->packageCoreMigrations, true)) {
             $coreTables[] = 'automation_rules';
         }
+        if (in_array('database/migrations/' . self::AUTOMATION_OPERATIONS_MIGRATION, $this->packageCoreMigrations, true)) {
+            $coreTables[] = 'automation_operations';
+        }
 
         return $this->uniqueOwned(
             [...$coreTables, ...($this->hasNotifications() ? [
@@ -214,6 +219,8 @@ final class DatabaseOwnership
             ...(in_array($searchStateSchema, $this->packageCoreMigrations, true) ? [$searchStateSchema] : []),
             ...(in_array('database/migrations/' . self::AUTOMATION_RULES_MIGRATION, $this->packageCoreMigrations, true)
                 ? ['database/migrations/' . self::AUTOMATION_RULES_MIGRATION] : []),
+            ...(in_array('database/migrations/' . self::AUTOMATION_OPERATIONS_MIGRATION, $this->packageCoreMigrations, true)
+                ? ['database/migrations/' . self::AUTOMATION_OPERATIONS_MIGRATION] : []),
         ], 'schema', static fn (ModuleManifest $m): array => $m->databaseSchemas());
     }
 

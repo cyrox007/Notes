@@ -71,5 +71,6 @@ jobs:
         run: |
           php -l app/controllers/AutomationRuleController.php
           php -l app/services/AutomationRuleService.php
+          php -l app/services/AutomationOperationQueue.php
           php -r '$db = new mysqli("127.0.0.1", "root", "root"); $db->query("CREATE DATABASE notes_automation_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
           php tests/integration/automation_rules_mysql_13.php

@@ -65,9 +65,12 @@ final class AutomationRuleService
             if (!self::allowed($catalog, $event, $condition, $action)) {
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
+            $latestEvent = ORM::fromTable($this->db, 'notification_events', 'e', 'e.id')
+                ->orderBy('e.id', 'DESC')->firstRow();
             $fields = [
                 'owner_user_id' => $actor, 'event_id' => $event, 'condition_id' => $condition,
                 'action_id' => $action, 'enabled' => 1,
+                'start_after_event_id' => (int) ($latestEvent['id'] ?? 0),
             ];
             ORM::insertRow($this->db, self::TABLE, $fields);
             $id = (int) $this->db->lastInsertId();
@@ -82,6 +85,10 @@ final class AutomationRuleService
             $row = $this->requiredRule($actor, $ruleId);
             if ((int) $row['enabled'] === 1) {
                 $this->owned($actor)->where('rule.id', '=', $ruleId)->updateMatchingRows(['enabled' => 0]);
+                ORM::fromTable($this->db, 'automation_operations', 'o')->where('o.rule_id', '=', $ruleId)
+                    ->whereGroup(static fn (ORM $q) => $q->where('o.state', '=', 'pending')
+                        ->whereOR('o.state', '=', 'retry')->whereOR('o.state', '=', 'ready'))
+                    ->updateMatchingRows(['state' => 'cancelled']);
                 $row['enabled'] = 0;
             }
             return $this->view($row, $this->catalog($actor));

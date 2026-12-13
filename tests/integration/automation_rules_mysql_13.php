@@ -51,7 +51,7 @@ $files = DatabaseOwnership::fromPackageRoot($root)->schemaFiles();
 $installer->importSchemas($host, $port, $name, $user, $pass, array_map(fn ($path) => "$root/$path", $files));
 $schema = 'database/migrations/20261213_automation_rules.sql';
 ruleAssert(in_array($schema, DatabaseOwnership::fromPackageRoot($root)->migrationFiles(), true), 'Upgrade must own rules migration');
-$installer->importSchemas($host, $port, $name, $user, $pass, ["$root/$schema"]); // Safe on repeat.
+$installer->importSchemas($host, $port, $name, $user, $pass, ["$root/$schema", "$root/database/migrations/20261213_automation_operations.sql"]); // Безопасный повтор.
 ruleAssert(in_array('automation_rules', $installer->existingTables($pdo), true), 'Installer creates the rule table');
 
 $fixture = $pdo->prepare("INSERT INTO users (uid, username, email, password_hash) VALUES (UUID(), ?, ?, 'fixture')");
@@ -112,4 +112,59 @@ ruleAssert($last['rules'] === [$disabled] && $last['next_before'] === null, 'Cur
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM automation_rules')->fetchColumn() === 51, 'Only accepted rules were inserted');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'No action executed');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM notification_events')->fetchColumn() === 0, 'No event emitted');
-echo "Automation rule contract: OK (prefix " . (getenv('DBPREFIX') ?: 'empty') . ")\n";
+$runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks']);
+$service = new AutomationRuleService($db, $runtime);
+$queue = new \App\Services\AutomationOperationQueue($db, $runtime);
+$publisher = new \App\Services\Notifications\NotificationService(new \App\Services\Notifications\DatabaseNotificationStore($db));
+$publishReminder = static function (int $serial) use ($pdo, $other, $publisher): \App\Services\Notifications\NotificationEvent {
+    $uid = sprintf('00000000-0000-4000-8000-%012d', $serial);
+    $pdo->prepare("INSERT INTO calendar_events (uid,owner_user_id,title,starts_at_utc) VALUES (?,?,'Проверка','2026-12-13 12:00:00')")
+        ->execute([$uid, $other]);
+    $eventId = (int) $pdo->lastInsertId();
+    $pdo->prepare('INSERT INTO calendar_event_reminder_offsets (event_id,offset_seconds) VALUES (?,0)')->execute([$eventId]);
+    $pdo->prepare("INSERT INTO calendar_reminders (event_id,occurrence_start_utc,remind_at_utc,offset_seconds,state)
+        VALUES (?,'2026-12-13 12:00:00','2026-12-13 12:00:00',0,'published')")->execute([$eventId]);
+    $reminderId = (int) $pdo->lastInsertId();
+    $event = new \App\Services\Notifications\NotificationEvent('calendar.reminder_due', 2,
+        'calendar.reminder:' . $uid . ':20261213T120000Z:0:r' . $reminderId, 'calendar', 'calendar.reminders', 'normal',
+        'Проверка', 'Напоминание', [$other], ['event_uid' => $uid, 'reminder_id' => $reminderId,
+            'occurrence_start_utc' => '2026-12-13T12:00:00Z', 'timezone' => 'UTC', 'offset_seconds' => 0]);
+    $publisher->publish($event);
+    return $event;
+};
+$clock = new DateTimeImmutable('2026-12-13 13:00:00', new DateTimeZone('UTC'));
+$publishReminder(100);
+$queueRule = $service->create($other, $definition);
+ruleAssert($queue->run(20, $clock)['queued'] === 0, 'Событие до активации правила не обрабатывается');
+$event = $publishReminder(101);
+$first = $queue->run(20, $clock);
+ruleAssert($first['queued'] === 1 && $first['ready'] === 1, 'Доступное событие готовит одну операцию владельца');
+$publisher->publish($event);
+ruleAssert($queue->run(20, $clock)['queued'] === 0, 'Повтор публикации не создаёт операцию');
+$publishReminder(102);
+$trigger = $pdo->namespace->name('automation_retry_probe');
+$table = $pdo->namespace->name('automation_operations');
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
+    BEGIN IF NEW.state='ready' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='retry probe'; END IF; END");
+try {
+    $retry = $queue->run(20, $clock);
+    ruleAssert($retry['queued'] === 1 && $retry['retry'] === 1, 'Временный отказ откатывает подготовку и назначает повтор');
+    $operation = $pdo->query("SELECT id,attempts FROM automation_operations WHERE state='retry'")->fetch();
+    ruleAssert((int) $operation['attempts'] === 1, 'Номер попытки сохраняется');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+ruleAssert($queue->run(20, $clock->modify('+59 seconds'))['ready'] === 0, 'До срока повтор не выполняется');
+ruleAssert($queue->run(20, $clock->modify('+60 seconds'))['ready'] === 1, 'Повтор готовит ту же операцию');
+$attempt = $pdo->query('SELECT attempts,state FROM automation_operations WHERE id=' . (int) $operation['id'])->fetch();
+ruleAssert((int) $attempt['attempts'] === 2 && $attempt['state'] === 'ready', 'Идентификатор сохранён после повтора');
+$service->disable($other, $queueRule['id']);
+ruleAssert((int) $pdo->query("SELECT COUNT(*) FROM automation_operations WHERE state='cancelled'")->fetchColumn() === 2,
+    'Отключение отзывает подготовленные операции');
+$service->create($other, $definition);
+$publishReminder(103);
+$pdo->exec('DELETE FROM user_roles WHERE user_id=' . $other);
+ruleAssert($queue->run(20, $clock)['cancelled'] === 1, 'Отозванные права не позволяют подготовить операцию');
+ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM automation_operations')->fetchColumn() === 3, 'Нет дублей и чужих операций');
+ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Предметные действия не выполняются');
+echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
