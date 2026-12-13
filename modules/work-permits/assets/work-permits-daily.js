@@ -12,6 +12,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
         const stopForm = panel.querySelector('[data-wp-period-stop]');
         const title = panel.querySelector('[data-wp-daily-title]');
         const work = panel.querySelector('[data-wp-daily-work]');
+        const copyDraft = panel.querySelector('[data-wp-copy-draft]');
         const state = { document: null, action: null, command: null, busy: false, sequence: 0, trigger: null };
 
         const feedback = (message, error = false) => {
@@ -150,6 +151,9 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-daily.js',
                 title.textContent = 'Фактические события: ' + (detail.kind === 'permit' ? 'наряд' : 'распоряжение')
                     + ' №' + detail.id + ' · версия ' + detail.version;
                 work.textContent = detail.work_description;
+                copyDraft.dataset.wpCopyDraft = String(detail.id);
+                copyDraft.dataset.version = String(detail.version);
+                copyDraft.disabled = false;
                 panel.hidden = false;
                 if (document.activeElement === trigger) title.focus({ preventScroll: true });
                 panel.scrollIntoView({ behavior: 'smooth', block: 'start' });

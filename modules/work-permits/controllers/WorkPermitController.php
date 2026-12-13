@@ -241,6 +241,24 @@ final class WorkPermitController extends Controller
         }, 201);
     }
 
+    public function copyDraft(Request $request, int $id): void
+    {
+        $this->handle($request, function (int $actor) use ($request, $id): array {
+            $payload = $this->json($request);
+            $version = $this->number($payload['version'] ?? null, 'version');
+            unset($payload['version']);
+            $created = $this->drafts()->copyDraft(
+                $id, $version, $actor, (new PermissionService())->hasPermission($actor, 'work_permits.manage'),
+                $payload
+            );
+            if (!$created['replayed']) {
+                UserActionLog::emit($actor, 'work_permits.draft_created', 'work-permits', 'http',
+                    'success', 201, ['document_id' => $created['id'], 'source_document_id' => $id]);
+            }
+            return ['document' => $created];
+        }, 201);
+    }
+
     public function edit(Request $request, int $id): void
     {
         $this->handle($request, function (int $actor) use ($request, $id): array {

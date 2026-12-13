@@ -136,7 +136,7 @@ ob_start();
     </section>
 
     <section class="calendar-shell wp-journal__editor" data-wp-editor hidden aria-labelledby="wp-edit-title">
-        <h2 id="wp-edit-title" data-wp-edit-title>Изменить черновик</h2>
+        <h2 id="wp-edit-title" data-wp-edit-title tabindex="-1">Изменить черновик</h2>
         <p>Карточка и состав бригады сохраняются вместе. При изменении в другой вкладке загрузите актуальную версию.</p>
         <form data-wp-edit-form>
             <label>Организация <select name="organization_id" data-wp-edit-org required><option value="">Выберите организацию</option></select></label>
@@ -403,6 +403,10 @@ ob_start();
             </label>
             <button class="ui-button ui-button--primary" type="submit" data-wp-period-submit>Зафиксировать остановку</button>
         </form>
+        <div class="wp-journal__row">
+            <p>Перенесутся задание и плановые указания. Даты, бригаду и подписи заполните заново.</p>
+            <button class="ui-button ui-button--secondary" type="button" data-wp-copy-draft>Копировать в новый черновик</button>
+        </div>
         <button class="ui-button ui-button--secondary" type="button" data-wp-period-close>Закрыть карточку</button>
     </section>
     <?php endif; ?>
