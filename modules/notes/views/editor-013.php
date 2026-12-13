@@ -66,8 +66,21 @@ foreach ($attachmentRows as $attachment) {
         <section class="note-editor-013__document" aria-label="Редактор заметки">
             <form class="note__edit" action="<?= $view->e($view->route('update_note', ['uid' => $uid])) ?>" method="post">
                 <?= $view->csrfInput() ?>
+                <input type="hidden" name="revision" value="<?= $view->e($noteRow['revision'] ?? '') ?>">
                 <div class="note__name-input"><input type="text" name="notename" maxlength="255" placeholder="Название заметки" value="<?= $view->e($noteRow['notename'] ?? '') ?>" aria-label="Название заметки"></div>
                 <div class="note__text"><textarea name="content" class="textarea" placeholder="Начните писать…"><?= $view->e($noteRow['content'] ?? '') ?></textarea></div>
+                <section class="note-editor-013__side-card" data-note-conflict hidden aria-labelledby="note-conflict-title">
+                    <div class="note-editor-013__section-head"><div>
+                        <h2 id="note-conflict-title" tabindex="-1">Заметка изменилась в другой вкладке</h2>
+                        <p>Ваш текст остался в редакторе выше. Сравните его с версией на сервере и выберите, какую оставить.</p>
+                    </div></div>
+                    <p data-note-server-title></p>
+                    <textarea class="textarea" data-note-server-content readonly aria-label="Текст на сервере"></textarea>
+                    <div class="note-editor-013__top-actions">
+                        <button type="button" class="btn btn-primary" data-note-keep-draft>Сохранить мой текст</button>
+                        <button type="button" class="btn btn-secondary" data-note-keep-server>Оставить версию с сервера</button>
+                    </div>
+                </section>
                 <div class="note-editor-013__save-row">
                     <div class="note__submit"><button type="submit" class="btn btn-primary">Сохранить текст</button></div>
                     <span class="note-editor-013__save-hint">Текст хранится в зашифрованном виде.</span>

@@ -245,14 +245,14 @@ ob_start();
                             <tbody>
                                 <?php foreach ($items as $item): ?>
                                     <tr>
-                                        <td>№<?= (int) $item['id'] ?></td>
-                                        <td><?= $view->e($item['channel']) ?></td>
-                                        <td><?= $view->e($item['receipt_state'] === 'not_received'
+                                        <td data-label="Задание">№<?= (int) $item['id'] ?></td>
+                                        <td data-label="Канал"><?= $view->e($item['channel']) ?></td>
+                                        <td data-label="Состояние"><?= $view->e($item['receipt_state'] === 'not_received'
                                             ? 'Не найдено адресатом'
                                             : ($item['state'] === 'sent' ? 'Принято каналом' : 'Ошибка доставки')) ?></td>
-                                        <td><?= (int) $item['attempts'] ?></td>
-                                        <td><?= $view->e($item['updated_utc']) ?></td>
-                                        <td><a href="<?= $view->e($view->route('admin_notifications')) ?>?inspect_job=<?= (int) $item['id'] ?>&amp;attention_page=<?= $attentionPage ?>&amp;unverified_page=<?= $unverifiedPage ?>">История и проверка</a></td>
+                                        <td data-label="Попыток"><?= (int) $item['attempts'] ?></td>
+                                        <td data-label="Обновлено (UTC)"><?= $view->e($item['updated_utc']) ?></td>
+                                        <td data-label="Действие"><a href="<?= $view->e($view->route('admin_notifications')) ?>?inspect_job=<?= (int) $item['id'] ?>&amp;attention_page=<?= $attentionPage ?>&amp;unverified_page=<?= $unverifiedPage ?>">История и проверка</a></td>
                                     </tr>
                                 <?php endforeach; ?>
                             </tbody>
@@ -300,19 +300,21 @@ ob_start();
                     <p>Создано (UTC): <?= $view->e($inspected['created_utc']) ?>.
                        Принято каналом (UTC): <?= $view->e($inspected['accepted_at_utc'] ?? 'не подтверждено') ?>.
                        Попыток: <?= (int) $inspected['attempts_total'] ?>.</p>
-                    <table class="admin-table">
+                    <div class="admin-users-table-wrap">
+                    <table class="admin-users-table">
                         <thead><tr><th>Попытка</th><th>Состояние</th><th>Код</th><th>Время UTC</th></tr></thead>
                         <tbody>
                             <?php foreach ($inspected['history'] as $attempt): ?>
                                 <tr>
-                                    <td><?= (int) $attempt['number'] ?></td>
-                                    <td><?= $view->e($attempt['state']) ?></td>
-                                    <td><?= $view->e($attempt['code']) ?></td>
-                                    <td><?= $view->e($attempt['at_utc']) ?></td>
+                                    <td data-label="Попытка"><?= (int) $attempt['number'] ?></td>
+                                    <td data-label="Состояние"><?= $view->e($attempt['state']) ?></td>
+                                    <td data-label="Код"><?= $view->e($attempt['code']) ?></td>
+                                    <td data-label="Время UTC"><?= $view->e($attempt['at_utc']) ?></td>
                                 </tr>
                             <?php endforeach; ?>
                         </tbody>
                     </table>
+                    </div>
                 </div>
             <?php else: ?>
                 <p role="status">Задание не найдено или журнал недоступен. Проверьте номер и миграции.</p>
@@ -365,11 +367,11 @@ ob_start();
                 <tbody>
                     <?php foreach ($jobs as $job): ?>
                     <tr>
-                        <td><?= (int) ($job['id'] ?? 0) ?> · <?= $view->e($job['created_at'] ?? '') ?></td>
-                        <td><?= $view->e($job['channel'] ?? '') ?></td>
-                        <td><?= $view->e($job['state'] ?? '') ?></td>
-                        <td><?= (int) ($job['attempts'] ?? 0) ?></td>
-                        <td><?= $view->e($job['last_result_code'] ?? '—') ?>
+                        <td data-label="Задание"><?= (int) ($job['id'] ?? 0) ?> · <?= $view->e($job['created_at'] ?? '') ?></td>
+                        <td data-label="Канал"><?= $view->e($job['channel'] ?? '') ?></td>
+                        <td data-label="Состояние"><?= $view->e($job['state'] ?? '') ?></td>
+                        <td data-label="Попыток"><?= (int) ($job['attempts'] ?? 0) ?></td>
+                        <td data-label="Последний код"><code><?= $view->e($job['last_result_code'] ?? '—') ?></code>
                             <?php if (!empty($job['guidance'])): ?>
                                 <small><?= $view->e($job['guidance']) ?></small>
                             <?php endif; ?>
@@ -388,16 +390,16 @@ ob_start();
                 <tbody>
                     <?php foreach ($attempts as $attempt): ?>
                     <tr>
-                        <td><?= (int) ($attempt['job_id'] ?? 0) ?></td>
-                        <td><?= $view->e($attempt['channel'] ?? '—') ?></td>
-                        <td><?= (int) ($attempt['attempt_no'] ?? 0) ?></td>
-                        <td><?= $view->e($attempt['result_state'] ?? '—') ?></td>
-                        <td><code><?= $view->e($attempt['result_code'] ?? '—') ?></code>
+                        <td data-label="Задание"><?= (int) ($attempt['job_id'] ?? 0) ?></td>
+                        <td data-label="Канал"><?= $view->e($attempt['channel'] ?? '—') ?></td>
+                        <td data-label="Попытка"><?= (int) ($attempt['attempt_no'] ?? 0) ?></td>
+                        <td data-label="Результат"><?= $view->e($attempt['result_state'] ?? '—') ?></td>
+                        <td data-label="Код причины"><code><?= $view->e($attempt['result_code'] ?? '—') ?></code>
                             <?php if (!empty($attempt['guidance'])): ?>
                                 <small><?= $view->e($attempt['guidance']) ?></small>
                             <?php endif; ?>
                         </td>
-                        <td><?= $view->e($attempt['attempted_at'] ?? '—') ?></td>
+                        <td data-label="Время (UTC)"><?= $view->e($attempt['attempted_at'] ?? '—') ?></td>
                     </tr>
                     <?php endforeach; ?>
                     <?php if ($attempts === []): ?>
@@ -541,11 +543,11 @@ ob_start();
                 <tbody>
                 <?php foreach ($externalChannels as $entry): ?>
                     <tr>
-                        <td><?= $view->e($entry['channel'] ?? '') ?></td>
-                        <td><?= $view->e($entry['owner_user_id'] ?? 'системный') ?></td>
-                        <td><?= $view->e(($entry['settings']['chat_id'] ?? $entry['settings']['user_id'] ?? $entry['settings']['phone'] ?? $entry['settings']['url'] ?? '—')) ?></td>
-                        <td><?= !empty($entry['enabled']) ? 'Да' : 'Нет' ?></td>
-                        <td><?= ($entry['channel'] ?? '') === 'sms' && ($entry['settings']['transport'] ?? '') === 'headwind'
+                        <td data-label="Канал"><?= $view->e($entry['channel'] ?? '') ?></td>
+                        <td data-label="Пользователь"><?= $view->e($entry['owner_user_id'] ?? 'системный') ?></td>
+                        <td data-label="Назначение"><?= $view->e(($entry['settings']['chat_id'] ?? $entry['settings']['user_id'] ?? $entry['settings']['phone'] ?? $entry['settings']['url'] ?? '—')) ?></td>
+                        <td data-label="Включён"><?= !empty($entry['enabled']) ? 'Да' : 'Нет' ?></td>
+                        <td data-label="Секрет"><?= ($entry['channel'] ?? '') === 'sms' && ($entry['settings']['transport'] ?? '') === 'headwind'
                             ? 'Не требуется (Headwind GSM)' : (!empty($entry['has_secret']) ? 'Задан в окружении' : 'Нет') ?></td>
                     </tr>
                 <?php endforeach; ?>

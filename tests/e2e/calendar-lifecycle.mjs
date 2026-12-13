@@ -222,6 +222,42 @@ try {
   stage('вход первого пользователя');
   await login(alicePage, aliceUser, alicePassword);
   await openCalendar(alicePage);
+  const planning = alicePage.locator('[data-calendar-planning-root]');
+  await planning.locator('[data-planning-list] > *').first().waitFor();
+  const planningMarker = await alicePage.evaluate(() => (window.calendarPlanningMarker = crypto.randomUUID()));
+  const planningUrl = (target) => target.pathname.replace(/\/$/, '').endsWith('/api/calendar/planning/agenda');
+  const nextPlan = planning.locator('[data-planning-next]');
+  let releasePrevious;
+  let previousStarted;
+  const previousReady = new Promise((resolve) => { previousStarted = resolve; });
+  const slowPrevious = new Promise((resolve) => { releasePrevious = resolve; });
+  let dayReads = 0;
+  const orderOfDays = async (route) => {
+    const n = ++dayReads;
+    if (n === 1) { previousStarted(); await slowPrevious; }
+    return route.fulfill({ json: { items: [{ kind: 'time_block', title: n === 1 ? 'Предыдущий ответ' : 'Выбранный день' }] } });
+  };
+  await alicePage.route(planningUrl, orderOfDays);
+  try {
+    await nextPlan.press('Enter');
+    await previousReady;
+    await nextPlan.press('Enter');
+    await planning.getByRole('button', { name: /Выбранный день/ }).waitFor();
+    const currentDay = await planning.locator('[data-planning-date]').inputValue();
+    const received = alicePage.waitForResponse((response) =>
+      planningUrl(new URL(response.url())) && response.status() === 200);
+    releasePrevious();
+    await (await received).finished();
+    await alicePage.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.equal(await planning.getByRole('button', { name: /Предыдущий ответ/ }).count(), 0, 'Поздний ответ заменил текущий план');
+    assert.equal(await planning.getByRole('button', { name: /Выбранный день/ }).count(), 1);
+    assert.equal(await planning.locator('[data-planning-date]').inputValue(), currentDay);
+    assert.equal(await alicePage.evaluate(() => window.calendarPlanningMarker), planningMarker);
+  } finally {
+    releasePrevious();
+    await alicePage.unroute(planningUrl, orderOfDays);
+  }
+  stage('Ежедневник не заменяет выбранный день запоздавшим ответом.');
 
   const stamp = Date.now();
   const title = `Calendar lifecycle %_ ${stamp}`;

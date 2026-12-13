@@ -40,7 +40,9 @@ ob_start();
         </form>
     </details>
     <label><input type="checkbox" data-auto-archive> Показать архив</label>
-    <div data-auto-list aria-live="polite"></div>
+    <p data-auto-list-status role="status" aria-live="polite"></p>
+    <button type="button" class="ui-button ui-button--secondary" data-auto-list-retry hidden>Повторить загрузку списка</button>
+    <div data-auto-list aria-live="polite" tabindex="-1"></div>
     <button type="button" class="ui-button ui-button--secondary" data-auto-more hidden>Показать ещё</button>
     <section data-auto-detail hidden>
         <h2 data-auto-title></h2>

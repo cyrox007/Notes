@@ -120,7 +120,58 @@ foreach ([
     );
 }
 
-$rcBuilder = (string) file_get_contents($root . '/tools/release/build-rc-package.py');
+$rcBuilder = file_get_contents($root . '/tools/release/build-rc-package.py');
+hostingPackageAssert(is_string($rcBuilder), 'local RC builder is missing');
+foreach (['manifest.webmanifest', 'service-worker.js',
+    'docs/OPERATIONS.md', 'docs/ADMIN_BACKUP_RESTORE.md', 'docs/updates/1.2-notification-one-time-actions.md',
+    'docs/updates/1.2-tasks-notification-e2e-acceptance.md'] as $pwaFile) {
+    hostingPackageAssert(
+        str_contains($rcBuilder, "'" . $pwaFile . "'"),
+        "RC allowlist must include {$pwaFile}"
+    );
+}
+foreach ([
+    'manifest.webmanifest',
+    'service-worker.js',
+    'docs/OPERATIONS.md',
+    'docs/updates/1.2-notification-one-time-actions.md',
+    'docs/updates/1.2-tasks-notification-e2e-acceptance.md',
+    'bin/notifications_worker.php',
+    'app/services/notifications/NotificationDeliveryRuntime.php',
+    'app/services/notifications/NotificationActionTokenStore.php',
+    'modules/tasks/views/notification-confirm.php',
+    'modules/tasks/assets/notification-action-preview.js',
+    'database/migrations/20261021_notification_action_tokens.sql',
+    'database/migrations/20261201_notification_sms_quota.sql',
+] as $notificationFile) {
+    hostingPackageAssert(
+        is_file($root . '/' . $notificationFile)
+            && str_contains($workflow, 'test -f "$ROOT/' . $notificationFile . '"')
+            && str_contains($workflow, "grep -F '" . $notificationFile . "'"),
+        "notification package must contain and inspect {$notificationFile}"
+    );
+}
+
+foreach ([
+    'docs/ADMIN_BACKUP_RESTORE.md',
+    'modules/admin/controllers/AdminBackupController.php',
+    'modules/admin/services/RoleManagementService.php',
+    'modules/admin/views/backups.php',
+    'modules/admin/views/notifications.php',
+    'modules/admin/assets/style.css',
+    'modules/admin/assets/admin-updates.js',
+    'assets/js/navigation.js',
+    'assets/js/update-web-runner.js',
+    'bin/recover-admin-backup.php',
+] as $adminFile) {
+    hostingPackageAssert(
+        is_file($root . '/' . $adminFile)
+            && str_contains($workflow, 'test -f "$ROOT/' . $adminFile . '"')
+            && str_contains($workflow, "grep -F '" . $adminFile . "'"),
+        "Пакет администрирования должен содержать и проверять {$adminFile}"
+    );
+}
+
 foreach ([
     'core/ScopedApiRead.php',
     'app/middlewares/ApiCredentialRateLimit.php',

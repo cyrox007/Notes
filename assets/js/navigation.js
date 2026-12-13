@@ -213,7 +213,7 @@
     }
 
     async function submit(form, submitter) {
-        if (submitting || !(form instanceof HTMLFormElement)) return false;
+        if (submitting || !(form instanceof HTMLFormElement) || form.dataset.operatorUnconfirmed === 'true') return false;
         const url = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : form.getAttribute('action') || location.href, location.href);
         const method = String(submitter?.formMethod || form.getAttribute('method') || 'GET').toUpperCase();
         const target = form.getAttribute('target');
@@ -235,10 +235,21 @@
         const buttons = [...form.querySelectorAll('button,input[type="submit"]')];
         const previous = buttons.map(button => button.disabled);
         buttons.forEach(button => { button.disabled = true; });
+        const operatorOperation = form.hasAttribute('data-operator-operation');
+        let rendered = false;
         try {
-            return await visit(url.href, { submission: true, skipGuard: true, replace: true, preserveScroll: true, fetch: { method, body: data } });
+            rendered = await visit(url.href, { submission: true, skipGuard: true, replace: true, preserveScroll: true, fetch: { method, body: data } });
+            return rendered;
         } finally {
-            buttons.forEach((button, index) => { button.disabled = previous[index]; });
+            if (operatorOperation) {
+                form.querySelectorAll('input[name="current_password"],input[name="confirmation"]').forEach(input => { input.value = ''; });
+            }
+            if (operatorOperation && !rendered) {
+                form.dataset.operatorUnconfirmed = 'true';
+                form.querySelector('[data-operator-review]')?.removeAttribute('hidden');
+            } else {
+                buttons.forEach((button, index) => { button.disabled = previous[index]; });
+            }
             submitting = false;
         }
     }

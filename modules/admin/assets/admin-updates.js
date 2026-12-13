@@ -11,6 +11,7 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
             title: progress?.querySelector('[data-update-progress-title]') || null,
             message: progress?.querySelector('[data-update-progress-message]') || null,
             bar: progress?.querySelector('[data-update-progress-bar]') || null,
+            review: progress?.querySelector('[data-update-review]') || null,
         };
     }
 
@@ -38,6 +39,8 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
     }
 
     function updateProgress(elements, result) {
+        // Завершённый откат не является успешной установкой.
+        if (result?.status === 'recovered') return;
         const progress = Math.max(0, Math.min(100, Number(result?.progress || 0)));
         const message = String(result?.message || 'Выполняется безопасное обновление…');
 
@@ -48,7 +51,7 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
             elements.message.textContent = message;
         }
         if (elements.title) {
-            elements.title.textContent = progress >= 100
+            elements.title.textContent = result?.status === 'committed'
                 ? 'Установка завершена'
                 : `Установка выполняется — ${progress}%`;
         }
@@ -63,6 +66,17 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
         }
     }
 
+    function showUnconfirmedProgress(form, elements, detail) {
+        const button = form.querySelector('button[type="submit"], input[type="submit"]');
+        if (button instanceof HTMLButtonElement) button.textContent = 'Требуется повторная проверка';
+        if (elements.title) elements.title.textContent = 'Результат установки не подтверждён';
+        if (elements.message) {
+            elements.message.textContent = 'Не запускайте установку повторно. Проверьте локальное состояние установки.'
+                + (detail ? ` Подробности: ${detail}` : '');
+        }
+        if (elements.review) elements.review.hidden = false;
+    }
+
     async function runWebUpdate(form) {
         if (form.dataset.updateRunning === 'true') return;
         form.dataset.updateRunning = 'true';
@@ -75,7 +89,7 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
         const elements = showInstallProgress(form);
         const runner = window.wspace?.updateWebRunner;
         if (!runner || typeof runner.run !== 'function') {
-            failProgress(elements, 'Не загружен безопасный web-updater.');
+            showUnconfirmedProgress(form, elements, 'Не загружен безопасный web-updater.');
             return;
         }
 
@@ -109,14 +123,9 @@ window.wspace.page.register('modules/admin/assets/admin-updates.js', (pageScope)
 
             throw new Error('Updater завершился в неизвестном состоянии.');
         } catch (error) {
-            const button = form.querySelector('button[type="submit"], input[type="submit"]');
-            if (button instanceof HTMLButtonElement) button.textContent = 'Требуется повторная проверка';
-            failProgress(
-                elements,
-                error instanceof Error
-                    ? error.message
-                    : 'Обновление не удалось продолжить. Автоматическое восстановление выполнится по журналу.'
-            );
+            const detail = error instanceof Error && !(error instanceof TypeError) && error.name !== 'AbortError'
+                ? error.message : '';
+            showUnconfirmedProgress(form, elements, detail);
         }
     }
 

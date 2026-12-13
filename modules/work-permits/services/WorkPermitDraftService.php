@@ -25,6 +25,59 @@ final class WorkPermitDraftService
      */
     public function create(int $userId, array $input): array
     {
+        return $this->createDraft($userId, $input);
+    }
+
+    /** @return array{id:int,number:int,replayed:bool,state:string} */
+    public function copyDraft(int $id, int $version, int $actor, bool $canManage, array $input): array
+    {
+        if ($id < 1 || $version < 1 || array_keys($input) !== ['command_id']) {
+            throw new InvalidArgumentException('Укажите версию и идентификатор команды копирования');
+        }
+        $command = $this->field($input, 'command_id', 96);
+        if (preg_match('/^[a-f0-9]{32}$/D', $command) !== 1) {
+            throw new InvalidArgumentException('Для записи нужен новый идентификатор команды');
+        }
+        // Проверяем текущий доступ и для повтора после потери ответа.
+        $source = $this->snapshot($id, $actor, $canManage);
+        if ($source === null) {
+            throw new DomainException('Документ не найден или недоступен', 404);
+        }
+        $fingerprint = hash('sha256', json_encode(['copy-draft', $actor, $id, $version], JSON_THROW_ON_ERROR));
+        $existing = $this->existing($command, $actor, $fingerprint);
+        if ($existing !== null) return $existing;
+        if ((int) $source['version'] !== $version || !in_array($source['state'], ['issued', 'closed'], true)) {
+            throw new DomainException('Документ изменился или ещё не выдан. Откройте его заново', 409);
+        }
+
+        $draft = [
+            'kind' => $source['kind'], 'work_description' => $source['work_description'],
+            'command_id' => $command,
+        ];
+        if ($source['organization_id'] !== null && $source['facility_id'] !== null) {
+            foreach (['organization_id', 'department_id', 'facility_id'] as $key) {
+                $draft[$key] = $source[$key] === null ? null : (int) $source[$key];
+            }
+            if (($plan = $source['draft_plan']) !== null) {
+                $draft['draft_plan'] = [
+                    'time_zone' => $source['organization_time_zone'],
+                    'special_instructions' => $plan['special_instructions'],
+                    'work_conditions' => $plan['work_conditions'],
+                    'measures' => $plan['measures'],
+                ];
+            }
+        } else {
+            foreach (['organization', 'subdivision', 'facility'] as $key) {
+                $draft[$key] = $source[$key];
+            }
+        }
+        // Старые даты, люди, подписи и фактические события не попадают в новый план.
+        return $this->createDraft($actor, $draft, $fingerprint);
+    }
+
+    /** @return array{id:int,number:int,replayed:bool,state:string} */
+    private function createDraft(int $userId, array $input, ?string $copyFingerprint = null): array
+    {
         if ($userId < 1) {
             throw new InvalidArgumentException('Укажите пользователя');
         }
@@ -49,7 +102,14 @@ final class WorkPermitDraftService
         $fingerprintParts = $usesReferences
             ? [$userId, $kind, $referenceIds, $description]
             : [$userId, $kind, $organization, $subdivision, $facility, $description];
-        $fingerprint = hash('sha256', json_encode(
+        $hasCrew = array_key_exists('roles', $input) || array_key_exists('member_ids', $input);
+        if ($hasCrew) {
+            if (!$usesReferences) throw new InvalidArgumentException('Для состава бригады нужны справочники');
+            $fingerprintParts[] = [$input['roles'] ?? null, $input['member_ids'] ?? null];
+        }
+        $hasPlan = array_key_exists('draft_plan', $input);
+        if ($hasPlan) $fingerprintParts[] = ['draft_plan' => $input['draft_plan']];
+        $fingerprint = $copyFingerprint ?? hash('sha256', json_encode(
             $fingerprintParts, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE
         ));
 
@@ -67,12 +127,17 @@ final class WorkPermitDraftService
                     'facility' => $facility, 'organization_id' => null,
                     'department_id' => null, 'facility_id' => null,
                 ];
+            $crewService = $hasCrew ? new WorkPermitCrewService($this->db) : null;
+            $crew = $crewService?->prepare((int) $references['organization_id'], $input) ?? [];
+            $plan = $hasPlan ? (new WorkPermitIssuanceService($this->db))->draftPlan(
+                $input['draft_plan'], (int) $references['organization_id'], $kind
+            ) : null;
             $this->db->execute(
                 'INSERT INTO work_permit_documents
                  (kind,state,organization,subdivision,facility,organization_id,department_id,facility_id,
-                  work_description,created_by_user_id,creation_command_id,creation_request_hash)
+                  work_description,created_by_user_id,creation_command_id,creation_request_hash,draft_plan_json)
                  VALUES (:kind,\'draft\',:org,:unit,:facility,:org_id,:dept_id,:facility_id,
-                         :description,:user,:command,:hash)',
+                         :description,:user,:command,:hash,:plan)',
                 [
                     ':kind' => $kind,
                     ':org' => $references['organization'],
@@ -85,11 +150,15 @@ final class WorkPermitDraftService
                     ':user' => $userId,
                     ':command' => $command,
                     ':hash' => $fingerprint,
+                    ':plan' => $plan === null ? null : json_encode($plan, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
                 ]
             );
             $id = (int) $this->db->lastInsertId();
             if ($id < 1) {
                 throw new DomainException('Не удалось получить номер документа', 409);
+            }
+            if ($crewService !== null) {
+                $crewService->replace($id, $crew);
             }
             $this->db->execute(
                 'INSERT INTO work_permit_history (document_id,actor_user_id,event_type,version)
@@ -191,6 +260,19 @@ final class WorkPermitDraftService
     /** @return array<string,mixed>|null */
     public function detail(int $documentId, int $userId, bool $canManage = false): ?array
     {
+        $document = $this->snapshot($documentId, $userId, $canManage);
+        if ($document === null) return null;
+        $document['crew'] = (new WorkPermitCrewService($this->db))->forDocument($documentId);
+        $document['lifecycle'] = (new WorkPermitIssuanceService($this->db))->details($documentId);
+        $document['lifecycle'] += (new WorkPermitChangeService($this->db))->details($documentId);
+        $document['lifecycle'] += (new WorkPermitClosureService($this->db))->details($documentId);
+        $document['lifecycle'] += (new WorkPermitSafetyAuthorizationService($this->db))->details($documentId);
+        return $document;
+    }
+
+    /** @return array<string,mixed>|null */
+    private function snapshot(int $documentId, int $userId, bool $canManage): ?array
+    {
         if ($documentId < 1 || $userId < 1) {
             return null;
         }
@@ -199,7 +281,7 @@ final class WorkPermitDraftService
         $document = $this->db->fetchOne(
             'SELECT d.id,d.kind,d.state,d.organization,d.subdivision,d.facility,
                     d.organization_id,d.department_id,d.facility_id,
-                    d.work_description,d.version,d.created_at,d.updated_at,
+                    d.work_description,d.version,d.created_at,d.updated_at,d.draft_plan_json,
                     COALESCE(o.time_zone,\'UTC\') AS organization_time_zone
              FROM work_permit_documents d
              LEFT JOIN work_permit_organizations o ON o.id=d.organization_id
@@ -209,11 +291,9 @@ final class WorkPermitDraftService
         if ($document === null) {
             return null;
         }
-        $document['crew'] = (new WorkPermitCrewService($this->db))->forDocument($documentId);
-        $document['lifecycle'] = (new WorkPermitIssuanceService($this->db))->details($documentId);
-        $document['lifecycle'] += (new WorkPermitChangeService($this->db))->details($documentId);
-        $document['lifecycle'] += (new WorkPermitClosureService($this->db))->details($documentId);
-        $document['lifecycle'] += (new WorkPermitSafetyAuthorizationService($this->db))->details($documentId);
+        $document['draft_plan'] = $document['draft_plan_json'] === null ? null
+            : json_decode($document['draft_plan_json'], true, 32, JSON_THROW_ON_ERROR);
+        unset($document['draft_plan_json']);
         return $document;
     }
 

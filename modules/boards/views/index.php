@@ -235,6 +235,7 @@ ob_start();
         <details data-board-discussions hidden>
             <summary>Обсуждения на доске</summary>
             <p data-board-discussion-status role="status" aria-live="polite"></p>
+            <button type="button" class="ui-button ui-button--secondary" data-board-discussion-retry hidden>Повторить загрузку обсуждений</button>
             <form data-board-thread-create hidden>
                 <fieldset disabled>
                     <legend>Новое обсуждение</legend>

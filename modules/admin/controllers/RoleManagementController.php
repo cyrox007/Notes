@@ -79,12 +79,16 @@ final class RoleManagementController extends Controller
     public function update(Request $request): void
     {
         try {
+            $actorId = (int) $request->session('user_id', 0);
+            if (!$this->confirmCurrentPassword($request, $actorId)) {
+                return;
+            }
             $permissions = $request->post('permission_codes', []);
             if (!is_array($permissions)) {
                 throw new InvalidArgumentException('Некорректный набор разрешений', 422);
             }
             (new RoleManagementService())->updateRole(
-                (int) $request->session('user_id', 0),
+                $actorId,
                 (int) $request->post('role_id', 0),
                 (string) $request->post('name', ''),
                 (string) $request->post('description', ''),
@@ -102,12 +106,16 @@ final class RoleManagementController extends Controller
     public function savePolicies(Request $request): void
     {
         try {
+            $actorId = (int) $request->session('user_id', 0);
+            if (!$this->confirmCurrentPassword($request, $actorId)) {
+                return;
+            }
             $policies = $request->post('policies', []);
             if (!is_array($policies)) {
                 throw new InvalidArgumentException('Некорректный набор политик', 422);
             }
             (new RolePolicyService())->replaceRolePolicies(
-                (int) $request->session('user_id', 0),
+                $actorId,
                 (int) $request->post('role_id', 0),
                 $policies
             );
@@ -124,28 +132,7 @@ final class RoleManagementController extends Controller
     {
         try {
             $actorId = (int) $request->session('user_id', 0);
-            $password = $request->rawPost('current_password');
-            if ($actorId < 1 || !is_string($password) || $password === '') {
-                $this->respond($request, false, 'Введите текущий пароль', 422);
-                return;
-            }
-
-            try {
-                $limit = RequestRateLimiter::consume('admin-role-reauth', (string) $actorId, 30, 60);
-            } catch (Throwable $e) {
-                error_log('Role reauthentication limiter unavailable: ' . $e::class);
-                $this->respond($request, false, 'Проверка пароля временно недоступна', 503);
-                return;
-            }
-            if (!$limit['allowed']) {
-                header('Retry-After: ' . (int) $limit['retry_after']);
-                $this->respond($request, false, 'Слишком много попыток. Повторите позже.', 429);
-                return;
-            }
-
-            $user = UserModel::select()->where('id', '=', $actorId)->first();
-            if (!$user || !CryptMethods::verifyPassword($password, (string) $user->password_hash)) {
-                $this->respond($request, false, 'Неверный текущий пароль', 403);
+            if (!$this->confirmCurrentPassword($request, $actorId)) {
                 return;
             }
             $roleIds = $request->post('role_ids', []);
@@ -169,8 +156,12 @@ final class RoleManagementController extends Controller
     public function delete(Request $request): void
     {
         try {
+            $actorId = (int) $request->session('user_id', 0);
+            if (!$this->confirmCurrentPassword($request, $actorId)) {
+                return;
+            }
             (new RoleManagementService())->deleteRole(
-                (int) $request->session('user_id', 0),
+                $actorId,
                 (int) $request->post('role_id', 0)
             );
             $this->respond($request, true, 'Роль удалена');
@@ -180,6 +171,35 @@ final class RoleManagementController extends Controller
             error_log('Role deletion failed: ' . $e->getMessage());
             $this->respond($request, false, 'Не удалось удалить роль', 500);
         }
+    }
+
+    private function confirmCurrentPassword(Request $request, int $actorId): bool
+    {
+        $password = $request->rawPost('current_password');
+        if ($actorId < 1 || !is_string($password) || $password === '') {
+            $this->respond($request, false, 'Введите текущий пароль', 422);
+            return false;
+        }
+
+        try {
+            $limit = RequestRateLimiter::consume('admin-role-reauth', (string) $actorId, 30, 60);
+        } catch (Throwable $e) {
+            error_log('Role reauthentication limiter unavailable: ' . $e::class);
+            $this->respond($request, false, 'Проверка пароля временно недоступна', 503);
+            return false;
+        }
+        if (!$limit['allowed']) {
+            header('Retry-After: ' . (int) $limit['retry_after']);
+            $this->respond($request, false, 'Слишком много попыток. Повторите позже.', 429);
+            return false;
+        }
+
+        $user = UserModel::select()->where('id', '=', $actorId)->first();
+        if (!$user || !CryptMethods::verifyPassword($password, (string) $user->password_hash)) {
+            $this->respond($request, false, 'Неверный текущий пароль', 403);
+            return false;
+        }
+        return true;
     }
 
     private function exceptionStatus(Throwable $e, int $fallback): int

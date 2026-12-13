@@ -57,7 +57,10 @@ ob_start();
         <div class="admin-panel-card__header">
             <div><span class="admin-panel-card__kicker">Политика доступа</span><h2>Режим регистрации</h2><p>По умолчанию регистрация закрыта. Изменение режима не влияет на уже созданные аккаунты.</p></div>
         </div>
-        <form action="<?= $view->e($view->route('admin_registration_mode')) ?>" method="post" class="custom-fields-form">
+        <form action="<?= $view->e($view->route('admin_registration_mode')) ?>" method="post" class="custom-fields-form"
+              data-confirm-message="Применить выбранный режим для всей установки? При свободной регистрации посетители смогут создавать аккаунты без инвайта. Уже созданные аккаунты сохранятся."
+              data-confirm-title="Изменение режима регистрации"
+              data-confirm-text="Сохранить режим">
             <?= $view->csrfInput() ?>
             <div class="custom-field__control">
                 <label for="registration_mode">Режим</label>

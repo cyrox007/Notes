@@ -143,6 +143,20 @@ try {
     check(await http(worker, 'GET', '/management'), 'Управление работнику', 403);
 
     // Три самостоятельных раздела ЖНДР должны быть доступны по разным URL.
+    await first.waitForFunction(() => {
+        const list = document.querySelector('[data-wp-management-list]');
+        return list && !list.hasAttribute('aria-busy');
+    });
+    const journalApi = '**/api/work-permits/management?*';
+    let journalReads = 0;
+    const interceptJournal = async route => {
+        if (route.request().method() === 'GET') {
+            journalReads++;
+            if (journalReads === 1) return route.abort('failed');
+        }
+        return route.continue();
+    };
+    await first.route(journalApi, interceptJournal);
     const journalPage = await first.goto(base + '/work-permits/journal', {
         waitUntil: 'domcontentloaded',
     });
@@ -151,6 +165,23 @@ try {
     assert.equal(await first.locator('[data-wp-nav="journal"]').getAttribute('aria-current'), 'page');
     assert.equal(await first.locator('[data-wp-management]').isVisible(), true);
     assert.equal(await first.locator('[data-wp-create-panel]').isVisible(), false);
+
+    const journalList = first.locator('[data-wp-management-list]');
+    await journalList.getByText('Не удалось загрузить журнал.').waitFor();
+    const retryJournal = journalList.getByRole('button', { name: 'Повторить загрузку журнала' });
+    await retryJournal.waitFor({ timeout: 5000 });
+    await first.evaluate(() => { window.__workPermitsJournalDocument = true; });
+    await retryJournal.focus();
+    await retryJournal.press('Enter');
+    await journalList.getByText('Документов в выбранном состоянии нет.').waitFor();
+    assert.equal(journalReads, 2, 'Повтор журнала должен отправить один GET');
+    assert.equal(await retryJournal.count(), 0, 'Успешный повтор оставил кнопку ошибки');
+    assert.equal(await journalList.getAttribute('aria-busy'), null);
+    assert.equal(await first.evaluate(() => window.__workPermitsJournalDocument), true,
+        'Повтор журнала перезагрузил документ');
+    assert.equal(await first.locator('[data-wp-management-state]').evaluate(el => el === document.activeElement),
+        true, 'После успешного повтора фокус остался в журнале');
+    await first.unroute(journalApi, interceptJournal);
 
     const referencesPage = await first.goto(base + '/work-permits/references', {
         waitUntil: 'domcontentloaded',
@@ -314,6 +345,53 @@ try {
     assert.equal(detail.lifecycle.periods.length, 2);
     assert.equal(detail.lifecycle.periods[1].workplace, 'ОПУ, панель №7');
 
+    const journal = await second.goto(base + '/work-permits/journal', { waitUntil: 'domcontentloaded' });
+    assert.equal(journal?.status(), 200);
+    const factPanel = second.locator('[data-wp-daily-panel]');
+    const managerRows = second.locator('[data-wp-management-list] article');
+    const permitRow = managerRows.filter({ hasText: new RegExp('Наряд №' + id + ' —') });
+    const orderRow = orderId => managerRows.filter({ hasText: new RegExp('Распоряжение №' + orderId + ' —') });
+    const factRequests = [];
+    const collectFactRequest = request => {
+        if (request.url().includes(apiPath)) factRequests.push(request);
+    };
+    const openFacts = async (row, name, docId) => {
+        const button = row.getByRole('button', { name, exact: true });
+        await second.evaluate(() => { window.__wpFactDocument = true; });
+        second.on('request', collectFactRequest);
+        factRequests.length = 0;
+        try {
+            await button.focus();
+            await button.press('Enter');
+            await factPanel.locator('[data-wp-daily-title]').filter({
+                hasText: new RegExp('№' + docId + ' · версия'),
+            }).waitFor();
+            assert.equal(await factPanel.locator('[data-wp-daily-title]').evaluate(el => el === document.activeElement), true);
+            assert.equal(await second.evaluate(() => window.__wpFactDocument), true);
+            assert.deepEqual(factRequests.filter(r => r.method() === 'POST'), [], 'Открытие записало факты');
+            assert.equal(factRequests.filter(r => r.method() === 'GET'
+                && r.url().endsWith(apiPath + '/' + docId)).length, 1);
+        } finally {
+            second.off('request', collectFactRequest);
+        }
+        return button;
+    };
+    const closeFacts = async button => {
+        await factPanel.getByRole('button', { name: 'Закрыть карточку', exact: true }).click();
+        assert.equal(await factPanel.isVisible(), false);
+        assert.equal(await button.evaluate(el => el === document.activeElement), true);
+    };
+    const expectReadOnlyFacts = async () => {
+        assert.equal(await factPanel.locator('[data-wp-period-start]').isVisible(), false);
+        assert.equal(await factPanel.locator('[data-wp-period-stop]').isVisible(), false);
+        assert.equal(await factPanel.getByRole('textbox').count(), 0);
+    };
+    const active = await openFacts(permitRow, 'Рабочие смены и перерывы', id);
+    assert.equal(await factPanel.locator('[data-wp-daily-work]').textContent(), 'Проверить цепи управления выключателем');
+    assert.equal(await factPanel.locator('[data-wp-period-start]').isVisible(), true);
+    await factPanel.getByText(/Остановка: .*перерыв/).waitFor();
+    await closeFacts(active);
+
     const completed = check(await http(second, 'POST', '/' + id + '/complete', {
         version: 7, command_id: cmd(), completed_at: dateAt('17:10'),
         producer_employee_id: a, workplace_safe: true, crew_withdrawn: true,
@@ -327,6 +405,11 @@ try {
     });
     assert.equal(lateAdmission.status, 409, 'После окончания разрешён новый допуск');
 
+    const done = await openFacts(permitRow, 'Рабочие смены и перерывы', id);
+    await factPanel.getByText(/Работы завершены: .*производитель:/).waitFor();
+    await expectReadOnlyFacts();
+    await closeFacts(done);
+
     const closed = check(await http(first, 'POST', '/' + id + '/close-permit', {
         version: 8, command_id: cmd(), closed_at: dateAt('17:20'),
         closer_employee_id: a, workplace_accepted: true, documents_handed_over: true,
@@ -336,6 +419,132 @@ try {
     detail = check(await http(second, 'GET', '/' + id), 'Закрытый наряд').document;
     assert.equal(detail.state, 'closed');
     assert.equal(detail.lifecycle.periods.length, 2);
+    const order = check(await http(first, 'POST', '/', {
+        kind: 'order', organization_id: org, facility_id: facility,
+        roles: { issuer: a, producer: a }, member_ids: [],
+        work_description: 'Проверить маркировку <условие>',
+        draft_plan: {
+            time_zone: 'UTC', planned_start: issuing.planned_start, planned_finish: issuing.planned_finish,
+            special_instructions: issuing.special_instructions, work_conditions: issuing.work_conditions,
+            measures: issuing.measures,
+        },
+        command_id: cmd(),
+    }), 'Регистрация распоряжения', 201).document;
+    const orderId = Number(order.id);
+    check(await http(first, 'POST', '/' + orderId + '/issue', {
+        ...issuing, version: 1, command_id: cmd(), time_zone: 'UTC',
+    }), 'Выдача распоряжения');
+    const stateFilter = second.locator('[data-wp-management-state]');
+    // После внешних операций существующий фильтр заново читает настоящий журнал.
+    await stateFilter.selectOption('closed');
+    await permitRow.waitFor();
+    const historical = await openFacts(permitRow, 'Фактические события', id);
+    await factPanel.getByText(/Остановка: .*конец рабочего дня/).waitFor();
+    await factPanel.getByText(/Работы завершены:/).waitFor();
+    await factPanel.getByText(/Документ закрыт: .*закрыл:/).waitFor();
+    await expectReadOnlyFacts();
+    await closeFacts(historical);
+    await stateFilter.selectOption('issued');
+    const issuedOrder = await openFacts(orderRow(orderId), 'Фактические события', orderId);
+    assert.equal(await factPanel.locator('[data-wp-daily-work]').textContent(), 'Проверить маркировку <условие>');
+    await factPanel.getByText('Фактических событий пока нет.').waitFor();
+    await expectReadOnlyFacts();
+    await closeFacts(issuedOrder);
+    check(await http(first, 'POST', '/' + orderId + '/close-order', {
+        version: 2, command_id: cmd(), closed_at: dateAt('17:20'),
+        closer_employee_id: a, workplace_accepted: true, documents_handed_over: true,
+    }), 'Окончательное закрытие распоряжения');
+    await second.setViewportSize({ width: 390, height: 860 });
+    await stateFilter.selectOption('closed');
+    const closedOrderRow = orderRow(orderId).filter({ hasText: /версия 3/ });
+    const historicalOrder = await openFacts(closedOrderRow, 'Фактические события', orderId);
+    await factPanel.getByText(/Документ закрыт: .*закрыл:/).waitFor();
+    assert.equal(await factPanel.getByText(/первый допуск|Работы завершены:/).count(), 0);
+    await expectReadOnlyFacts();
+    // При смене ширины боковая панель плавно освобождает место.
+    // Проверяем реальную геометрию после перехода, не отменяя саму анимацию.
+    await second.waitForFunction(() => {
+        const content = document.querySelector('.wrapper__content');
+        return content && window.matchMedia('(max-width:900px)').matches
+            && Math.abs(parseFloat(getComputedStyle(content).marginLeft)) <= 1
+            && content.getBoundingClientRect().width >= document.documentElement.clientWidth - 5;
+    }, null, { timeout: 3000 });
+    await layout(second, 390);
+    await closeFacts(historicalOrder);
+    check(await http(worker, 'GET', '/' + orderId), 'Факты чужого распоряжения', 404);
+    console.log('[OK] Фактические события наряда и распоряжения: без перезагрузки, новые записи не создаются');
+
+    const copyRoute = '/' + orderId + '/copy-draft';
+    const snapshot = check(await http(first, 'GET', '/' + orderId), 'Исходное распоряжение').document;
+    const firstCommand = { version: 3, command_id: cmd() };
+    check(await http(worker, 'POST', copyRoute, firstCommand), 'Копирование чужого документа', 404);
+    const noCopyCsrf = await second.context().request.post(base + apiPath + copyRoute, {
+        data: firstCommand, headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    });
+    assert.equal(noCopyCsrf.status(), 403, 'Копирование прошло без CSRF');
+    check(await http(second, 'POST', copyRoute, { ...firstCommand, version: 2 }), 'Устаревшая версия', 409);
+    check(await http(second, 'POST', copyRoute, { ...firstCommand, roles: { issuer: a } }), 'Обход ограничений плана', 422);
+
+    const originButton = await openFacts(closedOrderRow, 'Фактические события', orderId);
+    const copyButton = factPanel.getByRole('button', { name: 'Копировать в новый черновик' });
+    const copyPattern = '**/api/work-permits/' + orderId + '/copy-draft';
+    let persisted;
+    let sent;
+    const dropResponse = async route => {
+        sent = route.request().postDataJSON();
+        const response = await route.fetch();
+        assert.equal(response.status(), 201);
+        persisted = (await response.json()).document;
+        assert.equal(persisted.replayed, false);
+        await route.abort('failed');
+    };
+    await second.route(copyPattern, dropResponse, { times: 1 });
+    await copyButton.press('Enter');
+    await second.locator('[data-wp-feedback][data-state="error"]').waitFor();
+    assert.equal(await originButton.isVisible(), true);
+    const replayResponse = second.waitForResponse(r => r.url().endsWith(copyRoute) && r.request().method() === 'POST');
+    await copyButton.press('Enter');
+    const replay = await replayResponse;
+    assert.equal(replay.status(), 201);
+    assert.equal(replay.request().postDataJSON().command_id, sent.command_id);
+    assert.equal((await replay.json()).document.replayed, true);
+    const copyId = Number(persisted.id);
+    assert.notEqual(copyId, orderId);
+    const editCopy = second.locator('[data-wp-editor]');
+    await editCopy.locator('[data-wp-edit-title]').filter({ hasText: new RegExp('№' + copyId + ' · черновик') }).waitFor();
+    assert.equal(await editCopy.locator('[data-wp-edit-title]').evaluate(el => document.activeElement === el), true);
+    assert.equal(await second.evaluate(() => window.__wpFactDocument), true, 'Копирование перезагрузило страницу');
+    assert.equal(await factPanel.isVisible(), false);
+    const copied = check(await http(second, 'GET', '/' + copyId), 'План нового черновика').document;
+    assert.equal(copied.state, 'draft');
+    assert.equal(Number(copied.version), 1);
+    assert.equal(copied.kind, 'order');
+    assert.equal(copied.work_description, snapshot.work_description);
+    assert.equal(Number(copied.organization_id), org);
+    assert.equal(Number(copied.facility_id), facility);
+    assert.deepEqual(copied.crew, []);
+    assert.equal(copied.draft_plan.planned_start, null);
+    assert.equal(copied.draft_plan.planned_finish, null);
+    assert.equal(copied.draft_plan.special_instructions, snapshot.draft_plan.special_instructions);
+    assert.equal(copied.draft_plan.work_conditions, snapshot.draft_plan.work_conditions);
+    assert.deepEqual(copied.draft_plan.measures, snapshot.draft_plan.measures);
+    assert.equal(copied.lifecycle.issuance, null);
+    assert.equal(copied.lifecycle.closure ?? null, null);
+    assert.deepEqual(check(await http(first, 'GET', '/' + orderId), 'Исходник после копирования').document, snapshot);
+    const legacyPermit = check(await http(first, 'GET', '/' + id), 'Исходный наряд').document;
+    check(await http(second, 'POST', '/' + id + '/copy-draft', {
+        command_id: sent.command_id, version: Number(legacyPermit.version),
+    }), 'Команда привязана к исходнику', 409);
+    const permitCopy = check(await http(first, 'POST', '/' + id + '/copy-draft', {
+        command_id: cmd(), version: Number(legacyPermit.version),
+    }), 'Копирование наряда без ранее сохранённого плана', 201).document;
+    const cleanPermit = check(await http(first, 'GET', '/' + permitCopy.id), 'Новый наряд').document;
+    assert.equal(cleanPermit.kind, 'permit');
+    assert.equal(cleanPermit.draft_plan, null, 'Нельзя копировать фактические параметры выдачи вместо плана');
+    assert.equal(cleanPermit.lifecycle.issuance, null);
+    assert.deepEqual(cleanPermit.crew, []);
+    console.log('[OK] Копия плана наряда и распоряжения, один черновик после потери ответа, факты не скопированы');
+
     const pdf = await first.evaluate(async ({ base, id }) => {
         const response = await fetch(base + '/api/work-permits/' + id + '/pdf');
         const bytes = await response.arrayBuffer();

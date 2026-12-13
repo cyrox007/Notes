@@ -164,6 +164,44 @@ try {
         console.log('Admin role recovery: committed response lost, no false success, retry and cleanup without document reload.');
 
         await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/'));
+        await page.setViewportSize({ width: 320, height: 780 });
+        const addField = page.locator('#add-field-btn');
+        const fieldRows = page.locator('#custom-fields-container .custom-field');
+        const initialFieldCount = await fieldRows.count();
+        const fieldName = (field) => field.locator('input[type="text"]').first();
+        const originalFocusTarget = initialFieldCount ? fieldName(fieldRows.nth(initialFieldCount - 1)) : addField;
+        const dynamicFields = fieldRows.filter({ has: page.locator('input[name^="fields[new_"]') });
+        let fieldPosts = 0;
+        let fieldNavigations = 0;
+        const onFieldRequest = (request) => {
+          if (request.method() === 'POST') fieldPosts++;
+          if (request.isNavigationRequest()) fieldNavigations++;
+        };
+        page.on('request', onFieldRequest);
+        try {
+          await addField.press('Enter');
+          await addField.press('Enter');
+          await dynamicFields.nth(1).waitFor({ state: 'visible' });
+          const firstKey = await dynamicFields.nth(0).getAttribute('data-field-key');
+          const secondKey = await dynamicFields.nth(1).getAttribute('data-field-key');
+          if (!firstKey || !secondKey || firstKey === secondKey) throw new Error('Invalid dynamic field keys');
+          const first = fieldRows.and(page.locator(`[data-field-key="${firstKey}"]`));
+          const second = fieldRows.and(page.locator(`[data-field-key="${secondKey}"]`));
+          await fieldName(second).fill('qa_unsaved_field');
+          await first.locator('.remove-field').press('Enter');
+          await first.waitFor({ state: 'detached' });
+          await fieldName(second).and(page.locator(':focus')).waitFor({ state: 'visible', timeout: 5000 });
+          if (await fieldName(second).inputValue() !== 'qa_unsaved_field') throw new Error('Sibling input was lost');
+          await second.locator('.remove-field').press('Space');
+          await second.waitFor({ state: 'detached' });
+          await originalFocusTarget.and(page.locator(':focus')).waitFor({ state: 'visible', timeout: 5000 });
+          if (fieldPosts || fieldNavigations) throw new Error('Local field editing sent a request or reloaded');
+        } finally {
+          page.off('request', onFieldRequest);
+        }
+        await page.setViewportSize({width:390,height:844});
+        console.log('Admin custom profile fields: keyboard removal retains focus and unsaved sibling without requests.');
+
         const deactivate = row(page).getByRole('button',{name:'Деактивировать',exact:true});
         const deactivateDialog = page.getByRole('dialog',{name:'Деактивация пользователя',exact:true});
         const focusIsOn = control => control.evaluate(element => element === document.activeElement);
@@ -203,6 +241,50 @@ try {
         console.log('Admin deactivation: mobile keyboard confirmation, zero writes on cancel and one AJAX POST on consent.');
 
         await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/registration/'));
+        await page.setViewportSize({width:320,height:800});
+        const registration = page.locator('#registration_mode');
+        const originalMode = await registration.inputValue();
+        const selectedMode = originalMode === 'open' ? 'invite' : 'open';
+        const saveMode = page.getByRole('button',{name:'Сохранить режим',exact:true});
+        const modeDialog = page.getByRole('dialog',{name:'Изменение режима регистрации',exact:true});
+        const modeCancel = modeDialog.getByRole('button',{name:'Отмена',exact:true});
+        const modeConfirm = modeDialog.getByRole('button',{name:'Сохранить режим',exact:true});
+        const modePath = new URL(await registration.locator('xpath=ancestor::form').getAttribute('action'),page.url())
+            .pathname.replace(/\/+$/,'');
+        let modeWrites = 0;
+        page.on('request',req => {
+            if (req.method() === 'POST' && new URL(req.url()).pathname.replace(/\/+$/,'') === modePath) modeWrites++;
+        });
+        await registration.selectOption(selectedMode);
+        await saveMode.press('Enter');
+        await modeCancel.and(page.locator(':focus')).waitFor({timeout:4000}).catch(() => {
+            throw new Error('Нет диалога подтверждения режима. Отправлено POST: ' + modeWrites);
+        });
+        assert.match(await modeDialog.innerText(),/без инвайта/);
+        await page.keyboard.press('Escape');
+        await saveMode.and(page.locator(':focus')).waitFor({timeout:4000});
+        assert.equal(modeWrites,0);
+        assert.equal(await registration.inputValue(),selectedMode);
+        const savedMode = page.getByText('Режим регистрации обновлён',{exact:true});
+        await saveMode.press('Enter');
+        await modeCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => modeConfirm.press('Enter'));
+        await savedMode.waitFor();
+        assert.equal(modeWrites,1);
+        assert.equal(await registration.inputValue(),selectedMode);
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/registration/'));
+        assert.equal(await registration.inputValue(),selectedMode);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+        await registration.selectOption(originalMode);
+        await saveMode.press('Enter');
+        await modeCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => modeConfirm.press('Enter'));
+        await savedMode.waitFor();
+        assert.equal(modeWrites,2);
+        assert.equal(await registration.inputValue(),originalMode);
+        assert.equal(nativeDialogs,0,'Режим регистрации вызвал системный диалог вместо общего');
+        console.log('Registration mode: cancellation keeps focus and sends zero POST; one confirmed AJAX POST persists the selected mode.');
+        await page.setViewportSize({width:390,height:844});
         await page.locator('#invite_label').fill('Browser invite to revoke');
         const creation = await page.locator('#invite_label').evaluate(input => ({
             url: input.form.action,
@@ -234,6 +316,49 @@ try {
         assert.equal(revocations,1);
         assert.deepEqual(errors,[]);
         console.log('Registration invite revocation: one confirmed AJAX POST, none on cancel.');
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/settings/'));
+        await page.setViewportSize({width:320,height:800});
+        const policy = page.locator('#two_factor_required');
+        const passwordInput = page.locator('#two_factor_admin_password');
+        const savePolicy = page.getByRole('button',{name:'Сохранить политику 2FA',exact:true});
+        const policyDialog = page.getByRole('dialog',{name:'Изменение политики 2FA',exact:true});
+        const policyCancel = policyDialog.getByRole('button',{name:'Отмена',exact:true});
+        const policyConfirm = policyDialog.getByRole('button',{name:'Сохранить политику 2FA',exact:true});
+        const policyPath = new URL(await policy.locator('xpath=ancestor::form').getAttribute('action'),page.url())
+            .pathname.replace(/\/+$/,'');
+        let policyWrites = 0;
+        page.on('request',req => {
+            if (req.method() === 'POST' && new URL(req.url()).pathname.replace(/\/+$/,'') === policyPath) policyWrites++;
+        });
+        assert.equal(await policy.inputValue(),'0','Изолированный профиль должен начинаться с необязательной 2FA');
+        await policy.selectOption('1');
+        await passwordInput.fill('incorrect-fixture-password');
+        await savePolicy.press('Enter');
+        await policyCancel.and(page.locator(':focus')).waitFor({timeout:4000}).catch(() => {
+            throw new Error('Нет диалога подтверждения политики 2FA. Отправлено POST: ' + policyWrites);
+        });
+        assert.match(await policyDialog.innerText(),/всех активных пользователей/);
+        await page.keyboard.press('Escape');
+        await savePolicy.and(page.locator(':focus')).waitFor({timeout:4000});
+        assert.equal(policyWrites,0);
+        assert.equal(await policy.inputValue(),'1');
+        await savePolicy.press('Enter');
+        await policyCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => policyConfirm.press('Enter'));
+        await page.getByText('Неверный текущий пароль',{exact:true}).waitFor();
+        assert.equal(policyWrites,1);
+        assert.equal(await policy.inputValue(),'0');
+        await passwordInput.fill(process.env.E2E_PASSWORD);
+        await savePolicy.press('Enter');
+        await policyCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => policyConfirm.press('Enter'));
+        await page.getByText('Обязательная 2FA отключена; личные настройки пользователей сохранены',{exact:true}).waitFor();
+        assert.equal(policyWrites,2);
+        assert.equal(await policy.inputValue(),'0');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+        assert.equal(nativeDialogs,0,'Политика 2FA вызвала системный диалог вместо общего');
+        assert.deepEqual(errors,[]);
+        console.log('2FA policy: no POST on cancel, wrong password rejected, current password accepted for one confirmed AJAX POST.');
     } else if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
         await page.setViewportSize({width:360,height:800});
         await page.emulateMedia({reducedMotion:'reduce'});
@@ -1183,8 +1308,39 @@ try {
             const waitRevision = (session,v) => session.waitForFunction(version =>
                 document.querySelector('[data-board-state]').textContent.includes('версия '+version+' ·'),v);
             await waitRevision(page,await readRevision());
-            await ownerPanel.locator('summary').click();
+            const summary = ownerPanel.locator('summary');
+            const status = ownerPanel.locator('[data-board-versions-status]');
+            const historyUrl = url + '/history/';
+            let attempted = 0, release;
+            const onFirst = page.waitForRequest(historyUrl);
+            const held = new Promise(resolve => { release = resolve; });
+            const handle = async route => {
+                if (++attempted !== 1) return route.continue();
+                await held;
+                return route.abort('failed');
+            };
+            await page.route(historyUrl,handle);
+            try {
+                await summary.press('Enter');
+                await onFirst;
+                const start = await status.innerText();
+                assert.equal(start,'Загрузка истории…');
+            } finally { release(); }
+            await page.waitForFunction(() => {
+                const text=document.querySelector('[data-board-versions-status]').textContent;
+                return text && text !== 'Загрузка истории…';
+            });
+            console.log('History first failure:',await status.innerText());
+            assert.equal(await status.innerText(),'Нет связи. Повторите загрузку истории.');
+            assert.equal(attempted,1);
+            const retry=ownerPanel.getByRole('button',{name:'Повторить загрузку истории'});
+            assert.equal(await retry.isVisible(),true);
+            await retry.press('Enter');
             await ownerPanel.getByText('Создание доски',{exact:false}).waitFor();
+            assert.equal(attempted,2);
+            assert.equal(await page.evaluate(()=>document.activeElement?.tagName),'SUMMARY');
+            await page.unroute(historyUrl,handle);
+            console.log('Boards history first failure and keyboard retry confirmed');
             const saving = page.waitForResponse(resp => resp.request().method()==='POST'
                 && resp.request().postDataJSON()?.action==='checkpoint_create');
             await ownerPanel.getByRole('button',{name:'Сохранить точку восстановления'}).click();
@@ -1210,8 +1366,37 @@ try {
             await waitFeedback(guest,'Объект сохранён.');
             await waitRevision(page,await readRevision());
             await ownerPanel.getByText(new RegExp('ID '+accountId+' · .*Сохранение объекта')).waitFor();
-            await ownerPanel.getByRole('button',{name:'Открыть личную копию'}).click();
+            const copyButton=ownerPanel.getByRole('button',{name:'Открыть личную копию'});
+            const sent=[];
+            const predicate=u=>u.pathname.startsWith(new URL(url).pathname+'/') || u.pathname===new URL(url).pathname;
+            let lostStatus;
+            const loseCopyAck=async route=>{
+                const payload=route.request().method()==='POST' ? route.request().postDataJSON() : null;
+                if(payload?.action!=='checkpoint_copy') return route.continue();
+                sent.push(payload);
+                if(sent.length!==1) return route.continue();
+                const response=await route.fetch({maxRetries:0,maxRedirects:0});
+                lostStatus=response.status();
+                await route.abort('failed');
+            };
+            await page.route(predicate,loseCopyAck);
+            await copyButton.press('Enter');
+            await waitFeedback(page,'Нет связи. Повторите действие.');
+            assert.equal(lostStatus,200,'Копия должна быть записана до потери ответа');
+            assert.equal(sent.length,1);
+            const first=(await page.request.get(base+'/api/boards/'+sent[0].copy_uid));
+            assert.equal(first.status(),200);
+            assert.deepEqual((await first.json()).objects,[source]);
+            const versionAfterLostReply=await readRevision();
+            assert.ok(versionAfterLostReply>sent[0].expected_version);
+            await waitRevision(page,versionAfterLostReply);
+            await editorPanel.getByText('Восстановление в личную копию',{exact:false}).waitFor();
+            await copyButton.press('Enter');
             await waitFeedback(page,'Личная копия открыта. Оригинал не изменён.');
+            assert.equal(sent.length,2);
+            assert.deepEqual(sent[1],sent[0],'Ручной повтор должен сохранить идентификаторы команды и копии');
+            await page.unroute(predicate,loseCopyAck);
+            console.log('Checkpoint copy: response lost after commit, explicit keyboard retry used identical payload');
             const matching = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
             const ids = await matching.evaluateAll(buttons=>buttons.map(node=>node.dataset.uid));
             assert.equal(ids.length,2);
@@ -1233,7 +1418,39 @@ try {
             console.log('Visual Boards history: owner/editor, attributed metadata, checkpoint and private copy without overwriting; Chromium '+browser.version());
         } else if (testDiscussions) {
             const opened = guestBoards.locator('[data-board-discussions]');
-            await opened.locator('summary').click();
+            const summary = opened.locator('summary');
+            const loadUrl = target => target.pathname.replace(/\/$/,'')===new URL(url).pathname+'/discussions'
+                && !target.searchParams.has('thread');
+            let reads = 0;
+            let releaseRead;
+            const retryGate = new Promise(resolve=>{ releaseRead = resolve; });
+            const intercept = async route=>{
+                if (route.request().method()!=='GET') return route.continue();
+                if (++reads===1) return route.abort('failed');
+                await retryGate;
+                return route.continue();
+            };
+            await guest.route(loadUrl,intercept);
+            try {
+                await summary.press('Enter');
+                await opened.getByText('Нет связи. Повторите загрузку обсуждений.',{exact:true}).waitFor({timeout:5000});
+                const retry = opened.getByRole('button',{name:'Повторить загрузку обсуждений'});
+                assert.equal(reads,1);
+                await retry.press('Enter');
+                await opened.getByText('Загрузка обсуждений…',{exact:true}).waitFor();
+                assert.equal(await retry.getAttribute('aria-disabled'),'true');
+                await retry.press('Enter');
+                releaseRead();
+                await opened.getByText('Обсуждений пока нет.',{exact:true}).waitFor();
+                assert.equal(await retry.isVisible(),false);
+                assert.equal(await summary.evaluate(node=>document.activeElement===node),true);
+                assert.equal(reads,2);
+                assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
+            } finally {
+                releaseRead();
+                await guest.unroute(loadUrl,intercept);
+            }
+            console.log('Boards discussions: first read interrupted, one explicit retry, empty state and keyboard focus restored');
             const creation = opened.locator('[data-board-thread-create]');
             const objects = (await (await page.request.get(url)).json()).objects;
             assert.equal(objects[0].type,'area');

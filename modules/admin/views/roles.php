@@ -127,9 +127,12 @@ ob_start();
                     <p><?= $view->e(($role['description'] ?? '') !== '' ? $role['description'] : 'Без описания') ?> · назначено пользователям: <?= $view->e($role['assigned_users'] ?? 0) ?></p>
                 </div>
                 <?php if (!$isSystem): ?>
-                    <form action="<?= $view->e($view->route('admin_roles_delete')) ?>" method="post" data-confirm-message="Удалить эту роль?" data-confirm-title="Удаление роли" data-confirm-text="Удалить">
+                    <form action="<?= $view->e($view->route('admin_roles_delete')) ?>" method="post" class="admin-user-actions" data-confirm-message="Удалить эту роль?" data-confirm-title="Удаление роли" data-confirm-text="Удалить" data-clear-current-password>
                         <?= $view->csrfInput() ?>
                         <input type="hidden" name="role_id" value="<?= $view->e($roleId) ?>">
+                        <label class="custom-field__control">Текущий пароль
+                            <input type="password" name="current_password" required autocomplete="current-password">
+                        </label>
                         <button type="submit" class="admin-action admin-action--danger"><i class="fa fa-trash" aria-hidden="true"></i> Удалить</button>
                     </form>
                 <?php endif; ?>
@@ -138,7 +141,9 @@ ob_start();
             <?php if ($roleCode === 'superadmin'): ?>
                 <div class="custom-fields-list"><div class="custom-fields-empty">Суперадминистратор всегда имеет полный доступ. Его разрешения и политики модулей намеренно не редактируются.</div></div>
             <?php else: ?>
-                <form action="<?= $view->e($view->route('admin_roles_update')) ?>" method="post" class="custom-fields-form">
+                <form action="<?= $view->e($view->route('admin_roles_update')) ?>" method="post" class="custom-fields-form"
+                      data-confirm-title="Изменение разрешений роли" data-confirm-message="Сохранить разрешения для этой роли? Это может изменить доступ пользователей."
+                      data-confirm-text="Сохранить разрешения" data-clear-current-password>
                     <?= $view->csrfInput() ?>
                     <input type="hidden" name="role_id" value="<?= $view->e($roleId) ?>">
                     <div class="custom-fields-list">
@@ -159,10 +164,15 @@ ob_start();
                             </div>
                         </div>
                     </div>
+                    <label class="custom-field__control">Текущий пароль
+                        <input type="password" name="current_password" required autocomplete="current-password">
+                    </label>
                     <div class="custom-fields-form__footer"><small>Изменения разрешений начинают действовать при следующей серверной проверке доступа.</small><button type="submit" class="admin-action admin-action--primary"><i class="fa fa-save" aria-hidden="true"></i> Сохранить разрешения</button></div>
                 </form>
 
-                <form action="<?= $view->e($view->route('admin_roles_policies')) ?>" method="post" class="custom-fields-form">
+                <form action="<?= $view->e($view->route('admin_roles_policies')) ?>" method="post" class="custom-fields-form"
+                      data-confirm-title="Изменение ограничений роли" data-confirm-message="Сохранить ограничения модулей для этой роли?"
+                      data-confirm-text="Сохранить ограничения" data-clear-current-password>
                     <?= $view->csrfInput() ?>
                     <input type="hidden" name="role_id" value="<?= $view->e($roleId) ?>">
                     <div class="custom-fields-list">
@@ -202,6 +212,9 @@ ob_start();
                             </div>
                         <?php endforeach; ?>
                     </div>
+                    <label class="custom-field__control">Текущий пароль
+                        <input type="password" name="current_password" required autocomplete="current-password">
+                    </label>
                     <div class="custom-fields-form__footer"><small>Пустое значение означает наследование платформенного значения. Для числовых политик 0 означает отсутствие дополнительного ограничения роли.</small><button type="submit" class="admin-action admin-action--primary"><i class="fa fa-sliders" aria-hidden="true"></i> Сохранить ограничения</button></div>
                 </form>
             <?php endif; ?>
