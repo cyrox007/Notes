@@ -466,6 +466,8 @@ jobs:
           Core\Environment::load(getcwd() . '/.env');
           require_once 'core/RuntimeAutoloader.php';
           Core\RuntimeAutoloader::register(getcwd());
+          // Служба принадлежит модулю Admin и не входит в общий автозагрузчик.
+          require_once 'modules/admin/services/RoleManagementService.php';
           $db = Core\DatabaseManager::getInstance();
           $actor = (int) $db->fetchValue("SELECT id FROM users WHERE username = 'admin-lifecycle-user'");
           $target = (int) $db->fetchValue("SELECT id FROM users WHERE username = 'admin-target-user'");
