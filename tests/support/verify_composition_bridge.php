@@ -61,6 +61,8 @@ try {
         '20261205_workspace_search_metadata.sql',
         '20261208_workspace_search_generation_state.sql',
         '20261213_work_permits_draft_plan.sql',
+        '20261213_automation_rules.sql',
+        '20261213_automation_operations.sql',
         $migration,
     ];
     $actualPending = array_column($positive['pending_migrations'], 'name');

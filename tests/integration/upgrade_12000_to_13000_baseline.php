@@ -261,6 +261,8 @@ $newMigrations = [
     '20261205_workspace_search_metadata.sql',
     '20261208_workspace_search_generation_state.sql',
     '20261213_work_permits_draft_plan.sql',
+    '20261213_automation_rules.sql',
+    '20261213_automation_operations.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -272,6 +274,8 @@ $newTables = [
     'messenger_e2ee_attachments',
     'workspace_search_metadata',
     'workspace_search_generation_state',
+    'automation_rules',
+    'automation_operations',
 ];
 $newTriggers = [
     'messenger_reject_plain_e2ee_message',
@@ -287,10 +291,14 @@ checkUpgrade([...$sourceSelected, ...$newMigrations] === $targetOwnership->migra
 checkUpgrade($expectedTables === $targetTables, 'Неизвестные изменения состава таблиц');
 $searchIndexSchema = 'database/migrations/20261205_workspace_search_metadata.sql';
 $searchStateSchema = 'database/migrations/20261208_workspace_search_generation_state.sql';
+$automationRulesSchema = 'database/migrations/20261213_automation_rules.sql';
+$automationOperationsSchema = 'database/migrations/20261213_automation_operations.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchStateSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($automationRulesSchema, $targetSchemas, true)
+    && in_array($automationOperationsSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {

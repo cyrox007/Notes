@@ -50,6 +50,7 @@ final class NotificationDeliveryRuntime
     {
         $this->publishPendingMessenger($limit);
         $this->publishDueAutoMaintenance($limit);
+        $this->prepareAutomation($limit);
         return $this->worker()->run($workerId, $limit);
     }
 
@@ -130,6 +131,31 @@ final class NotificationDeliveryRuntime
                 new NotificationService(new DatabaseNotificationStore($this->db))))->run($limit);
         } catch (\Throwable) {
             error_log('Проверка сроков обслуживания Авто отложена');
+        }
+    }
+
+    /** Один ограниченный проход по общему журналу, независимо от внешних подписок. */
+    private function prepareAutomation(int $limit): void
+    {
+        if ($limit < 1 || $limit > 100 || !class_exists(\App\Services\AutomationOperationQueue::class)) return;
+        try {
+            // Старый или неполный тестовый пакет не содержит очередь автоматизации.
+            if ($this->db->fetchValue('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=:table LIMIT 1',
+                [':table' => 'automation_operations']) === null
+                || ORM::fromTable($this->db, 'automation_rules', 'r', 'r.id')->firstRow() === null) {
+                return;
+            }
+            if (!\Core\ModuleRuntimeLoader::isBooted()) {
+                $root = dirname(__DIR__, 3);
+                if (!defined('SITEPATH')) define('SITEPATH', $root);
+                $registry = \Core\ModuleRegistry::boot($root . '/modules', \Core\Version::VERSION,
+                    new \Core\ModuleLifecycleStore($this->db, new LicenseModuleEntitlementService(new LicenseService($this->db))));
+                \Core\ModuleRuntimeLoader::boot($registry, $registry->enabledComposition());
+            }
+            (new \App\Services\AutomationOperationQueue($this->db, \Core\ModuleRuntimeLoader::getInstance()))->run($limit);
+        } catch (\Throwable $error) {
+            // Сбой подготовки не останавливает внешние уведомления; журнал сохраняется.
+            error_log('Подготовка операций автоматизации отложена: ' . $error::class);
         }
     }
 

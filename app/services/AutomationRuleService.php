@@ -1,0 +1,150 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use Core\DatabaseManager;
+use Core\ModuleRuntimeLoader;
+use Core\ORM;
+use DomainException;
+use InvalidArgumentException;
+
+/** Только управление личными правилами; ни один метод не запускает действие. */
+final class AutomationRuleService
+{
+    private const TABLE = 'automation_rules';
+    private const PAGE_SIZE = 50;
+    private readonly PermissionService $permissions;
+    private readonly AccountStateTransaction $accounts;
+
+    public function __construct(
+        private readonly DatabaseManager $db,
+        private readonly ModuleRuntimeLoader $runtime,
+    ) {
+        $this->permissions = new PermissionService($db);
+        $this->accounts = new AccountStateTransaction($db);
+    }
+
+    public function listing(int $actor, ?int $before = null): array
+    {
+        $this->requireActive($actor);
+        $catalog = $this->catalog($actor);
+        $query = $this->owned($actor)->orderBy('rule.id', 'DESC')->limit(self::PAGE_SIZE + 1);
+        if ($before !== null) {
+            $query->where('rule.id', '<', $before);
+        }
+        $rows = $query->rows();
+        $hasMore = count($rows) > self::PAGE_SIZE;
+        $rules = array_map(fn (array $row): array => $this->view($row, $catalog), array_slice($rows, 0, self::PAGE_SIZE));
+        return [
+            'catalog' => array_map('array_keys', $catalog),
+            'rules' => $rules,
+            'next_before' => $hasMore ? $rules[array_key_last($rules)]['id'] : null,
+        ];
+    }
+
+    public function check(int $actor, int $ruleId): array
+    {
+        $this->requireActive($actor);
+        return $this->view($this->requiredRule($actor, $ruleId), $this->catalog($actor));
+    }
+
+    public function create(int $actor, array $input): array
+    {
+        if (array_diff(array_keys($input), ['event', 'condition', 'action']) !== []) {
+            throw new InvalidArgumentException('Правило содержит неподдерживаемые поля');
+        }
+        $event = self::identifier($input['event'] ?? null);
+        $action = self::identifier($input['action'] ?? null);
+        $condition = ($input['condition'] ?? null) === null ? null : self::identifier($input['condition']);
+
+        return $this->accounts->run([$actor], function () use ($actor, $event, $condition, $action): array {
+            $this->requireActive($actor);
+            $catalog = $this->catalog($actor);
+            if (!self::allowed($catalog, $event, $condition, $action)) {
+                throw new DomainException('Один из компонентов правила недоступен', 403);
+            }
+            $latestEvent = ORM::fromTable($this->db, 'notification_events', 'e', 'e.id')
+                ->orderBy('e.id', 'DESC')->firstRow();
+            $fields = [
+                'owner_user_id' => $actor, 'event_id' => $event, 'condition_id' => $condition,
+                'action_id' => $action, 'enabled' => 1,
+                'start_after_event_id' => (int) ($latestEvent['id'] ?? 0),
+            ];
+            ORM::insertRow($this->db, self::TABLE, $fields);
+            $id = (int) $this->db->lastInsertId();
+            return $this->view($this->requiredRule($actor, $id), $catalog);
+        });
+    }
+
+    public function disable(int $actor, int $ruleId): array
+    {
+        return $this->accounts->run([$actor], function () use ($actor, $ruleId): array {
+            $this->requireActive($actor);
+            $row = $this->requiredRule($actor, $ruleId);
+            if ((int) $row['enabled'] === 1) {
+                $this->owned($actor)->where('rule.id', '=', $ruleId)->updateMatchingRows(['enabled' => 0]);
+                ORM::fromTable($this->db, 'automation_operations', 'o')->where('o.rule_id', '=', $ruleId)
+                    ->whereGroup(static fn (ORM $q) => $q->where('o.state', '=', 'pending')
+                        ->whereOR('o.state', '=', 'retry')->whereOR('o.state', '=', 'ready'))
+                    ->updateMatchingRows(['state' => 'cancelled']);
+                $row['enabled'] = 0;
+            }
+            return $this->view($row, $this->catalog($actor));
+        });
+    }
+
+    private function catalog(int $actor): array
+    {
+        return $this->runtime->automationCatalog($this->permissions->permissionsForUser($actor));
+    }
+
+    private function requireActive(int $actor): void
+    {
+        if ($actor <= 0 || ORM::fromTable($this->db, 'users', 'actor', 'actor.id')
+            ->where('actor.id', '=', $actor)->where('actor.is_active', '=', 1)
+            ->where('actor.account_status', '=', 'active')->firstRow() === null
+        ) {
+            throw new DomainException('Требуется активная пользовательская сессия', 401);
+        }
+    }
+
+    private function owned(int $actor): ORM
+    {
+        return ORM::fromTable($this->db, self::TABLE, 'rule', 'rule.id', 'rule.owner_user_id',
+            'rule.event_id', 'rule.condition_id', 'rule.action_id', 'rule.enabled')
+            ->where('rule.owner_user_id', '=', $actor);
+    }
+
+    private function requiredRule(int $actor, int $ruleId): array
+    {
+        return $this->owned($actor)->where('rule.id', '=', $ruleId)->firstRow()
+            ?? throw new DomainException('Правило не найдено', 404);
+    }
+
+    private static function identifier(mixed $value): string
+    {
+        if (!is_string($value) || strlen($value) > 160 || preg_match('/^[a-z][a-z0-9_.-]*\.[a-z][a-z0-9_.-]*$/D', $value) !== 1) {
+            throw new InvalidArgumentException('Ожидается идентификатор из реестра');
+        }
+        return $value;
+    }
+
+    private static function allowed(array $catalog, string $event, ?string $condition, string $action): bool
+    {
+        return isset($catalog['events'][$event], $catalog['actions'][$action])
+            && ($condition === null || isset($catalog['conditions'][$condition]));
+    }
+
+    private function view(array $row, array $catalog): array
+    {
+        $enabled = (int) $row['enabled'] === 1;
+        return [
+            'id' => (int) $row['id'], 'owner_user_id' => (int) $row['owner_user_id'], 'scope' => 'personal',
+            'event' => $row['event_id'], 'condition' => $row['condition_id'], 'action' => $row['action_id'],
+            'enabled' => $enabled,
+            'valid' => $enabled && self::allowed($catalog, $row['event_id'], $row['condition_id'], $row['action_id']),
+        ];
+    }
+}

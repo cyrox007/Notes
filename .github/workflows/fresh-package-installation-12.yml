@@ -2,7 +2,7 @@ name: 1.3 — чистая установка модулей
 on:
   pull_request:
     branches: ['1.3']
-    paths: ['database/**', 'modules/**/module.json', 'modules/**/runtime.php', 'modules/workspaces/WorkspaceRuntimeProvider.php', 'modules/workspaces/controllers/WorkspaceApiController.php', 'core/DatabaseOwnership.php', 'core/SchemaReadiness.php', 'core/InstallerDatabaseService.php', '.github/workflows/hosting-package.yml', 'tests/integration/fresh_package_installation_12.php', 'tests/integration/visual_boards_metadata_mysql_13.php', 'tests/integration/auto_vehicle_cards_mysql_13.php', 'tests/integration/auto_fuel_cycle_13.php', '.github/workflows/fresh-package-installation-12.yml']
+    paths: ['database/**', 'modules/**/module.json', 'modules/**/runtime.php', 'modules/workspaces/WorkspaceRuntimeProvider.php', 'modules/workspaces/controllers/WorkspaceApiController.php', 'core/DatabaseOwnership.php', 'core/SchemaReadiness.php', 'core/InstallerDatabaseService.php', '.github/workflows/hosting-package.yml', 'tests/integration/fresh_package_installation_12.php', 'tests/integration/visual_boards_metadata_mysql_13.php', 'tests/integration/auto_vehicle_cards_mysql_13.php', 'tests/integration/auto_fuel_cycle_13.php', 'tests/integration/automation_rules_mysql_13.php', 'app/services/AutomationRuleService.php', 'app/controllers/AutomationRuleController.php', 'core/routerConfig.php', '.github/workflows/fresh-package-installation-12.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -59,3 +59,18 @@ jobs:
           php -r '$db = new mysqli("127.0.0.1", "root", "root"); $db->query("CREATE DATABASE notes_auto_cards_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
           php tests/integration/auto_fuel_cycle_13.php
           php tests/integration/auto_vehicle_cards_mysql_13.php
+
+      - name: Проверить личные правила автоматизации
+        env:
+          DBHOST: 127.0.0.1
+          DBPORT: '3306'
+          DBNAME: notes_automation_test
+          DBUSER: root
+          DBPASS: root
+          DBPREFIX: ${{ matrix.prefix }}
+        run: |
+          php -l app/controllers/AutomationRuleController.php
+          php -l app/services/AutomationRuleService.php
+          php -l app/services/AutomationOperationQueue.php
+          php -r '$db = new mysqli("127.0.0.1", "root", "root"); $db->query("CREATE DATABASE notes_automation_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");'
+          php tests/integration/automation_rules_mysql_13.php

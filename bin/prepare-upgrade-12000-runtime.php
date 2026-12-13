@@ -267,6 +267,8 @@ try {
         '20261108_auth_session_epoch.sql',
         '20261205_workspace_search_metadata.sql',
         '20261208_workspace_search_generation_state.sql',
+        '20261213_automation_rules.sql',
+        '20261213_automation_operations.sql',
     ];
     $pendingCore = array_intersect($knownCoreAdditions, (new Core\MigrationManifest($candidate))->names());
     if ($pendingCore !== []) {
@@ -293,20 +295,22 @@ PHP;
         }
         // Match DatabaseOwnership::tables() order in the candidate. A second
         // replacement at the same source anchor would reverse these tables.
-        $searchOwnership = [];
+        $newTableOwnership = [];
         foreach ([
             '20261205_workspace_search_metadata.sql' => 'workspace_search_metadata',
             '20261208_workspace_search_generation_state.sql' => 'workspace_search_generation_state',
+            '20261213_automation_rules.sql' => 'automation_rules',
+            '20261213_automation_operations.sql' => 'automation_operations',
         ] as $migration => $table) {
             if (in_array($migration, $pendingCore, true)) {
-                $searchOwnership[] = strtr(<<<'PHP'
+                $newTableOwnership[] = strtr(<<<'PHP'
         if (in_array('database/migrations/__MIGRATION__', $this->packageCoreMigrations, true)) {
             $coreTables[] = '__TABLE__';
         }
 PHP, ['__MIGRATION__' => $migration, '__TABLE__' => $table]);
             }
         }
-        if ($searchOwnership !== []) {
+        if ($newTableOwnership !== []) {
             $tableAnchor = <<<'PHP'
             $coreTables[] = 'mutation_commands';
         }
@@ -314,7 +318,7 @@ PHP;
             if (substr_count($ownership, $tableAnchor) !== 1) {
                 throw new RuntimeException('Исходный список таблиц ядра r2 не подтверждён.');
             }
-            $ownership = str_replace($tableAnchor, $tableAnchor . "\n\n" . implode("\n", $searchOwnership), $ownership);
+            $ownership = str_replace($tableAnchor, $tableAnchor . "\n\n" . implode("\n", $newTableOwnership), $ownership);
         }
         $files['DatabaseOwnership.php'] = $ownership;
     }
