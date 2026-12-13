@@ -316,6 +316,49 @@ try {
         assert.equal(revocations,1);
         assert.deepEqual(errors,[]);
         console.log('Registration invite revocation: one confirmed AJAX POST, none on cancel.');
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/settings/'));
+        await page.setViewportSize({width:320,height:800});
+        const policy = page.locator('#two_factor_required');
+        const passwordInput = page.locator('#two_factor_admin_password');
+        const savePolicy = page.getByRole('button',{name:'Сохранить политику 2FA',exact:true});
+        const policyDialog = page.getByRole('dialog',{name:'Изменение политики 2FA',exact:true});
+        const policyCancel = policyDialog.getByRole('button',{name:'Отмена',exact:true});
+        const policyConfirm = policyDialog.getByRole('button',{name:'Сохранить политику 2FA',exact:true});
+        const policyPath = new URL(await policy.locator('xpath=ancestor::form').getAttribute('action'),page.url())
+            .pathname.replace(/\/+$/,'');
+        let policyWrites = 0;
+        page.on('request',req => {
+            if (req.method() === 'POST' && new URL(req.url()).pathname.replace(/\/+$/,'') === policyPath) policyWrites++;
+        });
+        assert.equal(await policy.inputValue(),'0','Изолированный профиль должен начинаться с необязательной 2FA');
+        await policy.selectOption('1');
+        await passwordInput.fill('incorrect-fixture-password');
+        await savePolicy.press('Enter');
+        await policyCancel.and(page.locator(':focus')).waitFor({timeout:4000}).catch(() => {
+            throw new Error('Нет диалога подтверждения политики 2FA. Отправлено POST: ' + policyWrites);
+        });
+        assert.match(await policyDialog.innerText(),/всех активных пользователей/);
+        await page.keyboard.press('Escape');
+        await savePolicy.and(page.locator(':focus')).waitFor({timeout:4000});
+        assert.equal(policyWrites,0);
+        assert.equal(await policy.inputValue(),'1');
+        await savePolicy.press('Enter');
+        await policyCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => policyConfirm.press('Enter'));
+        await page.getByText('Неверный текущий пароль',{exact:true}).waitFor();
+        assert.equal(policyWrites,1);
+        assert.equal(await policy.inputValue(),'0');
+        await passwordInput.fill(process.env.E2E_PASSWORD);
+        await savePolicy.press('Enter');
+        await policyCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => policyConfirm.press('Enter'));
+        await page.getByText('Обязательная 2FA отключена; личные настройки пользователей сохранены',{exact:true}).waitFor();
+        assert.equal(policyWrites,2);
+        assert.equal(await policy.inputValue(),'0');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+        assert.equal(nativeDialogs,0,'Политика 2FA вызвала системный диалог вместо общего');
+        assert.deepEqual(errors,[]);
+        console.log('2FA policy: no POST on cancel, wrong password rejected, current password accepted for one confirmed AJAX POST.');
     } else if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
         await page.setViewportSize({width:360,height:800});
         await page.emulateMedia({reducedMotion:'reduce'});
