@@ -21,6 +21,35 @@ final class WorkPermitIssuanceService
     {
     }
 
+    /** Черновик может быть неполным; фактическая выдача требует полного плана. */
+    public function draftPlan(mixed $data, int $organizationId, string $kind): ?array
+    {
+        if ($data === null) return null;
+        if (!is_array($data)) throw new InvalidArgumentException('Некорректный план работ');
+        $zone = $this->db->fetchOne(
+            'SELECT time_zone FROM work_permit_organizations WHERE id=:org AND is_archived=0 FOR UPDATE',
+            [':org' => $organizationId]
+        );
+        if ($zone === null || ($data['time_zone'] ?? null) !== $zone['time_zone']) {
+            throw new DomainException('Часовой пояс организации изменился. Уточните время черновика', 409);
+        }
+        $timeZone = WorkPermitLocalDay::validate($zone['time_zone']);
+        $start = ($data['planned_start'] ?? '') === '' ? null : $this->dateTime($data['planned_start'], 'planned_start');
+        $finish = ($data['planned_finish'] ?? '') === '' ? null : $this->dateTime($data['planned_finish'], 'planned_finish');
+        if ($start !== null && $finish !== null) {
+            if ($start >= $finish) throw new InvalidArgumentException('Дата окончания должна быть позже начала');
+            if ($kind === 'order' && !WorkPermitLocalDay::sameDay($start, $finish, $timeZone)) {
+                throw new DomainException('Распоряжение должно завершаться в те же местные сутки', 409);
+            }
+        }
+        return [
+            'planned_start' => $start, 'planned_finish' => $finish, 'time_zone' => $timeZone,
+            'special_instructions' => $this->string($data['special_instructions'] ?? '', 4000, false),
+            'work_conditions' => $this->string($data['work_conditions'] ?? '', 6000, false),
+            'measures' => $this->measures($data['measures'] ?? [], true),
+        ];
+    }
+
     /** @param array<string,mixed> $data @return array{id:int,version:int,replayed:bool,state:string} */
     public function issue(int $documentId, int $actor, array $data): array
     {
@@ -54,6 +83,18 @@ final class WorkPermitIssuanceService
                 return $old;
             }
             $this->requireVersion($document, $version, 'draft');
+            if ($document['draft_plan_json'] !== null) {
+                $saved = json_decode($document['draft_plan_json'], true, 32, JSON_THROW_ON_ERROR);
+                $submitted = [
+                    'planned_start' => $start, 'planned_finish' => $finish,
+                    'time_zone' => $data['time_zone'] ?? null,
+                    'special_instructions' => $instructions, 'work_conditions' => $conditions,
+                    'measures' => $measures,
+                ];
+                if ($saved != $submitted) {
+                    throw new DomainException('План выдачи отличается от черновика. Сначала сохраните изменения черновика', 409);
+                }
+            }
             if (empty($document['organization_id']) || empty($document['facility_id'])
                 || trim((string) $document['work_description']) === '') {
                 throw new DomainException('Заполните организацию, объект и задание до выдачи', 409);
@@ -232,7 +273,7 @@ final class WorkPermitIssuanceService
     private function locked(int $documentId): array
     {
         $row = $this->db->fetchOne(
-            'SELECT id,kind,state,version,organization_id,facility_id,work_description
+            'SELECT id,kind,state,version,organization_id,facility_id,work_description,draft_plan_json
              FROM work_permit_documents WHERE id=:id FOR UPDATE',
             [':id' => $documentId]
         );
@@ -319,19 +360,19 @@ final class WorkPermitIssuanceService
     }
 
     /** @return list<array{equipment:string,isolation:string,isolated_parts?:string,remaining_live:string}> */
-    private function measures(mixed $rows): array
+    private function measures(mixed $rows, bool $draft = false): array
     {
-        if (!is_array($rows) || !array_is_list($rows) || count($rows) < 1 || count($rows) > 20) {
+        if (!is_array($rows) || !array_is_list($rows) || (!$draft && count($rows) < 1) || count($rows) > 20) {
             throw new InvalidArgumentException('Укажите от одного до двадцати мероприятий безопасности');
         }
         $result = [];
         foreach ($rows as $row) {
             if (!is_array($row)) throw new InvalidArgumentException('Некорректное мероприятие безопасности');
             $entry = [
-                'equipment' => $this->string($row['equipment'] ?? null, 240, true),
-                'isolation' => $this->string($row['isolation'] ?? null, 1000, true),
-                'remaining_live' => $this->string($row['remaining_live'] ??
-                    'Оборудование и токоведущие части, оставшиеся в работе под напряжением.', 500, true),
+                'equipment' => $this->string($row['equipment'] ?? ($draft ? '' : null), 240, !$draft),
+                'isolation' => $this->string($row['isolation'] ?? ($draft ? '' : null), 1000, !$draft),
+                'remaining_live' => $this->string($row['remaining_live'] ?? ($draft ? '' :
+                    'Оборудование и токоведущие части, оставшиеся в работе под напряжением.'), 500, !$draft),
             ];
             // Старые команды не включали графу изоляции в отпечаток.
             // Если отдельное значение появилось, оно обязательно влияет на идемпотентность.
@@ -339,7 +380,7 @@ final class WorkPermitIssuanceService
             if ($isolated !== '') {
                 $entry['isolated_parts'] = $isolated;
             }
-            $result[] = $entry;
+            if (!$draft || implode('', $entry) !== '') $result[] = $entry;
         }
         return $result;
     }

@@ -153,6 +153,24 @@ function stableSnapshot(
         ensureSignedFixture(array_column($index, 0) === ($committed ? $columns : []),
             'Индекс не соответствует результату обновления или отката: ' . $indexName);
     }
+    $documentTable = $db->namespace->name('work_permit_documents');
+    $stmt = $raw->prepare("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='draft_plan_json'");
+    $stmt->bind_param('s', $documentTable);
+    $stmt->execute();
+    $draftPlanColumn = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    $validDraftPlan = in_array($draftPlanColumn['COLUMN_TYPE'] ?? null, ['json', 'longtext'], true)
+        && ($draftPlanColumn['IS_NULLABLE'] ?? null) === 'YES'
+        && strtoupper((string) ($draftPlanColumn['COLUMN_DEFAULT'] ?? 'NULL')) === 'NULL';
+    ensureSignedFixture($committed ? $validDraftPlan : $draftPlanColumn === null,
+        'Поле плана черновика не соответствует результату обновления или отката');
+    if ($committed) {
+        ensureSignedFixture((int) $raw->query("SELECT COUNT(*) FROM `{$documentTable}` WHERE draft_plan_json IS NOT NULL")->fetch_row()[0] === 0,
+            'Исторический наряд получил план после обновления');
+    }
+
     $sourceRoot = (string) getenv('UPGRADE_SOURCE_ROOT');
     $sourceManifest = new Core\MigrationManifest($sourceRoot);
     $ownership = Core\DatabaseOwnership::fromPackageRoot($sourceRoot);
@@ -167,6 +185,7 @@ function stableSnapshot(
         '20261108_auth_session_epoch.sql',
         '20261205_workspace_search_metadata.sql',
         '20261208_workspace_search_generation_state.sql',
+        '20261213_work_permits_draft_plan.sql',
         ...$real['migrations'],
     ];
     if ($added) $newMigrations[] = '20261130_composition_probe.sql';

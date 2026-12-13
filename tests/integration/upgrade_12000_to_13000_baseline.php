@@ -187,6 +187,8 @@ if ($phase === 'prepare') {
     $dialog = (int) $db->insert_id;
     $db->query("INSERT INTO user_to_dialogs (dialog_id,user_id,role) VALUES ({$dialog},{$id},'owner')");
     $db->query("INSERT INTO messages (uid,dialog_id,from_user_id,message,message_type,message_status) VALUES ('00000000-0000-4000-8000-000000001303',{$dialog},{$id},'Сохранено','text','sent')");
+    $db->query("INSERT INTO work_permit_documents (kind,state,organization,facility,work_description,created_by_user_id,creation_command_id,creation_request_hash)
+        VALUES ('permit','draft','Контрольная организация','Контрольный объект','Исторический черновик',{$id},REPEAT('a',32),REPEAT('b',64))");
     $db->query("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state) VALUES ('calendar','1.1.0',REPEAT('a',64),'disabled','disabled') ON DUPLICATE KEY UPDATE configured_state='disabled',effective_state='disabled'");
     checkUpgrade(!is_dir($storage) && mkdir($storage . '/file_manager', 0700, true), 'Не удалось создать изолированное хранилище');
     checkUpgrade(file_put_contents($storage . '/file_manager/probe.txt', 'sentinel!') === 9, 'Не удалось записать файл');
@@ -258,6 +260,7 @@ $newMigrations = [
     '20261108_auth_session_epoch.sql',
     '20261205_workspace_search_metadata.sql',
     '20261208_workspace_search_generation_state.sql',
+    '20261213_work_permits_draft_plan.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -337,6 +340,10 @@ foreach ($sourceOwnership->schemaFiles() as $file) {
     if ($file === 'database/file_spaces_schema.sql') {
         $targetSchema = str_replace("    KEY idx_file_space_nodes_trash (space_id,is_deleted,deleted_at,id),\n", '', $targetSchema, $changes);
         checkUpgrade($changes === 1, 'Новый индекс корзины отсутствует в канонической схеме');
+    }
+    if ($file === 'database/work_permits_schema.sql') {
+        $targetSchema = str_replace("    `draft_plan_json` JSON DEFAULT NULL,\n", '', $targetSchema, $changes);
+        checkUpgrade($changes === 1, 'Поле плана черновика отсутствует в канонической схеме');
     }
     checkUpgrade($sourceSchema === $targetSchema, 'Изменена исходная схема: ' . $file);
 }
@@ -509,6 +516,25 @@ foreach ($columnDefaults as $logical => $expectedColumns) {
         $allowedColumns[$physical][] = $column;
     }
 }
+$documentTable = $db->namespace->name('work_permit_documents');
+$readDraftPlanColumn = static function (mysqli $db) use ($documentTable): ?array {
+    $stmt = $db->prepare("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,COLLATION_NAME,ORDINAL_POSITION
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='draft_plan_json'");
+    $stmt->bind_param('s', $documentTable);
+    $stmt->execute();
+    $result = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    return $result;
+};
+$draftPlanColumn = $readDraftPlanColumn($raw);
+checkUpgrade(in_array($draftPlanColumn['COLUMN_TYPE'] ?? null, ['json', 'longtext'], true)
+    && ($draftPlanColumn['IS_NULLABLE'] ?? null) === 'YES'
+    && strtoupper((string) ($draftPlanColumn['COLUMN_DEFAULT'] ?? 'NULL')) === 'NULL',
+    'Неверное поле плана черновика после миграции');
+checkUpgrade((int) $raw->query("SELECT COUNT(*) FROM `{$documentTable}` WHERE draft_plan_json IS NOT NULL")->fetch_row()[0] === 0,
+    'Исторический наряд получил новый план без редактирования');
+$allowedColumns[$documentTable][] = 'draft_plan_json';
 $normalizedHistory = snapshotDatabase($raw, $allowedColumns, $allowedIndexes);
 $normalizedHistory[$ledger] = $tracked[$ledger];
 $keys = array_map($db->namespace->name(...), $newTables);
@@ -522,6 +548,8 @@ $reference->set_charset('utf8mb4');
 checkUpgrade($reference->query('SHOW FULL TABLES')->num_rows === 0, 'Целевой эталон не пуст');
 $targetSchemas = array_map(static fn (string $file): string => $root . '/' . $file, $targetOwnership->schemaFiles());
 (new InstallerDatabaseService())->importSchemas($host, $port, $targetReference, $user, $password, $targetSchemas);
+checkUpgrade($readDraftPlanColumn($reference) === $draftPlanColumn,
+    'Поле плана черновика отличается от чистой установки');
 $referenceSnapshot = snapshotDatabase($reference);
 $emptyRows = hash('sha256', serialize([]));
 foreach ($keys as $physical) {

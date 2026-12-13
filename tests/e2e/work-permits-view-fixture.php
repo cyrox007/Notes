@@ -29,6 +29,7 @@ $view = new WorkPermitBrowserView();
 $base_url = '';
 $csrf_input = '<input type="hidden" name="csrf_token" value="test-csrf-token">';
 $can_manage_references = ($argv[1] ?? 'manager') === 'manager';
+$section = $argv[2] ?? 'documents';
 
 ob_start();
 require dirname(__DIR__, 2) . '/modules/work-permits/views/index.php';

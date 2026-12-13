@@ -33,6 +33,43 @@ $issue = [
         ],
     ],
 ];
+$plan = array_intersect_key($issue, array_flip(['planned_start','planned_finish','special_instructions','measures']));
+$plan['time_zone'] = 'UTC';
+$plan['work_conditions'] = 'Синтетические условия';
+$planInput = [
+    'kind'=>'permit','organization_id'=>$org1['id'],'department_id'=>$dept['id'],
+    'facility_id'=>$facility['id'],'work_description'=>'Проверка единого черновика',
+    'roles'=>['issuer'=>$person['id'],'producer'=>$person['id']],
+    'member_ids'=>[$person['id']], 'command_id'=>str_repeat('a3',16),'draft_plan'=>$plan,
+];
+$planned = $drafts->create($userA,$planInput);
+$plannedDetail = $drafts->detail($planned['id'],$userA);
+wpAssert($plannedDetail['draft_plan'] == $plan && $plannedDetail['lifecycle']['issuance'] === null
+    && $plannedDetail['lifecycle']['measures'] === [], 'План сохраняется без факта выдачи');
+wpAssert($drafts->create($userA,$planInput)['replayed'], 'Повтор регистрации с планом безопасен');
+$editedPlan = $plan;
+$editedPlan['special_instructions'] = 'Уточнение черновика';
+$editPlanInput = [...$planInput,'version'=>1,'command_id'=>str_repeat('a4',16),'draft_plan'=>$editedPlan];
+wpAssert($editor->save($planned['id'],$userA,$editPlanInput)['version'] === 2, 'План редактируется с версией');
+wpAssert($editor->save($planned['id'],$userA,$editPlanInput)['replayed'], 'Повтор изменения плана безопасен');
+try {
+    $lifecycle->issue($planned['id'],$userB,[...$plan,'version'=>2,'command_id'=>str_repeat('a5',16)]);
+    throw new RuntimeException('Выдан несогласованный план');
+} catch (DomainException $error) {
+    wpAssert($error->getCode() === 409,'Выдача требует сохранённый план');
+}
+$plannedIssue = [...$editedPlan,'version'=>2,'command_id'=>str_repeat('a6',16)];
+wpAssert($lifecycle->issue($planned['id'],$userB,$plannedIssue)['version'] === 3,'Выдача использует сохранённый план');
+wpAssert($lifecycle->issue($planned['id'],$userB,$plannedIssue)['replayed'],'Повтор выдачи безопасен');
+$issuedPlanDetail = $drafts->detail($planned['id'],$userA);
+wpAssert($issuedPlanDetail['lifecycle']['issuance']['special_instructions'] === $editedPlan['special_instructions']
+    && $issuedPlanDetail['lifecycle']['first_admission'] === null,'Зафиксирован план, но не допуск');
+// Оставляем первоначальные фикстуры последующим проверкам.
+foreach (['work_permit_safety_measures','work_permit_issuances','work_permit_lifecycle_commands',
+    'work_permit_edit_commands','work_permit_crew','work_permit_history','work_permit_documents'] as $table) {
+    $column = $table === 'work_permit_documents' ? 'id' : 'document_id';
+    $db->execute('DELETE FROM '.$table.' WHERE '.$column.'=:id',[':id'=>$planned['id']]);
+}
 $management = $drafts->managementList(20, 0, 'draft');
 wpAssert(count($management['items']) > 0 && $drafts->detail($filled['id'], $userB) === null,
     'Управленческий список не изменяет права обычного чтения');

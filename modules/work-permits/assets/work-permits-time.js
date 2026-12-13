@@ -125,5 +125,15 @@
             + (card.lifecycle?.issuance ? ' Пояс зафиксирован при выдаче.' : '');
         panel.querySelectorAll('[data-wp-time-choice]').forEach(node => node.remove());
     };
-    window.WorkPermitTime = { zoneFor, candidates, toUtc, display, context };
+    const fill = (input, utc, card) => {
+        input.closest('label')?.querySelector('[data-wp-time-choice]')?.remove();
+        if (!utc) { input.value = ''; return; }
+        const zone = zoneFor(card);
+        const instant = Date.parse(String(utc).replace(' ', 'T') + 'Z');
+        if (!Number.isFinite(instant)) throw new Error('Некорректное сохранённое время');
+        input.value = localText(instant, zone);
+        const moments = candidates(input.value, zone);
+        if (moments.length > 1) choose(input, moments, zone).value = String(instant);
+    };
+    window.WorkPermitTime = { zoneFor, candidates, toUtc, display, context, fill };
 })();

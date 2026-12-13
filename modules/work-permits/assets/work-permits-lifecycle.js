@@ -1,7 +1,96 @@
+// Общие поля плана для регистрации, редактирования и выдачи.
+window.WorkPermitPlan = (() => {
+        const addMeasure = (form, pageScope, alert, values = {}, issuing = false) => {
+            const list = form.querySelector('[data-wp-measure-list]');
+            if (list.children.length >= 20) {
+                alert('Не более двадцати мероприятий', true);
+                return;
+            }
+            const row = document.createElement('fieldset');
+            row.className = 'wp-journal__measure';
+            for (const [name, label, length, value] of [
+                ['equipment', 'Оборудование / участок', 240, ''],
+                ['isolation', 'Что отключить и где заземлить (либо «Не требуется»)', 1000, ''],
+                ['isolated_parts', 'Что изолировать или оградить (либо «Не требуется»)', 1000, ''],
+                ['remaining_live', 'Что осталось под напряжением', 500,
+                    'Оборудование и токоведущие части, оставшиеся в работе под напряжением.'],
+            ]) {
+                const wrapper = document.createElement('label');
+                wrapper.textContent = label;
+                const input = document.createElement('textarea');
+                input.name = name;
+                input.maxLength = length;
+                input.rows = 2;
+                input.value = values[name] ?? (issuing ? value : '');
+                input.required = issuing && (name !== 'isolated_parts' || !Object.keys(values).length);
+                wrapper.append(input);
+                row.append(wrapper);
+            }
+            const remove = document.createElement('button');
+            remove.className = 'ui-button ui-button--secondary';
+            remove.type = 'button';
+            remove.textContent = 'Удалить мероприятие';
+            pageScope.listen(remove, 'click', () => {
+                if (list.children.length > 1) row.remove();
+                form.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            row.append(remove);
+            list.append(row);
+        };
+
+    const restore = (form, plan, card, pageScope, alert, issuing = false) => {
+        const source = plan || {};
+        const timeCard = { organization_time_zone: source.time_zone || window.WorkPermitTime.zoneFor(card) };
+        for (const key of ['planned_start','planned_finish']) {
+            window.WorkPermitTime.fill(form.elements.namedItem(key), source[key], timeCard);
+        }
+        for (const key of ['work_conditions','special_instructions']) {
+            form.elements.namedItem(key).value = source[key] || '';
+        }
+        const list = form.querySelector('[data-wp-measure-list]');
+        list.replaceChildren();
+        for (const row of source.measures?.length ? source.measures : [{}]) {
+            addMeasure(form, pageScope, alert, row, issuing);
+        }
+        form.querySelector('[data-wp-plan-zone]').textContent = 'Время организации: ' + timeCard.organization_time_zone;
+    };
+    const collect = (form, card, issuing = false) => {
+        const values = Object.fromEntries(new FormData(form));
+        const measures = [...form.querySelector('[data-wp-measure-list]').children].map(row =>
+            Object.fromEntries([...row.querySelectorAll('textarea')].map(field => [field.name, field.value])));
+        const data = {
+            planned_start: values.planned_start ? window.WorkPermitTime.toUtc(form.elements.namedItem('planned_start'), card) : '',
+            planned_finish: values.planned_finish ? window.WorkPermitTime.toUtc(form.elements.namedItem('planned_finish'), card) : '',
+            time_zone: window.WorkPermitTime.zoneFor(card),
+            work_conditions: values.work_conditions || '', special_instructions: values.special_instructions || '',
+            measures: issuing ? measures : measures.filter(row => Object.values(row).some(value => value.trim())),
+        };
+        if (!issuing && !data.planned_start && !data.planned_finish && !data.work_conditions.trim()
+            && !data.special_instructions.trim() && !data.measures.length) return null;
+        return data;
+    };
+    const label = (form, kind) => {
+        form.querySelector('[data-wp-plan-start-label]').textContent = kind === 'order'
+            ? 'Дата распоряжения (местное время)' : 'Работу начать (местное время)';
+    };
+    return { addMeasure, restore, collect, label };
+})();
 window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.js', (pageScope) => {
     pageScope.onInit(() => {
         const root = document.querySelector('[data-work-permits]');
-        const panel = root?.querySelector('[data-wp-lifecycle]');
+        if (!root) return;
+        for (const form of root.querySelectorAll('[data-wp-form], [data-wp-edit-form]')) {
+            const feedback = root.querySelector('[data-wp-feedback]');
+            const alert = (message, error = false) => {
+                feedback.hidden = !message;
+                feedback.textContent = message;
+                feedback.dataset.state = error ? 'error' : 'success';
+            };
+            window.WorkPermitPlan.restore(form, null, {}, pageScope, alert);
+            pageScope.listen(form.querySelector('[data-wp-add-measure]'), 'click',
+                () => window.WorkPermitPlan.addMeasure(form, pageScope, alert));
+        }
+        const panel = root.querySelector('[data-wp-lifecycle]');
         if (!panel) return;
 
         const api = (root.dataset.baseUrl || '') + '/api/work-permits';
@@ -230,41 +319,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
             crypto.getRandomValues(bytes);
             return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
         };
-        const addMeasure = () => {
-            if (list.children.length >= 20) {
-                alert('Не более двадцати мероприятий', true);
-                return;
-            }
-            const row = document.createElement('fieldset');
-            row.className = 'wp-journal__measure';
-            for (const [name, label, length, value] of [
-                ['equipment', 'Оборудование / участок', 240, ''],
-                ['isolation', 'Что отключить и где заземлить (либо «Не требуется»)', 1000, ''],
-                ['isolated_parts', 'Что изолировать или оградить (либо «Не требуется»)', 1000, ''],
-                ['remaining_live', 'Что осталось под напряжением', 500,
-                    'Оборудование и токоведущие части, оставшиеся в работе под напряжением.'],
-            ]) {
-                const wrapper = document.createElement('label');
-                wrapper.textContent = label;
-                const input = document.createElement('textarea');
-                input.name = name;
-                input.maxLength = length;
-                input.rows = 2;
-                input.value = value;
-                input.required = true;
-                wrapper.append(input);
-                row.append(wrapper);
-            }
-            const remove = document.createElement('button');
-            remove.className = 'ui-button ui-button--secondary';
-            remove.type = 'button';
-            remove.textContent = 'Удалить мероприятие';
-            pageScope.listen(remove, 'click', () => {
-                if (list.children.length > 1) row.remove();
-            });
-            row.append(remove);
-            list.append(row);
-        };
+        const addMeasure = () => window.WorkPermitPlan.addMeasure(issueForm, pageScope, alert, {}, true);
         const fillEmployees = async (org) => {
             const employees = [];
             let cursor = '';
@@ -304,7 +359,8 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
                 admitForm.reset();
                 list.replaceChildren();
                 if (action === 'issue') {
-                    addMeasure();
+                    window.WorkPermitPlan.label(issueForm, document.kind);
+                    window.WorkPermitPlan.restore(issueForm, document.draft_plan, document, pageScope, alert, true);
                     void loadIssueTemplates(document.organization_id).catch(error => alert(error.message, true));
                     title.textContent = 'Выдача ' + (document.kind === 'permit' ? 'наряда-допуска' : 'распоряжения')
                         + ' №' + document.id;
@@ -325,7 +381,8 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
                 admitForm.hidden = action !== 'admit';
                 panel.hidden = false;
                 panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                alert('');
+                alert(action === 'issue' && document.draft_plan
+                    ? 'План загружен из черновика. Изменения сначала сохраните в черновике.' : '');
             } catch (error) {
                 alert(error.message, true);
             } finally {
@@ -358,14 +415,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-lifecycle.
                     command_id: state.command,
                 };
                 if (action === 'issue') {
-                    payload.planned_start = window.WorkPermitTime.toUtc(issueForm.elements.namedItem('planned_start'), state.document);
-                    payload.planned_finish = window.WorkPermitTime.toUtc(issueForm.elements.namedItem('planned_finish'), state.document);
-                    payload.special_instructions = data.special_instructions;
-                    payload.work_conditions = data.work_conditions;
-                    payload.time_zone = window.WorkPermitTime.zoneFor(state.document);
-                    payload.measures = [...list.children].map(row => Object.fromEntries(
-                        [...row.querySelectorAll('textarea')].map(field => [field.name, field.value])
-                    ));
+                    Object.assign(payload, window.WorkPermitPlan.collect(issueForm, state.document, true));
                 } else {
                     payload.started_at = window.WorkPermitTime.toUtc(admitForm.elements.namedItem('started_at'), state.document);
                     payload.admitted_employee_id = data.admitted_employee_id;
