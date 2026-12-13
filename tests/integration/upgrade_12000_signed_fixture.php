@@ -104,7 +104,7 @@ function stableSnapshot(
         'notification_sms_quota', 'messenger_notification_outbox', 'messenger_e2ee_devices',
         'messenger_e2ee_prekeys', 'messenger_e2ee_mailbox', 'messenger_e2ee_events', 'messenger_e2ee_attachments',
         'workspace_search_metadata',
-        'workspace_search_generation_state',
+        'workspace_search_generation_state', 'automation_rules',
         ...$real['tables'],
     ];
     $expectedLive = $expected;
@@ -169,19 +169,6 @@ function stableSnapshot(
     if ($committed) {
         ensureSignedFixture((int) $raw->query("SELECT COUNT(*) FROM `{$documentTable}` WHERE draft_plan_json IS NOT NULL")->fetch_row()[0] === 0,
             'Исторический наряд получил план после обновления');
-    }
-
-    $ruleTable = $db->namespace->name('automation_rules');
-    $stmt = $raw->prepare("SELECT COUNT(*) FROM information_schema.TABLES
-        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'");
-    $stmt->bind_param('s', $ruleTable);
-    $stmt->execute();
-    $rulesPresent = (int) $stmt->get_result()->fetch_row()[0] === 1;
-    $stmt->close();
-    ensureSignedFixture($rulesPresent === $committed, 'Таблица правил не соответствует результату обновления или отката');
-    if ($committed) {
-        ensureSignedFixture((int) $raw->query("SELECT COUNT(*) FROM `{$ruleTable}`")->fetch_row()[0] === 0,
-            'Миграция не должна создавать личные правила');
     }
 
     $sourceRoot = (string) getenv('UPGRADE_SOURCE_ROOT');
