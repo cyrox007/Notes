@@ -27,7 +27,8 @@ args.output.mkdir(parents=True, exist_ok=True)
 path = args.output / f'workspace-organizer-v{version}.zip'
 allowed_dirs = {'app', 'assets', 'bin', 'config', 'core', 'database', 'modules', 'ws_server'}
 allowed_root = {'.htaccess', 'index.php', 'install.php', 'core.php', 'README.md', 'CHANGELOG.md',
-                'composer.json', 'composer.lock', 'robots.txt', '.env.example'}
+                'composer.json', 'composer.lock', 'robots.txt', '.env.example',
+                'manifest.webmanifest', 'service-worker.js'}
 count = 0
 with tarfile.open(fileobj=io.BytesIO(archive)) as source, zipfile.ZipFile(path, 'x', compression=zipfile.ZIP_DEFLATED) as target:
     for member in source:

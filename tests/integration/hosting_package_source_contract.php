@@ -120,4 +120,31 @@ foreach ([
     );
 }
 
+$rcBuilder = file_get_contents($root . '/tools/release/build-rc-package.py');
+hostingPackageAssert(is_string($rcBuilder), 'local RC builder is missing');
+foreach (['manifest.webmanifest', 'service-worker.js'] as $pwaFile) {
+    hostingPackageAssert(
+        str_contains($rcBuilder, "'" . $pwaFile . "'"),
+        "RC root allowlist must include {$pwaFile}"
+    );
+}
+foreach ([
+    'manifest.webmanifest',
+    'service-worker.js',
+    'bin/notifications_worker.php',
+    'app/services/notifications/NotificationDeliveryRuntime.php',
+    'app/services/notifications/NotificationActionTokenStore.php',
+    'modules/tasks/views/notification-confirm.php',
+    'modules/tasks/assets/notification-action-preview.js',
+    'database/migrations/20261021_notification_action_tokens.sql',
+    'database/migrations/20261201_notification_sms_quota.sql',
+] as $notificationFile) {
+    hostingPackageAssert(
+        is_file($root . '/' . $notificationFile)
+            && str_contains($workflow, 'test -f "$ROOT/' . $notificationFile . '"')
+            && str_contains($workflow, "grep -F '" . $notificationFile . "'"),
+        "notification package must contain and inspect {$notificationFile}"
+    );
+}
+
 fwrite(STDOUT, "[OK] hosting package source contract\n");
