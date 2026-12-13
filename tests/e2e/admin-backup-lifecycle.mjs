@@ -87,8 +87,60 @@ async function submit(page, form, message, type) {
     }
 }
 
+// Сервер получает настоящий POST; браузер теряет только его ответ.
+async function loseOperatorResponse(page, form) {
+    const action = await form.evaluate(el => el.action);
+    const token = await form.locator('[name=operation_token]').inputValue();
+    assert.match(token, /^[a-f0-9]{64}$/);
+    let attempts = 0, status = 0;
+    const handler = async route => {
+        if (route.request().method() !== 'POST') return route.continue();
+        attempts++;
+        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 90000 });
+        status = response.status();
+        await route.abort('connectionreset');
+    };
+    await page.route(action, handler);
+    try {
+        const failed = page.waitForEvent('requestfailed', {
+            predicate: r => r.method() === 'POST' && r.url() === action,
+            timeout: 90000
+        });
+        await form.locator('button[type="submit"]').click();
+        await failed;
+        await form.locator('[data-operator-review]').waitFor({ state: 'visible' });
+        assert.ok([302, 303].includes(status), 'Сервер не завершил POST штатным перенаправлением');
+        assert.equal(await form.locator('button[type="submit"]').isDisabled(), true);
+        assert.equal(await form.locator('[name=current_password]').inputValue(), '');
+        if (await form.locator('[name=confirmation]').count()) {
+            assert.equal(await form.locator('[name=confirmation]').inputValue(), '');
+        }
+        assert.equal(await page.locator('.admin-page__flash--success').count(), 0);
+        assert.equal(await form.evaluate(el => window.wspace.navigation.submit(el)), false);
+        assert.equal(attempts, 1);
+        return { action, token };
+    } finally {
+        await page.unroute(action, handler);
+    }
+}
+
+async function rejectReplay(page, operation, extra, expected) {
+    const csrf = await page.locator('#csrf-token-template').evaluate(el =>
+        el.content.querySelector('input[name="csrf_token"]')?.value);
+    assert.ok(csrf);
+    const response = await page.request.post(operation.action, {
+        form: { csrf_token: csrf, current_password: password, operation_token: operation.token, ...extra },
+        maxRedirects: 0, timeout: 90000
+    });
+    assert.ok([302, 303].includes(response.status()));
+    assert.equal(await page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/backups'), true);
+    await page.locator('.admin-page__flash--error').filter({ hasText: 'Запрос уже использован или устарел' }).waitFor();
+    assert.deepEqual(state(), expected, 'Повтор старой формы изменил БД, файл или состав копий');
+}
+
 try {
     const page = await login(process.env.E2E_USER);
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(base + '/admin/settings');
     const link = page.getByRole('navigation', { name: 'Разделы админпанели' })
         .getByRole('link', { name: 'Резервные копии', exact: true });
@@ -101,8 +153,12 @@ try {
     await submit(page, create, 'Неверный текущий пароль', 'error');
     assert.deepEqual(state().backups, []);
     await create.locator('[name=current_password]').fill(password);
-    await withSessionContender(page, () => submit(page, create, 'Резервная копия создана и проверена', 'success'));
+    let createOperation;
+    await withSessionContender(page, async () => { createOperation = await loseOperatorResponse(page, create); });
     const copied = state();
+    await create.locator('[data-operator-review] a').click();
+    await page.locator('.admin-page__flash--success').filter({ hasText: 'Резервная копия создана и проверена' }).waitFor();
+    await rejectReplay(page, createOperation, {}, copied);
     assert.equal(copied.backups.length, 1);
     const id = copied.backups[0];
     assert.match(id, /^operator-\d{8}-\d{6}-[a-f0-9]{16}$/);
@@ -146,8 +202,12 @@ try {
     await entry().locator('summary').click();
     await restore().locator('[name=current_password]').fill(password);
     await restore().locator('[name=confirmation]').fill('ВОССТАНОВИТЬ');
-    await withSessionContender(page, () => submit(page, restore(), 'Данные восстановлены. Защитная копия', 'success'));
+    let restoreOperation;
+    await withSessionContender(page, async () => { restoreOperation = await loseOperatorResponse(page, restore()); });
     const restored = state();
+    await restore().locator('[data-operator-review] a').click();
+    await page.locator('.admin-page__flash--success').filter({ hasText: 'Данные восстановлены. Защитная копия' }).waitFor();
+    await rejectReplay(page, restoreOperation, { backup_id: id, confirmation: 'ВОССТАНОВИТЬ' }, restored);
     assert.equal(restored.firstname, initial.firstname);
     assert.equal(restored.file, initial.file);
     assert.equal(restored.version, initial.version);
@@ -157,7 +217,7 @@ try {
     assert.ok(safety);
     await page.locator('.admin-backups__entry').filter({ hasText: safety }).getByText('Защитная копия', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
-    console.log('Резервирование через браузер: создание, проверка, две запрещённые роли, повреждение, восстановление БД и файла, защитная копия, неизменная версия.');
+    console.log('Резервирование через браузер: создание, проверка, две запрещённые роли, повреждение, восстановление БД и файла, защитная копия, неизменная версия, потеря ответа и запрет повторной записи.');
 } finally {
     await browser.close();
 }

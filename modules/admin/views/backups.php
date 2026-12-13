@@ -11,6 +11,7 @@ $baseUrl = isset($base_url) ? rtrim((string) $base_url, '/') : '';
 $entries = isset($backups) && is_array($backups) ? $backups : [];
 $flash = isset($backup_flash) && is_array($backup_flash) ? $backup_flash : null;
 $error = isset($backup_error) ? (string) $backup_error : null;
+$operationToken = (string) ($backup_operation_token ?? '');
 
 ob_start();
 ?>
@@ -42,8 +43,9 @@ ob_start();
                 <p>Система временно ограничит запись данных, проверит копию и сохранит её во внешнем приватном каталоге.</p>
             </div>
         </div>
-        <form class="admin-backups__form" action="<?= $view->e($view->route('admin_backups_create')) ?>" method="post">
+        <form class="admin-backups__form" action="<?= $view->e($view->route('admin_backups_create')) ?>" method="post" data-operator-operation>
             <?= $view->csrfInput() ?>
+            <input type="hidden" name="operation_token" value="<?= $view->e($operationToken) ?>">
             <label>
                 Текущий пароль суперпользователя
                 <input name="current_password" type="password" autocomplete="current-password" required>
@@ -51,6 +53,10 @@ ob_start();
             <button type="submit" class="admin-action admin-action--primary" <?= $error !== null ? 'disabled' : '' ?>>
                 <i class="fa fa-database" aria-hidden="true"></i> Создать и проверить копию
             </button>
+            <p data-operator-review hidden role="alert">
+                Результат операции не подтверждён. Не отправляйте запрос повторно.
+                <a href="<?= $view->e($view->route('admin_backups')) ?>">Проверить историю и состояние</a>
+            </p>
         </form>
     </section>
 
@@ -92,8 +98,9 @@ ob_start();
                         <details class="admin-backups__restore">
                             <summary>Восстановить из этой копии</summary>
                             <p>Существующие записи БД и файлы будут заменены состоянием копии. Перед заменой создаётся отдельная защитная копия текущих данных. Операция доступна только для этой установки и той же версии.</p>
-                            <form action="<?= $view->e($view->route('admin_backups_restore')) ?>" method="post" class="admin-backups__form">
+                            <form action="<?= $view->e($view->route('admin_backups_restore')) ?>" method="post" class="admin-backups__form" data-operator-operation>
                                 <?= $view->csrfInput() ?>
+                                <input type="hidden" name="operation_token" value="<?= $view->e($operationToken) ?>">
                                 <input type="hidden" name="backup_id" value="<?= $view->e($id) ?>">
                                 <label>Текущий пароль
                                     <input name="current_password" type="password" autocomplete="current-password" required>
@@ -104,6 +111,10 @@ ob_start();
                                 <button type="submit" class="admin-action admin-action--danger">
                                     Восстановить данные
                                 </button>
+                                <p data-operator-review hidden role="alert">
+                                    Результат операции не подтверждён. Не отправляйте запрос повторно.
+                                    <a href="<?= $view->e($view->route('admin_backups')) ?>">Проверить историю и состояние</a>
+                                </p>
                             </form>
                         </details>
                     </article>
