@@ -18,6 +18,10 @@
     "workspace.tasks.shared-board-links",
     "workspace.tasks.shared-task-roles"
   ],
+  "automation": {
+    "conditions": [{"name": "status_is", "permission": "tasks.use"}],
+    "actions": [{"name": "complete_personal", "permission": "tasks.use"}]
+  },
   "package": {
     "bundled": true,
     "default_enabled": true
