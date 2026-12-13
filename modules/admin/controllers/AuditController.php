@@ -40,7 +40,8 @@ final class AuditController extends Controller
         ];
 
         try {
-            $result = (new UserActionLog())->search($filters, $limit, ($page - 1) * $limit);
+            $offset = min($page - 1, intdiv(PHP_INT_MAX, $limit)) * $limit;
+            $result = (new UserActionLog())->search($filters, $limit, $offset, clampToLastPage: true);
         } catch (InvalidArgumentException $e) {
             http_response_code(422);
             $result = ['items' => [], 'total' => 0];
@@ -53,10 +54,8 @@ final class AuditController extends Controller
         }
 
         $total = (int) $result['total'];
-        $totalPages = max(1, (int) ceil($total / $limit));
-        if ($page > $totalPages && $total > 0) {
-            $page = $totalPages;
-        }
+        $totalPages = intdiv(max(0, $total - 1), $limit) + 1;
+        $page = min($page, $totalPages);
 
         $this->render_template('@admin/audit', [
             'user' => $user,
