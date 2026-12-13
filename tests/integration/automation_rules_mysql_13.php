@@ -204,4 +204,20 @@ $queue->run(20, $clock);
 $forEvent->execute([$firstDeferred->idempotencyKey]);
 ruleAssert(count($forEvent->fetchAll()) === 2, 'После освобождения слотов источник не теряется и не порождает дубли');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Квота не включает исполнитель');
+// У владельца остаётся 50 включённых правил из сценария пагинации.
+for ($i = 0; $i < 50; ++$i) {
+    $lastActive = $service->create($owner, $definition);
+}
+$activeCount = $pdo->prepare('SELECT COUNT(*) FROM automation_rules WHERE owner_user_id=? AND enabled=1');
+$activeCount->execute([$owner]);
+ruleAssert((int) $activeCount->fetchColumn() === 100, 'Ровно 100 включённых правил допустимы');
+ruleReject(fn () => $service->create($owner, $definition), 409);
+$activeCount->execute([$owner]);
+ruleAssert((int) $activeCount->fetchColumn() === 100, 'Отклонение не создаёт лишнюю запись');
+ruleAssert($service->create($peer, $definition)['enabled'], 'Квота владельца не применяется к другому');
+$service->disable($owner, $lastActive['id']);
+$replacement = $service->create($owner, $definition);
+ruleAssert($replacement['enabled'] && $replacement['id'] !== $lastActive['id']
+    && !$service->check($owner, $lastActive['id'])['enabled'], 'Отключение освобождает место и оставляет историю');
+ruleReject(fn () => $service->create($owner, $definition), 409);
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
