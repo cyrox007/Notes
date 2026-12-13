@@ -271,4 +271,43 @@ $next = $publishReminder(208, $peer);
 $stats = $queue->run(20, $due->modify('+2 days'));
 ruleAssert($stats['queued'] === 1 && $stats['ready'] === 1, 'Новое напоминание готовится независимо от остановленной операции');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Подготовка не меняет задачи');
+
+require_once $root . '/modules/admin/services/RoleManagementService.php';
+$admin = new \App\Services\RoleManagementService($db);
+$calendarRole = $admin->createRole($other, 'automation.calendar-fixture', 'Только календарь', '');
+$calendarPermission = \Core\ORM::fromTable($db, 'permissions', 'p', 'p.id')
+    ->where('p.code', '=', 'calendar.use')->firstRow();
+ruleAssert($calendarPermission !== null, 'Calendar permission is part of the installed schema');
+(new \App\Services\AccountStateTransaction($db))->run([$peer], static function () use ($db, $calendarRole, $calendarPermission): void {
+    \Core\ORM::insertRow($db, 'role_permissions', [
+        'role_id' => $calendarRole, 'permission_id' => (int) $calendarPermission['id'],
+    ]);
+});
+$probeAt = $due->modify('+3 days');
+$probe = $publishReminder(209, $peer);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+$permissions = new \App\Services\PermissionService($db);
+ruleAssert($permissions->hasPermission($peer, 'calendar.use') && !$permissions->hasPermission($peer, 'tasks.use'), 'Admin removed only Tasks access, not event access');
+$afterAdmin = $service->check($peer, $bounded['id']);
+ruleAssert($afterAdmin['enabled'] && !$afterAdmin['valid'], 'Existing rule remains enabled but invalid after targeted revocation');
+$catalogAfter = $service->listing($peer)['catalog'];
+ruleAssert(in_array('calendar.reminder_due', $catalogAfter['events'], true) && $catalogAfter['actions'] === [] && $catalogAfter['conditions'] === [], 'Service preserves event access but hides unavailable actions and conditions');
+$afterQueue = $queue->run(20, $probeAt);
+ruleAssert($afterQueue['cancelled'] === 1 && $afterQueue['ready'] === 0, 'No operation becomes ready after targeted admin role reassignment');
+$forEvent->execute([$probe->idempotencyKey]);
+$records = $forEvent->fetchAll();
+ruleAssert(count($records) === 1 && $records[0]['state'] === 'cancelled', 'Exactly one cancelled record for the affected rule and event');
+$ownerRole = \Core\ORM::fromTable($db, 'roles', 'r', 'r.id')
+    ->where('r.code', '=', 'superadmin')->firstRow();
+ruleAssert($ownerRole !== null, 'Superadmin role is part of the installed schema');
+$admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+ruleAssert($service->check($peer, $bounded['id'])['valid'], 'Permission restoration makes the existing rule valid again');
+$publisher->publish($probe);
+ruleAssert($queue->run(20, $probeAt)['queued'] === 0, 'Restoring access and replaying the source does not revive the cancelled operation');
+$forEvent->execute([$probe->idempotencyKey]);
+ruleAssert($forEvent->fetchAll() === $records, 'The same event still has only its cancelled record');
+$publishReminder(210, $peer);
+ruleAssert($queue->run(20, $probeAt)['ready'] === 1, 'A subsequent new event is prepared after access returns');
+ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'No task mutation introduced');
+echo "Адресный отзыв Tasks штатным Admin при сохранении доступа Calendar: пройден (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
