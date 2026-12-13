@@ -220,4 +220,55 @@ $replacement = $service->create($owner, $definition);
 ruleAssert($replacement['enabled'] && $replacement['id'] !== $lastActive['id']
     && !$service->check($owner, $lastActive['id'])['enabled'], 'Отключение освобождает место и оставляет историю');
 ruleReject(fn () => $service->create($owner, $definition), 409);
+
+// Профиль исчерпания повторов: изолируем одно правило и повторно используем Calendar-фикстуру.
+foreach ([$other, $peer] as $actor) {
+    foreach ($service->listing($actor)['rules'] as $old) {
+        $service->disable($actor, $old['id']);
+    }
+}
+$bounded = $service->create($peer, $definition);
+$origin = $publishReminder(207, $peer);
+$query = $pdo->prepare('SELECT id, state, attempts, next_attempt_at FROM automation_operations WHERE rule_id=? AND event_key=?');
+$read = static function () use ($query, $bounded, $origin): array {
+    $query->execute([$bounded['id'], $origin->idempotencyKey]);
+    $rows = $query->fetchAll();
+    ruleAssert(count($rows) === 1, 'Для правила и напоминания хранится ровно одна операция');
+    return $rows[0];
+};
+$due = $clock->modify('+3 hours');
+$ref = null;
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
+    BEGIN IF NEW.state='ready' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='bounded retry fixture'; END IF; END");
+try {
+    foreach ([60, 120, 240, 480, null] as $index => $delay) {
+        $attempt = $index + 1;
+        if ($attempt > 1) {
+            $early = $queue->run(20, $due->modify('-1 second'));
+            ruleAssert($early['retry'] === 0 && $early['failed'] === 0 && (int) $read()['attempts'] === $index,
+                'За секунду до назначенного срока счётчик попыток не меняется');
+        }
+        $stats = $queue->run(20, $due);
+        $row = $read();
+        $ref ??= $row['id'];
+        ruleAssert($row['id'] === $ref && (int) $row['attempts'] === $attempt, 'В срок выполняется одна попытка, ID операции не меняется');
+        if ($delay !== null) {
+            ruleAssert($row['state'] === 'retry' && $stats['retry'] === 1, 'До лимита операция ожидает следующего повтора');
+            $due = $due->modify("+$delay seconds");
+            ruleAssert($row['next_attempt_at'] === $due->format('Y-m-d H:i:s'), 'Интервал повтора должен совпадать с ожидаемым');
+        } else {
+            ruleAssert($row['state'] === 'failed' && $stats['failed'] === 1, 'После пятой ошибки состояние становится терминальным');
+        }
+    }
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+$publisher->publish($origin);
+$stats = $queue->run(20, $due->modify('+2 days'));
+$after = $read();
+ruleAssert($after['id'] === $ref && $after['state'] === 'failed' && (int) $after['attempts'] === 5 && $stats['queued'] === 0, 'Повтор события и устранение отказа не оживляют остановленную операцию');
+$next = $publishReminder(208, $peer);
+$stats = $queue->run(20, $due->modify('+2 days'));
+ruleAssert($stats['queued'] === 1 && $stats['ready'] === 1, 'Новое напоминание готовится независимо от остановленной операции');
+ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Подготовка не меняет задачи');
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
