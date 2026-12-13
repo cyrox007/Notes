@@ -105,6 +105,7 @@ function stableSnapshot(
         'messenger_e2ee_prekeys', 'messenger_e2ee_mailbox', 'messenger_e2ee_events', 'messenger_e2ee_attachments',
         'workspace_search_metadata',
         'workspace_search_generation_state', 'automation_rules',
+        'automation_operations',
         ...$real['tables'],
     ];
     $expectedLive = $expected;
@@ -187,6 +188,7 @@ function stableSnapshot(
         '20261208_workspace_search_generation_state.sql',
         '20261213_work_permits_draft_plan.sql',
         '20261213_automation_rules.sql',
+        '20261213_automation_operations.sql',
         ...$real['migrations'],
     ];
     if ($added) $newMigrations[] = '20261130_composition_probe.sql';
