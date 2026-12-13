@@ -91,11 +91,17 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                     [':reminder' => $reminderId, ':scheduled' => $scheduled, ':uid' => $uid, ':user' => $userId]
                 ) !== null;
             case 'tasks.overdue_repeat':
-                if ($source !== 'tasks' || !is_string($uid) || $uid === '') return false;
+                $date = $payload['date'] ?? null;
+                if ($source !== 'tasks' || !is_string($uid) || $uid === ''
+                    || !is_string($date) || preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) !== 1) return false;
+                $day = \DateTimeImmutable::createFromFormat('!Y-m-d', $date, new \DateTimeZone('UTC'));
+                if ($day === false || $day->format('Y-m-d') !== $date) return false;
+                // Сравниваем с местным календарным днём публикации, а не с часовым поясом worker.
                 return $this->db->fetchValue(
-                    'SELECT 1 FROM tasks WHERE uid=:uid AND user_id=:user
-                     AND is_deleted=0 AND archived_at IS NULL LIMIT 1',
-                    [':uid' => $uid, ':user' => $userId]
+                    "SELECT 1 FROM tasks WHERE uid=:uid AND user_id=:user
+                     AND is_deleted=0 AND archived_at IS NULL
+                     AND status NOT IN ('completed','cancelled') AND due_date < :today LIMIT 1",
+                    [':uid' => $uid, ':user' => $userId, ':today' => $date . ' 00:00:00']
                 ) !== null;
             case 'tasks.board_assigned':
             case 'tasks.board_overdue_repeat':
