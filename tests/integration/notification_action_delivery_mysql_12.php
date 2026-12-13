@@ -197,10 +197,12 @@ try {
     $telegram = $captures['telegram'];
     $telegram->failOnce = true;
     $tokens = new NotificationActionTokenStore($db);
+    $recipientResolver = new \App\Services\Notifications\DatabaseNotificationRecipientResolver($db);
     $worker = new NotificationDeliveryWorker(
         new DatabaseNotificationDeliveryQueue($db),
         array_values($captures),
-        new NotificationDeliveryActionLinks($tokens, 'https://notes.example.test')
+        new NotificationDeliveryActionLinks($tokens, 'https://notes.example.test'),
+        $recipientResolver->canDeliver(...)
     );
 
     $ids = [];
@@ -375,8 +377,9 @@ try {
     $boardId = (int) $db->fetchValue('SELECT id FROM task_boards WHERE uid=:uid', [':uid' => $boardUid]);
     $db->execute("INSERT INTO task_board_members (board_id,user_id,role) VALUES (:board,:user,'member')",
         [':board' => $boardId, ':user' => $userId]);
-    $db->execute('INSERT INTO task_board_items (uid,board_id,creator_user_id,title,version) VALUES (:uid,:board,:owner,:title,7)',
-        [':uid' => $taskUid, ':board' => $boardId, ':owner' => $ownerId, ':title' => 'Назначенная задача']);
+    $db->execute('INSERT INTO task_board_items (uid,board_id,creator_user_id,title,version,due_date) VALUES (:uid,:board,:owner,:title,7,:due)',
+        [':uid' => $taskUid, ':board' => $boardId, ':owner' => $ownerId, ':title' => 'Назначенная задача',
+         ':due' => '2026-10-20 12:00:00']);
     $itemId = (int) $db->fetchValue('SELECT id FROM task_board_items WHERE uid=:uid', [':uid' => $taskUid]);
     $db->execute('INSERT INTO task_board_assignees (task_id,user_id) VALUES (:item,:user)',
         [':item' => $itemId, ':user' => $userId]);
@@ -384,7 +387,7 @@ try {
         name: 'tasks.board_overdue_repeat', version: 1, idempotencyKey: 'board-accept:' . $suffix,
         source: 'tasks', category: 'tasks.action_smoke', importance: 'normal',
         title: 'Командная задача', body: 'Назначена задача', recipientUserIds: [$userId],
-        payload: ['task_uid' => $taskUid], targetPath: '/tasks/boards'
+        payload: ['task_uid' => $taskUid, 'date' => '2026-10-22'], targetPath: '/tasks/boards'
     ));
     $boardEventId = (int) $boardEvent['event_id'];
     $boardJobs = $db->fetchAll(
@@ -421,6 +424,23 @@ try {
         'каждый персональный канал получает отдельный командный токен');
     $outbound = end($telegram->received);
     $boardToken = $boardTokens['telegram'];
+    deliveryActionAssert($recipientResolver->canDeliver($outbound), 'актуальная командная просрочка доступна');
+    $assignmentOnly = array_replace($outbound, ['event_name'=>'tasks.board_assigned',
+        'payload_json'=>json_encode(['task_uid'=>$taskUid], JSON_THROW_ON_ERROR)]);
+    foreach ([
+        "status='completed'",
+        "status='cancelled'",
+        "due_date='2026-10-22 00:00:00'",
+        "due_date=NULL",
+    ] as $change) {
+        $db->execute('UPDATE task_board_items SET ' . $change . ' WHERE id=:id', [':id'=>$itemId]);
+        deliveryActionAssert(!$recipientResolver->canDeliver($outbound)
+            && $recipientResolver->canDeliver($assignmentOnly), 'просрочка и назначение должны проверяться отдельно: ' . $change);
+        $db->execute("UPDATE task_board_items SET status='pending',due_date='2026-10-20 12:00:00' WHERE id=:id",
+            [':id'=>$itemId]);
+    }
+    deliveryActionAssert($recipientResolver->canDeliver($outbound), 'действующая просрочка снова доступна');
+    echo "Командная просрочка: статус и срок проверены, назначение не зависит от срока\n";
     deliveryActionAssert($tokens->inspect($ownerId, $boardToken, $scope, 7) === null
         && !$tokens->consume($userId, $expectedNotice, $boardToken, $scope, 7)
         && !$tokens->consume($userId, $boardNotice, $boardToken, NotificationActionTokenStore::TASK_ACTIONS, 7)
@@ -556,7 +576,6 @@ try {
         && $tokens->inspect($userId, $assignmentToken, NotificationActionTokenStore::BOARD_ACCEPT, 1) === $assignedNotice
         && $actions->openTarget($userId, $assignedNotice)['query']['task'] === $assignedUid,
         'новое событие поддерживает штатные действия принятия и открытия');
-    $recipientResolver = new \App\Services\Notifications\DatabaseNotificationRecipientResolver($db);
     deliveryActionAssert($recipientResolver->canDeliver($assignmentOutbound), 'актуальное назначение допускает отправку');
 
     $mutation = new \App\Services\Tasks\TaskBoardVersionMutationService($db);

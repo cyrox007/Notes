@@ -91,32 +91,34 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                     [':reminder' => $reminderId, ':scheduled' => $scheduled, ':uid' => $uid, ':user' => $userId]
                 ) !== null;
             case 'tasks.overdue_repeat':
-                $date = $payload['date'] ?? null;
-                if ($source !== 'tasks' || !is_string($uid) || $uid === ''
-                    || !is_string($date) || preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) !== 1) return false;
-                $day = \DateTimeImmutable::createFromFormat('!Y-m-d', $date, new \DateTimeZone('UTC'));
-                if ($day === false || $day->format('Y-m-d') !== $date) return false;
+                $today = self::overdueDayStart($payload['date'] ?? null);
+                if ($source !== 'tasks' || !is_string($uid) || $uid === '' || $today === null) return false;
                 // Сравниваем с местным календарным днём публикации, а не с часовым поясом worker.
                 return $this->db->fetchValue(
                     "SELECT 1 FROM tasks WHERE uid=:uid AND user_id=:user
                      AND is_deleted=0 AND archived_at IS NULL
                      AND status NOT IN ('completed','cancelled') AND due_date < :today LIMIT 1",
-                    [':uid' => $uid, ':user' => $userId, ':today' => $date . ' 00:00:00']
+                    [':uid' => $uid, ':user' => $userId, ':today' => $today]
                 ) !== null;
             case 'tasks.board_assigned':
             case 'tasks.board_overdue_repeat':
                 if ($source !== 'tasks' || !is_string($uid) || $uid === '') return false;
-                return $this->db->fetchValue(
-                    "SELECT 1 FROM task_board_items i
+                $params = [':uid' => $uid, ':assignee' => $userId, ':member' => $userId, ':owner' => $userId];
+                $sql = "SELECT 1 FROM task_board_items i
                      JOIN task_boards b ON b.id=i.board_id
                      JOIN task_board_assignees a ON a.task_id=i.id AND a.user_id=:assignee
                      LEFT JOIN task_board_members m ON m.board_id=b.id AND m.user_id=:member
                      WHERE i.uid=:uid AND i.is_deleted=0 AND i.archived_at IS NULL
                        AND b.is_archived=0
-                       AND (b.owner_user_id=:owner OR m.user_id IS NOT NULL OR b.audience='all_active')
-                     LIMIT 1",
-                    [':uid' => $uid, ':assignee' => $userId, ':member' => $userId, ':owner' => $userId]
-                ) !== null;
+                       AND (b.owner_user_id=:owner OR m.user_id IS NOT NULL OR b.audience='all_active')";
+                // Назначение не зависит от срока. Только повтор просрочки требует актуального срока и статуса.
+                if ($event === 'tasks.board_overdue_repeat') {
+                    $today = self::overdueDayStart($payload['date'] ?? null);
+                    if ($today === null) return false;
+                    $sql .= " AND i.status NOT IN ('completed','cancelled') AND i.due_date < :today";
+                    $params[':today'] = $today;
+                }
+                return $this->db->fetchValue($sql . ' LIMIT 1', $params) !== null;
             case 'calendar.reminder_due':
                 return $source === 'calendar' && $this->calendarReminderIsCurrent($userId, $payload, (int) ($job['event_version'] ?? 1));
             case 'messenger.message_received':
@@ -138,6 +140,14 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
             default:
                 return true;
         }
+    }
+
+    /** Начало местного календарного дня, сохранённого при публикации просрочки. */
+    private static function overdueDayStart(mixed $date): ?string
+    {
+        if (!is_string($date) || preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) !== 1) return null;
+        $day = \DateTimeImmutable::createFromFormat('!Y-m-d', $date, new \DateTimeZone('UTC'));
+        return $day !== false && $day->format('Y-m-d') === $date ? $date . ' 00:00:00' : null;
     }
 
     /** Проверяет конкретный экземпляр и действующий набор смещений, в том числе старые события v1. */

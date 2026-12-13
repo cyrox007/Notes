@@ -208,8 +208,8 @@ CREATE TABLE tasks(id INTEGER,uid TEXT,user_id INTEGER,is_deleted INTEGER,archiv
 INSERT INTO tasks VALUES(1,'task',11,0,NULL,'pending','2026-10-10 12:00:00');
 CREATE TABLE task_boards(id INTEGER,owner_user_id INTEGER,is_archived INTEGER,audience TEXT);
 INSERT INTO task_boards VALUES(1,12,0,'members');
-CREATE TABLE task_board_items(id INTEGER,uid TEXT,board_id INTEGER,is_deleted INTEGER,archived_at TEXT);
-INSERT INTO task_board_items VALUES(1,'board-task',1,0,NULL);
+CREATE TABLE task_board_items(id INTEGER,uid TEXT,board_id INTEGER,is_deleted INTEGER,archived_at TEXT,status TEXT,due_date TEXT);
+INSERT INTO task_board_items VALUES(1,'board-task',1,0,NULL,'pending','2026-10-10 12:00:00');
 CREATE TABLE task_board_assignees(task_id INTEGER,user_id INTEGER);
 INSERT INTO task_board_assignees VALUES(1,11);
 CREATE TABLE task_board_members(board_id INTEGER,user_id INTEGER);
@@ -232,13 +232,14 @@ CREATE TABLE message_user_deletions(message_id INTEGER,user_id INTEGER)");
 $resolver = new \App\Services\Notifications\DatabaseNotificationRecipientResolver($db);
 $job = ['id'=>10,'recipient_user_id'=>11,'channel'=>'email','recipient_eligible'=>true,'channel_enabled'=>true,
     'source_name'=>'tasks','event_name'=>'tasks.overdue_repeat','payload_json'=>'{"task_uid":"task","date":"2026-10-11"}'];
-$board = array_replace($job,['event_name'=>'tasks.board_overdue_repeat','payload_json'=>'{"task_uid":"board-task"}']);
+$board = array_replace($job,['event_name'=>'tasks.board_overdue_repeat','payload_json'=>'{"task_uid":"board-task","date":"2026-10-11"}']);
+$assigned = array_replace($board,['event_name'=>'tasks.board_assigned','payload_json'=>'{"task_uid":"board-task"}']);
 $calendar = array_replace($job,['source_name'=>'calendar','event_name'=>'calendar.reminder_due','event_version'=>2,
     'payload_json'=>'{"event_uid":"event","reminder_id":7,"occurrence_start_utc":"2026-10-11T10:10:00Z","offset_seconds":600,"timezone":"UTC"}']);
 $messenger = array_replace($job,['source_name'=>'messenger','event_name'=>'messenger.message_received',
     'payload_json'=>'{"dialog_uid":"dialog","message_uid":"message"}']);
 $core = array_replace($job,['source_name'=>'core','event_name'=>'update.installed','payload_json'=>'{}']);
-foreach ([$job,$board,$calendar,$messenger,$core] as $entry) {
+foreach ([$job,$board,$assigned,$calendar,$messenger,$core] as $entry) {
     notificationDeliveryAssert($resolver->canDeliver($entry), 'доступное событие отвергнуто: ' . $entry['event_name']);
 }
 foreach ([
@@ -250,6 +251,15 @@ foreach ([
     [$job,'UPDATE tasks SET due_date=NULL',"UPDATE tasks SET due_date='2026-10-10 12:00:00'"],
     [$board,'DELETE FROM task_board_members','INSERT INTO task_board_members VALUES(1,11)'],
     [$board,'DELETE FROM task_board_assignees','INSERT INTO task_board_assignees VALUES(1,11)'],
+    [$board,'DELETE FROM role_permissions WHERE permission_id=1','INSERT INTO role_permissions VALUES(1,1)'],
+    [$board,"UPDATE task_board_items SET status='completed'","UPDATE task_board_items SET status='pending'"],
+    [$board,"UPDATE task_board_items SET status='cancelled'","UPDATE task_board_items SET status='pending'"],
+    [$board,"UPDATE task_board_items SET due_date='2026-10-11 00:00:00'","UPDATE task_board_items SET due_date='2026-10-10 12:00:00'"],
+    [$board,'UPDATE task_board_items SET due_date=NULL',"UPDATE task_board_items SET due_date='2026-10-10 12:00:00'"],
+    [$board,'UPDATE task_board_items SET is_deleted=1','UPDATE task_board_items SET is_deleted=0'],
+    [$board,"UPDATE task_board_items SET archived_at='2026-10-11 00:00:00'",'UPDATE task_board_items SET archived_at=NULL'],
+    [$board,'UPDATE task_boards SET is_archived=1','UPDATE task_boards SET is_archived=0'],
+    [$assigned,'DELETE FROM task_board_assignees','INSERT INTO task_board_assignees VALUES(1,11)'],
     [$calendar,"UPDATE calendar_events SET status='cancelled'","UPDATE calendar_events SET status='active'"],
     [$calendar,'UPDATE calendar_reminders SET id=8','UPDATE calendar_reminders SET id=7'],
     [$calendar,'DELETE FROM calendar_event_reminder_offsets','INSERT INTO calendar_event_reminder_offsets VALUES(1,600)'],
@@ -272,6 +282,14 @@ foreach (['{"task_uid":"task"}','{"task_uid":"task","date":"2026-02-31"}','{"tas
     notificationDeliveryAssert(!$resolver->canDeliver(array_replace($job,['payload_json'=>$payload])),
         'Событие просрочки без корректного календарного дня запрещено');
 }
+foreach (['{"task_uid":"board-task"}','{"task_uid":"board-task","date":"2026-02-31"}','{"task_uid":"board-task","date":"2026-10-11T00:00:00Z"}'] as $payload) {
+    notificationDeliveryAssert(!$resolver->canDeliver(array_replace($board,['payload_json'=>$payload])),
+        'Командная просрочка без корректного календарного дня запрещена');
+}
+$pdo->exec("UPDATE task_board_items SET status='completed',due_date=NULL");
+notificationDeliveryAssert($resolver->canDeliver($assigned) && !$resolver->canDeliver($board),
+    'Назначение сохраняет прежнюю семантику при изменении срока или статуса');
+$pdo->exec("UPDATE task_board_items SET status='pending',due_date='2026-10-10 12:00:00'");
 $pdo->exec("UPDATE user_to_dialogs SET muted_until='2026-10-11 10:00:00'");
 notificationDeliveryAssert($resolver->canDeliver($messenger), 'истёкшее отключение не должно препятствовать доставке');
 $failedQueue = new InMemoryNotificationDeliveryQueue([$job]);
