@@ -73,8 +73,7 @@ final class MessengerLongPollService
         }
 
         do {
-            $nextRevision = $this->revision();
-            $nextActivity = $this->activityFingerprint($userId);
+            [$nextRevision, $nextActivity] = $this->signals($userId);
             $now = $this->now();
             $signalChanged = $nextRevision !== $knownRevision
                 || !hash_equals($knownActivity, $nextActivity);
@@ -118,8 +117,7 @@ final class MessengerLongPollService
         // сохраняет совместимость с путями записи, которые ещё не публикуют
         // realtime revision.
         $final = $this->fingerprint($userId);
-        $finalRevision = $this->revision();
-        $finalActivity = $this->activityFingerprint($userId);
+        [$finalRevision, $finalActivity] = $this->signals($userId);
 
         return [
             'cursor' => $final,
@@ -235,6 +233,57 @@ final class MessengerLongPollService
         return hash('sha256', $encoded);
     }
 
+    private const REVISION_SQL = 'SELECT setting_value
+             FROM system_settings
+             WHERE setting_key = :setting_key
+             LIMIT 1';
+
+    private const ACTIVITY_SQL = 'SELECT
+                ma.dialog_id,
+                ma.user_id,
+                ma.activity,
+                IF(ma.activity="presence", "online", DATE_FORMAT(ma.expires_at, "%Y-%m-%d %H:%i:%s.%f")) AS expires_at
+             FROM messenger_activity ma
+             INNER JOIN user_to_dialogs me
+                ON me.dialog_id = ma.dialog_id
+               AND me.user_id = :user_id
+               AND me.is_deleted = 0
+             WHERE ma.expires_at > CURRENT_TIMESTAMP(3)';
+
+    /** @return array{int,string} */
+    private function signals(int $userId): array
+    {
+        if ($this->db === null || $this->revisionProvider !== null || $this->activityFingerprintProvider !== null) {
+            return [$this->revision(), $this->activityFingerprint($userId)];
+        }
+
+        // Один снимок ревизии и доступной активности вместо двух обращений к БД.
+        // Левая связь сохраняет ревизию, даже если доступной активности нет.
+        $rows = $this->db->fetchAll(
+            'SELECT revision_row.setting_value, visible_rows.dialog_id, visible_rows.user_id, visible_rows.activity, visible_rows.expires_at
+             FROM (SELECT (' . self::REVISION_SQL . ') AS setting_value) revision_row
+             LEFT JOIN (' . self::ACTIVITY_SQL . ') visible_rows ON 1=1
+             ORDER BY visible_rows.dialog_id, visible_rows.user_id, visible_rows.activity',
+            [':setting_key' => self::REVISION_SETTING_KEY, ':user_id' => $userId]
+        );
+        $revision = $this->parseRevision($rows[0]['setting_value'] ?? '0');
+        $activity = [];
+        foreach ($rows as $row) {
+            if ($row['dialog_id'] === null) {
+                continue;
+            }
+            unset($row['setting_value']);
+            $activity[] = $row;
+        }
+        return [$revision, $this->hashActivityRows($activity)];
+    }
+
+    private function parseRevision(mixed $value): int
+    {
+        $value = trim((string) $value);
+        return ctype_digit($value) ? (int) $value : 0;
+    }
+
     private function revision(): int
     {
         if ($this->revisionProvider !== null) {
@@ -246,16 +295,8 @@ final class MessengerLongPollService
             return 0;
         }
 
-        $row = $this->db->fetchOne(
-            'SELECT setting_value
-             FROM system_settings
-             WHERE setting_key = :setting_key
-             LIMIT 1',
-            [':setting_key' => self::REVISION_SETTING_KEY]
-        );
-
-        $value = trim((string) ($row['setting_value'] ?? '0'));
-        return ctype_digit($value) ? (int) $value : 0;
+        $row = $this->db->fetchOne(self::REVISION_SQL, [':setting_key' => self::REVISION_SETTING_KEY]);
+        return $this->parseRevision($row['setting_value'] ?? '0');
     }
 
     private function activityFingerprint(int $userId): string
@@ -270,21 +311,14 @@ final class MessengerLongPollService
         }
 
         $rows = $this->db->fetchAll(
-            'SELECT
-                ma.dialog_id,
-                ma.user_id,
-                ma.activity,
-                IF(ma.activity="presence", "online", DATE_FORMAT(ma.expires_at, "%Y-%m-%d %H:%i:%s.%f")) AS expires_at
-             FROM messenger_activity ma
-             INNER JOIN user_to_dialogs me
-                ON me.dialog_id = ma.dialog_id
-               AND me.user_id = :user_id
-               AND me.is_deleted = 0
-             WHERE ma.expires_at > CURRENT_TIMESTAMP(3)
-             ORDER BY ma.dialog_id, ma.user_id, ma.activity',
+            self::ACTIVITY_SQL . ' ORDER BY ma.dialog_id, ma.user_id, ma.activity',
             [':user_id' => $userId]
         );
+        return $this->hashActivityRows($rows);
+    }
 
+    private function hashActivityRows(array $rows): string
+    {
         try {
             $encoded = json_encode($rows, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         } catch (JsonException $e) {
