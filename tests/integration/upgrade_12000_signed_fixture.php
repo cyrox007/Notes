@@ -171,6 +171,19 @@ function stableSnapshot(
             'Исторический наряд получил план после обновления');
     }
 
+    $ruleTable = $db->namespace->name('automation_rules');
+    $stmt = $raw->prepare("SELECT COUNT(*) FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'");
+    $stmt->bind_param('s', $ruleTable);
+    $stmt->execute();
+    $rulesPresent = (int) $stmt->get_result()->fetch_row()[0] === 1;
+    $stmt->close();
+    ensureSignedFixture($rulesPresent === $committed, 'Таблица правил не соответствует результату обновления или отката');
+    if ($committed) {
+        ensureSignedFixture((int) $raw->query("SELECT COUNT(*) FROM `{$ruleTable}`")->fetch_row()[0] === 0,
+            'Миграция не должна создавать личные правила');
+    }
+
     $sourceRoot = (string) getenv('UPGRADE_SOURCE_ROOT');
     $sourceManifest = new Core\MigrationManifest($sourceRoot);
     $ownership = Core\DatabaseOwnership::fromPackageRoot($sourceRoot);
@@ -186,6 +199,7 @@ function stableSnapshot(
         '20261205_workspace_search_metadata.sql',
         '20261208_workspace_search_generation_state.sql',
         '20261213_work_permits_draft_plan.sql',
+        '20261213_automation_rules.sql',
         ...$real['migrations'],
     ];
     if ($added) $newMigrations[] = '20261130_composition_probe.sql';
