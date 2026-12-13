@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Controllers\MainController;
 use App\Controllers\AuthController;
+use App\Controllers\AutomationRuleController;
 use App\Controllers\LicenseRecoveryController;
 use App\Controllers\NotificationController;
 use App\Controllers\NotificationPushController;
@@ -23,6 +24,13 @@ $router->addGlobalMiddleware(EnforceTwoFactorPolicy::class);
 
 $router->add('GET', '/', [MainController::class, 'index'], [LoginRequared::class], 'main');
 $router->add('GET', '/search', [MainController::class, 'search'], [LoginRequared::class], 'workspace_search');
+
+$router->group('/api/automation/rules')
+    ->add('GET', '/', [AutomationRuleController::class, 'index'], [ApiLoginRequired::class], 'automation_rules')
+    ->add('POST', '/', [AutomationRuleController::class, 'create'], [ApiLoginRequired::class, CSRFMiddleware::class], 'automation_rule_create')
+    ->add('GET', '/{int:ruleId}', [AutomationRuleController::class, 'check'], [ApiLoginRequired::class], 'automation_rule_check')
+    ->add('POST', '/{int:ruleId}/disable', [AutomationRuleController::class, 'disable'], [ApiLoginRequired::class, CSRFMiddleware::class], 'automation_rule_disable')
+    ->endGroup();
 
 $router->group('/api/notifications')
     ->add('GET', '/', [NotificationController::class, 'index'], [ApiLoginRequired::class], 'notifications_index')
