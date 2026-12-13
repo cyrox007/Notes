@@ -221,6 +221,18 @@ try {
   if (committedResponse !== 200 || ownerWrites !== 5) throw new Error('Стенд не воспроизвёл сохранение с потерей ответа');
   await secondPage.reload();
   if ((await textBox(secondPage).inputValue()) !== lostResponseText) throw new Error('Запись после потери ответа не сохранилась');
+  // Returning to the last confirmed draft does not settle a lost response.
+  await textBox(ownerPage).fill(updatedContent);
+  await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor({ timeout: 5000 });
+  await ownerPage.getByRole('link', { name: 'К списку', exact: true }).click();
+  const leaveDialog = ownerPage.getByRole('dialog', { name: 'Несохранённые изменения' });
+  await leaveDialog.getByRole('button', { name: 'Отмена', exact: true }).press('Enter');
+  await leaveDialog.waitFor({ state: 'hidden' });
+  if (ownerPage.url() !== editUrl || ownerWrites !== 5
+      || (await textBox(ownerPage).inputValue()) !== updatedContent) {
+    throw new Error('Отмена перехода должна сохранить неподтверждённый текст без новой записи');
+  }
+  await textBox(ownerPage).fill(lostResponseText);
   const sameTextResponse = await saveText(ownerPage);
   if (sameTextResponse.status() !== 409) throw new Error('Повтор должен получить текущий снимок, а не записать новый');
   await statusText('Все изменения сохранены на сервере').waitFor({ timeout: 5000 });
