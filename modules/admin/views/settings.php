@@ -49,7 +49,10 @@ ob_start();
                 <p>Пользователи всегда могут включить TOTP для себя. Здесь администратор определяет, обязательно ли наличие 2FA для всех активных аккаунтов.</p>
             </div>
         </div>
-        <form action="<?= $view->e($view->route('admin_settings_two_factor')) ?>" method="post" class="custom-fields-form" autocomplete="off">
+        <form action="<?= $view->e($view->route('admin_settings_two_factor')) ?>" method="post" class="custom-fields-form" autocomplete="off"
+              data-confirm-title="Изменение политики 2FA"
+              data-confirm-message="Применить выбранную политику для всех активных пользователей? Если 2FA станет обязательной, пользователям без неё нужно будет настроить TOTP при входе. Личные настройки 2FA сохранятся."
+              data-confirm-text="Сохранить политику 2FA">
             <?= $view->csrfInput() ?>
             <div class="custom-field__control">
                 <label for="two_factor_required">Политика 2FA</label>

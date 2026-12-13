@@ -199,6 +199,8 @@ final class DatabaseNotificationDeliveryQueue implements NotificationTargetedQue
                     : [':now' => $nowSql, ':stale_before' => $staleBefore, ':target_job_id' => $jobId]
             );
 
+            $placeholders = [];
+            $params = [':locked_at' => $nowSql, ':locked_by' => $workerId, ':updated_at' => $nowSql];
             foreach ($rows as &$row) {
                 $jobId = (int) ($row['id'] ?? 0);
                 $previousState = (string) ($row['state'] ?? '');
@@ -208,21 +210,9 @@ final class DatabaseNotificationDeliveryQueue implements NotificationTargetedQue
                     $this->recordInterruptedAttempt($jobId, $previousAttempts, $nowSql);
                 }
 
-                $this->db->execute(
-                    'UPDATE notification_delivery_jobs
-                     SET state = \'processing\',
-                         attempts = attempts + 1,
-                         locked_at = :locked_at,
-                         locked_by = :locked_by,
-                         updated_at = :updated_at
-                     WHERE id = :id',
-                    [
-                        ':locked_at' => $nowSql,
-                        ':locked_by' => $workerId,
-                        ':updated_at' => $nowSql,
-                        ':id' => $jobId,
-                    ]
-                );
+                $placeholder = ':job_' . count($placeholders);
+                $placeholders[] = $placeholder;
+                $params[$placeholder] = $jobId;
 
                 $row['attempt_no'] = $previousAttempts + 1;
                 $row['recipient_eligible'] = (int) ($row['recipient_eligible'] ?? 0) === 1;
@@ -231,6 +221,20 @@ final class DatabaseNotificationDeliveryQueue implements NotificationTargetedQue
                 $row['state'] = 'processing';
             }
             unset($row);
+
+            // Все выбранные строки уже заблокированы SELECT FOR UPDATE.
+            if ($placeholders !== []) {
+                $this->db->execute(
+                    'UPDATE notification_delivery_jobs
+                     SET state = \'processing\',
+                         attempts = attempts + 1,
+                         locked_at = :locked_at,
+                         locked_by = :locked_by,
+                         updated_at = :updated_at
+                     WHERE id IN (' . implode(', ', $placeholders) . ')',
+                    $params
+                );
+            }
 
             $this->db->endTransaction(true);
             return $rows;

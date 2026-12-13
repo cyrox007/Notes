@@ -66,10 +66,11 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
         crypto.getRandomValues(bytes);
         return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
     };
-    const feedbackMessage = (value, error = false) => {
+    const feedbackMessage = (value, error = false, source = '') => {
         feedback.hidden = !value;
         feedback.textContent = value;
         feedback.dataset.error = String(error);
+        feedback.dataset.source = source;
     };
     const showFormError = (selector, value) => {
         const target = $(selector);
@@ -291,10 +292,11 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
     }));
     sortSelect.addEventListener('change', () => void loadRegistry());
 
-    const loadRegistry = async (reset = true) => {
+    const loadRegistry = async (reset = true, restoreRefreshFocus = false) => {
         if (state.busy && !reset) return;
         const sequence = reset ? ++state.sequence : state.sequence;
         const cursor = reset ? 0 : state.cursor;
+        if (feedback.dataset.source === 'registry') feedbackMessage('');
         if (reset) {
             results.replaceChildren();
             moreButton.hidden = true;
@@ -308,7 +310,10 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
         try {
             const query = new URLSearchParams({ ...queryFilters(), limit: '40', after_id: String(cursor) });
             if (sortSelect.value) query.set('sort', sortSelect.value);
-            const data = await request(api + '/?' + query);
+            const data = await request(api + '/?' + query).catch(error => {
+                if (!(error instanceof TypeError)) throw error;
+                throw new Error('Не удалось загрузить реестр дефектов. Проверьте подключение и нажмите «Обновить».', { cause: error });
+            });
             if (sequence !== state.sequence) return;
             if (reset) results.replaceChildren();
             const target = state.display === 'table' ? tableBody() : results;
@@ -327,7 +332,9 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
                 await summaryLoad(sequence);
             }
         } catch (error) {
-            if (sequence === state.sequence) feedbackMessage(errorText(error), true);
+            if (root.isConnected && sequence === state.sequence && error.name !== 'AbortError') {
+                feedbackMessage(errorText(error), true, 'registry');
+            }
         } finally {
             if (sequence === state.sequence) {
                 state.busy = false;
@@ -335,6 +342,9 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
                 refreshButton.disabled = false;
                 moreButton.disabled = false;
                 results.removeAttribute('aria-busy');
+                if (restoreRefreshFocus && root.isConnected && document.activeElement === document.body) {
+                    refreshButton.focus({preventScroll: true});
+                }
             }
         }
     };
@@ -349,7 +359,9 @@ window.wspace.page.register('modules/defects/assets/defects.js', (pageScope) => 
         Object.values(filters).forEach(control => { control.value = ''; });
         void loadRegistry();
     });
-    refreshButton.addEventListener('click', () => void loadRegistry());
+    refreshButton.addEventListener('click', () => {
+        void loadRegistry(true, document.activeElement === refreshButton);
+    });
     moreButton.addEventListener('click', () => void loadRegistry(false));
 
     const openCreate = (opener) => {

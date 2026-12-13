@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS `work_permit_documents` (
     `subdivision` VARCHAR(160) NOT NULL DEFAULT '',
     `facility` VARCHAR(180) NOT NULL,
     `work_description` TEXT NOT NULL,
+    `draft_plan_json` JSON DEFAULT NULL,
     `organization_id` BIGINT UNSIGNED DEFAULT NULL,
     `department_id` BIGINT UNSIGNED DEFAULT NULL,
     `facility_id` BIGINT UNSIGNED DEFAULT NULL,

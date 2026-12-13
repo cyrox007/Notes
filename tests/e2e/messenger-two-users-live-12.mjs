@@ -46,6 +46,43 @@ async function displayed(page, text) {
         .first().waitFor({ timeout: 30000 });
 }
 
+async function assertSearchMenuDuringResize(page) {
+    const original = page.viewportSize();
+    try {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        const result = await page.locator('.messenger-chat__header').evaluate(async header => {
+            const toggle = header.querySelector('.messenger-chat-actions-toggle');
+            const panel = document.getElementById(toggle.getAttribute('aria-controls'));
+            const nextLayout = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const originalWidth = header.style.width;
+            try {
+                header.style.width = '900px';
+                await nextLayout();
+                const startsWide = toggle.getClientRects().length === 0;
+                // Activate in the same frame as the width change, ahead of the observer.
+                header.style.width = '390px';
+                const becomesCompact = toggle.getClientRects().length > 0;
+                toggle.click();
+                await nextLayout();
+                return {
+                    startsWide,
+                    becomesCompact,
+                    expanded: toggle.getAttribute('aria-expanded'),
+                    inert: panel.inert,
+                };
+            } finally {
+                header.style.width = originalWidth;
+                await nextLayout();
+            }
+        });
+        assert.deepEqual(result, { startsWide: true, becomesCompact: true, expanded: 'true', inert: false },
+            'Меню чата должно оставаться открытым после сужения панели');
+    } finally {
+        await page.setViewportSize(original);
+    }
+    console.log('[OK] Меню чата остаётся доступным при открытии сразу после сужения панели');
+}
+
 async function assertKeyboardSearch(page) {
     const original = page.viewportSize();
     const menu = page.getByRole('button', { name: 'Действия с чатом', exact: true });
@@ -72,6 +109,75 @@ async function assertKeyboardSearch(page) {
     }
     await page.setViewportSize(original);
     console.log('[OK] Поиск Messenger: имя окна, выбор области и возврат фокуса на 390/1440 px');
+}
+
+async function assertEmptyDialogSearch(page) {
+    const search = page.locator('#dialog-search');
+    const active = page.locator('.messenger-dialog-item--active');
+    await active.waitFor();
+    await page.evaluate(() => { window.messengerDialogSearchDocument = true; });
+    await search.fill(marker + '-без-совпадений');
+    await page.locator('#dialog-list-empty').getByText('Чаты не найдены', { exact: true }).waitFor();
+    assert.equal(await search.evaluate(element => document.activeElement === element), true);
+    assert.equal(await page.locator('#dialog-list-retry').isVisible(), false);
+    await search.fill('');
+    await active.waitFor();
+    await page.locator('#dialog-list-empty').waitFor({ state: 'hidden' });
+    assert.equal(await search.evaluate(element => document.activeElement === element), true);
+    assert.equal(await page.evaluate(() => window.messengerDialogSearchDocument), true);
+    console.log('[OK] Пустой поиск чатов: понятное сообщение, восстановление списка без перезагрузки и потери фокуса');
+}
+
+async function assertInitialHistoryRetry(page, message) {
+    const original = page.viewportSize();
+    const uid = new URL(page.url()).searchParams.get('dialog');
+    assert.ok(uid);
+    const list = page.locator('#message-list');
+    const retry = page.getByRole('button', { name: 'Повторить загрузку сообщений', exact: true });
+    const recovery = page.locator('#message-history-recovery');
+    const card = page.locator('.messenger-dialog-item').filter({ hasText: message });
+    const endpoint = url => url.pathname.endsWith('/messenger/realtime/action');
+    let attempts = 0;
+    let fail;
+    const failure = new Promise(resolve => { fail = resolve; });
+    const intercept = async route => {
+        const form = new URLSearchParams(route.request().postData() || '');
+        const action = form.get('action');
+        const data = action === 'MessangerSocket:load' ? JSON.parse(form.get('data') || '{}') : {};
+        if (data.dialog_uid === uid && !data.before_id && ++attempts === 1) {
+            await failure;
+            return route.abort('failed');
+        }
+        return route.continue();
+    };
+    await page.route(endpoint, intercept);
+    try {
+        await page.setViewportSize({ width: 390, height: 900 });
+        await page.evaluate(() => { window.messengerHistoryRetryDocument = true; });
+        await page.getByRole('button', { name: 'Назад к диалогам' }).press('Enter');
+        await card.press('Enter');
+        await page.waitForFunction(() => document.querySelector('#message-list')?.getAttribute('aria-busy') === 'true');
+        fail();
+        await recovery.getByText('Не удалось загрузить сообщения', { exact: true }).waitFor();
+        assert.equal(await list.getAttribute('aria-busy'), 'false');
+        assert.equal(await list.getAttribute('data-loading'), null);
+        const input = page.locator('#message-input');
+        await input.fill('Неотправленный черновик');
+        await retry.press('Enter');
+        await displayed(page, message);
+        await recovery.waitFor({ state: 'hidden' });
+        assert.equal(await list.getAttribute('aria-busy'), 'false');
+        assert.equal(await list.evaluate(element => document.activeElement === element), true);
+        assert.equal(await input.inputValue(), 'Неотправленный черновик');
+        await input.fill('');
+        assert.equal(await page.evaluate(() => window.messengerHistoryRetryDocument), true);
+        assert.equal(attempts, 2);
+    } finally {
+        fail();
+        await page.unroute(endpoint, intercept);
+        await page.setViewportSize(original);
+    }
+    console.log('[OK] История Messenger: ошибка HTTP, повтор клавишей Enter, фокус и черновик без перезагрузки');
 }
 
 async function reloadAndVerifyHistory(selected, messages) {
@@ -161,7 +267,10 @@ try {
     await displayed(bob, second);
     await displayed(alice, second);
     console.log('[OK] Двусторонний обмен подтверждён');
+    await assertSearchMenuDuringResize(alice);
     await assertKeyboardSearch(alice);
+    await assertEmptyDialogSearch(alice);
+    await assertInitialHistoryRetry(alice, second);
 
     if (textOnly) {
         const selected = [alice, bob].map(page => new URL(page.url()).searchParams.get('dialog'));

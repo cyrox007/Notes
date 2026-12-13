@@ -14,16 +14,28 @@ final class ScopedApiRead
     /** @param callable(int):array<string,mixed> $read */
     public static function run(Request $request, string $scope, callable $read): void
     {
+        self::runScoped($request, $scope, $read, false);
+    }
+
+    /** @param callable(int):array<string,mixed> $command */
+    public static function runCommand(Request $request, string $scope, callable $command, int $successStatus = 200): void
+    {
+        self::runScoped($request, $scope, $command, true, $successStatus);
+    }
+
+    private static function runScoped(Request $request, string $scope, callable $operation, bool $command, int $successStatus = 200): void
+    {
         try {
-            self::readWithProviders($request, $scope, $read);
+            self::runWithProviders($request, $scope, $operation, $command, $successStatus);
         } catch (PDOException) {
-            ServiceLog::emit('api.scoped_read.database_unavailable', 'error', 'scoped-api-read', ['scope' => $scope]);
+            ServiceLog::emit($command ? 'api.scoped_command.database_unavailable' : 'api.scoped_read.database_unavailable',
+                'error', $command ? 'scoped-api-command' : 'scoped-api-read', ['scope' => $scope]);
             self::respond(['error' => 'service_unavailable'], 503);
         }
     }
 
-    /** @param callable(int):array<string,mixed> $read */
-    private static function readWithProviders(Request $request, string $scope, callable $read): void
+    /** @param callable(int):array<string,mixed> $operation */
+    private static function runWithProviders(Request $request, string $scope, callable $operation, bool $command, int $successStatus = 200): void
     {
         $authorization = $request->server('HTTP_AUTHORIZATION', '');
         $authorization = is_string($authorization) ? trim($authorization) : '';
@@ -58,17 +70,22 @@ final class ScopedApiRead
         }
 
         try {
-            $result = ['api_version' => 'v1'] + $read($actor);
-            $status = 200;
+            $result = ['api_version' => 'v1'] + $operation($actor);
+            $status = match (true) {
+                $command && ($result['error'] ?? null) === 'version_conflict' => 409,
+                $command && ($result['replayed'] ?? false) === true => 200,
+                default => $successStatus,
+            };
         } catch (InvalidArgumentException $error) {
             $status = 422;
-            $result = ['error' => 'invalid_parameter', 'message' => $error->getMessage()];
+            $result = ['error' => $command ? 'invalid_command' : 'invalid_parameter', 'message' => $error->getMessage()];
         } catch (DomainException $error) {
             $status = $error->getCode();
             $result = ['error' => match ($status) {
                 401 => 'unauthorized',
                 403 => 'forbidden',
                 404 => 'not_found',
+                409 => $command ? 'state_conflict' : throw $error,
                 default => throw $error,
             }];
         }

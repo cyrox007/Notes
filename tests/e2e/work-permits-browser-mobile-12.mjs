@@ -6,6 +6,7 @@ import { chromium } from 'playwright';
 // Настоящие шаблоны PHP и клиентские скрипты. Ответы API моделируются отдельно.
 const html = execFileSync('php', ['tests/e2e/work-permits-view-fixture.php', 'manager'], { encoding: 'utf8' });
 const regularHtml = execFileSync('php', ['tests/e2e/work-permits-view-fixture.php', 'regular'], { encoding: 'utf8' });
+const journalHtml = execFileSync('php', ['tests/e2e/work-permits-view-fixture.php', 'manager', 'journal'], { encoding: 'utf8' });
 const styles = await readFile('modules/work-permits/assets/work-permits.css', 'utf8');
 const scripts = await Promise.all([
     'work-permits-time.js', 'work-permits.js', 'work-permits-templates.js', 'work-permits-lifecycle.js',
@@ -68,6 +69,16 @@ function answer(method, url, data, manager) {
     if (method === 'GET' && parts.length === 0) {
         return success({ items: state.docs, next_cursor: null });
     }
+    if (method === 'POST' && parts.length === 0) {
+        state.calls.push({ path: '', data });
+        const id = Math.max(...state.docs.map(item => item.id)) + 1;
+        const crew = Object.entries(data.roles).filter(([, employee]) => employee)
+            .map(([role, employee]) => person(role, employee));
+        crew.push(...data.member_ids.map(employee => person('member', employee)));
+        const created = { ...structuredClone(initial), ...data, id, number: id, crew };
+        state.docs.push(created);
+        return success({ document: { id, number: id, version: 1, state: 'draft', replayed: false } });
+    }
     const doc = state.docs.find(x => x.id === Number(parts[0]));
     if (!doc) return error('Не найден', 404);
     if (method === 'GET' && parts.length === 1) return success({ document: doc });
@@ -85,6 +96,7 @@ function answer(method, url, data, manager) {
     };
     if (parts[1] === 'edit') {
         doc.work_description = data.work_description;
+        doc.draft_plan = data.draft_plan;
         doc.crew = Object.entries(data.roles).filter(([, id]) => id).map(([role, id]) => person(role, id));
         doc.crew.push(...data.member_ids.map(id => person('member', id)));
         return updated();
@@ -144,7 +156,7 @@ function answer(method, url, data, manager) {
 const browser = await chromium.launch({ headless: true });
 const failures = [];
 const pages = [];
-async function launch(width, manager = true) {
+async function launch(width, manager = true, section = 'documents') {
     const context = await browser.newContext({ viewport: { width, height: 900 },
         isMobile: width <= 390, deviceScaleFactor: 1,
         timezoneId: 'America/Los_Angeles' });
@@ -156,7 +168,7 @@ async function launch(width, manager = true) {
         const url = new URL(request.url());
         if (url.pathname === '/work-permits/') {
             await route.fulfill({ status: 200, contentType: 'text/html',
-                body: manager ? html : regularHtml });
+                body: manager ? (section === 'journal' ? journalHtml : html) : regularHtml });
             return;
         }
         if (!url.pathname.startsWith('/api/work-permits')) {
@@ -206,7 +218,50 @@ async function layout(page, name) {
     assert.equal(state.controlsOutside, 0, name + ': поле за экраном');
 }
 try {
-    const { page } = await launch(1280);
+    // Новая форма сохраняет состав в том же запросе и показывает только нужные роли.
+    const { page: createPage, context: createContext } = await launch(1280);
+    const creation = createPage.locator('[data-wp-form]');
+    for (const kind of ['permit', 'order']) {
+        await creation.locator('[name=kind]').selectOption(kind);
+        await creation.locator('[name=organization_id]').selectOption('1');
+        await creation.locator('[name=facility_id]').selectOption('12');
+        await creation.locator('[name=department_id]').selectOption('11');
+        await creation.locator('[name=role_issuer]').selectOption('21');
+        await creation.locator('[name=role_producer]').selectOption('22');
+        await creation.locator('[name=member_ids]').selectOption(['21','22']);
+        if (kind === 'permit') {
+            await creation.locator('[name=role_responsible_manager]').selectOption('21');
+            assert.equal(await creation.locator('[data-wp-issuer-label]').textContent(),'Выдающий наряд');
+        } else {
+            assert.equal(await creation.locator('[name=role_responsible_manager]').isVisible(),false);
+            assert.equal(await creation.locator('[name=role_observer]').isVisible(),false);
+            assert.equal(await creation.locator('[data-wp-issuer-label]').textContent(),'Выдающий распоряжение');
+        }
+        await creation.locator('[name=work_description]').fill('Синтетическое задание ' + kind);
+        await creation.locator('[name=planned_start]').fill('2026-11-05T08:00');
+        await creation.locator('[name=planned_finish]').fill('2026-11-05T16:00');
+        await creation.locator('[name=work_conditions]').fill('Условия черновика');
+        await creation.locator('[data-wp-measure-list] [name=equipment]').fill('Учебный объект');
+        await creation.locator('[data-wp-submit]').click();
+        await createPage.locator('[data-wp-list]').getByText(
+            (kind === 'permit' ? 'Наряд-допуск' : 'Распоряжение') + ' №' + (kind === 'permit' ? 101 : 102)
+        ).waitFor();
+        const saved = state.calls.filter(call => call.path === '').at(-1).data;
+        assert.equal(saved.kind,kind);
+        assert.equal(saved.roles.issuer,'21');
+        assert.equal(saved.roles.producer,'22');
+        assert.equal(saved.roles.responsible_manager,kind === 'permit' ? '21' : '');
+        assert.deepEqual(saved.member_ids,['21','22']);
+        assert.equal(saved.draft_plan.planned_start,'2026-11-05 05:00:00');
+        assert.equal(saved.draft_plan.planned_finish,'2026-11-05 13:00:00');
+        assert.equal(saved.draft_plan.time_zone,'Europe/Moscow');
+        assert.equal(saved.draft_plan.measures[0].equipment,'Учебный объект');
+    }
+    await layout(createPage,'Регистрация с бригадой');
+    await createContext.close();
+    state.docs.splice(1);
+    console.log('[OK] Наряд и распоряжение: первоначальная регистрация с бригадой и разные роли');
+    let { page } = await launch(1280);
     await layout(page, 'Компьютер');
     // Проверяем настоящий элемент выбора двух одинаковых часов осеннего перевода.
     const ambiguous = await page.evaluate(() => {
@@ -246,6 +301,8 @@ try {
     await editor.locator('button[type=submit]').click();
     await page.locator('[data-wp-editor]').waitFor({ state: 'hidden' });
 
+    // Журнал выдачи — отдельный экран, не скрытая часть страницы документов.
+    ({ page } = await launch(1280, true, 'journal'));
     await page.locator('[data-wp-management-list]').getByRole('button', { name: 'Выдать' }).first().click();
     const issue = page.locator('[data-wp-issue-form]');
     await issue.waitFor({ state: 'visible' });

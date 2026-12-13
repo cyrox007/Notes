@@ -72,6 +72,8 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 'WORKSPACE_HTTP_TEST' => '1', 'WORKSPACE_HTTP_WORK_ROLES' => $workRoles ? '1' : '0', 'BASE_PATH' => '/notes-test/', 'DBDRIVER' => 'mysql',
                 'DBNAME' => $name, 'DBUSER' => $user, 'DBPASS' => $pass, 'DBPREFIX' => $prefix,
                 'SERVICE_LOG_PATH' => $serviceLog,
+                'RATE_LIMIT_STORAGE_PATH' => $dir, 'API_V1_CREDENTIAL_ATTEMPTS_PER_MINUTE' => '600',
+                'TRUSTED_PROXY_IPS' => '',
                 'DBHOST' => getenv('TEST_DB_HOST') ?: '127.0.0.1', 'DBPORT' => getenv('TEST_DB_PORT') ?: '3306',
             ]));
         wsAssert(is_resource($process), 'Не удалось запустить HTTP-сервер');
@@ -102,6 +104,11 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             wsAssert(in_array('Content-Type: application/json; charset=utf-8', $responseHeaders, true), 'Ожидался JSON');
             if (in_array($base, ['/api/v1/workspaces', '/api/v1/notes'], true)) {
                 wsAssert(in_array('Cache-Control: no-store, private', $responseHeaders, true), 'Внешний ответ не кешируется');
+            }
+            if ($status === 429) {
+                $retryHeaders = array_values(preg_grep('/^Retry-After: [0-9]+$/iD', $responseHeaders));
+                wsAssert(count($retryHeaders) === 1 && (int) substr($retryHeaders[0], strlen('Retry-After: ')) >= 1
+                    && (int) substr($retryHeaders[0], strlen('Retry-After: ')) <= 60, 'Неверный Retry-After');
             }
             return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         };
@@ -148,6 +155,225 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             } finally {
                 $pdo->exec("UPDATE users SET account_status='active' WHERE id=1");
             }
+            // Право на предметный объект не расширяется даже специальным ключом записи.
+            $archiveScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE;
+            $archiveOwner = $keys->issue(1, 'Архивирование владельцем', 1, $archiveScope);
+            $archiveOutsider = $keys->issue(4, 'Архивирование чужого пространства', 1, $archiveScope);
+            $archivePath = $roleWorkspace . '/archive';
+            $archiveInput = ['expected_version' => $metadata['version'], 'command_id' => 'http-archive-acl'];
+            $call(404, 'POST', $archivePath, payload: $archiveInput, bearer: $archiveOutsider['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', $archivePath, payload: $archiveInput, bearer: $archiveOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+
+            // Создание через Bearer использует ту же предметную команду и квитанцию, что и сессия.
+            $createScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE;
+            $createForm = ['name' => 'Создание пространства', 'days' => '1', 'scope' => $createScope];
+            $createOwner = $call(201, 'POST', '/', 1, $createForm, base: $keyBase, form: true)['created'];
+            wsAssert($createOwner['scope'] === $createScope, 'Неверная область ключа создания');
+            $createOther = $keys->issue(4, 'Создание другим владельцем', 1, $createScope);
+            $externalUid = bin2hex(random_bytes(16));
+            $externalCreate = ['uid' => $externalUid, 'name' => 'Создание через API', 'command_id' => 'http-external-create'];
+            $call(401, 'POST', '/', 1, $externalCreate, base: $external);
+            foreach ([$reader, $archiveOwner, $taskKey] as $wrongKey) {
+                $call(401, 'POST', '/', payload: $externalCreate, bearer: $wrongKey['token'], base: $external);
+            }
+            $call(422, 'POST', '/', payload: $externalCreate + ['owner_user_id' => 4],
+                bearer: $createOwner['token'], base: $external);
+            $call(422, 'POST', '/', payload: array_replace($externalCreate, ['uid' => 'invalid']),
+                bearer: $createOwner['token'], base: $external);
+            $call(422, 'POST', '/', payload: array_replace($externalCreate, ['name' => ' ']),
+                bearer: $createOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $createReceipt = ['api_version' => 'v1', 'success' => true, 'uid' => $externalUid, 'version' => 1];
+            wsAssert($call(201, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external)
+                === $createReceipt, 'Внешнее создание не вернуло квитанцию 201');
+            wsAssert($call(200, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external)
+                === $createReceipt + ['replayed' => true], 'Повтор создания должен возвращать 200');
+            $sessionReplay = $call(200, 'POST', '/', 1, $externalCreate);
+            wsAssert($sessionReplay === ['success' => true, 'uid' => $externalUid, 'version' => 1, 'replayed' => true],
+                'Сессионный и внешний маршруты не используют одну квитанцию');
+            $call(422, 'POST', '/', payload: array_replace($externalCreate, ['name' => 'Другое имя']),
+                bearer: $createOwner['token'], base: $external);
+            $call(409, 'POST', '/', payload: array_replace($externalCreate, ['command_id' => 'http-external-duplicate']),
+                bearer: $createOwner['token'], base: $external);
+            $call(404, 'POST', '/', payload: $externalCreate, bearer: $createOther['token'], base: $external);
+            $currentCreate = $call(200, 'GET', '/' . $externalUid, 1);
+            wsAssert($currentCreate['role'] === 'owner' && $currentCreate['version'] === 1
+                && $currentCreate['name'] === $externalCreate['name'], 'Создание изменило владельца, имя или версию');
+            $call(401, 'GET', '/' . $externalUid, bearer: $createOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $createAudit = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id");
+            $createAudit->execute([$createOwner['id'], $createScope]);
+            wsAssert(array_map('intval', $createAudit->fetchAll(PDO::FETCH_COLUMN)) === [422,422,422,403,201,200,422,409,403],
+                'Аудит создания');
+            $keys->revoke(1, $createOwner['id']);
+            $keys->revoke(4, $createOther['id']);
+            $call(401, 'POST', '/', payload: $externalCreate, bearer: $createOwner['token'], base: $external);
+
+            // Членство: сессионная и внешняя команды используют один предметный контракт.
+            $memberScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE;
+            $memberForm = ['name' => 'Управление участниками', 'days' => '1', 'scope' => $memberScope];
+            $memberOwner = $call(201, 'POST', '/', 1, $memberForm, base: $keyBase, form: true)['created'];
+            wsAssert($memberOwner['scope'] === $memberScope, 'Неверная область ключа членства');
+            $memberManager = $keys->issue(2, 'Руководитель', 1, $memberScope);
+            $memberViewer = $keys->issue(3, 'Наблюдатель', 1, $memberScope);
+            $memberOther = $keys->issue(4, 'Посторонний', 1, $memberScope);
+            $memberPath = '/' . $externalUid . '/members/2';
+            $memberInput = ['role' => 'manager', 'expected_version' => 1, 'command_id' => 'http-external-member'];
+            $call(401, 'PATCH', $memberPath, 1, $memberInput, base: $external);
+            foreach ([$reader, $archiveOwner, $taskKey] as $wrongKey) {
+                $call(401, 'PATCH', $memberPath, payload: $memberInput, bearer: $wrongKey['token'], base: $external);
+            }
+            $call(404, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOther['token'], base: $external);
+            $call(422, 'PATCH', $memberPath, payload: $memberInput + ['actor_id' => 2], bearer: $memberOwner['token'], base: $external);
+            $call(422, 'PATCH', $memberPath, payload: array_replace($memberInput, ['role' => 'owner']),
+                bearer: $memberOwner['token'], base: $external);
+            $call(422, 'PATCH', '/' . $externalUid . '/members/0', payload: $memberInput,
+                bearer: $memberOwner['token'], base: $external);
+            $call(403, 'PATCH', '/' . $externalUid . '/members/1', payload: $memberInput,
+                bearer: $memberOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $memberStale = array_replace($memberInput, ['expected_version' => 2, 'command_id' => 'http-member-stale']);
+            $memberConflict = ['api_version' => 'v1', 'success' => false, 'error' => 'version_conflict', 'current_version' => 1];
+            wsAssert($call(409, 'PATCH', $memberPath, payload: $memberStale, bearer: $memberOwner['token'], base: $external)
+                === $memberConflict, 'Конфликт членства');
+            wsAssert($call(409, 'PATCH', $memberPath, payload: $memberStale, bearer: $memberOwner['token'], base: $external)
+                === $memberConflict + ['replayed' => true], 'Повтор конфликта членства');
+            $memberReceipt = ['api_version' => 'v1', 'success' => true, 'uid' => $externalUid, 'version' => 2];
+            wsAssert($call(200, 'PATCH', $memberPath, payload: $memberInput, csrf: false,
+                bearer: $memberOwner['token'], base: $external) === $memberReceipt, 'Внешняя команда членства');
+            wsAssert($call(200, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOwner['token'], base: $external)
+                === $memberReceipt + ['replayed' => true], 'Повтор членства');
+            wsAssert($call(200, 'PATCH', $memberPath, 1, $memberInput)
+                === ['success' => true, 'uid' => $externalUid, 'version' => 2, 'replayed' => true],
+                'Сессионный и внешний маршруты не используют одну квитанцию членства');
+            $call(422, 'PATCH', $memberPath, payload: array_replace($memberInput, ['role' => 'viewer']),
+                bearer: $memberOwner['token'], base: $external);
+            $viewerPath = '/' . $externalUid . '/members/3';
+            $viewerInput = ['role' => 'viewer', 'expected_version' => 2, 'command_id' => 'http-member-viewer'];
+            $call(403, 'PATCH', $viewerPath, payload: array_replace($viewerInput, ['role' => 'manager']),
+                bearer: $memberManager['token'], base: $external);
+            $call(200, 'PATCH', $viewerPath, payload: $viewerInput, bearer: $memberManager['token'], base: $external);
+            $call(403, 'PATCH', $viewerPath, payload: ['role' => 'manager', 'expected_version' => 3, 'command_id' => 'http-member-promote'],
+                bearer: $memberViewer['token'], base: $external);
+            $call(200, 'PATCH', $viewerPath, payload: ['role' => null, 'expected_version' => 3, 'command_id' => 'http-member-remove'],
+                bearer: $memberOwner['token'], base: $external);
+            $call(404, 'PATCH', $viewerPath, payload: $viewerInput, bearer: $memberViewer['token'], base: $external);
+            $memberCurrent = $call(200, 'GET', '/' . $externalUid, 1);
+            wsAssert($memberCurrent['version'] === 4, 'Версия членства изменена повтором или отказом');
+            $call(401, 'GET', '/' . $externalUid, bearer: $memberOwner['token'], base: $external);
+            $memberAudit = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id");
+            $memberAudit->execute([$memberOwner['id'], $memberScope]);
+            wsAssert(array_map('intval', $memberAudit->fetchAll(PDO::FETCH_COLUMN)) === [422,422,422,403,403,409,409,200,200,422,200],
+                'Аудит членства');
+            foreach ([[1, $memberOwner], [2, $memberManager], [3, $memberViewer], [4, $memberOther]] as [$ownerId, $memberKey]) {
+                $keys->revoke($ownerId, $memberKey['id']);
+            }
+            $call(401, 'PATCH', $memberPath, payload: $memberInput, bearer: $memberOwner['token'], base: $external);
+
+            // Отдельное пространство: полный HTTP-цикл с обеими независимыми областями.
+            $cycleUid = bin2hex(random_bytes(16));
+            $cyclePath = '/' . $cycleUid;
+            $cycleArchive = $cyclePath . '/archive';
+            $cycleRestore = $cyclePath . '/restore-archive';
+            $restoreScope = ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE;
+            $restoreForm = ['name' => 'Восстановление пространства', 'days' => '1', 'scope' => $restoreScope];
+            $restoreOwner = $call(201, 'POST', '/', 1, $restoreForm, base: $keyBase, form: true)['created'];
+            wsAssert($restoreOwner['scope'] === $restoreScope, 'Неверная область ключа восстановления');
+            $restoreOther = $keys->issue(4, 'Чужое восстановление', 1, $restoreScope);
+            $call(201, 'POST', '/', 1, ['uid' => $cycleUid, 'name' => 'Внешний архив и восстановление',
+                'command_id' => 'http-cycle-create-' . $cycleUid]);
+            $archiveCommand = ['expected_version' => 1, 'command_id' => 'http-cycle-archive'];
+            $restoreCommand = ['expected_version' => 2, 'command_id' => 'http-cycle-restore'];
+            $call(401, 'POST', $cycleArchive, 1, $archiveCommand, base: $external);
+            $call(401, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $reader['token'], base: $external);
+            $call(401, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $restoreOwner['token'], base: $external);
+            $call(422, 'POST', $cycleArchive, payload: $archiveCommand + ['extra' => true], bearer: $archiveOwner['token'], base: $external);
+            $archiveStale = ['expected_version' => 2, 'command_id' => 'http-cycle-archive-stale'];
+            $conflict = ['api_version' => 'v1', 'success' => false, 'error' => 'version_conflict', 'current_version' => 1];
+            wsAssert($call(409, 'POST', $cycleArchive, payload: $archiveStale, bearer: $archiveOwner['token'], base: $external)
+                === $conflict, 'Конфликт архивирования');
+            wsAssert($call(409, 'POST', $cycleArchive, payload: $archiveStale, bearer: $archiveOwner['token'], base: $external)
+                === $conflict + ['replayed' => true], 'Повтор конфликта архивирования');
+            $receipt = ['api_version' => 'v1', 'success' => true, 'uid' => $cycleUid, 'state' => 'archived', 'version' => 2];
+            wsAssert($call(200, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $archiveOwner['token'], base: $external)
+                === $receipt, 'Архивирование через внешний API');
+            wsAssert($call(200, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $archiveOwner['token'], base: $external)
+                === $receipt + ['replayed' => true], 'Повтор архивирования');
+            $call(422, 'POST', $cycleArchive, payload: array_replace($archiveCommand, ['expected_version' => 2]),
+                bearer: $archiveOwner['token'], base: $external);
+            wsAssert($call(409, 'POST', $cycleArchive, payload: ['expected_version' => 2, 'command_id' => 'http-cycle-archive-again'],
+                bearer: $archiveOwner['token'], base: $external) === ['error' => 'state_conflict'], 'Повтор перехода в архив');
+            $call(401, 'GET', $cyclePath, bearer: $archiveOwner['token'], base: $external);
+
+            $call(401, 'POST', $cycleRestore, 1, $restoreCommand, base: $external);
+            foreach ([$reader, $archiveOwner, $taskKey] as $wrongKey) {
+                $call(401, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $wrongKey['token'], base: $external);
+            }
+            $call(404, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOther['token'], base: $external);
+            $call(422, 'POST', $cycleRestore, payload: $restoreCommand + ['extra' => true], bearer: $restoreOwner['token'], base: $external);
+            $pdo->exec("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id
+                WHERE rp.role_id=1 AND p.code='workspaces.use'");
+            try {
+                $call(403, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external);
+            } finally {
+                $pdo->exec("INSERT INTO role_permissions SELECT 1,id FROM permissions WHERE code='workspaces.use'");
+            }
+            $staleRestore = ['expected_version' => 1, 'command_id' => 'http-cycle-restore-stale'];
+            $restoreConflict = array_replace($conflict, ['current_version' => 2]);
+            wsAssert($call(409, 'POST', $cycleRestore, payload: $staleRestore, bearer: $restoreOwner['token'], base: $external)
+                === $restoreConflict, 'Конфликт версии восстановления');
+            wsAssert($call(409, 'POST', $cycleRestore, payload: $staleRestore, bearer: $restoreOwner['token'], base: $external)
+                === $restoreConflict + ['replayed' => true], 'Повтор конфликта восстановления');
+            $restored = array_replace($receipt, ['state' => 'active', 'version' => 3]);
+            wsAssert($call(200, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external)
+                === $restored, 'Восстановление через внешний API');
+            wsAssert($call(200, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external)
+                === $restored + ['replayed' => true], 'Повтор восстановления');
+            $call(422, 'POST', $cycleRestore, payload: array_replace($restoreCommand, ['expected_version' => 3]),
+                bearer: $restoreOwner['token'], base: $external);
+            wsAssert($call(409, 'POST', $cycleRestore, payload: ['expected_version' => 3, 'command_id' => 'http-cycle-restore-again'],
+                bearer: $restoreOwner['token'], base: $external) === ['error' => 'state_conflict'], 'Активный объект нельзя восстановить повторно');
+            $current = $call(200, 'GET', $cyclePath, 1);
+            wsAssert($current['state'] === 'active' && $current['version'] === 3, 'Изменение версии должно быть однократным');
+            $call(401, 'GET', $cyclePath, bearer: $restoreOwner['token'], base: $external);
+            $auditCycle = $pdo->prepare("SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id");
+            $auditCycle->execute([$archiveOwner['id'], $archiveScope]);
+            wsAssert(array_map('intval', $auditCycle->fetchAll(PDO::FETCH_COLUMN)) === [403,422,409,409,200,200,422,409],
+                'Аудит архивирования');
+            $auditCycle->execute([$restoreOwner['id'], $restoreScope]);
+            wsAssert(array_map('intval', $auditCycle->fetchAll(PDO::FETCH_COLUMN)) === [422,403,409,409,200,200,422,409],
+                'Аудит восстановления');
+            $keys->revoke(1, $restoreOwner['id']);
+            $keys->revoke(4, $restoreOther['id']);
+            $call(401, 'POST', $cycleRestore, payload: $restoreCommand, bearer: $restoreOwner['token'], base: $external);
+            $keys->revoke(4, $archiveOutsider['id']);
+            $keys->revoke(1, $archiveOwner['id']);
+            $call(401, 'POST', $cycleArchive, payload: $archiveCommand, bearer: $archiveOwner['token'], base: $external);
+
             $minute = (int) (floor(time() / 60) * 60);
             $bucket = $pdo->prepare("UPDATE task_api_rate_buckets SET requests=120 WHERE token_id=?");
             $bucket->execute([$reader['id']]);
@@ -158,19 +384,69 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
             $audit->execute([$reader['id']]);
             wsAssert(array_map('intval', $audit->fetchAll(PDO::FETCH_COLUMN)) === [200, 403, 429],
                 'В журнале только обращения ключа с отдельным действием Workspaces');
+            // Предел записи проверяется на каждом внешнем маршруте без ожидания смены минуты.
+            $quotaUid = bin2hex(random_bytes(16));
+            $quotaPath = '/' . $quotaUid;
+            $quotaCases = [
+                [$createScope, 'POST', '/', ['uid' => $quotaUid, 'name' => 'Проверка квоты',
+                    'command_id' => 'http-quota-create'], 201, ['version' => 1]],
+                [$archiveScope, 'POST', $quotaPath . '/archive', ['expected_version' => 1,
+                    'command_id' => 'http-quota-archive'], 200, ['state' => 'archived', 'version' => 2]],
+                [$restoreScope, 'POST', $quotaPath . '/restore-archive', ['expected_version' => 2,
+                    'command_id' => 'http-quota-restore'], 200, ['state' => 'active', 'version' => 3]],
+                [$memberScope, 'PATCH', $quotaPath . '/members/2', ['role' => 'viewer', 'expected_version' => 3,
+                    'command_id' => 'http-quota-member'], 200, ['version' => 4]],
+            ];
+            $seedQuota = $pdo->prepare('INSERT INTO task_api_rate_buckets(token_id,window_start,requests) VALUES (?,?,?)');
+            $quotaCounts = $pdo->prepare('SELECT requests FROM task_api_rate_buckets WHERE token_id=? ORDER BY requests');
+            $quotaAudit = $pdo->prepare('SELECT status_code FROM task_api_access_log WHERE token_id=? AND action=? ORDER BY id');
+            foreach ($quotaCases as [$scope, $method, $path, $payload, $status, $receiptFields]) {
+                $exhausted = $keys->issue(1, 'Исчерпанная квота ' . $scope, 1, $scope);
+                $independent = $keys->issue(1, 'Независимая квота ' . $scope, 1, $scope);
+                $window = intdiv(time(), 60) * 60;
+                // Два соседних окна исключают случайный переход минуты между HTTP-запросами.
+                foreach ([$window, $window + 60] as $start) {
+                    $date = gmdate('Y-m-d H:i:s', $start);
+                    $seedQuota->execute([$exhausted['id'], $date, 30]);
+                    $seedQuota->execute([$independent['id'], $date, 29]);
+                }
+                $denied = $call(429, $method, $path, payload: $payload, bearer: $exhausted['token'], base: $external);
+                wsAssert($denied === ['error' => 'rate_limited', 'message' => 'Превышен лимит обращений'],
+                    'Неверный ответ квоты записи: ' . $scope);
+                $accepted = $call($status, $method, $path, payload: $payload, bearer: $independent['token'], base: $external);
+                wsAssert($accepted === ['api_version' => 'v1', 'success' => true, 'uid' => $quotaUid] + $receiptFields,
+                    'Исчерпанный ключ изменил объект или независимый ключ не выполнил команду: ' . $scope);
+                foreach ([[$exhausted, [30, 30], 429], [$independent, [29, 30], $status]] as [$key, $counts, $code]) {
+                    $quotaCounts->execute([$key['id']]);
+                    wsAssert(array_map('intval', $quotaCounts->fetchAll(PDO::FETCH_COLUMN)) === $counts,
+                        'Неверный счётчик квоты: ' . $scope);
+                    $quotaAudit->execute([$key['id'], $scope]);
+                    wsAssert(array_map('intval', $quotaAudit->fetchAll(PDO::FETCH_COLUMN)) === [$code],
+                        'Неверный аудит квоты: ' . $scope);
+                    $keys->revoke(1, $key['id']);
+                }
+            }
+            $quotaCurrent = $call(200, 'GET', $quotaPath, 1);
+            wsAssert($quotaCurrent['version'] === 4 && $quotaCurrent['state'] === 'active',
+                'Отказы квоты изменили версию или состояние пространства');
+            echo "[OK] Квоты записи четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
+
             // Изолированная БД стенда: проверяем отказ каждого звена API и восстановление.
-            $diagnosticKey = $keys->issue(1, 'Ключ для проверки отказа БД', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
-            foreach (['task_api_tokens', 'task_api_rate_buckets', 'task_api_access_log'] as $table) {
+            $withoutTable = static function (string $table, callable $operation) use ($pdo, $prefix): void {
                 $active = $prefix . $table;
                 $offline = $active . '_offline';
                 $pdo->exec("RENAME TABLE `$active` TO `$offline`");
                 try {
-                    $failure = $call(503, 'GET', $roleWorkspace, bearer: $diagnosticKey['token'], base: $external);
-                    wsAssert($failure === ['error' => 'service_unavailable'],
-                        'При отказе БД не возвращаются данные или подробности исключения');
+                    wsAssert($operation() === ['error' => 'service_unavailable'],
+                        'При отказе БД не возвращаются данные или подробности исключения: ' . $table);
                 } finally {
                     $pdo->exec("RENAME TABLE `$offline` TO `$active`");
                 }
+            };
+            $diagnosticKey = $keys->issue(1, 'Ключ для проверки отказа БД', 1, ScopedApiTokenProvider::SCOPE_WORKSPACES_READ);
+            foreach (['task_api_tokens', 'task_api_rate_buckets', 'task_api_access_log'] as $table) {
+                $withoutTable($table, fn () => $call(503, 'GET', $roleWorkspace,
+                    bearer: $diagnosticKey['token'], base: $external));
             }
             $faultLog = (string) file_get_contents($serviceLog);
             $faults = array_filter(array_map(
@@ -181,6 +457,148 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
                 && !str_contains($faultLog, 'SQLSTATE'), 'Журнал отказов должен быть доступен без ключей и SQL-деталей');
             $call(200, 'GET', $roleWorkspace, bearer: $diagnosticKey['token'], base: $external);
             $keys->revoke(1, $diagnosticKey['id']);
+
+            // Запись: отказ ключа/квоты до команды, отказ аудита после фиксации квитанции.
+            $faultUid = bin2hex(random_bytes(16));
+            $faultWorkspace = $pdo->prepare('SELECT owner_user_id,version,lifecycle_state FROM project_workspaces WHERE uid=?');
+            $faultMembers = $pdo->prepare('SELECT user_id,role FROM project_workspace_members WHERE workspace_uid=? ORDER BY user_id');
+            $faultReceipt = $pdo->prepare("SELECT status,result_version,response_json FROM mutation_commands
+                WHERE actor_key='user:1' AND command_id=?");
+            $snapshot = static function () use ($faultUid, $faultWorkspace, $faultMembers): array {
+                $faultWorkspace->execute([$faultUid]);
+                $faultMembers->execute([$faultUid]);
+                return [$faultWorkspace->fetch(PDO::FETCH_ASSOC), $faultMembers->fetchAll(PDO::FETCH_ASSOC)];
+            };
+            $faultTokens = [];
+            $faultScopes = [];
+            foreach ($quotaCases as [$scope, $method, $path, $payload, $status, $receiptFields]) {
+                $path = str_replace($quotaUid, $faultUid, $path);
+                $payload['command_id'] = str_replace('http-quota-', 'http-fault-', $payload['command_id']);
+                if (isset($payload['uid'])) {
+                    $payload['uid'] = $faultUid;
+                    $payload['name'] = 'Проверка отказа БД';
+                }
+                $key = $keys->issue(1, 'Диагностика записи ' . $scope, 1, $scope);
+                $faultTokens[] = $key['token'];
+                // Сервисный журнал скрывает и технические строки, содержащие пароль окружения.
+                $loggedScope = $pass !== '' && str_contains($scope, $pass) ? '[redacted]' : $scope;
+                $faultScopes[$loggedScope] = ($faultScopes[$loggedScope] ?? 0) + 3;
+                $fail = fn () => $call(503, $method, $path, payload: $payload,
+                    bearer: $key['token'], base: $external);
+                $before = $snapshot();
+                foreach (['task_api_tokens', 'task_api_rate_buckets'] as $table) {
+                    $withoutTable($table, $fail);
+                    $faultReceipt->execute([$payload['command_id']]);
+                    wsAssert($faultReceipt->fetch(PDO::FETCH_ASSOC) === false && $snapshot() === $before,
+                        'Отказ до команды создал квитанцию или изменил объект: ' . $scope);
+                }
+                $withoutTable('task_api_access_log', $fail);
+                $expected = ['success' => true, 'uid' => $faultUid] + $receiptFields;
+                $faultReceipt->execute([$payload['command_id']]);
+                $saved = $faultReceipt->fetch(PDO::FETCH_ASSOC);
+                wsAssert(is_array($saved) && $saved['status'] === \Core\MutationCommandStore::STATUS_APPLIED
+                    && (int) $saved['result_version'] === $receiptFields['version']
+                    && json_decode($saved['response_json'], true, 512, JSON_THROW_ON_ERROR) == $expected,
+                    'При отказе аудита потеряна совершённая команда: ' . $scope);
+                $committed = $snapshot();
+                wsAssert(is_array($committed[0]) && (int) $committed[0]['owner_user_id'] === 1
+                    && (int) $committed[0]['version'] === $receiptFields['version']
+                    && $committed[0]['lifecycle_state'] === ($receiptFields['state'] ?? 'active'),
+                    'Неверное состояние после отказа аудита: ' . $scope);
+                if ($scope === $memberScope) {
+                    wsAssert(count($committed[1]) === 1 && (int) $committed[1][0]['user_id'] === 2
+                        && $committed[1][0]['role'] === 'viewer', 'Членство не зафиксировано при отказе аудита');
+                }
+                $retry = $call(200, $method, $path, payload: $payload, bearer: $key['token'], base: $external);
+                wsAssert($retry == (['api_version' => 'v1'] + $expected + ['replayed' => true])
+                    && $snapshot() === $committed, 'Повтор после 503 изменил уже совершённую команду: ' . $scope);
+                $faultReceipt->execute([$payload['command_id']]);
+                wsAssert($faultReceipt->fetch(PDO::FETCH_ASSOC) === $saved, 'Повтор изменил сохранённую квитанцию: ' . $scope);
+                $quotaAudit->execute([$key['id'], $scope]);
+                wsAssert(array_map('intval', $quotaAudit->fetchAll(PDO::FETCH_COLUMN)) === [200],
+                    'После восстановления аудит должен содержать один успешный повтор: ' . $scope);
+                $keys->revoke(1, $key['id']);
+            }
+            $faultLog = (string) file_get_contents($serviceLog);
+            $commandFaults = array_filter(array_map(
+                static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR),
+                explode("\n", trim($faultLog))
+            ), static fn (array $entry): bool => $entry['event'] === 'api.scoped_command.database_unavailable');
+            $actualScopes = [];
+            foreach ($commandFaults as $entry) {
+                $scope = $entry['context']['scope'] ?? '';
+                $actualScopes[$scope] = ($actualScopes[$scope] ?? 0) + 1;
+                wsAssert($entry['component'] === 'scoped-api-command', 'Неверный компонент диагностики записи');
+            }
+            wsAssert($actualScopes == $faultScopes,
+                'Неверное распределение диагностических событий по областям с учётом маскировки');
+            wsAssert(!str_contains($faultLog, 'SQLSTATE'), 'SQL-детали попали в журнал диагностики');
+            foreach ($faultTokens as $secret) {
+                wsAssert(!str_contains($faultLog, $secret), 'Секрет ключа попал в журнал диагностики');
+            }
+            echo "[OK] Отказ БД и безопасный повтор четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
+
+            // Общий бюджет предъявления ключей действует до проверки токена и не зависит от маршрута.
+            $credentialFiles = glob($dir . '/rate-limit/api-v1-credential-*.json') ?: [];
+            wsAssert(count($credentialFiles) === 1, 'Маршруты должны использовать единый счётчик клиента');
+            $credentialFile = $credentialFiles[0];
+            // Оставляем четыре обращения из 600; штатный HTTP-ограничитель расходует остаток.
+            wsAssert(file_put_contents($credentialFile, json_encode(['started_at' => time(), 'count' => 596],
+                JSON_THROW_ON_ERROR), LOCK_EX) !== false, 'Не удалось подготовить границу общего бюджета');
+            $probeUid = bin2hex(random_bytes(16));
+            $probeSnapshot = $snapshot();
+            $probeQuota = $pdo->prepare('SELECT COUNT(*) FROM task_api_rate_buckets WHERE token_id=?');
+            $probeKeys = [];
+            try {
+                foreach ($quotaCases as [$scope, $method, $path, $payload]) {
+                    $path = str_replace($quotaUid, $faultUid, $path);
+                    $payload['command_id'] = str_replace('http-quota-', 'http-credential-', $payload['command_id']);
+                    if (isset($payload['uid'])) {
+                        $payload['uid'] = $probeUid;
+                    } else {
+                        $payload['expected_version'] = 4;
+                    }
+                    $key = $keys->issue(1, 'Контроль общего бюджета ' . $scope, 1, $scope);
+                    $probeKeys[] = [$key, $scope, $method, $path, $payload];
+                    $invalid = $call(401, $method, $path, payload: $payload,
+                        bearer: 'ntk1_' . bin2hex(random_bytes(32)), base: $external);
+                    wsAssert($invalid === ['error' => 'invalid_token'], 'Неверный ответ до исчерпания общего бюджета: ' . $scope);
+                }
+                // Даже недоступность таблицы ключей не меняет 429: отказ происходит до авторизации.
+                $active = $prefix . 'task_api_tokens';
+                $offline = $active . '_offline';
+                $pdo->exec("RENAME TABLE `$active` TO `$offline`");
+                try {
+                    foreach ($probeKeys as [$key, $scope, $method, $path, $payload]) {
+                        $blocked = $call(429, $method, $path, payload: $payload, bearer: $key['token'], base: $external);
+                        wsAssert($blocked === ['error' => 'rate_limited'], 'Общий бюджет обходится сменой маршрута: ' . $scope);
+                    }
+                } finally {
+                    $pdo->exec("RENAME TABLE `$offline` TO `$active`");
+                }
+                foreach ($probeKeys as [$key, $scope, $method, $path, $payload]) {
+                    $probeQuota->execute([$key['id']]);
+                    wsAssert((int) $probeQuota->fetchColumn() === 0, 'Общий отказ расходует личную квоту: ' . $scope);
+                    $quotaAudit->execute([$key['id'], $scope]);
+                    wsAssert($quotaAudit->fetchAll(PDO::FETCH_COLUMN) === [], 'Отклонение до авторизации попало в аудит ключа');
+                    $faultReceipt->execute([$payload['command_id']]);
+                    wsAssert($faultReceipt->fetch(PDO::FETCH_ASSOC) === false, 'Отклонение создало квитанцию: ' . $scope);
+                }
+                $probeState = json_decode((string) file_get_contents($credentialFile), true, 512, JSON_THROW_ON_ERROR);
+                wsAssert($probeState['count'] === 604
+                    && count(glob($dir . '/rate-limit/api-v1-credential-*.json') ?: []) === 1,
+                    'Обращения четырёх маршрутов не расходуют единый бюджет');
+                $faultWorkspace->execute([$probeUid]);
+                wsAssert($faultWorkspace->fetch(PDO::FETCH_ASSOC) === false && $snapshot() === $probeSnapshot,
+                    'Отклонение до авторизации изменило рабочие пространства');
+            } finally {
+                foreach ($probeKeys as [$key]) {
+                    $keys->revoke(1, $key['id']);
+                }
+                // Другие сценарии не должны наследовать искусственно исчерпанный бюджет.
+                unlink($credentialFile);
+            }
+            echo "[OK] Общий бюджет предъявления ключей четырёх внешних команд Workspaces; DBPREFIX=$prefix\n";
 
             $keys->revoke(1, $reader['id']);
             $call(401, 'GET', $roleWorkspace, bearer: $reader['token'], base: $external);
@@ -456,6 +874,10 @@ function wsHttp(string $name, string $user, string $pass, string $prefix, Prefix
         if (is_resource($process)) {
             proc_terminate($process);
             proc_close($process);
+        }
+        if (is_dir($dir . '/rate-limit')) {
+            foreach (glob($dir . '/rate-limit/*') ?: [] as $file) unlink($file);
+            rmdir($dir . '/rate-limit');
         }
         foreach (glob($dir . '/*') ?: [] as $file) unlink($file);
         rmdir($dir);
@@ -1325,6 +1747,8 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM tasks') === 1,'Снятие связи удалило исходную задачу');
         $pdo->exec('UPDATE tasks SET is_deleted=0');
         $linked->changeResourceLink(1,$uid,'task',$taskUid,true,9,'archive-link-attach');
+        wsDenied(fn() => $linked->changeArchiveState(2,$uid,true,10,'archive-denied-member'));
+        wsDenied(fn() => $linked->changeArchiveState(4,$uid,true,10,'archive-denied-viewer'));
         $linked->changeArchiveState(1,$uid,true,10,'archive-linked-space');
         wsAssert(count($linked->resourceLinks(1,$uid)) === 1 && $linked->resourceLinks(2,$uid) === [],
             'Архив не скрывает разрешённую связь и не расширяет права исходной задачи');
@@ -1332,6 +1756,8 @@ foreach (['', 'test_'] as $prefix) {
             $linked->changeResourceLink(1,$uid,'task',$taskUid,false,11,'archive-link-denied');
             throw new RuntimeException('Архив позволил изменить связь');
         } catch (DomainException $error) { wsAssert($error->getCode() === 409,'Изменение связи в архиве закрыто'); }
+        wsDenied(fn() => $linked->changeArchiveState(2,$uid,false,11,'restore-denied-member'));
+        wsDenied(fn() => $linked->changeArchiveState(4,$uid,false,11,'restore-denied-viewer'));
         $linked->changeArchiveState(1,$uid,false,11,'archive-linked-restore');
         $pdo->exec('UPDATE tasks SET is_deleted=1');
         wsAssert($linked->resourceLinks(1,$uid) === [],'После восстановления исходное право проверено заново');

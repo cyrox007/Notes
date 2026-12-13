@@ -120,4 +120,76 @@ foreach ([
     );
 }
 
+$rcBuilder = file_get_contents($root . '/tools/release/build-rc-package.py');
+hostingPackageAssert(is_string($rcBuilder), 'local RC builder is missing');
+foreach (['manifest.webmanifest', 'service-worker.js',
+    'docs/OPERATIONS.md', 'docs/ADMIN_BACKUP_RESTORE.md', 'docs/updates/1.2-notification-one-time-actions.md',
+    'docs/updates/1.2-tasks-notification-e2e-acceptance.md'] as $pwaFile) {
+    hostingPackageAssert(
+        str_contains($rcBuilder, "'" . $pwaFile . "'"),
+        "RC allowlist must include {$pwaFile}"
+    );
+}
+foreach ([
+    'manifest.webmanifest',
+    'service-worker.js',
+    'docs/OPERATIONS.md',
+    'docs/updates/1.2-notification-one-time-actions.md',
+    'docs/updates/1.2-tasks-notification-e2e-acceptance.md',
+    'bin/notifications_worker.php',
+    'app/services/notifications/NotificationDeliveryRuntime.php',
+    'app/services/notifications/NotificationActionTokenStore.php',
+    'modules/tasks/views/notification-confirm.php',
+    'modules/tasks/assets/notification-action-preview.js',
+    'database/migrations/20261021_notification_action_tokens.sql',
+    'database/migrations/20261201_notification_sms_quota.sql',
+] as $notificationFile) {
+    hostingPackageAssert(
+        is_file($root . '/' . $notificationFile)
+            && str_contains($workflow, 'test -f "$ROOT/' . $notificationFile . '"')
+            && str_contains($workflow, "grep -F '" . $notificationFile . "'"),
+        "notification package must contain and inspect {$notificationFile}"
+    );
+}
+
+foreach ([
+    'docs/ADMIN_BACKUP_RESTORE.md',
+    'modules/admin/controllers/AdminBackupController.php',
+    'modules/admin/services/RoleManagementService.php',
+    'modules/admin/views/backups.php',
+    'modules/admin/views/notifications.php',
+    'modules/admin/assets/style.css',
+    'modules/admin/assets/admin-updates.js',
+    'assets/js/navigation.js',
+    'assets/js/update-web-runner.js',
+    'bin/recover-admin-backup.php',
+] as $adminFile) {
+    hostingPackageAssert(
+        is_file($root . '/' . $adminFile)
+            && str_contains($workflow, 'test -f "$ROOT/' . $adminFile . '"')
+            && str_contains($workflow, "grep -F '" . $adminFile . "'"),
+        "Пакет администрирования должен содержать и проверять {$adminFile}"
+    );
+}
+
+foreach ([
+    'core/ScopedApiRead.php',
+    'app/middlewares/ApiCredentialRateLimit.php',
+    'modules/workspaces/controllers/WorkspaceApiController.php',
+    'modules/workspaces/WorkspaceRuntimeProvider.php',
+    'modules/tasks/services/TaskApiTokenService.php',
+    'docs/api/openapi-v1.json',
+    'docs/api/tasks-v1-read.md',
+    'docs/OPERATIONS.md',
+] as $file) {
+    hostingPackageAssert(is_file($root . '/' . $file) && str_contains($workflow, $file),
+        'Не проверяется файл публичного API в пакете: ' . $file);
+    if (str_starts_with($file, 'docs/')) {
+        hostingPackageAssert(str_contains($rcBuilder, "'" . $file . "'"),
+            'RC-сборщик не включает документацию API: ' . $file);
+    }
+}
+hostingPackageAssert(str_contains($workflow, 'unzip -p "$BUNDLE" "${BUNDLE_NAME%.zip}/$file" | cmp - "$file"'),
+    'Содержимое файлов API должно совпадать с исходниками кандидата');
+
 fwrite(STDOUT, "[OK] hosting package source contract\n");

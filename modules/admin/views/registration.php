@@ -57,7 +57,10 @@ ob_start();
         <div class="admin-panel-card__header">
             <div><span class="admin-panel-card__kicker">Политика доступа</span><h2>Режим регистрации</h2><p>По умолчанию регистрация закрыта. Изменение режима не влияет на уже созданные аккаунты.</p></div>
         </div>
-        <form action="<?= $view->e($view->route('admin_registration_mode')) ?>" method="post" class="custom-fields-form">
+        <form action="<?= $view->e($view->route('admin_registration_mode')) ?>" method="post" class="custom-fields-form"
+              data-confirm-message="Применить выбранный режим для всей установки? При свободной регистрации посетители смогут создавать аккаунты без инвайта. Уже созданные аккаунты сохранятся."
+              data-confirm-title="Изменение режима регистрации"
+              data-confirm-text="Сохранить режим">
             <?= $view->csrfInput() ?>
             <div class="custom-field__control">
                 <label for="registration_mode">Режим</label>
@@ -108,7 +111,10 @@ ob_start();
                             <td data-label="Статус"><?= $view->e($statusLabels[$status] ?? 'Исчерпан') ?></td>
                             <td data-label="Действие">
                                 <?php if ($status === 'active'): ?>
-                                    <form action="<?= $view->e($view->route('admin_registration_invite_revoke')) ?>" method="post">
+                                    <form action="<?= $view->e($view->route('admin_registration_invite_revoke')) ?>" method="post"
+                                          data-confirm-message="После отзыва этот код больше не позволит зарегистрироваться. Уже созданные аккаунты сохранятся."
+                                          data-confirm-title="Отзыв инвайта"
+                                          data-confirm-text="Отозвать">
                                         <?= $view->csrfInput() ?>
                                         <input type="hidden" name="invite_id" value="<?= $view->e($invite['id'] ?? '') ?>">
                                         <button type="submit" class="admin-action admin-action--danger">Отозвать</button>

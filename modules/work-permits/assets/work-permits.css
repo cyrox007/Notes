@@ -40,7 +40,8 @@
 .wp-journal__crew legend{font-weight:700;padding:0 6px}
 .wp-journal__crew p{grid-column:1/-1;margin:0 0 4px}
 .wp-journal__crew label{display:grid;gap:6px}
-.wp-journal__crew [multiple]{min-height:130px}
+.wp-journal__crew-roles{display:grid;gap:10px;min-width:0}
+.wp-journal__crew [multiple]{min-height:210px}
 .wp-journal__actions{display:flex;gap:10px;flex-wrap:wrap}
 .wp-journal__actions button:nth-child(2){background:transparent;color:inherit}
 @media(max-width:650px){.wp-journal__crew{grid-template-columns:1fr}}
@@ -140,7 +141,7 @@
     color: #fff;
 }
 .wp-journal[data-wp-section="documents"] > :is([data-wp-management], [data-wp-admin], [data-wp-template-admin]),
-.wp-journal[data-wp-section="journal"] > :is([data-wp-personal], [data-wp-create-panel], [data-wp-editor], [data-wp-admin], [data-wp-template-admin]),
+.wp-journal[data-wp-section="journal"] > :is([data-wp-personal], [data-wp-create-panel], [data-wp-editor]:not([data-wp-from-copy]), [data-wp-admin], [data-wp-template-admin]),
 .wp-journal[data-wp-section="references"] > section:not([data-wp-admin]):not([data-wp-template-admin]) {
     display: none !important;
 }

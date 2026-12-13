@@ -91,15 +91,20 @@ window.wspace.page.register('modules/notes/assets/notes-list.js', (pageScope) =>
             let deleted = false;
 
             try {
-                const response = await pageScope.fetch(form.action, {
-                    method: (form.method || 'post').toUpperCase(),
-                    credentials: 'same-origin',
-                    body: new FormData(form),
-                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
-                });
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-                const html = await response.text();
+                let response;
+                let html;
+                try {
+                    response = await pageScope.fetch(form.action, {
+                        method: (form.method || 'post').toUpperCase(),
+                        credentials: 'same-origin',
+                        body: new FormData(form),
+                        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    });
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    html = await response.text();
+                } catch (cause) {
+                    throw new Error('Не удалось удалить заметку. Проверьте подключение и повторите попытку.', { cause });
+                }
                 const restoreFocus = canRestoreFocus();
                 replaceNotesContent(html, response.url || window.location.href, deletedAction);
                 deleted = true;

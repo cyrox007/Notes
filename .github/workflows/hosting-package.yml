@@ -184,6 +184,28 @@ jobs:
           test -f "$ROOT/core/UpdateReadiness.php"
           test -f "$ROOT/core/UpdateArtifactCleaner.php"
           test -f "$ROOT/database/migrations/manifest.json"
+          test -f "$ROOT/manifest.webmanifest"
+          test -f "$ROOT/service-worker.js"
+          test -f "$ROOT/docs/OPERATIONS.md"
+          test -f "$ROOT/docs/ADMIN_BACKUP_RESTORE.md"
+          test -f "$ROOT/modules/admin/controllers/AdminBackupController.php"
+          test -f "$ROOT/modules/admin/services/RoleManagementService.php"
+          test -f "$ROOT/modules/admin/views/backups.php"
+          test -f "$ROOT/modules/admin/views/notifications.php"
+          test -f "$ROOT/modules/admin/assets/style.css"
+          test -f "$ROOT/modules/admin/assets/admin-updates.js"
+          test -f "$ROOT/assets/js/navigation.js"
+          test -f "$ROOT/assets/js/update-web-runner.js"
+          test -f "$ROOT/bin/recover-admin-backup.php"
+          test -f "$ROOT/docs/updates/1.2-notification-one-time-actions.md"
+          test -f "$ROOT/docs/updates/1.2-tasks-notification-e2e-acceptance.md"
+          test -f "$ROOT/bin/notifications_worker.php"
+          test -f "$ROOT/app/services/notifications/NotificationDeliveryRuntime.php"
+          test -f "$ROOT/app/services/notifications/NotificationActionTokenStore.php"
+          test -f "$ROOT/modules/tasks/views/notification-confirm.php"
+          test -f "$ROOT/modules/tasks/assets/notification-action-preview.js"
+          test -f "$ROOT/database/migrations/20261021_notification_action_tokens.sql"
+          test -f "$ROOT/database/migrations/20261201_notification_sms_quota.sql"
           test -f "$ROOT/assets/css/workspace.css"
           test -f "$ROOT/assets/img/workspace-brand-mark.svg"
           test -f "$ROOT/assets/img/workspace-brand-lockup.svg"
@@ -204,6 +226,10 @@ jobs:
           node tools/install-messenger-e2ee-sdk.mjs --verify "$SDK_CHECK/$SDK_PATH"
           unzip -l "$BUNDLE" | grep -F 'install.php'
           unzip -l "$BUNDLE" | grep -F 'core/NativeViewRenderer.php'
+          # Сверяем публичный API и документацию с исходниками кандидата.
+          for file in core/ScopedApiRead.php app/middlewares/ApiCredentialRateLimit.php modules/workspaces/controllers/WorkspaceApiController.php modules/workspaces/WorkspaceRuntimeProvider.php modules/tasks/services/TaskApiTokenService.php docs/api/openapi-v1.json docs/api/tasks-v1-read.md docs/OPERATIONS.md; do
+            unzip -p "$BUNDLE" "${BUNDLE_NAME%.zip}/$file" | cmp - "$file"
+          done
           unzip -l "$BUNDLE" | grep -F 'modules/messenger/socket/NativeMessengerServer.php'
           if unzip -l "$BUNDLE" | grep -Fq 'app/socket/NativeMessengerServer.php'; then
             echo 'Bundle contains obsolete pre-isolation Messenger socket path' >&2
@@ -249,6 +275,28 @@ jobs:
           unzip -l "$BUNDLE" | grep -F 'core/UpdateReadiness.php'
           unzip -l "$BUNDLE" | grep -F 'core/UpdateArtifactCleaner.php'
           unzip -l "$BUNDLE" | grep -F 'database/migrations/manifest.json'
+          unzip -l "$BUNDLE" | grep -F 'manifest.webmanifest'
+          unzip -l "$BUNDLE" | grep -F 'service-worker.js'
+          unzip -l "$BUNDLE" | grep -F 'docs/OPERATIONS.md'
+          unzip -l "$BUNDLE" | grep -F 'docs/ADMIN_BACKUP_RESTORE.md'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/controllers/AdminBackupController.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/services/RoleManagementService.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/views/backups.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/views/notifications.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/assets/style.css'
+          unzip -l "$BUNDLE" | grep -F 'modules/admin/assets/admin-updates.js'
+          unzip -l "$BUNDLE" | grep -F 'assets/js/navigation.js'
+          unzip -l "$BUNDLE" | grep -F 'assets/js/update-web-runner.js'
+          unzip -l "$BUNDLE" | grep -F 'bin/recover-admin-backup.php'
+          unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-notification-one-time-actions.md'
+          unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-tasks-notification-e2e-acceptance.md'
+          unzip -l "$BUNDLE" | grep -F 'bin/notifications_worker.php'
+          unzip -l "$BUNDLE" | grep -F 'app/services/notifications/NotificationDeliveryRuntime.php'
+          unzip -l "$BUNDLE" | grep -F 'app/services/notifications/NotificationActionTokenStore.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/tasks/views/notification-confirm.php'
+          unzip -l "$BUNDLE" | grep -F 'modules/tasks/assets/notification-action-preview.js'
+          unzip -l "$BUNDLE" | grep -F 'database/migrations/20261021_notification_action_tokens.sql'
+          unzip -l "$BUNDLE" | grep -F 'database/migrations/20261201_notification_sms_quota.sql'
           unzip -l "$BUNDLE" | grep -F 'assets/css/workspace.css'
           unzip -l "$BUNDLE" | grep -F 'assets/img/workspace-brand-mark.svg'
           unzip -l "$BUNDLE" | grep -F 'assets/img/workspace-brand-lockup.svg'

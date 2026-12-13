@@ -239,4 +239,21 @@ preservationAssert(
     'Байты контрольного файла изменились'
 );
 
+if ($mode === 'verify' && getenv('UPGRADE_TRANSITION') === 'real') {
+    // Только больший контрольный объект из двух одноразовых профилей С12.
+    $drill = '/tmp/workspace-1200-1300';
+    preservationAssert($privateRoot === $drill . '/private', 'Ожидался каталог стенда С12');
+    $largeFile = $privateRoot . '/file_manager/e2e-large-store.bin';
+    $reference = $drill . '/large-store.sha256';
+    preservationAssert(is_file($reference), 'Нет исходной контрольной суммы крупного файла');
+    $expected = trim((string) file_get_contents($reference));
+    preservationAssert(preg_match('/\A[a-f0-9]{64}\z/', $expected) === 1, 'Неверная исходная контрольная сумма');
+    preservationAssert(
+        is_file($largeFile) && !is_link($largeFile) && filesize($largeFile) === 335544320,
+        'Крупный файл отсутствует или изменил размер'
+    );
+    preservationAssert(hash_file('sha256', $largeFile) === $expected, 'Байты крупного файла изменились');
+    fwrite(STDOUT, "[OK] сохранены 320 МиБ в private storage\n");
+}
+
 fwrite(STDOUT, "[OK] пользовательские данные и private storage сохранены\n");

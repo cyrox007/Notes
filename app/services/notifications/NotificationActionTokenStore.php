@@ -55,16 +55,16 @@ final class NotificationActionTokenStore
     /** Выдача внешней ссылки только для актуальной личной задачи. */
     public function issueForTask(int $userId, int $notificationId, string $uid): ?string
     {
-        $version = $this->db->fetchValue(
-            "SELECT version FROM tasks
-             WHERE uid = :uid AND user_id = :user AND is_deleted = 0
-               AND archived_at IS NULL AND status NOT IN ('completed', 'cancelled') LIMIT 1",
-            [':uid' => $uid, ':user' => $userId]
-        );
-        if ($version === null || (int) $version < 1) {
+        $root = dirname(__DIR__, 3);
+        require_once $root . '/app/services/PermissionService.php';
+        require_once $root . '/modules/tasks/services/TaskNotificationActionService.php';
+        try {
+            $version = (new \App\Services\Tasks\TaskNotificationActionService($this->db))
+                ->personalVersionForDelivery($userId, $notificationId, $uid);
+        } catch (DomainException) {
             return null;
         }
-        return $this->issue($userId, $notificationId, self::TASK_ACTIONS, (int) $version);
+        return $version === null ? null : $this->issue($userId, $notificationId, self::TASK_ACTIONS, $version);
     }
 
     /** Командная область выдаётся только после проверки штатным сервисом Tasks. */

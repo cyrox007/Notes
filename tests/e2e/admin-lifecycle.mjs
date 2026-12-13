@@ -78,8 +78,23 @@ try {
   instrument(page);
   await login(page);
 
+  const desktopViewport = page.viewportSize();
+  // Проверяем открытие на узком экране, а не промежуточную анимацию сдвига боковой панели.
+  await page.setViewportSize({ width: 320, height: 780 });
   const adminResponse = await page.goto(`${baseUrl}/admin/`, { waitUntil: 'domcontentloaded' });
   if (!adminResponse || adminResponse.status() !== 200) throw new Error(`Admin page returned ${adminResponse?.status()}`);
+
+  const narrowLayout = await page.locator('.admin-page').evaluate((admin) => ({
+    noPageOverflow: document.documentElement.scrollWidth <= innerWidth,
+    linksFit: [...admin.querySelectorAll('.admin-page__hero > a, :scope > p > a')].every((link) => {
+      const bounds = link.getBoundingClientRect();
+      return bounds.left >= 0 && bounds.right <= innerWidth;
+    }),
+  }));
+  if (!narrowLayout.linksFit || !narrowLayout.noPageOverflow) {
+    throw new Error('Верхние ссылки растягивают админпанель на ширине 320 px');
+  }
+  await page.setViewportSize(desktopViewport);
 
   // Admin owns its user-list controls server-side; generic findability JS must not build this surface.
   await page.locator('.admin-toolbar').waitFor({ state: 'visible', timeout: 10000 });
@@ -135,6 +150,7 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   try {
     const form = targetRow(page).locator('form[action*="/roles/assign"]');
+    const credential = form.getByLabel('Текущий пароль', { exact: true });
     const apply = form.getByRole('button', { name: 'Применить', exact: true });
     const dialog = page.locator('.wspace-dialog').filter({ hasText: 'Изменение ролей' });
     const isAssignment = (request) => request.method() === 'POST'
@@ -143,6 +159,7 @@ try {
     const onAssignment = (request) => { if (isAssignment(request)) assignmentPosts.push(request); };
     page.on('request', onAssignment);
     try {
+      await credential.fill(password);
       await apply.focus();
       await page.keyboard.press('Enter');
       const namedDialog = page.getByRole('dialog', { name: 'Изменение ролей', exact: true });
@@ -161,6 +178,8 @@ try {
         throw new Error('Фокус не вернулся к кнопке назначения ролей');
       }
       if (assignmentPosts.length !== 0) throw new Error('Отмена отправила изменение ролей');
+      if (await credential.inputValue() !== '') throw new Error('Пароль остался после отмены');
+      await credential.fill(password);
       await apply.click();
       const request = page.waitForResponse((response) => isAssignment(response.request()));
       await dialog.getByRole('button', { name: 'Применить роли', exact: true }).click();
@@ -172,6 +191,136 @@ try {
       if (assignmentPosts.length !== 1) throw new Error('Назначение ролей отправлено повторно');
     } finally {
       page.off('request', onAssignment);
+    }
+  } finally {
+    await page.setViewportSize(initialViewport);
+  }
+
+  // Удаляем только созданную тестом прикладную роль; не используем назначенную роль.
+  const roleCode = 'e2e-delete-' + Date.now();
+  await page.locator('#role_code').fill(roleCode);
+  await page.locator('#role_name').fill('Одноразовая роль браузерного теста');
+  await page.getByRole('button', { name: 'Создать роль', exact: true }).click();
+  const deletionForm = page.locator('.admin-panel-card').filter({
+    has: page.getByRole('heading', { name: new RegExp('@' + roleCode + '$') }),
+  }).locator('form[action*="/roles/delete"]');
+  await deletionForm.waitFor({ state: 'visible' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  try {
+    const roleCard = page.locator('.admin-panel-card').filter({
+      has: page.getByRole('heading', { name: new RegExp('@' + roleCode + '$') }),
+    });
+    const quotaName = 'policies[files][max_file_bytes]';
+    const quota = roleCard.locator(`[name="${quotaName}"]`);
+    const rolePermission = roleCard.locator('[name="permission_codes[]"][value="files.use"]');
+    for (const change of [
+      {
+        path: '/roles/policies', title: 'Изменение ограничений роли', button: 'Сохранить ограничения',
+        message: 'Ограничения модулей сохранены', payload: { [quotaName]: '4096' },
+        read: () => quota.inputValue(), edit: () => quota.fill('4096'), value: '4096',
+      },
+      {
+        path: '/roles/update', title: 'Изменение разрешений роли', button: 'Сохранить разрешения',
+        message: 'Роль и разрешения сохранены',
+        payload: { name: 'Одноразовая роль браузерного теста', 'permission_codes[]': 'files.use' },
+        read: () => rolePermission.isChecked(), edit: () => rolePermission.check(), value: true,
+      },
+    ]) {
+      const form = roleCard.locator(`form[action*="${change.path}"]`);
+      const action = new URL(await form.getAttribute('action'), page.url()).href;
+      const credential = form.getByLabel('Текущий пароль', { exact: true });
+      const original = await change.read();
+      if (original === change.value) throw new Error('В тестовой роли изменение уже применено');
+      const data = {
+        csrf_token: await form.locator('[name="csrf_token"]').inputValue(),
+        role_id: await form.locator('[name="role_id"]').inputValue(),
+        ...change.payload,
+      };
+      for (const [extra, expected] of [[{}, 422], [{ current_password: 'Не пароль тестовой учётной записи' }, 403]]) {
+        const result = await page.request.post(action, {
+          headers: { 'X-Requested-With': 'XMLHttpRequest' }, form: { ...data, ...extra },
+        });
+        if (result.status() !== expected) throw new Error(change.title + ': неверный ответ без подходящего пароля');
+      }
+      await page.reload();
+      if (await change.read() !== original) throw new Error(change.title + ': отклонённый запрос изменил роль');
+
+      const save = form.getByRole('button', { name: change.button, exact: true });
+      const confirm = page.getByRole('dialog', { name: change.title, exact: true });
+      const isChange = (request) => request.method() === 'POST' && request.url() === action;
+      const posts = [];
+      const observeChange = (request) => { if (isChange(request)) posts.push(request); };
+      page.on('request', observeChange);
+      try {
+        await page.evaluate(() => { window.roleEditDocument = true; });
+        await change.edit();
+        await credential.fill(password);
+        await save.click();
+        await confirm.waitFor({ state: 'visible' });
+        await page.keyboard.press('Escape');
+        await confirm.waitFor({ state: 'hidden' });
+        if (posts.length || await credential.inputValue() !== '' || await change.read() !== change.value) {
+          throw new Error(change.title + ': отмена отправила запрос, оставила пароль или потеряла правку');
+        }
+        await credential.fill(password);
+        await save.click();
+        const saved = page.waitForResponse((response) => isChange(response.request()));
+        await confirm.getByRole('button', { name: change.button, exact: true }).click();
+        const response = await saved;
+        if (!response.ok() && ![302, 303].includes(response.status())) {
+          throw new Error(change.title + ': не сохранилось, HTTP ' + response.status());
+        }
+        await page.getByText(change.message, { exact: true }).waitFor({ state: 'visible' });
+        if (posts.length !== 1 || !await page.evaluate(() => window.roleEditDocument)) {
+          throw new Error(change.title + ': повторный POST или перезагрузка страницы');
+        }
+        await page.reload();
+        if (await change.read() !== change.value) throw new Error(change.title + ': результат не сохранился');
+      } finally {
+        page.off('request', observeChange);
+      }
+    }
+
+    const endpoint = new URL(await deletionForm.getAttribute('action'), page.url()).href;
+    const input = deletionForm.getByLabel('Текущий пароль', { exact: true });
+    const csrf = await deletionForm.locator('[name="csrf_token"]').inputValue();
+    const id = await deletionForm.locator('[name="role_id"]').inputValue();
+    const headers = { 'X-Requested-With': 'XMLHttpRequest' };
+    const missing = await page.request.post(endpoint, { headers, form: { csrf_token: csrf, role_id: id } });
+    if (missing.status() !== 422) throw new Error('Без пароля удаление роли должно отклоняться');
+    const invalid = await page.request.post(endpoint, {
+      headers, form: { csrf_token: csrf, role_id: id, current_password: 'Не пароль тестовой учётной записи' },
+    });
+    if (invalid.status() !== 403) throw new Error('Неверный пароль не отклонён');
+    const button = deletionForm.getByRole('button', { name: 'Удалить', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Удаление роли', exact: true });
+    await page.evaluate(() => { window.roleDeletionDocument = true; });
+    const requests = [];
+    const deletes = (request) => request.method() === 'POST' && request.url() === endpoint;
+    const observe = (request) => { if (deletes(request)) requests.push(request); };
+    page.on('request', observe);
+    try {
+      await input.fill(password);
+      await button.click();
+      await dialog.waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      if (requests.length || await input.inputValue() !== '') {
+        throw new Error('Отмена отправила удаление или оставила пароль в форме');
+      }
+      await input.fill(password);
+      await button.click();
+      const responsePromise = page.waitForResponse((response) => deletes(response.request()));
+      await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
+      const response = await responsePromise;
+      if (!response.ok() && ![302, 303].includes(response.status())) throw new Error('Верный пароль не принят');
+      await page.getByText('Роль удалена', { exact: true }).waitFor({ state: 'visible' });
+      await deletionForm.waitFor({ state: 'detached' });
+      if (requests.length !== 1 || !await page.evaluate(() => window.roleDeletionDocument)) {
+        throw new Error('Удаление отправилось повторно или перезагрузило страницу');
+      }
+    } finally {
+      page.off('request', observe);
     }
   } finally {
     await page.setViewportSize(initialViewport);

@@ -1473,11 +1473,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const threadCreate = find('thread-create');
     const threadReply = find('thread-reply');
     const threadStatus = find('discussion-status');
+    const threadRetry = find('discussion-retry');
     const threadDetail = find('thread-detail');
     const threadToggle = find('thread-toggle');
     const boardUidPattern = /^[a-f0-9]{32}$/;
     let discussionBoard = null, threadListPage = 1, replyPage = 1, activeThread = null, threadEpoch = 0;
-    let pendingDiscussion = null, ignoreDiscussionToggle = false;
+    let pendingDiscussion = null, ignoreDiscussionToggle = false, retryDiscussionRead = null;
 
     function canDiscuss() {
         return selected?.state === 'active' && ['owner','commenter','editor'].includes(selected.access_role);
@@ -1515,6 +1516,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         find('thread-anchor').textContent = '';
         find('thread-state').textContent = '';
         threadStatus.textContent = '';
+        retryDiscussionRead = null;
+        threadRetry.hidden = true;
+        threadRetry.removeAttribute('aria-disabled');
         threadCreate.reset();
         threadReply.reset();
     }
@@ -1551,6 +1555,15 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         const board = selected;
         if (!board || !discussions.open) return;
         const epoch = ++threadEpoch;
+        retryDiscussionRead = null;
+        threadRetry.hidden = document.activeElement !== threadRetry;
+        threadRetry.setAttribute('aria-disabled','true');
+        threadStatus.textContent = 'Загрузка обсуждений…';
+        const showReadError = error => {
+            if (error.name === 'AbortError') { threadStatus.textContent = ''; return; }
+            threadStatus.textContent = error.status ? error.message : 'Нет связи. Повторите загрузку обсуждений.';
+            retryDiscussionRead = () => readDiscussions(page,thread,replies);
+        };
         try {
             const [listing, result] = await Promise.all([request(threadUrl(board.uid,page)),
                 thread ? request(threadUrl(board.uid,replies,thread)) : null]);
@@ -1596,11 +1609,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             else if (error.status === 404) {
                 try { await request(root.dataset.showUrl.replace('BOARD_UID',board.uid)); }
                 catch (accessError) {
-                    if (epoch === threadEpoch && selected?.uid===board.uid && [401,403,404].includes(accessError.status)) removeBoardAccess(accessError);
+                    if (scope.disposed || epoch !== threadEpoch || selected?.uid !== board.uid) return;
+                    if ([401,403,404].includes(accessError.status)) removeBoardAccess(accessError);
+                    else showReadError(accessError);
                     return;
                 }
                 if (epoch === threadEpoch && selected?.uid===board.uid) threadStatus.textContent = 'Обсуждение не найдено или недоступно.';
-            } else threadStatus.textContent = error.message || 'Не удалось загрузить обсуждения.';
+            } else showReadError(error);
+        } finally {
+            if (epoch === threadEpoch) {
+                if (!retryDiscussionRead && document.activeElement === threadRetry) discussions.querySelector('summary').focus();
+                threadRetry.hidden = !retryDiscussionRead;
+                threadRetry.removeAttribute('aria-disabled');
+            }
         }
     }
 
@@ -1662,6 +1683,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         }
         readDiscussions(threadListPage,target,1);
     });
+    scope.listen(threadRetry,'click',()=>retryDiscussionRead?.());
     scope.listen(find('thread-prev'),'click',()=>readDiscussions(threadListPage-1));
     scope.listen(find('thread-next'),'click',()=>readDiscussions(threadListPage+1));
     scope.listen(find('reply-prev'),'click',()=>readDiscussions(threadListPage,activeThread?.uid,replyPage-1));
@@ -1880,11 +1902,16 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         thread_resolve:'Закрытие обсуждения',thread_reopen:'Открытие обсуждения',
         checkpoint_create:'Точка восстановления',checkpoint_copy:'Восстановление в личную копию',
     };
+    const olderVersionsLabel = versionMore.textContent;
     let versionBoard = null, versionEpoch = 0, versionBefore = null;
+    let retryOlderVersions = null;
     function wipeVersions() {
         ++versionEpoch;
         versionBoard = null;
         versionBefore = null;
+        retryOlderVersions = null;
+        versionMore.textContent = olderVersionsLabel;
+        versionMore.removeAttribute('aria-disabled');
         versions.open = false;
         versions.hidden = true;
         versionMore.hidden = true;
@@ -1907,7 +1934,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         if (!board || !versions.open || versionBoard !== board.uid) return;
         const epoch = ++versionEpoch;
         const before = more ? versionBefore : null;
-        versionMore.hidden = true;
+        versionMore.hidden = document.activeElement !== versionMore;
+        versionMore.setAttribute('aria-disabled','true');
         versionStatus.textContent = 'Загрузка истории…';
         try {
             const url = root.dataset.historyUrl.replace('BOARD_UID',board.uid);
@@ -1933,16 +1961,28 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 versionList.append(item);
             }
             versionBefore = data.next_before;
+            retryOlderVersions = null;
+            versionMore.textContent = olderVersionsLabel;
+            if (versionBefore === null && document.activeElement === versionMore) versions.querySelector('summary').focus();
             versionMore.hidden = versionBefore === null;
             versionStatus.textContent = versionList.childElementCount ? '' : 'Записей пока нет.';
         } catch (error) {
             if (epoch !== versionEpoch || scope.disposed || selected?.uid !== board.uid) return;
             if ([401,403,404].includes(error.status)) removeBoardAccess(error);
-            else { versionStatus.textContent = error.message; versionMore.hidden = versionBefore === null; }
+            else if (error.name !== 'AbortError') {
+                versionStatus.textContent = error.status ? error.message : 'Нет связи. Повторите загрузку истории.';
+                retryOlderVersions = more;
+                versionMore.textContent = 'Повторить загрузку истории';
+                versionMore.hidden = false;
+            }
+        } finally {
+            if (epoch === versionEpoch) versionMore.removeAttribute('aria-disabled');
         }
     }
     scope.listen(versions,'toggle',()=>{ if (versions.open) readVersions(); else ++versionEpoch; });
-    scope.listen(versionMore,'click',()=>readVersions(true));
+    scope.listen(versionMore,'click',()=>{
+        if (versionMore.getAttribute('aria-disabled') !== 'true') readVersions(retryOlderVersions ?? true);
+    });
     scope.listen(find('checkpoint-create'),'click',()=>{ if (selected) mutate('checkpoint_create',selected); });
     scope.listen(pointList,'click',event=>{
         const checkpoint = event.target.closest('button[data-checkpoint]');
@@ -2080,7 +2120,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             return;
         }
         run(async () => {
-            const key = JSON.stringify([action,board?.uid,board?.version,title,fields]);
+            // Повтор копирования той же точки не создаёт вторую копию,
+            // даже если синхронизация уже показала версию после первого запроса.
+            const intentVersion = action === 'checkpoint_copy' ? null : board?.version;
+            const key = JSON.stringify([action,board?.uid,intentVersion,title,fields]);
             if (pending?.key !== key) {
                 const payload = {action,command_id:id(),...fields};
                 if (board) payload.expected_version = board.version;

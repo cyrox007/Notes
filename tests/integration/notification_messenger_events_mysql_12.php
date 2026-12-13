@@ -32,6 +32,7 @@ function messengerNoticeApply(\Core\PrefixMysqli $conn, string $path): void
 }
 
 messengerNoticeApply($conn, $root . '/database/core_identity_schema.sql');
+messengerNoticeApply($conn, $root . '/database/core_settings_schema.sql');
 messengerNoticeApply($conn, $root . '/database/access_control_schema.sql');
 messengerNoticeApply($conn, $root . '/database/notifications_schema.sql');
 messengerNoticeApply($conn, $root . '/database/messenger_module_schema.sql');
@@ -88,6 +89,48 @@ require_once $root . '/app/services/notifications/NotificationDeliveryRuntime.ph
 
 \Core\DatabaseManager::resetInstance();
 $db = \Core\DatabaseManager::getInstance();
+// Профиль короткого тика Long Poll на той же одноразовой схеме.
+require_once $root . '/modules/messenger/services/MessengerLongPollService.php';
+$poll = new \App\Services\MessengerLongPollService($db, static fn (int $id): string => 'stable');
+$readRevision = new ReflectionMethod($poll, 'revision');
+$readActivity = new ReflectionMethod($poll, 'activityFingerprint');
+$checkSignal = static function (int $userId) use ($db, $poll, $readRevision, $readActivity): string {
+    $before = $db->getQueryStats()['total_queries'];
+    $revision = $readRevision->invoke($poll);
+    $activity = $readActivity->invoke($poll, $userId);
+    messengerNoticeCheck($db->getQueryStats()['total_queries'] - $before === 2, 'исходный профиль двух чтений');
+    $before = $db->getQueryStats()['total_queries'];
+    $result = $poll->waitForChange($userId, 'stable', static fn (): bool => true, $revision, $activity);
+    messengerNoticeCheck($db->getQueryStats()['total_queries'] - $before === 1
+        && $result === ['cursor' => 'stable', 'changed' => false, 'revision' => $revision, 'activity_cursor' => $activity],
+        'один SQL должен вернуть те же сигналы');
+    return $activity;
+};
+$emptyActivity = hash('sha256', '[]');
+$db->execute("DELETE FROM system_settings WHERE setting_key='messenger_realtime_revision'");
+messengerNoticeCheck($checkSignal($ids['recipient']) === $emptyActivity, 'нет ревизии и активности');
+$db->execute("INSERT INTO system_settings(setting_key,setting_value) VALUES('messenger_realtime_revision','7')");
+try {
+    $db->execute("INSERT INTO messenger_activity(dialog_id,user_id,activity,expires_at) VALUES
+        (:dialog,:sender,'presence','2099-01-01 00:00:00'),
+        (:dialog2,:sender2,'typing','2099-01-01 00:00:01'),
+        (:dialog3,:sender3,'recording','2000-01-01 00:00:00')",
+        [':dialog' => $dialogId, ':sender' => $ids['sender'], ':dialog2' => $dialogId, ':sender2' => $ids['sender'],
+         ':dialog3' => $dialogId, ':sender3' => $ids['sender']]);
+    $visible = $checkSignal($ids['recipient']);
+    messengerNoticeCheck($visible !== $emptyActivity && $checkSignal($ids['removed']) === $emptyActivity,
+        'активность доступна только участнику');
+    $db->execute("UPDATE messenger_activity SET expires_at='2099-01-02 00:00:00' WHERE dialog_id=:dialog AND activity='presence'",
+        [':dialog' => $dialogId]);
+    messengerNoticeCheck($checkSignal($ids['recipient']) === $visible, 'heartbeat не меняет курсор присутствия');
+    $db->execute("UPDATE messenger_activity SET expires_at='2000-01-01 00:00:00' WHERE dialog_id=:dialog", [':dialog' => $dialogId]);
+    messengerNoticeCheck($checkSignal($ids['recipient']) === $emptyActivity, 'истечение активности');
+} finally {
+    $db->execute('DELETE FROM messenger_activity WHERE dialog_id=:dialog', [':dialog' => $dialogId]);
+    $db->execute("DELETE FROM system_settings WHERE setting_key='messenger_realtime_revision'");
+}
+echo "Long Poll: короткий тик 2 → 1 SQL, курсоры, heartbeat, истечение и членство сохранены\n";
+
 $publisher = new \App\Services\MessengerMessageNotificationPublisher($db);
 foreach ($ids as $userId) {
     $db->execute("INSERT IGNORE INTO user_roles(user_id,role_id) SELECT :user,id FROM roles WHERE code='user'",
@@ -435,7 +478,39 @@ try {
         );
         $caption = 'Приватная подпись к вложению';
         if ($kind === 'file') {
-            $message = $media->send($userUids['recipient'], $attachmentUid, $caption);
+            $before = (int) $db->fetchValue('SELECT COUNT(*) FROM messages WHERE dialog_id=:dialog',
+                [':dialog' => $targetId]);
+            // The first attachment update fails after the message INSERT in a real disposable transaction.
+            $retryConnection = new class($host, $port, (string) getenv("DBNAME"), $user, $pass) extends PDO {
+                private \Core\DatabasePrefix $prefix;
+                public int $attachmentWrites = 0;
+
+                public function __construct(string $host, int $port, string $db, string $user, string $pass)
+                {
+                    $this->prefix = new \Core\DatabasePrefix();
+                    parent::__construct("mysql:host=$host;port=$port;dbname=$db;charset=utf8mb4", $user, $pass,
+                        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                }
+
+                public function prepare(string $query, array $options = []): PDOStatement|false
+                {
+                    if (str_starts_with($query, 'UPDATE messenger_attachments') && ++$this->attachmentWrites === 1) {
+                        $error = new PDOException('Тестовый сбой записи вложения', 40001);
+                        $error->errorInfo = ['40001', 1213, 'Тестовый сбой записи вложения'];
+                        throw $error;
+                    }
+                    return parent::prepare($this->prefix->sql($query), $options);
+                }
+            };
+            $retryDb = \Core\DatabaseManager::forConnection($retryConnection);
+            $message = (new \App\Services\MessengerMediaService($retryDb))
+                ->send($userUids['recipient'], $attachmentUid, $caption);
+            messengerNoticeCheck($retryConnection->attachmentWrites === 2 && !$retryDb->inTransaction()
+                && (int) $db->fetchValue('SELECT COUNT(*) FROM messages WHERE dialog_id=:dialog',
+                    [':dialog' => $targetId]) === $before + 1
+                && (int) $db->fetchValue('SELECT message_id FROM messenger_attachments WHERE uid=:uid',
+                    [':uid' => $attachmentUid]) === (int) $message['id'],
+                'после полного отката повтор обязан сохранить только одно сообщение и одну привязку');
         } else {
             $sent = $media->sendRecorded($ids['recipient'], $attachmentUid);
             messengerNoticeCheck(!$sent['already_sent'] && $media->sendRecorded($ids['recipient'], $attachmentUid)['already_sent'],

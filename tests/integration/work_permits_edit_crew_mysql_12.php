@@ -53,6 +53,35 @@ $update = [
     ],
     'member_ids' => [$person['id'], $secondEmployee['id']],
 ];
+// Регистрация сразу сохраняет выбранный состав, без промежуточного редактирования.
+$initial = ['kind'=>'permit','command_id'=>str_repeat('a1',16),
+    'organization_id'=>$org1['id'],'department_id'=>$dept['id'],'facility_id'=>$facility['id'],
+    'work_description'=>'Синтетический черновик с бригадой',
+    'roles'=>$update['roles'],'member_ids'=>$update['member_ids']];
+$registered = $drafts->create($userA,$initial);
+$initialDetail = $drafts->detail($registered['id'],$userA);
+wpAssert((int)$initialDetail['version'] === 1 && count($initialDetail['crew']) === 5,
+    'Регистрация сохраняет карточку и бригаду одной версией');
+wpAssert($drafts->create($userA,$initial)['replayed'], 'Повтор регистрации идемпотентен');
+try {
+    $drafts->create($userA,array_replace($initial,['member_ids'=>[]]));
+    throw new RuntimeException('Изменённый состав с прежней командой принят');
+} catch (DomainException $error) {
+    wpAssert($error->getCode() === 409,'Состав входит в отпечаток команды');
+}
+$beforeCount = (int)$db->fetchValue('SELECT COUNT(*) FROM work_permit_documents');
+try {
+    $drafts->create($userA,array_replace($initial,['command_id'=>str_repeat('a2',16),'member_ids'=>[$otherEmployee['id']]]));
+    throw new RuntimeException('Чужой сотрудник принят при регистрации');
+} catch (DomainException $error) {
+    wpAssert($error->getCode() === 409,'Сотрудник другой организации отклонён');
+}
+wpAssert((int)$db->fetchValue('SELECT COUNT(*) FROM work_permit_documents') === $beforeCount,
+    'Недопустимая бригада не создаёт частичный документ');
+// Не изменяем исходные фикстуры последующих сценариев.
+$db->execute('DELETE FROM work_permit_crew WHERE document_id=:id',[':id'=>$registered['id']]);
+$db->execute('DELETE FROM work_permit_history WHERE document_id=:id',[':id'=>$registered['id']]);
+$db->execute('DELETE FROM work_permit_documents WHERE id=:id',[':id'=>$registered['id']]);
 $edited = $editor->save($created['id'], $userA, $update);
 wpAssert($edited === ['id' => $created['id'], 'version' => 2, 'replayed' => false],
     'Первое изменение повышает версию до 2');

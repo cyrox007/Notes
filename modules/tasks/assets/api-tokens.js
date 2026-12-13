@@ -21,10 +21,15 @@
         'tasks.read': 'Только просмотр',
         'tasks.write': 'Просмотр и изменение задач',
         'workspaces.read': 'Только просмотр рабочих пространств',
+        'workspaces.archive': 'Архивирование своих рабочих пространств',
+        'workspaces.restore_archive': 'Восстановление своих рабочих пространств из архива',
+        'workspaces.create': 'Создание своих рабочих пространств',
+        'workspaces.members.write': 'Управление участниками рабочих пространств',
         'notes.metadata.read': 'Только названия личных заметок',
         'boards.metadata.read': 'Только названия визуальных досок',
         'calendar.metadata.read': 'Только названия личных событий календаря',
-        'auto.metadata.read': 'Только названия доступных машин'
+        'auto.metadata.read': 'Только названия доступных машин',
+        'files.metadata.read': 'Только названия личных файлов'
     };
     let busy = false;
 
@@ -158,10 +163,15 @@
         create: 'Создание задачи',
         update: 'Изменение задачи',
         'workspaces.read': 'Просмотр рабочего пространства',
+        'workspaces.archive': 'Архивирование рабочего пространства',
+        'workspaces.restore_archive': 'Восстановление рабочего пространства из архива',
+        'workspaces.create': 'Создание рабочего пространства',
+        'workspaces.members.write': 'Изменение членства в рабочем пространстве',
         'notes.metadata.read': 'Просмотр названия личной заметки',
         'boards.metadata.read': 'Просмотр названия визуальной доски',
         'calendar.metadata.read': 'Просмотр названия личного события календаря',
-        'auto.metadata.read': 'Просмотр названия машины'
+        'auto.metadata.read': 'Просмотр названия машины',
+        'files.metadata.read': 'Просмотр названия личного файла'
     };
 
     function showAudit(entries) {

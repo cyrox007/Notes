@@ -70,18 +70,13 @@ pageScope.onInit( function () {
             return;
         }
         const field = button.closest('.custom-field');
-        if (field) {
-            field.remove();
-        }
+        if (!field) return;
+        const focusWasInside = field.contains(document.activeElement);
+        const adjacentInput = field.nextElementSibling?.querySelector('input[type="text"]')
+            || field.previousElementSibling?.querySelector('input[type="text"]');
+        field.remove();
+        if (focusWasInside) (adjacentInput || addButton).focus();
     });
 
-    document.querySelectorAll('[data-confirm-deactivate]').forEach(function (form) {
-        form.addEventListener('submit', function (event) {
-            const username = form.dataset.confirmDeactivate || 'этого пользователя';
-            if (!window.confirm(`Деактивировать ${username}? Данные сохранятся, но вход будет заблокирован.`)) {
-                event.preventDefault();
-            }
-        });
-    });
 });
 });

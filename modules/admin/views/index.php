@@ -47,18 +47,18 @@ $fieldTypes = [
 
 ob_start();
 ?>
-<section class="admin-page">
+<section class="admin-page admin-users-page">
     <header class="admin-page__hero">
         <div>
             <h1>Админпанель</h1>
         </div>
         <?php if ($canViewAudit): ?>
-            <a class="admin-action admin-action--secondary" href="<?= $view->e($view->route('admin_audit')) ?>"><i class="fa fa-history" aria-hidden="true"></i> Журнал действий</a>
+            <a class="admin-action admin-action--secondary admin-action--wrap" href="<?= $view->e($view->route('admin_audit')) ?>"><i class="fa fa-history" aria-hidden="true"></i> Журнал действий</a>
         <?php endif; ?>
     </header>
 
     <?php if (\Core\ModuleRuntimeLoader::getInstance()->capabilities()->has('workspace.files')): ?>
-        <p><a class="admin-action admin-action--secondary" href="<?= $view->e($view->route('files_admin')) ?>">Общее файловое хранилище — группы и права</a></p>
+        <p><a class="admin-action admin-action--secondary admin-action--wrap" href="<?= $view->e($view->route('files_admin')) ?>">Общее файловое хранилище — группы и права</a></p>
     <?php endif; ?>
 
     <?php if ($flash !== null): ?>
@@ -216,7 +216,10 @@ ob_start();
                                         </form>
 
                                         <?php if ($statusCode !== 'inactive'): ?>
-                                            <form action="<?= $view->e($view->route('admin_delete_user')) ?>" method="post" data-confirm-deactivate="@<?= $view->e($listedUser['username'] ?? '') ?>">
+                                            <form action="<?= $view->e($view->route('admin_delete_user')) ?>" method="post"
+                                                  data-confirm-title="Деактивация пользователя"
+                                                  data-confirm-message="Деактивировать @<?= $view->e($listedUser['username'] ?? '') ?>? Вход будет заблокирован, место лицензии освободится. Данные сохранятся."
+                                                  data-confirm-text="Деактивировать">
                                                 <?= $view->csrfInput() ?>
                                                 <input type="hidden" name="user_id" value="<?= $view->e($listedUser['id'] ?? '') ?>">
                                                 <button type="submit" class="admin-action admin-action--secondary" title="Запрещает вход и освобождает место лицензии, данные сохраняются"><i class="fa fa-pause-circle" aria-hidden="true"></i> Деактивировать</button>

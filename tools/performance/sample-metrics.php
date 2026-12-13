@@ -8,9 +8,9 @@ $root = \Core\CliRuntime::loadEnvironment();
 
 use Core\DatabaseManager;
 
-$options = getopt('', ['duration:', 'interval:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'sql-transactions', 'explain-cases', 'case:', 'fixture-prefix:', 'since:', 'before:', 'after:', 'help']);
+$options = getopt('', ['duration:', 'interval:', 'until-file:', 'output:', 'commit:', 'environment:', 'sql-snapshot', 'sql-delta', 'sql-quiescent', 'sql-slow-log', 'sql-general-counts', 'sql-transactions', 'explain-cases', 'case:', 'fixture-prefix:', 'since:', 'before:', 'after:', 'help']);
 if (isset($options['help'])) {
-    echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--output=FILE]\n";
+    echo "Использование: php tools/performance/sample-metrics.php [--duration=10800] [--interval=5] [--until-file=FILE] [--output=FILE]\n";
     echo "Пишет NDJSON с CPU/RAM/swap/process/storage/network/MySQL и очередями приложения.\n";
     echo "SQL: --sql-snapshot [--sql-quiescent] или --sql-delta --before=FILE --after=FILE (или JSON из stdin); --sql-slow-log для отдельной диагностической пробы.\n";
     echo "Транзакции: --sql-transactions (диагностический кольцевой буфер отдельного MySQL).\n";
@@ -80,6 +80,7 @@ if (isset($options['sql-snapshot']) || isset($options['sql-delta']) || isset($op
 
 $duration = isset($options['duration']) ? (int) $options['duration'] : 10800;
 $interval = isset($options['interval']) ? (int) $options['interval'] : 5;
+$untilFile = isset($options['until-file']) ? trim((string) $options['until-file']) : null;
 $output = trim((string) ($options['output'] ?? (sys_get_temp_dir() . '/workspace-performance-metrics.ndjson')));
 $commit = trim((string) ($options['commit'] ?? getenv('PERF_COMMIT_SHA') ?: 'unknown'));
 $environment = trim((string) ($options['environment'] ?? getenv('PERF_ENVIRONMENT_NAME') ?: 'reference'));
@@ -90,6 +91,9 @@ try {
     }
     if ($interval < 1 || $interval > 60) {
         throw new InvalidArgumentException('interval должен быть в диапазоне 1..60 секунд');
+    }
+    if ($untilFile === '') {
+        throw new InvalidArgumentException('Не задан файл завершения прогона');
     }
     if ($output === '') {
         throw new InvalidArgumentException('Не задан путь к файлу метрик');
@@ -121,9 +125,15 @@ try {
     $previousCpu = readCpuCounters();
     $failedSamples = 0;
 
+    $runnerFinished = false;
     while (true) {
         $now = microtime(true);
-        if ($now >= $next) {
+        if ($untilFile !== null) {
+            clearstatcache(true, $untilFile);
+            $runnerFinished = is_file($untilFile);
+        }
+        $deadlineReached = ($now - $started) >= $duration;
+        if ($now >= $next || $runnerFinished || ($untilFile !== null && $deadlineReached)) {
             [$cpuPercent, $previousCpu] = cpuPercent($previousCpu, readCpuCounters());
             $sample = collectSample($db, $cpuPercent);
             if (isset($sample['mysql']['sample_error']) || isset($sample['application']['sample_error'])) {
@@ -134,7 +144,7 @@ try {
             $next += $interval;
         }
 
-        if (($now - $started) >= $duration) {
+        if ($runnerFinished || $deadlineReached) {
             break;
         }
         $sleep = max(0.05, min(0.25, $next - microtime(true)));
@@ -144,6 +154,7 @@ try {
     writeLine($handle, [
         'type' => 'completed',
         'failed_samples' => $failedSamples,
+        'completion_reason' => $runnerFinished ? 'runner_finished' : ($untilFile === null ? 'duration' : 'deadline'),
         'completed_at' => gmdate(DATE_ATOM),
         'elapsed_seconds' => round(microtime(true) - $started, 3),
     ]);
@@ -151,6 +162,9 @@ try {
     fclose($handle);
     @chmod($output, 0600);
     DatabaseManager::resetInstance();
+    if ($untilFile !== null && !$runnerFinished) {
+        throw new RuntimeException('Генератор не завершился до предельного времени сбора метрик');
+    }
     if ($failedSamples > 0) {
         throw new RuntimeException("Не удалось снять метрики БД в {$failedSamples} интервалах");
     }

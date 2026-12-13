@@ -14,14 +14,25 @@ final class WorkspaceApiController
 {
     public function create(Request $request): void
     {
-        $this->run(function (WorkspaceService $service) use ($request): array {
-            $input = $this->command($request, ['uid', 'name', 'command_id']);
-            if (!is_string($input['uid']) || !is_string($input['name'])) {
-                throw new InvalidArgumentException('Некорректные данные пространства');
-            }
+        $this->run(fn (WorkspaceService $service): array =>
+            $this->createCommand($service, $request, (int) $request->session('user_id')), 201);
+    }
 
-            return $service->create((int) $request->session('user_id'), $input['uid'], $input['name'], $input['command_id']);
-        }, 201);
+    /** Внешнее создание от имени владельца Bearer-ключа, без выбора другого владельца. */
+    public function createExternal(Request $request): void
+    {
+        ScopedApiRead::runCommand($request, ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE,
+            fn (int $actor): array => $this->createCommand(new WorkspaceService(), $request, $actor), 201);
+    }
+
+    private function createCommand(WorkspaceService $service, Request $request, int $actor): array
+    {
+        $input = $this->command($request, ['uid', 'name', 'command_id']);
+        if (!is_string($input['uid']) || !is_string($input['name'])) {
+            throw new InvalidArgumentException('Некорректные данные пространства');
+        }
+
+        return $service->create($actor, $input['uid'], $input['name'], $input['command_id']);
     }
 
     public function show(Request $request, string $uid): void
@@ -38,6 +49,31 @@ final class WorkspaceApiController
             return ['uid' => $access['uid'], 'name' => $access['name'], 'version' => $access['version'],
                 'role' => $access['role'], 'state' => $access['state']];
         });
+    }
+
+    /** Внешний ключ разрешает только архивирование, не восстановление и не удаление. */
+    public function archiveExternal(Request $request, string $uid): void
+    {
+        $this->changeArchiveExternal($request, $uid, true);
+    }
+
+    public function restoreArchiveExternal(Request $request, string $uid): void
+    {
+        $this->changeArchiveExternal($request, $uid, false);
+    }
+
+    private function changeArchiveExternal(Request $request, string $uid, bool $archive): void
+    {
+        $scope = $archive ? ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE : ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE;
+        ScopedApiRead::runCommand($request, $scope,
+            function (int $actor) use ($request, $uid, $archive): array {
+                $input = $this->command($request, ['expected_version', 'command_id']);
+                if (!is_int($input['expected_version']) || $input['expected_version'] < 1) {
+                    throw new InvalidArgumentException('Некорректная версия пространства');
+                }
+                return (new WorkspaceService())->changeArchiveState($actor, $uid, $archive,
+                    $input['expected_version'], $input['command_id']);
+            });
     }
 
     public function resourceLinks(Request $request, string $uid): void
@@ -84,20 +120,29 @@ final class WorkspaceApiController
 
     public function changeMember(Request $request, string $uid, string $userId): void
     {
-        $this->run(function (WorkspaceService $service) use ($request, $uid, $userId): array {
-            $input = $this->command($request, ['role', 'expected_version', 'command_id']);
-            $targetId = filter_var($userId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-            if (preg_match('/^[1-9][0-9]*$/D', $userId) !== 1 || $targetId === false
-                || !is_int($input['expected_version']) || $input['expected_version'] < 1
-                || !in_array($input['role'], [null, 'manager', 'member', 'viewer'], true)) {
-                throw new InvalidArgumentException('Некорректные данные участника');
-            }
+        $this->run(fn (WorkspaceService $service): array =>
+            $this->memberCommand($service, $request, (int) $request->session('user_id'), $uid, $userId));
+    }
 
-            return $service->changeMember(
-                (int) $request->session('user_id'), $uid, $targetId, $input['role'],
-                $input['expected_version'], $input['command_id']
-            );
-        });
+    /** Внешний ключ меняет членство только в рамках текущих предметных полномочий. */
+    public function changeMemberExternal(Request $request, string $uid, string $userId): void
+    {
+        ScopedApiRead::runCommand($request, ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE,
+            fn (int $actor): array => $this->memberCommand(new WorkspaceService(), $request, $actor, $uid, $userId));
+    }
+
+    private function memberCommand(WorkspaceService $service, Request $request, int $actor, string $uid, string $userId): array
+    {
+        $input = $this->command($request, ['role', 'expected_version', 'command_id']);
+        $targetId = filter_var($userId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (preg_match('/^[1-9][0-9]*$/D', $userId) !== 1 || $targetId === false
+            || !is_int($input['expected_version']) || $input['expected_version'] < 1
+            || !in_array($input['role'], [null, 'manager', 'member', 'viewer'], true)) {
+            throw new InvalidArgumentException('Некорректные данные участника');
+        }
+
+        return $service->changeMember($actor, $uid, $targetId, $input['role'],
+            $input['expected_version'], $input['command_id']);
     }
 
     public function archive(Request $request, string $uid): void

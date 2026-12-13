@@ -69,13 +69,13 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-templates.
             choice.disabled = !org;
             putChoices(choice, [], org ? 'Загрузка шаблонов…' : 'Выберите организацию');
             if (!org) return;
-            const kind = container.hasAttribute('data-wp-crew-picker') ? 'crew' : 'job';
+            const kind = container.dataset.wpDraftTemplate || (container.hasAttribute('data-wp-crew-picker') ? 'crew' : 'job');
             const result = await templates(kind, org);
             if (pickerSequence.get(container) !== sequence) return;
             putChoices(choice, result.items || [], 'Без шаблона');
         };
 
-        const pickers = [...root.querySelectorAll('[data-wp-job-picker], [data-wp-crew-picker]')];
+        const pickers = [...root.querySelectorAll('[data-wp-job-picker], [data-wp-crew-picker], [data-wp-draft-template]')];
         const refreshFor = async (form) => {
             const org = form.elements.namedItem('organization_id')?.value || '';
             for (const picker of pickers.filter(x => x.closest('form') === form)) {
@@ -105,28 +105,33 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-templates.
                 button.disabled = true;
                 try {
                     const item = await detail(templateId, org);
-                    if (item.kind === 'job') {
-                        const field = form.elements.namedItem('work_description');
+                    if (orgSelect.value !== org) return;
+                    if (item.kind !== 'crew') {
+                        const field = form.elements.namedItem(
+                            item.kind === 'conditions' ? 'work_conditions'
+                                : item.kind === 'instructions' ? 'special_instructions' : 'work_description');
                         field.value = item.work_description;
                         field.dispatchEvent(new Event('input', { bubbles: true }));
                         notify('Задание подставлено из шаблона. Измените текст при необходимости.');
                     } else {
-                        if (editPanel.hidden) throw new Error('Сначала откройте черновик');
+                        if (form === editForm && editPanel.hidden) throw new Error('Сначала откройте черновик');
+                        if (orgSelect.value !== org) return;
                         const roles = item.roles || {};
                         const members = (item.member_ids || []).map(String);
                         const selectors = ['issuer','responsible_manager','admitter','producer','observer']
-                            .map(role => [role, editForm.elements.namedItem('role_' + role)]);
+                            .map(role => [role, form.elements.namedItem('role_' + role)])
+                            .filter(([, element]) => !element.disabled);
                         const known = (select, value) => !value
                             || [...select.options].some(option => option.value === String(value));
                         if (selectors.some(([role, element]) => !known(element, roles[role]))
-                            || members.some(id => !known(editForm.elements.namedItem('member_ids'), id))) {
+                            || members.some(id => !known(form.elements.namedItem('member_ids'), id))) {
                             throw new Error('Некоторые сотрудники больше не доступны в справочнике');
                         }
                         for (const [role, element] of selectors) element.value = String(roles[role] || '');
-                        for (const option of editForm.elements.namedItem('member_ids').options) {
+                        for (const option of form.elements.namedItem('member_ids').options) {
                             option.selected = members.includes(option.value);
                         }
-                        editForm.dispatchEvent(new Event('input', { bubbles: true }));
+                        form.dispatchEvent(new Event('input', { bubbles: true }));
                         notify('Состав бригады подставлен. Его можно изменить перед сохранением.');
                     }
                 } catch (error) {

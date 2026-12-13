@@ -184,6 +184,16 @@ foreach ([['kind' => 'invalid'], ['organization' => ''], ['command_id' => 'short
     }
 }
 
+$copyCommand = ['command_id' => str_repeat('e', 32)];
+$beforeCopy = $service->detail($created['id'], $userA);
+$copy = $service->copyDraft($created['id'], (int) $beforeCopy['version'], $userA, false, $copyCommand);
+$copyAgain = $service->copyDraft($created['id'], (int) $beforeCopy['version'], $userA, false, $copyCommand);
+wpAssert($copy['id'] !== $created['id'] && $copy['state'] === 'draft' && !$copy['replayed']
+    && $copyAgain['id'] === $copy['id'] && $copyAgain['replayed'], 'Копия автора создаётся ровно один раз');
+wpAssert($service->detail($created['id'], $userA) === $beforeCopy, 'Копия не меняет исходный документ');
+$events = $db->fetchAll('SELECT event_type FROM work_permit_history WHERE document_id=:id', [':id' => $copy['id']]);
+wpAssert(array_column($events, 'event_type') === ['draft_created'], 'Копия имеет только событие создания');
+
 $manifest = json_decode((string) file_get_contents($root . '/modules/work-permits/module.json'), true, 512, JSON_THROW_ON_ERROR);
 wpAssert(($manifest['package']['default_enabled'] ?? null) === false,
     'Новый модуль нельзя автоматически включать до готовности полного цикла');

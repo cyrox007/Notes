@@ -52,7 +52,13 @@ nativeAdminAssert(str_contains($index, "route('save_custom_fields')"), 'custom f
 nativeAdminAssert(str_contains($index, '$view->csrfInput()'), 'admin forms lost CSRF inputs');
 nativeAdminAssert(str_contains($index, 'id="custom-fields-container"'), 'custom field JS container hook is missing');
 nativeAdminAssert(str_contains($index, 'id="add-field-btn"'), 'custom field add-button hook is missing');
-nativeAdminAssert(str_contains($index, 'data-confirm-deactivate'), 'safe deactivation confirmation hook is missing');
+$deactivateForm = substr($index, strpos($index, "route('admin_delete_user')"), 540);
+nativeAdminAssert(
+    str_contains($deactivateForm, 'data-confirm-title="Деактивация пользователя"')
+        && str_contains($deactivateForm, 'data-confirm-message="Деактивировать @')
+        && !str_contains($index, 'data-confirm-deactivate'),
+    'safe deactivation must use the shared confirmation dialog'
+);
 nativeAdminAssert(str_contains($index, "moduleAsset('admin', 'admin-page.js')"), 'module-owned admin behavior bundle is missing');
 nativeAdminAssert(str_contains($index, '$canManageRoles'), 'role manager navigation guard is missing');
 nativeAdminAssert(str_contains($index, 'class="admin-toolbar"'), 'Admin user list does not own its server-rendered toolbar');

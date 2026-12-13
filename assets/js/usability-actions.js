@@ -354,7 +354,16 @@
                         confirmText: form.dataset.confirmText || 'Подтвердить'
                     })
                     : window.confirm(confirmMessage));
-            if (confirmed) window.wspace.page.submit(form);
+            if (form.hasAttribute('data-clear-current-password')) {
+                const password = form.querySelector('input[type="password"][name="current_password"]');
+                try {
+                    if (confirmed) await window.wspace.page.submit(form);
+                } finally {
+                    if (password instanceof HTMLInputElement) password.value = '';
+                }
+            } else if (confirmed) {
+                window.wspace.page.submit(form);
+            }
             return;
         }
 

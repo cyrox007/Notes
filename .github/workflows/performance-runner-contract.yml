@@ -102,6 +102,37 @@ jobs:
           PERF_SQL_LOG_DISPOSABLE: '1'
         run: php tests/integration/performance_sql_profile_mysql.php
 
+      - name: Проверить завершение сбора метрик после генератора
+        env:
+          DBDRIVER: mysql
+          DBHOST: 127.0.0.1
+          DBPORT: 3306
+          DBNAME: workspace_sql_profile_test
+          DBUSER: root
+          DBPASS: root
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          php tools/performance/sample-metrics.php --duration=15 --interval=10 \
+            --until-file="$tmp/done" --output="$tmp/coordinated.ndjson" &
+          sampler=$!
+          for _ in {1..80}; do
+            if grep -q '"type":"sample"' "$tmp/coordinated.ndjson" 2>/dev/null; then break; fi
+            sleep .05
+          done
+          grep -q '"type":"sample"' "$tmp/coordinated.ndjson"
+          touch "$tmp/done"
+          wait "$sampler"
+          jq -se '[.[] | select(.type=="sample")] | length == 2' "$tmp/coordinated.ndjson"
+          jq -se '.[-1].completion_reason=="runner_finished" and .[-1].failed_samples==0' "$tmp/coordinated.ndjson"
+          if php tools/performance/sample-metrics.php --duration=1 --interval=10 \
+            --until-file="$tmp/missing" --output="$tmp/deadline.ndjson"; then
+            echo "Сборщик ошибочно засчитал истекший срок"
+            exit 1
+          fi
+          jq -se '.[-1].completion_reason=="deadline"' "$tmp/deadline.ndjson"
+
       - name: Проверить крупные реестры и реальные EXPLAIN ANALYZE MySQL 8.4
         env:
           DBDRIVER: mysql

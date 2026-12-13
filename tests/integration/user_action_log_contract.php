@@ -86,6 +86,15 @@ try {
     auditAssert((int) $filtered['total'] === 1, 'filters did not isolate the failed Files action');
     auditAssert(($filtered['items'][0]['action'] ?? '') === 'http.file_delete', 'filtered action drifted');
 
+    $actorFilters = ['actor_id' => $actorId];
+    $lastPage = $log->search($actorFilters, 2, 2);
+    auditAssert($lastPage['total'] === 3 && count($lastPage['items']) === 1, 'fixture last page is invalid');
+    auditAssert($log->search($actorFilters, 2, PHP_INT_MAX, clampToLastPage: true) === $lastPage,
+        'outdated page did not return the last page of the filtered audit');
+    auditAssert($log->search($actorFilters, 2, 20)['items'] === [], 'unclamped raw offsets changed');
+    auditAssert($log->search($actorFilters + ['action' => 'qa.no_results'], 2, PHP_INT_MAX,
+        clampToLastPage: true) === ['items' => [], 'total' => 0], 'empty filtered audit did not remain empty');
+
     $db->execute(
         'UPDATE user_action_log SET occurred_at = DATE_SUB(NOW(6), INTERVAL 365 DAY) '
         . 'WHERE actor_id = :actor_id AND action = :action',

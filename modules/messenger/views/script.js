@@ -40,10 +40,12 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.dialogSearch = '';
             this.dialogHistory = [];
             this.dialogRequestId = 0;
+            this.emptyDialogSearch = null;
             this.dialogPageMode = false;
             this.dialogNextOffset = null;
             this.dialogFolderCounts = null;
             this.dialogOpenRequest = 0;
+            this.initialHistoryRequest = null;
             this.dialogSnapshotState = 'loading';
             this.dialogSnapshotTimer = null;
             this.currentDialog = null;
@@ -83,6 +85,9 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 chatSubtitle: document.getElementById('chat-subtitle'),
                 messageScroll: document.getElementById('message-scroll'),
                 messageList: document.getElementById('message-list'),
+                historyRecovery: document.getElementById('message-history-recovery'),
+                historyStatus: document.getElementById('message-history-status'),
+                historyRetry: document.getElementById('message-history-retry'),
                 loadOlder: document.getElementById('load-older-button'),
                 typingIndicator: document.getElementById('typing-indicator'),
                 typingText: document.getElementById('typing-text'),
@@ -113,7 +118,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             const host = this.root.querySelector('.messenger-chat__actions');
             if (!host || host.querySelector('.messenger-chat-actions-toggle')) return;
             const header = host.closest('.messenger-chat__header');
-            let compact = header.getBoundingClientRect().width <= 680;
+            const isCompact = () => header.getBoundingClientRect().width <= 680;
+            let compact = isCompact();
             const toggle = document.createElement('button');
             toggle.type = 'button';toggle.className = 'messenger-icon-button messenger-chat-actions-toggle';
             toggle.textContent = '⋯';toggle.setAttribute('aria-label', 'Действия с чатом');toggle.setAttribute('aria-expanded', 'false');
@@ -122,12 +128,27 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             while(host.firstChild) panel.append(host.firstChild);
             host.append(toggle,panel);
             const close = () => {host.classList.remove('is-expanded');toggle.setAttribute('aria-expanded','false');panel.inert = compact;};
+            const syncCompact = () => {
+                const next = isCompact();
+                if (next !== compact) {
+                    compact = next;
+                    close();
+                }
+            };
             close();
-            toggle.addEventListener('click', () => {const open = toggle.getAttribute('aria-expanded') !== 'true';host.classList.toggle('is-expanded',open);toggle.setAttribute('aria-expanded',String(open));panel.inert = !open && compact;});
+            toggle.addEventListener('click', () => {
+                // A click can arrive after layout changes but before ResizeObserver runs.
+                syncCompact();
+                if (!compact) return;
+                const open = toggle.getAttribute('aria-expanded') !== 'true';
+                host.classList.toggle('is-expanded', open);
+                toggle.setAttribute('aria-expanded', String(open));
+                panel.inert = !open;
+            });
             host.addEventListener('keydown', event => {if(event.key==='Escape'){close();toggle.focus();event.stopPropagation();}});
             panel.addEventListener('click', event => {if(event.target.closest('button')) close();});
             pageScope.listen(document, 'click', event => {if(!host.contains(event.target)) close();});
-            pageScope.observer(ResizeObserver, () => {const next = header.getBoundingClientRect().width <= 680;if(next !== compact){compact = next;close();}}).observe(header);
+            pageScope.observer(ResizeObserver, syncCompact).observe(header);
             // Search and call modules add their actions after the main app starts.
             pageScope.observer(MutationObserver, () => {for(const child of Array.from(host.childNodes)) if(child!==toggle && child!==panel) panel.append(child);}).observe(host,{childList:true});
         }
@@ -149,8 +170,11 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             let searchTimer;
             this.el.dialogSearch?.addEventListener('input', () => {
                 clearTimeout(searchTimer);
+                if (this.emptyDialogSearch && this.emptyDialogSearch.search !== this.dialogSearchInput()) {
+                    this.hideEmptyDialogSearch();
+                }
                 searchTimer = setTimeout(() => {
-                    this.dialogSearch = this.el.dialogSearch.value.trim().slice(0,160);
+                    this.dialogSearch = this.dialogSearchInput();
                     this.resetDialogPage();
                 }, 250);
             });
@@ -180,6 +204,11 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 });
             });
             this.el.loadOlder?.addEventListener('click', () => this.loadOlder());
+            this.el.historyRetry?.addEventListener('click', () => {
+                if (this.currentDialog && !this.el.historyRecovery.hidden && !this.initialHistoryRequest) {
+                    this.loadInitialHistory(this.currentDialog.uid);
+                }
+            });
             this.el.send?.addEventListener('click', () => this.submitComposer());
             this.el.composeContextClose?.addEventListener('click', () => this.clearComposeContext());
 
@@ -374,6 +403,16 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             }
         }
 
+        dialogSearchInput() {
+            return (this.el.dialogSearch?.value || '').trim().slice(0, 160);
+        }
+
+        hideEmptyDialogSearch() {
+            if (this.dialogSnapshotState === 'loaded' && this.emptyDialogSearch && this.el.dialogEmpty) {
+                this.el.dialogEmpty.hidden = true;
+            }
+        }
+
         dialogPageRequest() {
             return {scope:'page', folder:this.dialogFolder, offset:this.dialogOffset, search:this.dialogSearch, request_id:this.dialogRequestId, current_dialog_uid:this.currentDialog?.uid || ''};
         }
@@ -391,6 +430,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
         }
 
         refreshDialogPage() {
+            this.hideEmptyDialogSearch();
             this.dialogRequestId++;
             this.dialogNextOffset = null;
             if (this.el.dialogPrevious) this.el.dialogPrevious.disabled = true;
@@ -398,14 +438,14 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.sendEvent('MessangerSocket:get_dialogs', {});
         }
 
-        sendEvent(action, data = {}) {
+        sendEvent(action, data = {}, onHttpFailure) {
             if (action === 'MessangerSocket:get_dialogs' && !data.scope) data = {...this.dialogPageRequest(), ...data};
             if (this.socket && this.socket.readyState === WebSocket.OPEN && this.socketAuthorized) {
                 this.socket.send(JSON.stringify({ action, data }));
                 return true;
             }
 
-            return this.sendHttpEvent(action, data);
+            return this.sendHttpEvent(action, data, onHttpFailure);
         }
 
         async sendEventConfirmed(action, data = {}) {
@@ -434,16 +474,18 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             }
         }
 
-        sendHttpEvent(action, data = {}) {
+        sendHttpEvent(action, data = {}, onFailure) {
             if (navigator.onLine === false) {
-                this.showToast('Нет подключения к интернету');
+                if (onFailure) onFailure();
+                else this.showToast('Нет подключения к интернету');
                 return false;
             }
 
             void this.performHttpEvent(action, data).catch((error) => {
                 if (error?.code === 'session_unavailable') return;
                 console.warn('Messenger HTTP fallback action failed', error);
-                this.showToast('Резервный канал временно недоступен');
+                if (onFailure) onFailure();
+                else this.showToast('Резервный канал временно недоступен');
             });
             return true;
         }
@@ -742,6 +784,10 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         applyDialogs(dialogs, snapshot = {}) {
             this.dialogPageMode = snapshot.scope === 'page';
+            // Пустой результат относится только к подтверждённому поиску, не к сохранённому списку.
+            this.emptyDialogSearch = this.dialogPageMode && snapshot.search && Array.isArray(snapshot.dialogs) && dialogs.length === 0
+                ? { search: snapshot.search, requestId: snapshot.request_id }
+                : null;
             this.dialogFolderCounts = this.dialogPageMode ? snapshot.folder_counts : null;
             this.dialogNextOffset = this.dialogPageMode && Number.isInteger(snapshot.next_offset) ? snapshot.next_offset : null;
             if (this.el.dialogPagination) this.el.dialogPagination.hidden = !this.dialogPageMode || (!this.dialogHistory.length && this.dialogNextOffset === null);
@@ -867,13 +913,21 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.el.dialogList.replaceChildren();
 
             const confirmed = this.dialogSnapshotState === 'loaded';
-            const showEmptyState = confirmed && this.dialogs.length === 0 && query === '';
+            const noSearchMatches = confirmed && this.emptyDialogSearch?.search === this.dialogSearchInput()
+                && this.emptyDialogSearch?.requestId === this.dialogRequestId;
+            const showEmptyState = noSearchMatches || (
+                confirmed && this.dialogs.length === 0 && query === '' && !this.emptyDialogSearch
+            );
             this.el.dialogList.hidden = this.dialogs.length === 0;
             if (this.el.dialogEmpty) {
                 this.el.dialogEmpty.hidden = !showEmptyState;
                 if (showEmptyState) {
-                    if (this.el.dialogEmptyTitle) this.el.dialogEmptyTitle.textContent = 'Диалогов пока нет';
-                    if (this.el.dialogEmptyText) this.el.dialogEmptyText.textContent = 'Создайте первый чат с коллегой.';
+                    const archive = this.dialogFolder === 'archive';
+                    if (this.el.dialogEmptyTitle) this.el.dialogEmptyTitle.textContent = noSearchMatches
+                        ? 'Чаты не найдены' : (archive ? 'Архив пуст' : 'Диалогов пока нет');
+                    if (this.el.dialogEmptyText) this.el.dialogEmptyText.textContent = noSearchMatches
+                        ? 'Попробуйте изменить поисковый запрос.'
+                        : (archive ? 'Архивированные чаты появятся здесь.' : 'Создайте первый чат с коллегой.');
                     if (this.el.dialogRetry) this.el.dialogRetry.hidden = true;
                 }
             }
@@ -955,6 +1009,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.clearComposeContext();
             if (this.el.input) this.el.input.value = '';
             this.el.messageList?.replaceChildren();
+            this.clearInitialHistory();
             if (this.el.chatActive) this.el.chatActive.hidden = true;
             if (this.el.chatEmpty) this.el.chatEmpty.hidden = false;
             this.root.classList.remove('messenger-app--chat-open');
@@ -998,9 +1053,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             this.renderDialogs();
             this.renderChatHeader();
             this.el.messageList.replaceChildren();
-            this.el.messageList.dataset.loading = 'true';
-            this.el.messageList.setAttribute('aria-busy', 'true');
-            this.el.messageList.setAttribute('aria-label', 'Загружаем сообщения');
+            this.clearInitialHistory();
             this.keepHistoryAtBottom = true;
             if (!this.historyResizeObserver && typeof ResizeObserver === 'function') {
                 this.historyResizeObserver = pageScope.observer(ResizeObserver, () => {
@@ -1013,7 +1066,34 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                 }, { passive: true });
             }
             this.el.loadOlder.hidden = true;
-            this.sendEvent('MessangerSocket:load', { dialog_uid: uid });
+            this.loadInitialHistory(uid);
+        }
+
+        loadInitialHistory(uid) {
+            const request = {};
+            this.initialHistoryRequest = request;
+            this.el.messageList.dataset.loading = 'true';
+            this.el.messageList.setAttribute('aria-busy', 'true');
+            this.el.messageList.setAttribute('aria-label', 'Загружаем сообщения');
+            if (!this.el.historyRecovery.hidden) {
+                this.el.historyRetry.setAttribute('aria-disabled', 'true');
+                this.el.historyStatus.textContent = '';
+            }
+            this.sendEvent('MessangerSocket:load', { dialog_uid: uid }, () => {
+                if (this.initialHistoryRequest !== request || this.currentDialog?.uid !== uid
+                    || this.sessionUnavailable || this.transportSuspended) return;
+                this.clearInitialHistory({ failed: true });
+            });
+        }
+
+        clearInitialHistory({ failed = false } = {}) {
+            this.initialHistoryRequest = null;
+            delete this.el.messageList.dataset.loading;
+            this.el.messageList.setAttribute('aria-busy', 'false');
+            this.el.messageList.setAttribute('aria-label', 'Сообщения');
+            this.el.historyRecovery.hidden = !failed;
+            this.el.historyStatus.textContent = failed ? 'Не удалось загрузить сообщения' : '';
+            this.el.historyRetry.removeAttribute('aria-disabled');
         }
 
         formatLastSeen(timestamp) {
@@ -1060,9 +1140,8 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
         applyMessages(data) {
             if (!this.currentDialog || data.dialog_uid !== this.currentDialog.uid) return;
-            delete this.el.messageList.dataset.loading;
-            this.el.messageList.setAttribute('aria-busy', 'false');
-            this.el.messageList.setAttribute('aria-label', 'Сообщения');
+            const restoreHistoryFocus = !data.prepend && document.activeElement === this.el.historyRetry;
+            if (!data.prepend) this.clearInitialHistory();
 
             const incoming = Array.isArray(data.messages) ? data.messages : [];
             if (data.dialog) {
@@ -1085,6 +1164,7 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
 
             this.hasMore = Boolean(data.has_more);
             this.el.loadOlder.hidden = !this.hasMore;
+            if (restoreHistoryFocus) this.el.messageList.focus({ preventScroll: true });
             this.markCurrentRead();
             this.focusRequestedMessage();
         }

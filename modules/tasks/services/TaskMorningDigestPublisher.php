@@ -6,6 +6,7 @@ namespace Modules\Tasks;
 
 use App\Services\Notifications\NotificationEvent;
 use App\Services\Notifications\NotificationService;
+use App\Services\PermissionService;
 use Core\DatabaseManager;
 use DateTimeImmutable;
 use DateTimeZone;
@@ -34,6 +35,8 @@ final class TaskMorningDigestPublisher
         $checked = 0;
         $published = 0;
         $skipped = 0;
+        require_once dirname(__DIR__, 3) . '/app/services/PermissionService.php';
+        $permissions = new PermissionService($this->db);
         $queue = new TaskAssigneeQueueService($this->db);
         // Читаем пользователей частями по ID: повторный проход не застревает на первой сотне.
         $cursor = $afterUserId;
@@ -67,6 +70,10 @@ final class TaskMorningDigestPublisher
                 continue;
             }
             ++$checked;
+            if (!$permissions->hasPermission($userId, 'tasks.use')) {
+                ++$skipped;
+                continue;
+            }
             $summary = $queue->forUser($userId, $local)['summary'];
             if ($summary['total'] === 0) {
                 ++$skipped;

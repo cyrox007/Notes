@@ -5,7 +5,10 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 const { chromium } = createRequire(import.meta.url)('playwright');
-const fixture = JSON.parse(execFileSync(process.env.E2E_PHP_BINARY || 'php', ['tests/fixtures/admin-notification-layout.php'], { encoding: 'utf8' }));
+const readFixture = mode => JSON.parse(execFileSync(process.env.E2E_PHP_BINARY || 'php', ['tests/fixtures/admin-notification-layout.php', mode], { encoding: 'utf8' }));
+const fixture = readFixture('notifications');
+const auditFixture = readFixture('audit');
+const emptyAuditFixture = readFixture('audit-empty');
 const shellStyles = {
     '/shell/common.css': 'app/views/core/common.css',
     '/shell/header.css': 'app/views/^shared/header/style.css',
@@ -22,7 +25,9 @@ const server = createServer((request, response) => {
         response.end(readFileSync(resolve(asset))); return;
     }
     const notificationPage = url.pathname === '/admin/notifications';
-    const styles = notificationPage ? fixture.styles : ['/modules/admin/assets/style.css'];
+    const auditPage = url.pathname === '/admin/audit';
+    const current = notificationPage ? fixture : auditPage ? (url.searchParams.has('empty') ? emptyAuditFixture : auditFixture) : null;
+    const styles = current?.styles || ['/modules/admin/assets/style.css'];
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     response.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin</title>
       ${Object.keys(shellStyles).map(href => `<link rel="stylesheet" href="${href}">`).join('')}
@@ -33,11 +38,39 @@ const server = createServer((request, response) => {
       <body data-workspace-section="admin"><div class="wrapper"><aside class="sidebar" id="workspaceSidebar">
       <nav class="sidebar__menu"><a data-nav-key="admin" href="/admin/modules">Модули</a><a href="/admin/notifications" id="notifications-link">Каналы уведомлений</a></nav></aside>
       <div class="wrapper__content"><header class="navbar">Workspace<button data-sidebar-toggle>Меню</button></header>
-      <main id="main-content" class="content-wrapper" tabindex="-1">${notificationPage ? fixture.content : '<section><h1>Модули</h1></section>'}</main></div></div></body></html>`);
+      <main id="main-content" class="content-wrapper" tabindex="-1">${current?.content || '<section><h1>Модули</h1></section>'}</main></div></div></body></html>`);
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true, ...(process.env.E2E_CHROMIUM_PATH ? { executablePath: process.env.E2E_CHROMIUM_PATH } : {}) });
+async function checkMobileTables(page) {
+    const result = await page.locator('.admin-users-table').evaluateAll(tables => {
+        const bounds = element => element.getBoundingClientRect();
+        return tables.map(table => {
+            const headings = [...table.querySelectorAll('thead th')].map(th => th.textContent.trim());
+            const rows = [...table.querySelectorAll('tbody tr')];
+            return {
+                labels: rows.every(row => {
+                    const cells = [...row.cells];
+                    return cells.length === 1 && cells[0].hasAttribute('colspan')
+                        || cells.length === headings.length && cells.every((cell, i) => cell.dataset.label === headings[i]);
+                }),
+                childrenFit: [...table.querySelectorAll('td[data-label]')].every(cell => {
+                    const left = bounds(cell).left + 110;
+                    return [...cell.children].filter(child => child.tagName !== 'BR').every(child =>
+                        bounds(child).left >= left - 1 && bounds(child).right <= bounds(cell).right + 1);
+                }),
+                emptyFullWidth: [...table.querySelectorAll('td[colspan]')].every(cell =>
+                    getComputedStyle(cell).display === 'block' && getComputedStyle(cell, '::before').content === 'none'),
+                noInternalOverflow: table.parentElement.scrollWidth <= table.parentElement.clientWidth + 1,
+            };
+        });
+    });
+    assert.ok(result.length > 0);
+    for (const table of result) assert.deepEqual(table, {
+        labels: true, childrenFit: true, emptyFullWidth: true, noInternalOverflow: true
+    });
+}
 try {
     for (const theme of ['light', 'dark']) for (const [width, columns, panels] of [[1440, 3, 2], [1024, 2, 1], [390, 1, 1]]) {
         const page = await browser.newPage({ viewport: { width, height: 900 } });
@@ -63,6 +96,7 @@ try {
             assert.deepEqual(layout, { fields: columns, panels, overflow: false, clippedInputs: false }, `${theme} ${width}px`);
         }
         await checkLayout();
+        if (width <= 700) await checkMobileTables(page);
         const smsForm = page.locator('form.custom-fields-form').filter({ has: page.locator('input[name="channel"][value="sms"]') });
         assert.equal(await smsForm.locator('[name="url"],[name="secret_ref"]').count(), 0, 'Local Headwind must not request an external gateway');
         const phone = smsForm.locator('[name="phone"]');
@@ -96,7 +130,18 @@ try {
             const feedback = page.locator('[data-notification-feedback]');
             const other = page.locator('input[name="host"]');
             const action = await form.evaluate(element => element.action);
-            const scenarios = [{ error: false, moved: false }, { error: true, moved: false }, { error: true, moved: true }];
+            const unknownMessage = 'Не удалось получить подтверждение. Запрос мог выполниться. Перед повтором проверьте результат операции.';
+            const rejectedMessage = 'Операцию отклонил сервер.';
+            const successMessage = 'Тестовый ответ, отправки не было.';
+            const scenarios = [
+                { kind: 'network', message: unknownMessage },
+                { kind: 'network', message: unknownMessage, moved: true },
+                { kind: 'html', message: unknownMessage },
+                { kind: 'rejected', message: rejectedMessage },
+                { kind: 'success', message: successMessage },
+            ];
+            let documentRequests = 0;
+            page.on('request', request => { if (request.resourceType() === 'document') documentRequests++; });
             let requests = 0;
             for (const [index, scenario] of scenarios.entries()) {
                 let allowResponse;
@@ -107,10 +152,14 @@ try {
                     requests++;
                     observed();
                     await hold;
-                    if (scenario.error) {
+                    if (scenario.kind === 'network') {
                         await route.abort('failed');
+                    } else if (scenario.kind === 'html') {
+                        await route.fulfill({ status: 502, contentType: 'text/html', body: '<html>Gateway error</html>' });
+                    } else if (scenario.kind === 'rejected') {
+                        await route.fulfill({ status: 422, json: { status: 'error', message: rejectedMessage } });
                     } else {
-                        await route.fulfill({ json: { status: 'ok', message: 'Тестовый ответ, отправки не было.' } });
+                        await route.fulfill({ json: { status: 'ok', message: successMessage } });
                     }
                 }, { times: 1 });
                 await button.focus();
@@ -130,14 +179,16 @@ try {
                     const state = document.querySelector('[data-notification-feedback]')?.dataset.state;
                     return state === 'success' || state === 'error';
                 });
-                assert.equal(await feedback.getAttribute('data-state'), scenario.error ? 'error' : 'success');
+                assert.equal(await feedback.getAttribute('data-state'), scenario.kind === 'success' ? 'success' : 'error');
+                assert.equal(await feedback.textContent(), scenario.message, `${scenario.kind} at ${width}px`);
                 assert.equal(await button.isEnabled(), true);
                 assert.equal(await form.getAttribute('aria-busy'), null);
                 const expectedFocus = scenario.moved ? other : button;
                 assert.equal(await expectedFocus.evaluate(element => element === document.activeElement), true,
-                    `Keyboard focus after ${scenario.error ? 'network error' : 'success'} at ${width}px`);
+                    `Keyboard focus after ${scenario.kind} at ${width}px`);
             }
             assert.equal(requests, scenarios.length);
+            assert.equal(documentRequests, 0, 'Notification actions must not reload the document');
         }
         if (process.env.E2E_SCREENSHOT_DIR) {
             mkdirSync(process.env.E2E_SCREENSHOT_DIR, { recursive: true });
@@ -146,8 +197,32 @@ try {
         assert.deepEqual(errors, []);
         await page.close();
     }
+    // Журнал: реальные представления с длинными значениями, пустым результатом и ошибкой фильтра.
+    for (const width of [320, 390]) {
+        const page = await browser.newPage({ viewport: { width, height: 844 } });
+        for (const suffix of ['', '?empty=1']) {
+            await page.goto(origin + '/admin/audit' + suffix);
+            await checkMobileTables(page);
+            assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+            const filterFits = await page.locator('.admin-audit-toolbar').evaluate(form => {
+                const b = form.getBoundingClientRect();
+                return [...form.querySelectorAll('input:not([type="hidden"]),select,button')].every(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.left >= b.left - 1 && r.right <= b.right + 1;
+                });
+            });
+            assert.equal(filterFits, true);
+            assert.equal(await page.locator('#audit-q').inputValue(), 'fixture');
+            assert.equal(await page.locator('#audit-outcome').inputValue(), 'failure');
+            if (suffix) {
+                assert.equal(await page.getByRole('alert').filter({hasText:'Проверка ошибки фильтра'}).isVisible(), true);
+                assert.equal(await page.getByText('Записей по выбранным фильтрам нет.').isVisible(), true);
+            }
+        }
+        await page.close();
+    }
     assert.equal(writes, 0);
-    console.log('Notification layout: desktop/tablet/mobile, light/dark, pinned shell, direct/AJAX/history navigation and contained fields passed');
+    console.log('Notification layout: desktop/tablet/mobile, light/dark, pinned shell, direct/AJAX/history navigation, contained fields and notification POST feedback passed');
 } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

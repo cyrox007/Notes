@@ -217,10 +217,15 @@ if ($composition === $expected) {
         'api_v1_tasks_create' => TaskApiTokenService::SCOPE_WRITE,
         'api_v1_tasks_update' => TaskApiTokenService::SCOPE_WRITE,
         'api_v1_workspace_read' => ScopedApiTokenProvider::SCOPE_WORKSPACES_READ,
+        'api_v1_workspace_archive' => ScopedApiTokenProvider::SCOPE_WORKSPACES_ARCHIVE,
+        'api_v1_workspace_restore_archive' => ScopedApiTokenProvider::SCOPE_WORKSPACES_RESTORE_ARCHIVE,
+        'api_v1_workspace_create' => ScopedApiTokenProvider::SCOPE_WORKSPACES_CREATE,
+        'api_v1_workspace_member_change' => ScopedApiTokenProvider::SCOPE_WORKSPACES_MEMBERS_WRITE,
         'api_v1_note_metadata' => ScopedApiTokenProvider::SCOPE_NOTES_METADATA_READ,
         'boards_external_metadata' => ScopedApiTokenProvider::SCOPE_BOARDS_METADATA_READ,
         'calendar_external_metadata' => ScopedApiTokenProvider::SCOPE_CALENDAR_METADATA_READ,
         'auto_external_metadata' => ScopedApiTokenProvider::SCOPE_AUTO_METADATA_READ,
+        'files_external_metadata' => ScopedApiTokenProvider::SCOPE_FILES_METADATA_READ,
     ];
     $registeredApi = [];
     foreach ($routes as $route) {
@@ -253,9 +258,28 @@ if ($composition === $expected) {
                     && (!array_key_exists('security', $definition) || $definition['security'] === $bearerRequired),
                     "OpenAPI operation must require BearerKey: {$operation}");
                 $documentedApi[$operation] = $definition['x-token-scope'] ?? null;
+                if ($method !== 'get' && str_starts_with($path, '/api/v1/workspaces')) {
+                    $responses = $definition['responses'] ?? [];
+                    foreach (['400' => 'BadRequest', '422' => 'InvalidCommand', '429' => 'WorkspaceRateLimit',
+                        '503' => 'WorkspaceCommandUnavailable'] as $status => $response) {
+                        runtimeCompositionAssert(($responses[$status]['$ref'] ?? null) === '#/components/responses/' . $response
+                            && isset($schema['components']['responses'][$response]),
+                            "Не описан ответ {$status} команды Workspaces: {$operation}");
+                    }
+                }
             }
         }
     }
+
+    $workspaceRate = $schema['components']['responses']['WorkspaceRateLimit'] ?? [];
+    $rateExamples = $workspaceRate['content']['application/json']['examples'] ?? [];
+    runtimeCompositionAssert(($rateExamples['credentialBudget']['value'] ?? null) === ['error' => 'rate_limited']
+        && ($rateExamples['keyQuota']['value'] ?? null) === ['error' => 'rate_limited', 'message' => 'Превышен лимит обращений']
+        && ($workspaceRate['headers']['Retry-After']['schema'] ?? null) === ['type' => 'integer', 'minimum' => 1, 'maximum' => 60],
+        'Не совпадает контракт общего и персонального ограничения Workspaces');
+    $unavailable = $schema['components']['responses']['WorkspaceCommandUnavailable']['content']['application/json']['example'] ?? null;
+    runtimeCompositionAssert($unavailable === ['error' => 'service_unavailable'],
+        'Ответ 503 команды Workspaces не должен раскрывать внутренние данные');
 
     $missing = array_diff_key($registeredApi, $documentedApi);
     $extra = array_diff_key($documentedApi, $registeredApi);

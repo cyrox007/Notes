@@ -8,6 +8,7 @@ require_once __DIR__ . '/TaskReminderRepeatPolicy.php';
 
 use App\Services\Notifications\NotificationEvent;
 use App\Services\Notifications\NotificationService;
+use App\Services\PermissionService;
 use Core\DatabaseManager;
 use DateTimeImmutable;
 use DateTimeZone;
@@ -29,6 +30,8 @@ final class TaskBoardOverdueReminderPublisher
             throw new InvalidArgumentException('Размер порции должен быть в пределах 1–500');
         }
         $instant = ($instant ?? new DateTimeImmutable('now'))->setTimezone(new DateTimeZone('UTC'));
+        require_once dirname(__DIR__, 3) . '/app/services/PermissionService.php';
+        $permissions = new PermissionService($this->db);
         $cursor = 0;
         $users = 0;
         $published = 0;
@@ -59,7 +62,7 @@ final class TaskBoardOverdueReminderPublisher
                     continue;
                 }
                 $interval = (int) $row['repeat_interval_days'];
-                if (!in_array($interval, [1, 3, 7], true)) {
+                if (!in_array($interval, [1, 3, 7], true) || !$permissions->hasPermission($cursor, 'tasks.use')) {
                     continue;
                 }
                 ++$users;
