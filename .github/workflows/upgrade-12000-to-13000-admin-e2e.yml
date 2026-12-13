@@ -207,6 +207,14 @@ jobs:
           cp tests/support/ci_license_fixture.php "$LIVE/tests/support/ci_license_fixture.php"
           (cd "$LIVE" && php tests/support/ci_license_fixture.php)
           php tests/support/admin_update_preservation_probe.php --seed
+          if [[ "$UPGRADE_TRANSITION" == real ]]; then
+            # Физически записанные данные больше лимита памяти PHP (256 МиБ).
+            # Отдельный каталог private storage, не часть дерева релиза.
+            LARGE="$PRIVATE/file_manager/e2e-large-store.bin"
+            (umask 077; dd if=/dev/urandom of="$LARGE" bs=1M count=320 status=none)
+            test "$(stat -c %s "$LARGE")" = 335544320
+            sha256sum "$LARGE" | cut -d " " -f 1 > "$DRILL/large-store.sha256"
+          fi
           php tests/integration/upgrade_12000_signed_fixture.php snapshot
 
       - name: Подготовить исходный автономный исполнитель r2 без изменения опубликованного дерева
