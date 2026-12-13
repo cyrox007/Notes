@@ -49,6 +49,11 @@ final class WorkPermitDraftService
         $fingerprintParts = $usesReferences
             ? [$userId, $kind, $referenceIds, $description]
             : [$userId, $kind, $organization, $subdivision, $facility, $description];
+        $hasCrew = array_key_exists('roles', $input) || array_key_exists('member_ids', $input);
+        if ($hasCrew) {
+            if (!$usesReferences) throw new InvalidArgumentException('Для состава бригады нужны справочники');
+            $fingerprintParts[] = [$input['roles'] ?? null, $input['member_ids'] ?? null];
+        }
         $fingerprint = hash('sha256', json_encode(
             $fingerprintParts, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE
         ));
@@ -67,6 +72,8 @@ final class WorkPermitDraftService
                     'facility' => $facility, 'organization_id' => null,
                     'department_id' => null, 'facility_id' => null,
                 ];
+            $crewService = $hasCrew ? new WorkPermitCrewService($this->db) : null;
+            $crew = $crewService?->prepare((int) $references['organization_id'], $input) ?? [];
             $this->db->execute(
                 'INSERT INTO work_permit_documents
                  (kind,state,organization,subdivision,facility,organization_id,department_id,facility_id,
@@ -90,6 +97,9 @@ final class WorkPermitDraftService
             $id = (int) $this->db->lastInsertId();
             if ($id < 1) {
                 throw new DomainException('Не удалось получить номер документа', 409);
+            }
+            if ($crewService !== null) {
+                $crewService->replace($id, $crew);
             }
             $this->db->execute(
                 'INSERT INTO work_permit_history (document_id,actor_user_id,event_type,version)

@@ -164,10 +164,26 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
 
         pageScope.listen(more, 'click', () => void load(false));
         if (personalState) pageScope.listen(personalState, 'change', () => void load(true));
+        const crewPayload = (values) => ({
+            roles: Object.fromEntries(['issuer','responsible_manager','admitter','producer','observer']
+                .map(role => [role, values.get('role_' + role) || ''])),
+            member_ids: values.getAll('member_ids'),
+        });
+        const updateCrewKind = (target, kind, existing = []) => {
+            target.querySelector('[data-wp-issuer-label]').textContent = kind === 'permit'
+                ? 'Выдающий наряд' : 'Выдающий распоряжение';
+            for (const label of target.querySelectorAll('[data-wp-permit-role]')) {
+                const select = label.querySelector('select');
+                label.hidden = kind === 'order' && !existing.some(person => 'role_' + person.role === select.name);
+                if (label.hidden) select.value = '';
+                select.disabled = label.hidden || !target.elements.namedItem('organization_id').value;
+            }
+        };
         pageScope.listen(form, 'input', () => { state.command = null; });
+        pageScope.listen(form, 'change', () => { state.command = null; });
         pageScope.listen(form, 'submit', async (event) => {
             event.preventDefault();
-            if (state.busy) return;
+            if (state.busy || newCatalogLoading) return;
             state.busy = true;
             save.disabled = true;
             form.setAttribute('aria-busy', 'true');
@@ -178,10 +194,14 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                     crypto.getRandomValues(bytes);
                     state.command = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
                 }
-                const data = Object.fromEntries(new FormData(form));
-                const result = await request('/', { ...data, command_id: state.command });
+                const values = new FormData(form);
+                const data = Object.fromEntries(['kind','organization_id','department_id','facility_id','work_description']
+                    .map(name => [name, values.get(name)]));
+                const result = await request('/', { ...data, ...crewPayload(values), command_id: state.command });
                 state.command = null;
                 form.reset();
+                updateCrewKind(form, form.elements.namedItem('kind').value);
+                await loadDependentChoices();
                 notify('Черновик №' + result.document.number + ' сохранён.');
                 state.busy = false;
                 await load(true);
@@ -230,8 +250,17 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             await loadDependentChoices();
         };
 
+        let newCrewSequence = 0;
+        let newCatalogLoading = false;
         const loadDependentChoices = async () => {
             const orgId = organization.value;
+            const sequence = ++newCrewSequence;
+            const selects = [...form.querySelectorAll('[data-wp-role]')];
+            const members = form.querySelector('[data-wp-members]');
+            for (const select of [...selects, members]) select.disabled = true;
+            for (const select of selects) choices(select, [], select.options[0]?.textContent || 'Не назначен');
+            members.replaceChildren();
+            newCatalogLoading = Boolean(orgId);
             department.disabled = !orgId;
             facility.disabled = !orgId;
             if (!orgId) {
@@ -239,13 +268,20 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                 choices(facility, [], 'Выберите организацию');
                 return;
             }
-            const [departments, facilities] = await Promise.all([
-                referenceRows('departments', orgId),
-                referenceRows('facilities', orgId),
-            ]);
-            if (organization.value !== orgId) return;
-            choices(department, departments.items || [], 'Не выбрано');
-            choices(facility, facilities.items || [], 'Выберите объект');
+            try {
+                const [departments, facilities, employees] = await Promise.all([
+                    referenceRows('departments', orgId),
+                    referenceRows('facilities', orgId),
+                    readCompleteCatalog('employees', orgId),
+                ]);
+                if (sequence !== newCrewSequence || organization.value !== orgId) return;
+                choices(department, departments.items || [], 'Не выбрано');
+                choices(facility, facilities.items || [], 'Выберите объект');
+                fillCrew(form, employees);
+                updateCrewKind(form, form.elements.namedItem('kind').value);
+            } finally {
+                if (sequence === newCrewSequence) newCatalogLoading = false;
+            }
         };
 
         pageScope.listen(organization, 'change', () => {
@@ -450,8 +486,8 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
         const editOrg = root.querySelector('[data-wp-edit-org]');
         const editDept = root.querySelector('[data-wp-edit-dept]');
         const editFacility = root.querySelector('[data-wp-edit-facility]');
-        const editRoles = [...root.querySelectorAll('[data-wp-role]')];
-        const editMembers = root.querySelector('[data-wp-members]');
+        const editRoles = [...editForm.querySelectorAll('[data-wp-role]')];
+        const editMembers = editForm.querySelector('[data-wp-members]');
         const editSave = root.querySelector('[data-wp-edit-submit]');
         const editCancel = root.querySelector('[data-wp-edit-cancel]');
         const editState = { id: null, version: null, command: null, busy: false, sequence: 0 };
@@ -474,6 +510,20 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             throw new Error('В справочнике больше 500 записей. Обратитесь к администратору для уточнения выбора.');
         };
 
+        const fillCrew = (target, employees) => {
+            const rows = employees.map(person => ({...person,
+                name: person.name + ' (' + (person.electrical_group || 'группа не указана') + ')'}));
+            for (const select of target.querySelectorAll('[data-wp-role]')) {
+                choices(select, rows, select.options[0]?.textContent || 'Не назначен');
+                select.disabled = false;
+            }
+            const members = target.querySelector('[data-wp-members]');
+            choices(members, rows, '');
+            members.options[0]?.remove();
+            members.disabled = false;
+        };
+        pageScope.listen(form.elements.namedItem('kind'), 'change', () =>
+            updateCrewKind(form, form.elements.namedItem('kind').value));
         const editOrgChanged = async () => {
             const orgId = editOrg.value;
             const sequence = ++editState.sequence;
@@ -493,12 +543,8 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             if (sequence !== editState.sequence || editOrg.value !== orgId) return;
             choices(editDept, departments, 'Не выбрано');
             choices(editFacility, facilities, 'Выберите объект');
-            for (const select of editRoles) {
-                const label = select.options[0]?.textContent || 'Не назначен';
-                choices(select, employees, label);
-            }
-            choices(editMembers, employees, '');
-            editMembers.options[0]?.remove();
+            fillCrew(editForm, employees);
+            for (const select of editRoles) select.disabled = select.closest('[data-wp-permit-role]')?.hidden === true;
         };
 
         const openDraft = async (id) => {
@@ -533,6 +579,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                     }
                     option.selected = true;
                 }
+                updateCrewKind(editForm, detail.kind, detail.crew || []);
                 root.querySelector('[data-wp-edit-title]').textContent =
                     (detail.kind === 'permit' ? 'Наряд-допуск ' : 'Распоряжение ') + '№' + id
                     + ' · черновик, версия ' + editState.version;
@@ -570,10 +617,6 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
             try {
                 if (!editState.command) editState.command = randomCommand();
                 const values = new FormData(editForm);
-                const roles = {};
-                for (const role of ['issuer', 'responsible_manager', 'admitter', 'producer', 'observer']) {
-                    roles[role] = values.get('role_' + role) || '';
-                }
                 const payload = {
                     version: editState.version,
                     command_id: editState.command,
@@ -581,8 +624,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                     department_id: values.get('department_id') || null,
                     facility_id: values.get('facility_id'),
                     work_description: values.get('work_description'),
-                    roles,
-                    member_ids: values.getAll('member_ids'),
+                    ...crewPayload(values),
                 };
                 const result = await request('/' + editState.id + '/edit', payload);
                 editState.version = Number(result.document.version);
