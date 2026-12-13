@@ -241,6 +241,50 @@ try {
         console.log('Admin deactivation: mobile keyboard confirmation, zero writes on cancel and one AJAX POST on consent.');
 
         await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/registration/'));
+        await page.setViewportSize({width:320,height:800});
+        const registration = page.locator('#registration_mode');
+        const originalMode = await registration.inputValue();
+        const selectedMode = originalMode === 'open' ? 'invite' : 'open';
+        const saveMode = page.getByRole('button',{name:'Сохранить режим',exact:true});
+        const modeDialog = page.getByRole('dialog',{name:'Изменение режима регистрации',exact:true});
+        const modeCancel = modeDialog.getByRole('button',{name:'Отмена',exact:true});
+        const modeConfirm = modeDialog.getByRole('button',{name:'Сохранить режим',exact:true});
+        const modePath = new URL(await registration.locator('xpath=ancestor::form').getAttribute('action'),page.url())
+            .pathname.replace(/\/+$/,'');
+        let modeWrites = 0;
+        page.on('request',req => {
+            if (req.method() === 'POST' && new URL(req.url()).pathname.replace(/\/+$/,'') === modePath) modeWrites++;
+        });
+        await registration.selectOption(selectedMode);
+        await saveMode.press('Enter');
+        await modeCancel.and(page.locator(':focus')).waitFor({timeout:4000}).catch(() => {
+            throw new Error('Нет диалога подтверждения режима. Отправлено POST: ' + modeWrites);
+        });
+        assert.match(await modeDialog.innerText(),/без инвайта/);
+        await page.keyboard.press('Escape');
+        await saveMode.and(page.locator(':focus')).waitFor({timeout:4000});
+        assert.equal(modeWrites,0);
+        assert.equal(await registration.inputValue(),selectedMode);
+        const savedMode = page.getByText('Режим регистрации обновлён',{exact:true});
+        await saveMode.press('Enter');
+        await modeCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => modeConfirm.press('Enter'));
+        await savedMode.waitFor();
+        assert.equal(modeWrites,1);
+        assert.equal(await registration.inputValue(),selectedMode);
+        await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/registration/'));
+        assert.equal(await registration.inputValue(),selectedMode);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+        await registration.selectOption(originalMode);
+        await saveMode.press('Enter');
+        await modeCancel.and(page.locator(':focus')).waitFor({timeout:4000});
+        await action(() => modeConfirm.press('Enter'));
+        await savedMode.waitFor();
+        assert.equal(modeWrites,2);
+        assert.equal(await registration.inputValue(),originalMode);
+        assert.equal(nativeDialogs,0,'Режим регистрации вызвал системный диалог вместо общего');
+        console.log('Registration mode: cancellation keeps focus and sends zero POST; one confirmed AJAX POST persists the selected mode.');
+        await page.setViewportSize({width:390,height:844});
         await page.locator('#invite_label').fill('Browser invite to revoke');
         const creation = await page.locator('#invite_label').evaluate(input => ({
             url: input.form.action,
