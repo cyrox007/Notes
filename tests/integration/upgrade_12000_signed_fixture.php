@@ -62,7 +62,28 @@ if ($mode === 'seed') {
     exit(0);
 }
 
-function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private, bool $committed, bool $added): array
+/** @return array{modules:list<string>,tables:list<string>,migrations:list<string>} */
+function realModulePlan(string $root): array
+{
+    $modules = ['workspaces' => [5, 6], 'boards' => [9, 6], 'auto' => [12, 8]];
+    $tables = $migrations = [];
+    foreach ($modules as $id => [$tableCount, $migrationCount]) {
+        $manifest = Core\ModuleManifest::fromFile($root . '/modules/' . $id . '/module.json', $id);
+        $moduleTables = $manifest->databaseTables();
+        $moduleMigrations = array_map('basename', $manifest->databaseMigrations());
+        ensureSignedFixture(count($moduleTables) === $tableCount && count($moduleMigrations) === $migrationCount,
+            'Не совпадает ожидаемый состав нового модуля: ' . $id);
+        $tables = [...$tables, ...$moduleTables];
+        $migrations = [...$migrations, ...$moduleMigrations];
+    }
+    ensureSignedFixture(count(array_unique($tables)) === 26 && count(array_unique($migrations)) === 20,
+        'Объекты новых модулей не должны пересекаться');
+    return ['modules' => array_keys($modules), 'tables' => $tables, 'migrations' => $migrations];
+}
+
+function stableSnapshot(
+    mysqli $db, mysqli $raw, string $prefix, string $private, bool $committed, bool $added, array $real
+): array
 {
     $queries = [
         'users' => "SELECT uid,username,email,password_hash,firstname,lastname,role,is_active FROM users WHERE username='two-three-upgrade'",
@@ -84,6 +105,7 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
         'messenger_e2ee_prekeys', 'messenger_e2ee_mailbox', 'messenger_e2ee_events', 'messenger_e2ee_attachments',
         'workspace_search_metadata',
         'workspace_search_generation_state',
+        ...$real['tables'],
     ];
     $expectedLive = $expected;
     if ($committed) {
@@ -145,6 +167,7 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
         '20261108_auth_session_epoch.sql',
         '20261205_workspace_search_metadata.sql',
         '20261208_workspace_search_generation_state.sql',
+        ...$real['migrations'],
     ];
     if ($added) $newMigrations[] = '20261130_composition_probe.sql';
     $checksums = array_column($db->query('SELECT migration,checksum FROM schema_migrations')->fetch_all(MYSQLI_ASSOC),
@@ -179,8 +202,12 @@ function stableSnapshot(mysqli $db, mysqli $raw, string $prefix, string $private
     return $snapshot;
 }
 
-$added = $mode === 'committed' && getenv('UPGRADE_TRANSITION') === 'add';
-$snapshot = stableSnapshot($db, $raw, $prefix, $private, $mode === 'committed', $added);
+$transition = (string) getenv('UPGRADE_TRANSITION');
+$added = $mode === 'committed' && $transition === 'add';
+$target = $drill . '/workspace-organizer-v1.3.0-alpha.1';
+$emptyPlan = ['modules' => [], 'tables' => [], 'migrations' => []];
+$real = $mode === 'committed' && $transition === 'real' ? realModulePlan($target) : $emptyPlan;
+$snapshot = stableSnapshot($db, $raw, $prefix, $private, $mode === 'committed', $added, $real);
 $path = $drill . '/stable-snapshot.json';
 if ($mode === 'snapshot') {
     file_put_contents($path, json_encode($snapshot, JSON_THROW_ON_ERROR), LOCK_EX);
@@ -192,11 +219,18 @@ ensureSignedFixture(!file_exists($private . '/state/workspace-maintenance.json')
 $sourceModules = Core\DatabaseOwnership::fromPackageRoot($source)->moduleIds();
 $liveModules = Core\DatabaseOwnership::fromPackageRoot($live)->moduleIds();
 if ($added) $sourceModules[] = 'composition-probe';
+$sourceModules = [...$sourceModules, ...$real['modules']];
 sort($sourceModules, SORT_STRING);
 sort($liveModules, SORT_STRING);
 ensureSignedFixture($sourceModules === $liveModules, 'Изменён состав установленных модулей');
 $version = file_get_contents($live . '/core/Version.php');
 if ($mode === 'rollback') {
+    if ($transition === 'real') {
+        foreach (realModulePlan($target)['modules'] as $id) {
+            ensureSignedFixture(!file_exists($live . '/modules/' . $id),
+                'Откат оставил каталог нового модуля: ' . $id);
+        }
+    }
     $log = file_get_contents($argv[2] ?? '');
     ensureSignedFixture(preg_match('/^INTERRUPTED_TRANSACTION=([a-zA-Z0-9_-]+)$/m', $log, $match) === 1, 'Нет прерванной транзакции');
     $journal = json_decode((string) file_get_contents($private . '/state/transactions/' . $match[1] . '.json'), true, 32, JSON_THROW_ON_ERROR);
@@ -208,6 +242,15 @@ if ($mode === 'rollback') {
     }
 } elseif ($mode === 'committed') {
     ensureSignedFixture(str_contains($version, "VERSION = '1.3.0-alpha.1'") && str_contains($version, 'VERSION_CODE = 13000;'), 'Не установлена точная версия 1.3');
+    foreach ($real['modules'] as $id) {
+        foreach (['module.json', 'runtime.php'] as $file) {
+            $relative = '/modules/' . $id . '/' . $file;
+            $expected = hash_file('sha256', $target . $relative);
+            ensureSignedFixture(is_string($expected) && is_file($live . $relative)
+                && hash_equals($expected, (string) hash_file('sha256', $live . $relative)),
+                'Файлы нового модуля отличаются от кандидата: ' . $relative);
+        }
+    }
     $states = [];
     foreach (glob($private . '/state/transactions/*.json') ?: [] as $journalPath) {
         $journal = json_decode((string) file_get_contents($journalPath), true, 32, JSON_THROW_ON_ERROR);

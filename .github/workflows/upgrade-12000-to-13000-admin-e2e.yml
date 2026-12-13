@@ -26,6 +26,17 @@ jobs:
             history: migrated
           - transition: add
             composition: without-defects
+        include:
+          - prefix: ''
+            history: clean
+            composition: full
+            transition: real
+            database: {name: 'MySQL 8.4', image: 'mysql:8.4', health: 'mysqladmin ping -h 127.0.0.1 -uroot -proot'}
+          - prefix: nt13_
+            history: clean
+            composition: without-defects
+            transition: real
+            database: {name: 'MariaDB 10.11', image: 'mariadb:10.11', health: 'healthcheck.sh --connect --innodb_initialized'}
     name: ${{ matrix.database.name }} / DBPREFIX=${{ matrix.prefix }} / ${{ matrix.history }} / ${{ matrix.composition }} / ${{ matrix.transition }}
     services:
       mysql:
@@ -85,6 +96,12 @@ jobs:
       - name: Подготовить зависимости
         run: |
           set -euo pipefail
+          if [[ "$UPGRADE_TRANSITION" == real ]]; then
+            # Подготовка исходной r2 по-прежнему требует прежний состав.
+            # Настоящие модули возвращаются только в дерево, которое подпишем.
+            mkdir "$RUNNER_TEMP/real-module-target"
+            cp -a modules/{workspaces,boards,auto} database/migrations/manifest.json "$RUNNER_TEMP/real-module-target/"
+          fi
           # Сохраняем исходную композицию r2 в одноразовом кандидате этого профиля.
           for new_module in workspaces boards auto; do
             [[ -d "./modules/$new_module" ]] || continue
@@ -318,6 +335,11 @@ jobs:
           rsync -a "$GITHUB_WORKSPACE/" "$TARGET/"             --exclude '.git'             --exclude '.github'             --exclude '.env'             --exclude 'vendor'             --exclude 'node_modules'             --exclude 'tests'             --exclude 'tools'             --exclude 'cache/*'             --exclude 'compile/*'             --exclude '*.license-secret'             --exclude '*.update-secret'             --exclude '*.log'
           mkdir -p "$TARGET/cache" "$TARGET/compile"
 
+          if [[ "$UPGRADE_TRANSITION" == real ]]; then
+            cp -a "$RUNNER_TEMP"/real-module-target/{workspaces,boards,auto} "$TARGET/modules/"
+            cp "$RUNNER_TEMP/real-module-target/manifest.json" "$TARGET/database/migrations/manifest.json"
+          fi
+
           # Версия и статус исходного кандидата не подменяются. Только публичные тестовые ключи.
           cp "$LIVE/config/license_trusted_keys.php" "$TARGET/config/license_trusted_keys.php"
           TEST_UPDATE_PUBLIC_KEY="$PUBLIC_KEY" php -r '
@@ -333,8 +355,10 @@ jobs:
 
           # Проверяем фактическое дерево кандидата, которое сейчас будет подписано.
           mkdir "$DRILL/runtime-for-candidate"
-          if [[ "$UPGRADE_TRANSITION" == add ]]; then
-            php tests/support/prepare_composition_probe_candidate.php "$TARGET"
+          if [[ "$UPGRADE_TRANSITION" == add || "$UPGRADE_TRANSITION" == real ]]; then
+            if [[ "$UPGRADE_TRANSITION" == add ]]; then
+              php tests/support/prepare_composition_probe_candidate.php "$TARGET"
+            fi
             php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
               --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" --bridge \
               --output="$DRILL/runtime-for-candidate/DatabaseIdentifiers.php"
@@ -348,7 +372,9 @@ jobs:
               install -m 644 "$DRILL/runtime-for-candidate/$name" "$LIVE/core/$name"
             done
             # Независимый процесс с классами именно подготовленной r2.
-            php tests/support/verify_composition_bridge.php "$TARGET"
+            if [[ "$UPGRADE_TRANSITION" == add ]]; then
+              php tests/support/verify_composition_bridge.php "$TARGET"
+            fi
           else
             php bin/prepare-upgrade-12000-runtime.php --source-root="$UPGRADE_SOURCE_ROOT" \
               --composition="$UPGRADE_COMPOSITION" --target-root="$TARGET" \
