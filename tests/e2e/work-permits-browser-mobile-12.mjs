@@ -6,6 +6,7 @@ import { chromium } from 'playwright';
 // Настоящие шаблоны PHP и клиентские скрипты. Ответы API моделируются отдельно.
 const html = execFileSync('php', ['tests/e2e/work-permits-view-fixture.php', 'manager'], { encoding: 'utf8' });
 const regularHtml = execFileSync('php', ['tests/e2e/work-permits-view-fixture.php', 'regular'], { encoding: 'utf8' });
+const journalHtml = execFileSync('php', ['tests/e2e/work-permits-view-fixture.php', 'manager', 'journal'], { encoding: 'utf8' });
 const styles = await readFile('modules/work-permits/assets/work-permits.css', 'utf8');
 const scripts = await Promise.all([
     'work-permits-time.js', 'work-permits.js', 'work-permits-templates.js', 'work-permits-lifecycle.js',
@@ -155,7 +156,7 @@ function answer(method, url, data, manager) {
 const browser = await chromium.launch({ headless: true });
 const failures = [];
 const pages = [];
-async function launch(width, manager = true) {
+async function launch(width, manager = true, section = 'documents') {
     const context = await browser.newContext({ viewport: { width, height: 900 },
         isMobile: width <= 390, deviceScaleFactor: 1,
         timezoneId: 'America/Los_Angeles' });
@@ -167,7 +168,7 @@ async function launch(width, manager = true) {
         const url = new URL(request.url());
         if (url.pathname === '/work-permits/') {
             await route.fulfill({ status: 200, contentType: 'text/html',
-                body: manager ? html : regularHtml });
+                body: manager ? (section === 'journal' ? journalHtml : html) : regularHtml });
             return;
         }
         if (!url.pathname.startsWith('/api/work-permits')) {
@@ -260,7 +261,7 @@ try {
     await createContext.close();
     state.docs.splice(1);
     console.log('[OK] Наряд и распоряжение: первоначальная регистрация с бригадой и разные роли');
-    const { page } = await launch(1280);
+    let { page } = await launch(1280);
     await layout(page, 'Компьютер');
     // Проверяем настоящий элемент выбора двух одинаковых часов осеннего перевода.
     const ambiguous = await page.evaluate(() => {
@@ -300,6 +301,8 @@ try {
     await editor.locator('button[type=submit]').click();
     await page.locator('[data-wp-editor]').waitFor({ state: 'hidden' });
 
+    // Журнал выдачи — отдельный экран, не скрытая часть страницы документов.
+    ({ page } = await launch(1280, true, 'journal'));
     await page.locator('[data-wp-management-list]').getByRole('button', { name: 'Выдать' }).first().click();
     const issue = page.locator('[data-wp-issue-form]');
     await issue.waitFor({ state: 'visible' });

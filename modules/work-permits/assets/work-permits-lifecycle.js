@@ -22,7 +22,7 @@ window.WorkPermitPlan = (() => {
                 input.maxLength = length;
                 input.rows = 2;
                 input.value = values[name] ?? (issuing ? value : '');
-                input.required = issuing;
+                input.required = issuing && (name !== 'isolated_parts' || !Object.keys(values).length);
                 wrapper.append(input);
                 row.append(wrapper);
             }

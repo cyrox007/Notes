@@ -639,7 +639,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
         });
         pageScope.listen(editForm, 'submit', async (event) => {
             event.preventDefault();
-            if (editState.busy || editState.id === null) return;
+            if (editState.busy || editState.id === null || editMembers.disabled) return;
             editState.busy = true;
             editSave.disabled = true;
             editForm.setAttribute('aria-busy', 'true');
