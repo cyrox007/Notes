@@ -20,6 +20,7 @@ final class AutomationOperationQueue
 {
     private const TABLE = 'automation_operations';
     private const MAX_ATTEMPTS = 5;
+    private const MAX_ACTIVE_PER_OWNER = 100;
     private readonly AccountStateTransaction $accounts;
     private readonly AutomationRuleService $rules;
     private readonly DatabaseNotificationRecipientResolver $recipients;
@@ -50,6 +51,9 @@ final class AutomationOperationQueue
             ->whereColumn('e.id', '>', 'r.start_after_event_id')
             ->whereExists(self::TABLE, 'o', static fn (ORM $q) => $q->whereColumn('o.rule_id', '=', 'r.id')
                 ->whereColumn('o.event_key', '=', 'e.idempotency_key'), negated: true)
+            // Exclude a saturated owner before the batch limit, not after it.
+            ->whereExists(self::TABLE, 'quota_op', static fn (ORM $q) => self::activeOwnerOperations($q)
+                ->whereColumn('quota_rule.owner_user_id', '=', 'r.owner_user_id')->limit(1), negated: true)
             ->orderBy('e.id')->limit($limit)->rows();
         foreach ($candidates as $candidate) {
             $stats['queued'] += (int) $this->enqueue($candidate, $at);
@@ -83,12 +87,26 @@ final class AutomationOperationQueue
                     ->where('o.event_key', '=', $candidate['event_key'])->firstRow() !== null) {
                 return false;
             }
+            // The account lock serializes admission for all rules belonging to the owner.
+            $quota = self::activeOwnerOperations(ORM::fromTable($this->db, self::TABLE, 'quota_op', 'quota_op.id'))
+                ->where('quota_rule.owner_user_id', '=', $actor)->firstRow();
+            if ($quota !== null) {
+                return false;
+            }
             ORM::insertRow($this->db, self::TABLE, [
                 'rule_id' => $ruleId, 'notification_event_id' => $candidate['event_id'],
                 'event_key' => $candidate['event_key'], 'next_attempt_at' => $at,
             ]);
             return true;
         });
+    }
+
+    private static function activeOwnerOperations(ORM $query): ORM
+    {
+        return $query->joinTable('automation_rules', 'quota_rule', 'quota_rule.id', 'quota_op.rule_id')
+            ->whereGroup(static fn (ORM $q) => $q->where('quota_op.state', '=', 'pending')
+                ->whereOR('quota_op.state', '=', 'retry')->whereOR('quota_op.state', '=', 'ready'))
+            ->offset(self::MAX_ACTIVE_PER_OWNER - 1);
     }
 
     private function process(array $candidate, string $at): string

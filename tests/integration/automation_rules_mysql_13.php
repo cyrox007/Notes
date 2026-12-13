@@ -116,10 +116,11 @@ $runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks']);
 $service = new AutomationRuleService($db, $runtime);
 $queue = new \App\Services\AutomationOperationQueue($db, $runtime);
 $publisher = new \App\Services\Notifications\NotificationService(new \App\Services\Notifications\DatabaseNotificationStore($db));
-$publishReminder = static function (int $serial) use ($pdo, $other, $publisher): \App\Services\Notifications\NotificationEvent {
+$publishReminder = static function (int $serial, ?int $recipient = null) use ($pdo, $other, $publisher): \App\Services\Notifications\NotificationEvent {
+    $recipient ??= $other;
     $uid = sprintf('00000000-0000-4000-8000-%012d', $serial);
     $pdo->prepare("INSERT INTO calendar_events (uid,owner_user_id,title,starts_at_utc) VALUES (?,?,'Проверка','2026-12-13 12:00:00')")
-        ->execute([$uid, $other]);
+        ->execute([$uid, $recipient]);
     $eventId = (int) $pdo->lastInsertId();
     $pdo->prepare('INSERT INTO calendar_event_reminder_offsets (event_id,offset_seconds) VALUES (?,0)')->execute([$eventId]);
     $pdo->prepare("INSERT INTO calendar_reminders (event_id,occurrence_start_utc,remind_at_utc,offset_seconds,state)
@@ -127,7 +128,7 @@ $publishReminder = static function (int $serial) use ($pdo, $other, $publisher):
     $reminderId = (int) $pdo->lastInsertId();
     $event = new \App\Services\Notifications\NotificationEvent('calendar.reminder_due', 2,
         'calendar.reminder:' . $uid . ':20261213T120000Z:0:r' . $reminderId, 'calendar', 'calendar.reminders', 'normal',
-        'Проверка', 'Напоминание', [$other], ['event_uid' => $uid, 'reminder_id' => $reminderId,
+        'Проверка', 'Напоминание', [$recipient], ['event_uid' => $uid, 'reminder_id' => $reminderId,
             'occurrence_start_utc' => '2026-12-13T12:00:00Z', 'timezone' => 'UTC', 'offset_seconds' => 0]);
     $publisher->publish($event);
     return $event;
@@ -167,4 +168,40 @@ $pdo->exec('DELETE FROM user_roles WHERE user_id=' . $other);
 ruleAssert($queue->run(20, $clock)['cancelled'] === 1, 'Отозванные права не позволяют подготовить операцию');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM automation_operations')->fetchColumn() === 3, 'Нет дублей и чужих операций');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Предметные действия не выполняются');
+// На стенде заполняем лимит действующих записей одного владельца,
+// не генерируя сотни напоминаний и не запуская предметные действия.
+$role->execute([$other, 'superadmin']);
+$peer = $ids['narrow'];
+$role->execute([$peer, 'superadmin']);
+foreach ($service->listing($other)['rules'] as $previousRule) {
+    $service->disable($other, $previousRule['id']);
+}
+$otherRuleA = $service->create($other, $definition);
+$otherRuleB = $service->create($other, $definition);
+$peerRule = $service->create($peer, $definition);
+$insert = $pdo->prepare("INSERT INTO automation_operations
+    (rule_id,notification_event_id,event_key,state,next_attempt_at) VALUES (?,1,?,?,'2026-12-14 00:00:00')");
+for ($i = 0; $i < 100; ++$i) {
+    $id = $i < 50 ? $otherRuleA['id'] : $otherRuleB['id'];
+    $insert->execute([$id, 'quota-fixture-' . $i, ['pending', 'retry', 'ready'][$i % 3]]);
+}
+$firstDeferred = $publishReminder(104);
+$accepted = $publishReminder(105, $peer);
+$forEvent = $pdo->prepare('SELECT rule_id,state FROM automation_operations WHERE event_key=? ORDER BY rule_id');
+$queue->run(1, $clock);
+$forEvent->execute([$firstDeferred->idempotencyKey]);
+ruleAssert($forEvent->fetchAll() === [], 'Достигший квоты владелец не получает новую операцию');
+$forEvent->execute([$accepted->idempotencyKey]);
+$acceptedRows = $forEvent->fetchAll();
+ruleAssert(count($acceptedRows) === 1 && (int) $acceptedRows[0]['rule_id'] === $peerRule['id']
+    && $acceptedRows[0]['state'] === 'ready', 'Переполненный владелец не блокирует другого');
+$pdo->exec("UPDATE automation_operations SET state='cancelled' WHERE event_key='quota-fixture-0'");
+$queue->run(20, $clock);
+$forEvent->execute([$firstDeferred->idempotencyKey]);
+ruleAssert(count($forEvent->fetchAll()) === 1, 'Один освобождённый слот не превышается несколькими правилами');
+$pdo->exec("UPDATE automation_operations SET state='failed' WHERE event_key='quota-fixture-1'");
+$queue->run(20, $clock);
+$forEvent->execute([$firstDeferred->idempotencyKey]);
+ruleAssert(count($forEvent->fetchAll()) === 2, 'После освобождения слотов источник не теряется и не порождает дубли');
+ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Квота не включает исполнитель');
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
