@@ -122,15 +122,20 @@ foreach ([
 
 $rcBuilder = file_get_contents($root . '/tools/release/build-rc-package.py');
 hostingPackageAssert(is_string($rcBuilder), 'local RC builder is missing');
-foreach (['manifest.webmanifest', 'service-worker.js'] as $pwaFile) {
+foreach (['manifest.webmanifest', 'service-worker.js',
+    'docs/OPERATIONS.md', 'docs/updates/1.2-notification-one-time-actions.md',
+    'docs/updates/1.2-tasks-notification-e2e-acceptance.md'] as $pwaFile) {
     hostingPackageAssert(
         str_contains($rcBuilder, "'" . $pwaFile . "'"),
-        "RC root allowlist must include {$pwaFile}"
+        "RC allowlist must include {$pwaFile}"
     );
 }
 foreach ([
     'manifest.webmanifest',
     'service-worker.js',
+    'docs/OPERATIONS.md',
+    'docs/updates/1.2-notification-one-time-actions.md',
+    'docs/updates/1.2-tasks-notification-e2e-acceptance.md',
     'bin/notifications_worker.php',
     'app/services/notifications/NotificationDeliveryRuntime.php',
     'app/services/notifications/NotificationActionTokenStore.php',

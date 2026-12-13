@@ -186,6 +186,9 @@ jobs:
           test -f "$ROOT/database/migrations/manifest.json"
           test -f "$ROOT/manifest.webmanifest"
           test -f "$ROOT/service-worker.js"
+          test -f "$ROOT/docs/OPERATIONS.md"
+          test -f "$ROOT/docs/updates/1.2-notification-one-time-actions.md"
+          test -f "$ROOT/docs/updates/1.2-tasks-notification-e2e-acceptance.md"
           test -f "$ROOT/bin/notifications_worker.php"
           test -f "$ROOT/app/services/notifications/NotificationDeliveryRuntime.php"
           test -f "$ROOT/app/services/notifications/NotificationActionTokenStore.php"
@@ -260,6 +263,9 @@ jobs:
           unzip -l "$BUNDLE" | grep -F 'database/migrations/manifest.json'
           unzip -l "$BUNDLE" | grep -F 'manifest.webmanifest'
           unzip -l "$BUNDLE" | grep -F 'service-worker.js'
+          unzip -l "$BUNDLE" | grep -F 'docs/OPERATIONS.md'
+          unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-notification-one-time-actions.md'
+          unzip -l "$BUNDLE" | grep -F 'docs/updates/1.2-tasks-notification-e2e-acceptance.md'
           unzip -l "$BUNDLE" | grep -F 'bin/notifications_worker.php'
           unzip -l "$BUNDLE" | grep -F 'app/services/notifications/NotificationDeliveryRuntime.php'
           unzip -l "$BUNDLE" | grep -F 'app/services/notifications/NotificationActionTokenStore.php'
