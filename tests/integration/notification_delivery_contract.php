@@ -204,6 +204,8 @@ INSERT INTO roles VALUES(1,'user');
 INSERT INTO permissions VALUES(1,'tasks.use'),(2,'calendar.use'),(3,'messenger.use'),(4,'admin.settings.manage');
 INSERT INTO user_roles VALUES(11,1);
 INSERT INTO role_permissions VALUES(1,1),(1,2),(1,3),(1,4);
+CREATE TABLE task_morning_digest_settings(user_id INTEGER PRIMARY KEY,enabled INTEGER,repeat_interval_days INTEGER);
+INSERT INTO task_morning_digest_settings VALUES(11,1,0);
 CREATE TABLE tasks(id INTEGER,uid TEXT,user_id INTEGER,is_deleted INTEGER,archived_at TEXT,status TEXT,due_date TEXT);
 INSERT INTO tasks VALUES(1,'task',11,0,NULL,'pending','2026-10-10 12:00:00');
 CREATE TABLE task_boards(id INTEGER,owner_user_id INTEGER,is_archived INTEGER,audience TEXT);
@@ -234,12 +236,13 @@ $job = ['id'=>10,'recipient_user_id'=>11,'channel'=>'email','recipient_eligible'
     'source_name'=>'tasks','event_name'=>'tasks.overdue_repeat','payload_json'=>'{"task_uid":"task","date":"2026-10-11"}'];
 $board = array_replace($job,['event_name'=>'tasks.board_overdue_repeat','payload_json'=>'{"task_uid":"board-task","date":"2026-10-11"}']);
 $assigned = array_replace($board,['event_name'=>'tasks.board_assigned','payload_json'=>'{"task_uid":"board-task"}']);
+$digest = array_replace($job,['event_name'=>'tasks.morning_digest','payload_json'=>'{"date":"2026-10-11","timezone":"UTC","summary":{"total":1}}']);
 $calendar = array_replace($job,['source_name'=>'calendar','event_name'=>'calendar.reminder_due','event_version'=>2,
     'payload_json'=>'{"event_uid":"event","reminder_id":7,"occurrence_start_utc":"2026-10-11T10:10:00Z","offset_seconds":600,"timezone":"UTC"}']);
 $messenger = array_replace($job,['source_name'=>'messenger','event_name'=>'messenger.message_received',
     'payload_json'=>'{"dialog_uid":"dialog","message_uid":"message"}']);
 $core = array_replace($job,['source_name'=>'core','event_name'=>'update.installed','payload_json'=>'{}']);
-foreach ([$job,$board,$assigned,$calendar,$messenger,$core] as $entry) {
+foreach ([$job,$board,$assigned,$digest,$calendar,$messenger,$core] as $entry) {
     notificationDeliveryAssert($resolver->canDeliver($entry), 'доступное событие отвергнуто: ' . $entry['event_name']);
 }
 foreach ([
@@ -260,6 +263,9 @@ foreach ([
     [$board,"UPDATE task_board_items SET archived_at='2026-10-11 00:00:00'",'UPDATE task_board_items SET archived_at=NULL'],
     [$board,'UPDATE task_boards SET is_archived=1','UPDATE task_boards SET is_archived=0'],
     [$assigned,'DELETE FROM task_board_assignees','INSERT INTO task_board_assignees VALUES(1,11)'],
+    [$digest,'UPDATE task_morning_digest_settings SET enabled=0,repeat_interval_days=1','UPDATE task_morning_digest_settings SET enabled=1,repeat_interval_days=0'],
+    [$digest,'DELETE FROM task_morning_digest_settings','INSERT INTO task_morning_digest_settings VALUES(11,1,0)'],
+    [$digest,'DELETE FROM role_permissions WHERE permission_id=1','INSERT INTO role_permissions VALUES(1,1)'],
     [$calendar,"UPDATE calendar_events SET status='cancelled'","UPDATE calendar_events SET status='active'"],
     [$calendar,'UPDATE calendar_reminders SET id=8','UPDATE calendar_reminders SET id=7'],
     [$calendar,'DELETE FROM calendar_event_reminder_offsets','INSERT INTO calendar_event_reminder_offsets VALUES(1,600)'],
@@ -286,6 +292,12 @@ foreach (['{"task_uid":"board-task"}','{"task_uid":"board-task","date":"2026-02-
     notificationDeliveryAssert(!$resolver->canDeliver(array_replace($board,['payload_json'=>$payload])),
         'Командная просрочка без корректного календарного дня запрещена');
 }
+notificationDeliveryAssert(!$resolver->canDeliver(array_replace($digest,['source_name'=>'calendar'])),
+    'сводка не принимается от другого источника');
+$pdo->exec("UPDATE task_morning_digest_settings SET enabled=0,repeat_interval_days=1");
+notificationDeliveryAssert(!$resolver->canDeliver($digest) && $resolver->canDeliver($job) && $resolver->canDeliver($board),
+    'отзыв согласия на сводку не отменяет независимые напоминания');
+$pdo->exec("UPDATE task_morning_digest_settings SET enabled=1,repeat_interval_days=0");
 $pdo->exec("UPDATE task_board_items SET status='completed',due_date=NULL");
 notificationDeliveryAssert($resolver->canDeliver($assigned) && !$resolver->canDeliver($board),
     'Назначение сохраняет прежнюю семантику при изменении срока или статуса');

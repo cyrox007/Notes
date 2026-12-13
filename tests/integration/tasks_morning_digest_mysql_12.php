@@ -8,6 +8,7 @@ require_once dirname(__DIR__, 2) . '/modules/tasks/services/TaskMorningDigestPub
 require_once dirname(__DIR__, 2) . '/app/services/notifications/NotificationStore.php';
 require_once dirname(__DIR__, 2) . '/app/services/notifications/NotificationEvent.php';
 require_once dirname(__DIR__, 2) . '/app/services/notifications/NotificationService.php';
+require_once dirname(__DIR__, 2) . '/app/services/notifications/DatabaseNotificationRecipientResolver.php';
 
 use App\Services\Notifications\NotificationEvent;
 use App\Services\Notifications\NotificationService;
@@ -48,6 +49,10 @@ $db = DatabaseManager::forConnection(new PDO(
 $tables = [
     "CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',
       deletion_requested_at DATETIME NULL,anonymized_at DATETIME NULL)",
+    "CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32))",
+    "CREATE TABLE permissions(id INT PRIMARY KEY,code VARCHAR(96))",
+    "CREATE TABLE user_roles(user_id INT,role_id INT)",
+    "CREATE TABLE role_permissions(role_id INT,permission_id INT)",
     "CREATE TABLE tasks(id INT PRIMARY KEY,uid CHAR(32),user_id INT,title VARCHAR(255),
       status VARCHAR(24) DEFAULT 'pending',priority VARCHAR(24) DEFAULT 'medium',
       due_date DATETIME,version INT DEFAULT 1,is_deleted TINYINT DEFAULT 0,archived_at DATETIME NULL)",
@@ -59,13 +64,17 @@ $tables = [
       due_date DATETIME,version INT DEFAULT 1,is_deleted TINYINT DEFAULT 0,archived_at DATETIME NULL)",
     "CREATE TABLE task_board_assignees(task_id INT,user_id INT,PRIMARY KEY(task_id,user_id))",
     "CREATE TABLE task_user_preferences(user_id INT PRIMARY KEY,timezone VARCHAR(64) NOT NULL)",
-    "CREATE TABLE task_morning_digest_settings(user_id INT PRIMARY KEY,enabled TINYINT NOT NULL DEFAULT 0)",
+    "CREATE TABLE task_morning_digest_settings(user_id INT PRIMARY KEY,enabled TINYINT NOT NULL DEFAULT 0,repeat_interval_days TINYINT NULL)",
 ];
 foreach ($tables as $sql) {
     $db->execute($sql);
 }
 try {
     $db->execute("INSERT INTO users(id) VALUES (11),(12),(13)");
+    $db->execute("INSERT INTO roles VALUES(1,'user')");
+    $db->execute("INSERT INTO permissions VALUES(1,'tasks.use')");
+    $db->execute("INSERT INTO user_roles VALUES(11,1),(12,1),(13,1)");
+    $db->execute("INSERT INTO role_permissions VALUES(1,1)");
     $db->execute("INSERT INTO task_user_preferences(user_id,timezone)
       VALUES (11,'Europe/Amsterdam'),(12,'Europe/Amsterdam'),(13,'Asia/Vladivostok')");
     $db->execute("INSERT INTO task_morning_digest_settings(user_id,enabled)
@@ -87,15 +96,29 @@ try {
     digestAssert($notice->payload['summary']['today'] === 1, 'неверная сводка');
     digestAssert($worker->run(new DateTimeImmutable('2026-10-22 10:00:00+00:00'))['published'] === 0,
         'рассылка вне утреннего окна');
-    $db->execute('UPDATE task_morning_digest_settings SET enabled=0 WHERE user_id=11');
-    digestAssert($worker->run($morning)['published'] === 0, 'отключение согласия не действует');
-    $db->execute('UPDATE task_morning_digest_settings SET enabled=1 WHERE user_id=11');
-    digestAssert($worker->run($morning, 1)['published'] === 1,
-        'постраничный обход с размером 1 должен достичь всех адресатов');
-    echo "Сводки Tasks: согласие, временное окно, уникальный ключ и точные итоги проверены\n";
+    $resolver = new \App\Services\Notifications\DatabaseNotificationRecipientResolver($db);
+    $job = ['recipient_user_id'=>11,'source_name'=>'tasks','event_name'=>$notice->name,
+        'payload_json'=>json_encode($notice->payload, JSON_THROW_ON_ERROR)];
+    digestAssert($resolver->canDeliver($job), 'действующее согласие допускает доставку');
+    $db->execute('UPDATE task_morning_digest_settings SET enabled=0,repeat_interval_days=1 WHERE user_id=11');
+    digestAssert($worker->run($morning)['published'] === 0 && !$resolver->canDeliver($job),
+        'отключение согласия запрещает публикацию и доставку независимо от повторов');
+    $db->execute('DELETE FROM task_morning_digest_settings WHERE user_id=11');
+    digestAssert(!$resolver->canDeliver($job), 'отсутствие согласия запрещает доставку');
+    $db->execute('INSERT INTO task_morning_digest_settings(user_id,enabled,repeat_interval_days) VALUES(11,1,0)');
+    digestAssert($worker->run($morning, 1)['published'] === 1 && $resolver->canDeliver($job),
+        'постраничный обход и доставка разрешены при согласии даже без повторов');
+    $db->execute('DELETE FROM user_roles WHERE user_id=11');
+    $before = count($store->events);
+    digestAssert($worker->run($morning)['published'] === 0 && count($store->events) === $before
+        && !$resolver->canDeliver($job), 'отзыв tasks.use запрещает публикацию и доставку');
+    $db->execute('INSERT INTO user_roles VALUES(11,1)');
+    digestAssert($worker->run($morning)['published'] === 1 && count($store->events) === $before
+        && $resolver->canDeliver($job), 'возврат права не создаёт дубликат сводки');
+    echo "Сводки Tasks: согласие, права, отзыв доставки, временное окно, уникальный ключ и точные итоги проверены\n";
 } finally {
     foreach (['task_morning_digest_settings','task_user_preferences','task_board_assignees',
-      'task_board_items','task_board_members','task_boards','tasks','users'] as $table) {
+      'task_board_items','task_board_members','task_boards','tasks','role_permissions','user_roles','permissions','roles','users'] as $table) {
         $db->execute('DROP TABLE IF EXISTS ' . $table);
     }
 }

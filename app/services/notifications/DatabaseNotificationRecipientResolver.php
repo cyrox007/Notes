@@ -78,6 +78,12 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
         $payload = is_array($payload) ? $payload : [];
         $uid = $payload['task_uid'] ?? null;
         switch ($event) {
+            case 'tasks.morning_digest':
+                // Согласие на сводку независимо от подписки на канал и интервала повторов.
+                return $source === 'tasks' && $this->db->fetchValue(
+                    'SELECT 1 FROM task_morning_digest_settings WHERE user_id=:user AND enabled=1 LIMIT 1',
+                    [':user' => $userId]
+                ) !== null;
             case 'tasks.reminder_due':
                 $reminderId = $payload['reminder_id'] ?? null;
                 $scheduled = $payload['reminder_time'] ?? null;
