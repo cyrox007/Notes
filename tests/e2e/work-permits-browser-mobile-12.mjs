@@ -95,6 +95,7 @@ function answer(method, url, data, manager) {
     };
     if (parts[1] === 'edit') {
         doc.work_description = data.work_description;
+        doc.draft_plan = data.draft_plan;
         doc.crew = Object.entries(data.roles).filter(([, id]) => id).map(([role, id]) => person(role, id));
         doc.crew.push(...data.member_ids.map(id => person('member', id)));
         return updated();
@@ -236,6 +237,10 @@ try {
             assert.equal(await creation.locator('[data-wp-issuer-label]').textContent(),'Выдающий распоряжение');
         }
         await creation.locator('[name=work_description]').fill('Синтетическое задание ' + kind);
+        await creation.locator('[name=planned_start]').fill('2026-11-05T08:00');
+        await creation.locator('[name=planned_finish]').fill('2026-11-05T16:00');
+        await creation.locator('[name=work_conditions]').fill('Условия черновика');
+        await creation.locator('[data-wp-measure-list] [name=equipment]').fill('Учебный объект');
         await creation.locator('[data-wp-submit]').click();
         await createPage.locator('[data-wp-list]').getByText(
             (kind === 'permit' ? 'Наряд-допуск' : 'Распоряжение') + ' №' + (kind === 'permit' ? 101 : 102)
@@ -246,6 +251,10 @@ try {
         assert.equal(saved.roles.producer,'22');
         assert.equal(saved.roles.responsible_manager,kind === 'permit' ? '21' : '');
         assert.deepEqual(saved.member_ids,['21','22']);
+        assert.equal(saved.draft_plan.planned_start,'2026-11-05 05:00:00');
+        assert.equal(saved.draft_plan.planned_finish,'2026-11-05 13:00:00');
+        assert.equal(saved.draft_plan.time_zone,'Europe/Moscow');
+        assert.equal(saved.draft_plan.measures[0].equipment,'Учебный объект');
     }
     await layout(createPage,'Регистрация с бригадой');
     await createContext.close();

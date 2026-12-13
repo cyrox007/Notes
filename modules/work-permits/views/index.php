@@ -26,6 +26,39 @@ ob_start();
                 <label>Члены бригады (множественный выбор) <select name="member_ids" data-wp-members multiple size="6" disabled></select></label>
             </fieldset>
 <?php }; ?>
+<?php $renderPlanFields = static function (bool $issuing = false): void { ?>
+            <label><span data-wp-plan-start-label>Работу начать (местное время)</span>
+                <input type="datetime-local" name="planned_start" <?= $issuing ? 'required' : '' ?>>
+            </label>
+            <label>Работу закончить (местное время)
+                <input type="datetime-local" name="planned_finish" <?= $issuing ? 'required' : '' ?>>
+            </label>
+            <div class="wp-journal__template-picker wp-journal__wide" <?= $issuing ? 'data-wp-issue-template' : 'data-wp-draft-template' ?>="conditions">
+                <label>Шаблон условий производства работ
+                    <select data-wp-issue-choice><option value="">Выберите организацию</option></select>
+                </label>
+                <button class="ui-button ui-button--secondary" type="button" data-wp-issue-apply>Подставить условия</button>
+            </div>
+            <label class="wp-journal__wide">Условия производства работ
+                <textarea name="work_conditions" maxlength="6000" rows="4"></textarea>
+            </label>
+            <div class="wp-journal__template-picker wp-journal__wide" <?= $issuing ? 'data-wp-issue-template' : 'data-wp-draft-template' ?>="instructions">
+                <label>Шаблон отдельных указаний
+                    <select data-wp-issue-choice><option value="">Выберите организацию</option></select>
+                </label>
+                <button class="ui-button ui-button--secondary" type="button" data-wp-issue-apply>Подставить указания</button>
+            </div>
+            <label class="wp-journal__wide">Отдельные указания
+                <textarea name="special_instructions" maxlength="4000" rows="3"></textarea>
+            </label>
+            <p class="wp-journal__wide" data-wp-plan-zone></p>
+            <fieldset class="wp-journal__wide" data-wp-measures>
+                <legend>Меры безопасности и подготовка рабочего места</legend>
+                <p>Укажите отдельные мероприятия. Если отключения не нужны, явно опишите почему.</p>
+                <div data-wp-measure-list></div>
+                <button class="ui-button ui-button--secondary" type="button" data-wp-add-measure>Добавить мероприятие</button>
+            </fieldset>
+<?php }; ?>
 <main class="wp-journal ui-form" data-wp-section="<?= $view->e($activeSection) ?>" data-work-permits data-background-jobs="<?= getenv('WORKSPACE_BACKGROUND_JOBS') === '1' ? '1' : '0' ?>" data-base-url="<?= $view->e($baseUrl) ?>" data-wp-can-manage="<?= !empty($can_manage_references) ? '1' : '0' ?>">
     <?= $csrf_input ?? '' ?>
     <header class="module-page-header">
@@ -96,6 +129,7 @@ ob_start();
             <label class="wp-journal__wide">Задание на производство работ
                 <textarea name="work_description" maxlength="10000" rows="4" required></textarea>
             </label>
+            <?php $renderPlanFields(); ?>
             <div class="wp-journal__actions wp-journal__wide"><button class="ui-button ui-button--primary" type="submit" data-wp-submit>Зарегистрировать документ</button></div>
         </form>
         <p>Номер присваивается сервером. Черновик ещё не является выданным нарядом или распоряжением.</p>
@@ -114,6 +148,7 @@ ob_start();
             </div>
             <label class="wp-journal__wide">Задание на производство работ <textarea name="work_description" maxlength="10000" rows="4" required></textarea></label>
             <?php $renderCrewFields(); ?>
+            <?php $renderPlanFields(); ?>
             <div class="wp-journal__actions wp-journal__wide">
                 <button class="ui-button ui-button--primary" type="submit" data-wp-edit-submit>Сохранить изменения</button>
                 <button class="ui-button ui-button--secondary" type="button" data-wp-edit-cancel>Отменить</button>
@@ -127,36 +162,7 @@ ob_start();
         <p>Время вводится по часовому поясу объекта, указанному над формой, а не по часам вашего устройства.</p>
         <p>Операция фиксирует действие пользователя системы. Электронной подписью работника она не является. Фактическую подготовку места и инструктаж подтверждайте только после их выполнения.</p>
         <form data-wp-issue-form hidden>
-            <label>Плановое начало (местное время)
-                <input type="datetime-local" name="planned_start" required>
-            </label>
-            <label>Плановое окончание (местное время)
-                <input type="datetime-local" name="planned_finish" required>
-            </label>
-            <div class="wp-journal__template-picker wp-journal__wide" data-wp-issue-template="conditions">
-                <label>Шаблон условий производства работ
-                    <select data-wp-issue-choice><option value="">Выберите организацию</option></select>
-                </label>
-                <button class="ui-button ui-button--secondary" type="button" data-wp-issue-apply>Подставить условия</button>
-            </div>
-            <label class="wp-journal__wide">Условия производства работ
-                <textarea name="work_conditions" maxlength="6000" rows="4"></textarea>
-            </label>
-            <div class="wp-journal__template-picker wp-journal__wide" data-wp-issue-template="instructions">
-                <label>Шаблон отдельных указаний
-                    <select data-wp-issue-choice><option value="">Выберите организацию</option></select>
-                </label>
-                <button class="ui-button ui-button--secondary" type="button" data-wp-issue-apply>Подставить указания</button>
-            </div>
-            <label class="wp-journal__wide">Отдельные указания
-                <textarea name="special_instructions" maxlength="4000" rows="3"></textarea>
-            </label>
-            <fieldset class="wp-journal__wide" data-wp-measures>
-                <legend>Меры безопасности и подготовка рабочего места</legend>
-                <p>Укажите отдельные мероприятия. Если отключения не нужны, явно опишите почему.</p>
-                <div data-wp-measure-list></div>
-                <button class="ui-button ui-button--secondary" type="button" data-wp-add-measure>Добавить мероприятие</button>
-            </fieldset>
+            <?php $renderPlanFields(true); ?>
             <div class="wp-journal__actions wp-journal__wide">
                 <button class="ui-button ui-button--primary" type="submit" data-wp-issue-submit>Выдать документ</button>
                 <button class="ui-button ui-button--secondary" type="button" data-wp-lifecycle-cancel>Отмена</button>

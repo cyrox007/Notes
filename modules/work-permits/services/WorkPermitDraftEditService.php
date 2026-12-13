@@ -41,11 +41,14 @@ final class WorkPermitDraftEditService
         $description = trim($description);
 
         // Отпечаток не зависит от последующих переименований или архивирования.
-        $fingerprint = hash('sha256', json_encode([
+        $fingerprintParts = [
             $documentId, $actor, $version, $data['organization_id'] ?? null,
             $data['department_id'] ?? null, $data['facility_id'] ?? null,
             $description, $data['roles'] ?? null, $data['member_ids'] ?? null,
-        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+        ];
+        $hasPlan = array_key_exists('draft_plan', $data);
+        if ($hasPlan) $fingerprintParts[] = ['draft_plan' => $data['draft_plan']];
+        $fingerprint = hash('sha256', json_encode($fingerprintParts, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
 
         // Даже подтверждённая команда требует актуального владения документом.
         $ownerChecked = false;
@@ -53,7 +56,7 @@ final class WorkPermitDraftEditService
         try {
             // Сериализуем изменения карточки до проверки версии и бригады.
             $row = $this->db->fetchOne(
-                'SELECT id,version,state,created_by_user_id FROM work_permit_documents
+                'SELECT id,version,state,kind,organization_id,draft_plan_json,created_by_user_id FROM work_permit_documents
                  WHERE id=:document AND created_by_user_id=:actor FOR UPDATE',
                 [':document' => $documentId, ':actor' => $actor]
             );
@@ -76,11 +79,20 @@ final class WorkPermitDraftEditService
             $references = (new WorkPermitReferenceService($this->db))->resolveDraft($data);
             $crewService = new WorkPermitCrewService($this->db);
             $crew = $crewService->prepare($references['organization_id'], $data);
+            $planJson = $row['draft_plan_json'];
+            if ($hasPlan) {
+                $plan = (new WorkPermitIssuanceService($this->db))->draftPlan(
+                    $data['draft_plan'], (int) $references['organization_id'], $row['kind']
+                );
+                $planJson = $plan === null ? null : json_encode($plan, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+            } elseif ($planJson !== null && (int) $row['organization_id'] !== $references['organization_id']) {
+                throw new DomainException('При смене организации уточните сохранённый план работ', 409);
+            }
             $this->db->execute(
                 'UPDATE work_permit_documents SET
                     organization=:org,subdivision=:unit,facility=:facility,
                     organization_id=:org_id,department_id=:dept_id,facility_id=:facility_id,
-                    work_description=:description,version=version+1
+                    work_description=:description,draft_plan_json=:plan,version=version+1
                  WHERE id=:document AND state=\'draft\' AND version=:version',
                 [
                     ':org' => $references['organization'],
@@ -89,7 +101,7 @@ final class WorkPermitDraftEditService
                     ':org_id' => $references['organization_id'],
                     ':dept_id' => $references['department_id'],
                     ':facility_id' => $references['facility_id'],
-                    ':description' => $description,
+                    ':description' => $description, ':plan' => $planJson,
                     ':document' => $documentId, ':version' => $version,
                 ]
             );

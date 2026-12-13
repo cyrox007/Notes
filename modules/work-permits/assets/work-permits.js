@@ -164,12 +164,29 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
 
         pageScope.listen(more, 'click', () => void load(false));
         if (personalState) pageScope.listen(personalState, 'change', () => void load(true));
+        const planCard = target => ({
+            organization_time_zone: target.elements.namedItem('organization_id').selectedOptions[0]?.dataset.timeZone
+                || 'UTC',
+        });
+        const changePlanZone = target => {
+            const hint = target.querySelector('[data-wp-plan-zone]');
+            const zone = window.WorkPermitTime.zoneFor(planCard(target));
+            if (hint.dataset.zone && hint.dataset.zone !== zone) {
+                for (const name of ['planned_start','planned_finish']) {
+                    window.WorkPermitTime.fill(target.elements.namedItem(name), null, planCard(target));
+                }
+                notify('Часовой пояс изменился. Уточните сроки работы.');
+            }
+            hint.dataset.zone = zone;
+            hint.textContent = 'Время организации: ' + zone;
+        };
         const crewPayload = (values) => ({
             roles: Object.fromEntries(['issuer','responsible_manager','admitter','producer','observer']
                 .map(role => [role, values.get('role_' + role) || ''])),
             member_ids: values.getAll('member_ids'),
         });
         const updateCrewKind = (target, kind, existing = []) => {
+            window.WorkPermitPlan.label(target, kind);
             target.querySelector('[data-wp-issuer-label]').textContent = kind === 'permit'
                 ? 'Выдающий наряд' : 'Выдающий распоряжение';
             for (const label of target.querySelectorAll('[data-wp-permit-role]')) {
@@ -197,9 +214,12 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                 const values = new FormData(form);
                 const data = Object.fromEntries(['kind','organization_id','department_id','facility_id','work_description']
                     .map(name => [name, values.get(name)]));
-                const result = await request('/', { ...data, ...crewPayload(values), command_id: state.command });
+                const draft_plan = window.WorkPermitPlan.collect(form, planCard(form));
+                const result = await request('/', { ...data, ...crewPayload(values), draft_plan, command_id: state.command });
                 state.command = null;
                 form.reset();
+                window.WorkPermitPlan.restore(form, null, planCard(form), pageScope, notify);
+                form.querySelector('[data-wp-plan-zone]').dataset.zone = '';
                 updateCrewKind(form, form.elements.namedItem('kind').value);
                 await loadDependentChoices();
                 notify('Черновик №' + result.document.number + ' сохранён.');
@@ -239,7 +259,11 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
         const choices = (select, rows, empty) => {
             const old = select.value;
             select.replaceChildren(new Option(empty, ''));
-            for (const row of rows) select.add(new Option(row.name, String(row.id)));
+            for (const row of rows) {
+                const option = new Option(row.name, String(row.id));
+                if (row.time_zone) option.dataset.timeZone = row.time_zone;
+                select.add(option);
+            }
             if ([...select.options].some(option => option.value === old)) select.value = old;
         };
 
@@ -285,6 +309,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
         };
 
         pageScope.listen(organization, 'change', () => {
+            changePlanZone(form);
             choices(department, [], 'Не выбрано');
             choices(facility, [], 'Загрузка объектов…');
             void loadDependentChoices().catch(error => notify(error.message, true));
@@ -565,6 +590,10 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                 editDept.value = detail.department_id ? String(detail.department_id) : '';
                 editFacility.value = detail.facility_id ? String(detail.facility_id) : '';
                 editForm.elements.namedItem('work_description').value = detail.work_description;
+                window.WorkPermitPlan.restore(editForm, detail.draft_plan, detail, pageScope, notify);
+                editForm.querySelector('[data-wp-plan-zone]').dataset.zone =
+                    detail.draft_plan?.time_zone || window.WorkPermitTime.zoneFor(detail);
+                changePlanZone(editForm);
                 let missingStaff = false;
                 for (const person of detail.crew || []) {
                     const select = person.role === 'member' ? editMembers
@@ -597,6 +626,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
 
         pageScope.listen(editOrg, 'change', () => {
             editState.command = null;
+            changePlanZone(editForm);
             void editOrgChanged().catch(error => notify(error.message, true));
         });
         pageScope.listen(editForm, 'input', () => { editState.command = null; });
@@ -625,6 +655,7 @@ window.wspace.page.register('modules/work-permits/assets/work-permits.js', (page
                     facility_id: values.get('facility_id'),
                     work_description: values.get('work_description'),
                     ...crewPayload(values),
+                    draft_plan: window.WorkPermitPlan.collect(editForm, planCard(editForm)),
                 };
                 const result = await request('/' + editState.id + '/edit', payload);
                 editState.version = Number(result.document.version);

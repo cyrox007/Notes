@@ -69,13 +69,13 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-templates.
             choice.disabled = !org;
             putChoices(choice, [], org ? 'Загрузка шаблонов…' : 'Выберите организацию');
             if (!org) return;
-            const kind = container.hasAttribute('data-wp-crew-picker') ? 'crew' : 'job';
+            const kind = container.dataset.wpDraftTemplate || (container.hasAttribute('data-wp-crew-picker') ? 'crew' : 'job');
             const result = await templates(kind, org);
             if (pickerSequence.get(container) !== sequence) return;
             putChoices(choice, result.items || [], 'Без шаблона');
         };
 
-        const pickers = [...root.querySelectorAll('[data-wp-job-picker], [data-wp-crew-picker]')];
+        const pickers = [...root.querySelectorAll('[data-wp-job-picker], [data-wp-crew-picker], [data-wp-draft-template]')];
         const refreshFor = async (form) => {
             const org = form.elements.namedItem('organization_id')?.value || '';
             for (const picker of pickers.filter(x => x.closest('form') === form)) {
@@ -105,8 +105,11 @@ window.wspace.page.register('modules/work-permits/assets/work-permits-templates.
                 button.disabled = true;
                 try {
                     const item = await detail(templateId, org);
-                    if (item.kind === 'job') {
-                        const field = form.elements.namedItem('work_description');
+                    if (orgSelect.value !== org) return;
+                    if (item.kind !== 'crew') {
+                        const field = form.elements.namedItem(
+                            item.kind === 'conditions' ? 'work_conditions'
+                                : item.kind === 'instructions' ? 'special_instructions' : 'work_description');
                         field.value = item.work_description;
                         field.dispatchEvent(new Event('input', { bubbles: true }));
                         notify('Задание подставлено из шаблона. Измените текст при необходимости.');
