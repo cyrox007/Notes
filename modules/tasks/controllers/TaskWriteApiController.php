@@ -67,11 +67,7 @@ final class TaskWriteApiController
                 throw new InvalidArgumentException('Требуется положительная expected_version');
             }
             unset($data['command_id'], $data['expected_version']);
-            $allowed = ['title', 'description', 'priority', 'due_date', 'status'];
-            if ($data === [] || array_diff(array_keys($data), $allowed) !== []) {
-                throw new InvalidArgumentException('Недопустимые изменяемые поля');
-            }
-            $changes = $this->changes($data);
+            $changes = TaskVersionMutationService::normalizeApiChanges($data);
             $result = (new TaskVersionMutationService(DatabaseManager::getInstance()))
                 ->mutateOwned($owner, $uid, $version, $command, 'task.api.update', $changes);
             $this->send($result, ($result['success'] ?? false) ? 200 : 409);
@@ -121,32 +117,6 @@ final class TaskWriteApiController
             throw new InvalidArgumentException('Некорректный command_id');
         }
         return $value;
-    }
-
-    /** @param array<string,mixed> $input @return array<string,mixed> */
-    private function changes(array $input): array
-    {
-        $changes = [];
-        foreach ($input as $key => $value) {
-            if ($key === 'title' && (!is_string($value) || trim($value) === '' || mb_strlen($value) > 255)) {
-                throw new InvalidArgumentException('Некорректное название');
-            }
-            if ($key === 'description' && ($value !== null && (!is_string($value) || mb_strlen($value) > 10000))) {
-                throw new InvalidArgumentException('Некорректное описание');
-            }
-            if ($key === 'status' && !in_array($value, ['pending', 'studying', 'in_progress', 'review', 'completed'], true)) {
-                throw new InvalidArgumentException('Некорректное состояние задачи');
-            }
-            if ($key === 'priority' && !in_array($value, ['low', 'medium', 'high', 'urgent'], true)) {
-                throw new InvalidArgumentException('Некорректный приоритет');
-            }
-            if ($key === 'due_date' && $value !== null
-                && (!is_string($value) || preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D', $value) !== 1)) {
-                throw new InvalidArgumentException('Некорректный срок');
-            }
-            $changes[$key] = $key === 'title' ? trim($value) : $value;
-        }
-        return $changes;
     }
 
     /** @param array<string,mixed> $body */

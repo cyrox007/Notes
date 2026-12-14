@@ -1833,7 +1833,10 @@ try {
     await page.locator('#open-create-task').click();
     await page.locator('#title').fill(`AJAX task ${stamp}`);
     await action(() => page.locator('#create-task-modal button[type="submit"]').click());
-    await page.locator('.task-item').filter({ hasText: `AJAX task ${stamp}` }).waitFor();
+    const offlineTaskItem = page.locator('.task-item').filter({ hasText: `AJAX task ${stamp}` });
+    await offlineTaskItem.waitFor();
+    const offlineTaskUid = await offlineTaskItem.getAttribute('data-task-id');
+    assert.match(offlineTaskUid, /^[a-f0-9]{32}$/);
     await visit('notes');
     await page.locator('.notes__create input[name="notename"]').fill(`AJAX note ${stamp}`);
     await action(() => page.locator('.notes__create button[type="submit"]').click());
@@ -1847,6 +1850,67 @@ try {
     await editor.getByRole('button', { name: 'Сохранить текст', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
+    // К10.4: настоящий сервер, сессионная область/CSRF, квитанции Tasks и Notes,
+    // атомарное подтверждение и явный конфликт через существующий браузерный профиль.
+    const offlineNoteUid = new URL(await editor.getAttribute('action'),base).pathname.match(/\/notes\/([a-f0-9]{32})\/edit\/?$/)?.[1];
+    assert.match(offlineNoteUid, /^[a-f0-9]{32}$/);
+    const offlineSession = await page.request.get(base+'/api/offline/session');
+    assert.equal(offlineSession.status(),200);
+    const offlineScope = (await offlineSession.json()).scope;
+    assert.match(offlineScope,/^[a-f0-9]{64}$/);
+    const offlineHeaders = {'X-Offline-Scope':offlineScope,'X-CSRF-Token':await page.evaluate(()=>wspace.security.getCSRFToken()),Accept:'application/json'};
+    const offlineTaskUrl=base+'/api/offline/tasks/'+offlineTaskUid,offlineNoteUrl=base+'/api/offline/notes/'+offlineNoteUid;
+    const badScope=await page.request.get(offlineTaskUrl,{headers:{...offlineHeaders,'X-Offline-Scope':'0'.repeat(64)}});
+    assert.equal(badScope.status(),401);assert.equal((await badScope.json()).code,'authentication_required');
+    const missingOffline=await page.request.get(base+'/api/offline/tasks/'+'0'.repeat(32),{headers:offlineHeaders});
+    assert.equal(missingOffline.status(),404);assert.equal((await missingOffline.json()).code,'offline_unavailable');
+    const offlinePass='Проверочная фраза синхронизации 2026';
+    try {
+        const queued = await page.evaluate(async ({taskUid,noteUid,pass})=>{
+            const vault=wspace.offlineVault;
+            await vault.enable(pass);
+            const task=await vault.select('tasks',taskUid),note=await vault.select('notes',noteUid);
+            const taskCommand={schema_version:1,module:'tasks',entity_type:'task',uid:taskUid,
+                command_id:vault.newCommandId(),expected_version:task.version,changes:{title:'Локальная правка задачи'}};
+            const noteCommand={schema_version:1,module:'notes',entity_type:'note',uid:noteUid,
+                command_id:vault.newCommandId(),revision:note.revision,changes:{content:'Локальная правка заметки'}};
+            await vault.enqueue(taskCommand);await vault.enqueue({...taskCommand,command_id:vault.newCommandId(),changes:{status:'in_progress'}});
+            await vault.enqueue(noteCommand);
+            return {task,note,taskCommand,noteCommand,external:{...taskCommand,command_id:vault.newCommandId(),changes:{priority:'urgent'}}};
+        },{taskUid:offlineTaskUid,noteUid:offlineNoteUid,pass:offlinePass});
+        const rejectedCsrf=await page.request.post(offlineTaskUrl,{headers:{'X-Offline-Scope':offlineScope,Accept:'application/json'},data:queued.external});
+        assert.equal(rejectedCsrf.status(),403);
+        const externalWrite=await page.request.post(offlineTaskUrl,{headers:offlineHeaders,data:queued.external});
+        assert.equal(externalWrite.status(),200);assert.match(externalWrite.headers()['cache-control']||'',/no-store/);
+        const externalResult=await externalWrite.json();
+        assert.equal(externalResult.applied_version,queued.task.version+1);
+        const initialSync=await page.evaluate(()=>wspace.offlineVault.sync());
+        assert.deepEqual(initialSync,[{kind:'tasks',uid:offlineTaskUid,state:'conflict'},{kind:'notes',uid:offlineNoteUid,state:'applied'}]);
+        const conflict=await page.evaluate(async()=>{const records=await wspace.offlineVault.listCommands();return records[0];});
+        assert.equal(conflict.state,'conflict');assert.equal(conflict.current.priority,'urgent');
+        assert.equal(conflict.base.version,queued.task.version);assert.equal(conflict.local.title,'Локальная правка задачи');
+        const noteReceipt=await page.request.post(offlineNoteUrl,{headers:offlineHeaders,data:queued.noteCommand});
+        assert.equal(noteReceipt.status(),200);
+        const noteResult=await noteReceipt.json();
+        assert.notEqual(noteResult.applied_revision,queued.note.revision);
+        assert.equal(noteResult.current.content,'Локальная правка заметки');
+        assert.equal(noteResult.current.revision,noteResult.applied_revision);
+        const merged = await page.evaluate(uid=>wspace.offlineVault.resolveConflict('tasks',uid,'merge',
+            {title:'Локальная правка задачи',status:'in_progress'}),offlineTaskUid);
+        assert.equal(merged.state,'pending');assert.equal(merged.record.command.expected_version,externalResult.applied_version);
+        assert.notEqual(merged.record.command.command_id,queued.taskCommand.command_id);
+        assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.sync()),[
+            {kind:'tasks',uid:offlineTaskUid,state:'applied'},{kind:'notes',uid:offlineNoteUid,state:'refreshed'}]);
+        assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.listCommands()),[]);
+        const replay=await page.request.post(offlineTaskUrl,{headers:offlineHeaders,data:queued.external});
+        assert.equal(replay.status(),200);const replayed=await replay.json();
+        assert.equal(replayed.applied_version,externalResult.applied_version);
+        assert.equal(replayed.current.version,externalResult.applied_version+1);
+        assert.equal(replayed.current.title,'Локальная правка задачи');assert.equal(replayed.current.priority,'urgent');
+        assert.equal(replayed.current.status,'in_progress');
+        assert.deepEqual(await page.evaluate(uid=>wspace.offlineVault.get('tasks',uid),offlineTaskUid),replayed.current);
+        console.log('Offline sync: session, CSRF, version conflict, explicit merge, Tasks/Notes receipts and latest snapshot OK.');
+    } finally { await page.evaluate(()=>wspace.offlineVault.clear()); }
     await visit('calendar');
     await page.locator('[data-calendar-create]').click();
     const calendarEditor = page.locator('[data-calendar-editor]');

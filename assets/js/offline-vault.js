@@ -1,4 +1,4 @@
-/* Локальный зашифрованный репозиторий и очередь К10.2–К10.3. Сетевой отправки нет. */
+/* Локальный зашифрованный репозиторий, очередь и синхронизация К10.2–К10.4. */
 (function bootstrapOfflineVault(global) {
     'use strict';
     const wspace = global.wspace = global.wspace || {};
@@ -236,12 +236,14 @@
             const local = normalize(kind, uid, item.local).snapshot;
             const previous = latest.get(entity);
             const expected = normalize(kind, uid, { ...(previous?.local ?? base), ...command.changes }).snapshot;
-            if (ids.has(command.command_id) || item.state !== 'pending'
+            if (ids.has(command.command_id) || !['pending','sending','conflict'].includes(item.state)
+                || (previous && item.state !== 'pending')
                 || base[versionField(kind)] !== command[commandVersionField(kind)]
                 || (previous && !sameValue(previous.base, base)) || !sameValue(expected, local))
                 throw error('corrupt', 'Некорректная локальная очередь');
             ids.add(command.command_id);
-            const record = { command, base, local, state: 'pending' };
+            const record = { command, base, local, state: item.state };
+            if (item.state === 'conflict') record.current = normalize(kind, uid, item.current).snapshot;
             latest.set(entity, record);
             return record;
         });
@@ -337,7 +339,10 @@
                     }
                     const entry = entries.find(item => item.kind === kind && item.uid === uid);
                     if (!entry) throw error('record', 'Запись не выбрана для автономного редактирования');
-                    const base = commands.find(item => matchesEntity(item.command, kind, uid))?.base ?? entry.snapshot;
+                    const first = commands.find(item => matchesEntity(item.command, kind, uid));
+                    if (first && first.state !== 'pending')
+                        throw error('pending', 'Сначала необходимо получить результат отправленной команды или разрешить конфликт');
+                    const base = first?.base ?? entry.snapshot;
                     if (base[versionField(kind)] !== command[commandVersionField(kind)])
                         throw error('version', 'Исходная версия записи изменилась');
                     if (commands.length >= 100) throw error('quota', 'Достигнут предел числа локальных команд');
@@ -355,6 +360,239 @@
         }
     }
     function listCommands() { return withEntries((entries, commands) => commands, false); }
+
+    const groupFor = (commands, kind, uid) => commands.filter(item => matchesEntity(item.command, kind, uid));
+    const findEntry = (entries, kind, uid) => entries.find(item => item.kind === kind && item.uid === uid);
+    function removeGroup(commands, kind, uid) {
+        for (let i = commands.length - 1; i >= 0; i--) {
+            if (matchesEntity(commands[i].command, kind, uid)) commands.splice(i, 1);
+        }
+    }
+    function aggregate(group) {
+        // До первого отправления объединяем правки. Исходная версия и первый
+        // идентификатор неизменны, исходные команды остаются в шифртексте.
+        return normalizeCommand({ ...group[0].command, changes: Object.assign({}, ...group.map(item => item.command.changes)) });
+    }
+    async function retryWrite(marker, action, write = true) {
+        for (let attempt = 0; ; attempt++) {
+            checkEpoch(marker); live();
+            try { return await withEntries(action, write); }
+            catch (cause) { if (cause.code !== 'changed' || attempt >= 1) throw cause; }
+        }
+    }
+    async function sender(action) {
+        const marker = live().epoch;
+        // Не имитируем межвкладочный mutex через localStorage: без Web Locks
+        // отправка недоступна, зашифрованные команды остаются на устройстве.
+        if (!navigator.locks?.request) throw error('unavailable', 'Браузер не поддерживает безопасную координацию синхронизации');
+        return navigator.locks.request(name + ':sync', { mode: 'exclusive', ifAvailable: true }, async held => {
+            if (!held) throw error('busy', 'Синхронизация выполняется в другой вкладке');
+            checkEpoch(marker); live();
+            if (!await verifySession()) throw error('session', 'Требуется активная сессия');
+            checkEpoch(marker); live();
+            return action(marker);
+        });
+    }
+    async function offlineRequest(marker, kind, uid, command = null) {
+        if (!['tasks', 'notes'].includes(kind) || !hex(uid, 32)) throw error('record', 'Недопустимая локальная запись');
+        checkEpoch(marker);
+        const active = live();
+        const headers = { Accept: 'application/json', 'X-Offline-Scope': active.scope };
+        const options = { method: command ? 'POST' : 'GET', cache: 'no-store', credentials: 'same-origin',
+            redirect: 'error', headers };
+        if (command) {
+            const csrf = wspace.security?.getCSRFToken();
+            if (!csrf) throw error('csrf', 'Обновите страницу для получения защитного токена');
+            headers['X-CSRF-Token'] = csrf;
+            headers['Content-Type'] = 'application/json';
+            options.body = JSON.stringify(command);
+        }
+        const controller = new AbortController();
+        const timeout = global.setTimeout(() => controller.abort(), 10000);
+        let response, body;
+        try {
+            response = await global.fetch(base + '/api/offline/' + kind + '/' + uid, { ...options, signal: controller.signal });
+            if (response.status !== 401 && response.status !== 429 && response.status < 500) body = await response.json();
+        } catch (_) {
+            throw error('network', 'Не удалось получить подтверждённый ответ сервера');
+        } finally { global.clearTimeout(timeout); }
+        checkEpoch(marker); live();
+        if (response.status === 401) {
+            try { await verifySession(); } finally { lock(); }
+            throw error('session', 'Сессия автономного хранилища изменилась');
+        }
+        if ([403, 404].includes(response.status) && body?.code === 'offline_unavailable')
+            throw error('denied', 'Запись недоступна для автономного редактирования');
+        if (response.status === 429) throw error('rate_limited', 'Сервер ограничил частоту запросов');
+        if (response.status >= 500) throw error('network', 'Сервер временно недоступен');
+        if (response.status === 422) throw error('invalid_command', 'Сервер отклонил параметры команды');
+        if (response.status === 403) throw error('csrf', 'Не удалось подтвердить защитный токен');
+        const conflict = response.status === 409 && command && body?.success === false && body.code === 'version_conflict';
+        const applied = response.ok && body?.success === true && (!command || body.code === 'applied');
+        if ((!conflict && !applied) || body?.scope !== active.scope) throw error('network', 'Некорректный ответ синхронизации');
+        const current = normalize(kind, uid, body.current).snapshot;
+        if (command && applied) {
+            const valid = kind === 'tasks'
+                ? Number.isSafeInteger(body.applied_version) && body.applied_version > command.expected_version
+                    && current.version >= body.applied_version
+                : hex(body.applied_revision, 64) && body.applied_revision !== command.revision;
+            if (!valid) throw error('network', 'Некорректное подтверждение серверной версии');
+        }
+        return { current, conflict: Boolean(conflict) };
+    }
+    async function sendWithRetry(marker, kind, uid, command) {
+        try { return await offlineRequest(marker, kind, uid, command); }
+        catch (cause) {
+            if (cause.code !== 'network') throw cause;
+            // Единственный повтор с тем же payload и идентификатором.
+            await new Promise(resolve => global.setTimeout(resolve, 250));
+            return offlineRequest(marker, kind, uid, command);
+        }
+    }
+    async function dropDenied(marker, kind, uid) {
+        const previous = live();
+        try {
+            await retryWrite(marker, (entries, commands) => {
+                removeGroup(commands, kind, uid);
+                const index = entries.findIndex(item => item.kind === kind && item.uid === uid);
+                if (index >= 0) entries.splice(index, 1);
+            });
+        } catch (cause) {
+            lock(); broadcast(previous);
+            throw cause;
+        }
+        broadcast(previous);
+        notify('access_revoked');
+    }
+    async function select(kind, uid) {
+        return sender(async marker => {
+            try {
+                const { current } = await offlineRequest(marker, kind, uid);
+                await retryWrite(marker, (entries, commands) => {
+                    if (groupFor(commands, kind, uid).length) throw error('pending', 'Есть неподтверждённые локальные команды');
+                    const existing = findEntry(entries, kind, uid);
+                    if (existing) existing.snapshot = current;
+                    else {
+                        if (entries.length >= 50) throw error('quota', 'Достигнут предел числа локальных записей');
+                        entries.push({ kind, uid, snapshot: current });
+                    }
+                });
+                return current;
+            } catch (cause) {
+                if (cause.code === 'denied') await dropDenied(marker, kind, uid);
+                throw cause;
+            }
+        });
+    }
+    async function prepareSend(marker, kind, uid) {
+        return retryWrite(marker, (entries, commands) => {
+            const entry = findEntry(entries, kind, uid);
+            if (!entry) return { state: 'missing', write: false };
+            const group = groupFor(commands, kind, uid), first = group[0];
+            if (!first) return { state: 'refresh', snapshot: entry.snapshot, write: false };
+            if (first.state === 'conflict') return { state: 'conflict', id: first.command.command_id, write: false };
+            const write = first.state === 'pending';
+            first.state = 'sending';
+            return { state: 'sending', command: aggregate(group), write };
+        }, result => result.write);
+    }
+    async function syncOne(marker, kind, uid) {
+        const prepared = await prepareSend(marker, kind, uid);
+        if (prepared.state === 'missing') return 'missing';
+        try {
+            const result = prepared.state === 'sending'
+                ? await sendWithRetry(marker, kind, uid, prepared.command)
+                : await offlineRequest(marker, kind, uid);
+            return retryWrite(marker, (entries, commands) => {
+                const entry = findEntry(entries, kind, uid), group = groupFor(commands, kind, uid), first = group[0];
+                if (!entry) return 'missing';
+                if (prepared.state === 'refresh') {
+                    // Правка из другой вкладки за время чтения имеет приоритет.
+                    if (first || !sameValue(entry.snapshot, prepared.snapshot)) return 'pending';
+                    entry.snapshot = result.current;
+                    return 'refreshed';
+                }
+                if (prepared.state === 'conflict') {
+                    if (first?.state !== 'conflict' || first.command.command_id !== prepared.id) return 'pending';
+                    first.current = result.current;
+                    return 'conflict';
+                }
+                if (first?.state !== 'sending' || !sameValue(aggregate(group), prepared.command))
+                    throw error('changed', 'Локальная отправка изменилась');
+                if (result.conflict) {
+                    first.state = 'conflict'; first.current = result.current;
+                    return 'conflict';
+                }
+                // Подтверждение и актуальный серверный снимок фиксируются атомарно.
+                // При повторе сервер возвращает текущий, а не исторический снимок квитанции.
+                entry.snapshot = result.current;
+                removeGroup(commands, kind, uid);
+                return 'applied';
+            });
+        } catch (cause) {
+            if (cause.code !== 'denied') throw cause;
+            await dropDenied(marker, kind, uid);
+            return 'unavailable';
+        }
+    }
+    async function sync() {
+        return sender(async marker => {
+            const selected = await retryWrite(marker, entries => entries.map(({kind, uid}) => ({kind, uid})), false);
+            const results = [];
+            for (const {kind, uid} of selected) {
+                try { results.push({kind, uid, state: await syncOne(marker, kind, uid)}); }
+                catch (cause) {
+                    if (['locked','session'].includes(cause.code)) throw cause;
+                    results.push({kind, uid, state: cause.code || 'network'});
+                    if (['network','rate_limited','csrf','quota','storage'].includes(cause.code) || !cause.code) break;
+                }
+            }
+            return results;
+        });
+    }
+    async function resolveConflict(kind, uid, choice, changes = null) {
+        if (!['server','local','merge'].includes(choice) || (choice === 'merge' && (!changes || typeof changes !== 'object' || Array.isArray(changes))))
+            throw error('choice', 'Необходимо явно выбрать вариант разрешения конфликта');
+        return sender(async marker => {
+            const seen = await retryWrite(marker, (entries, commands) => {
+                const first = groupFor(commands, kind, uid)[0];
+                if (first?.state !== 'conflict') throw error('conflict', 'Локальный конфликт не найден');
+                return first;
+            }, false);
+            let fresh;
+            try { fresh = (await offlineRequest(marker, kind, uid)).current; }
+            catch (cause) {
+                if (cause.code === 'denied') await dropDenied(marker, kind, uid);
+                throw cause;
+            }
+            const result = await retryWrite(marker, (entries, commands) => {
+                const group = groupFor(commands, kind, uid), first = group[0], entry = findEntry(entries, kind, uid);
+                if (!entry || first?.state !== 'conflict' || first.command.command_id !== seen.command.command_id
+                    || !sameValue(first.current, seen.current)) throw error('changed', 'Конфликт изменился');
+                if (!sameValue(fresh, seen.current)) {
+                    first.current = fresh;
+                    return { state: 'changed' };
+                }
+                const local = group[group.length - 1].local;
+                const patch = choice === 'server' ? {} : choice === 'merge' ? changes
+                    : Object.fromEntries(Object.keys(local).filter(field => field !== versionField(kind)
+                        && local[field] !== fresh[field]).map(field => [field, local[field]]));
+                let record = null;
+                if (Object.keys(patch).length) {
+                    const command = normalizeCommand({ schema_version: 1, module: kind, entity_type: kind === 'tasks' ? 'task' : 'note',
+                        uid, command_id: newCommandId(), [commandVersionField(kind)]: fresh[versionField(kind)], changes: patch });
+                    const snapshot = normalize(kind, uid, { ...fresh, ...command.changes }).snapshot;
+                    record = { command, base: fresh, local: snapshot, state: 'pending' };
+                }
+                removeGroup(commands, kind, uid);
+                entry.snapshot = record?.local ?? fresh;
+                if (record) commands.push(record);
+                return { state: record ? 'pending' : 'resolved', record };
+            });
+            if (result.state === 'changed') throw error('conflict_changed', 'Серверная версия изменилась, сравните её заново');
+            return result;
+        });
+    }
     async function clear() { lock(); await purge(await readHead()); }
     async function verifySession() {
         const head = await readHead();
@@ -375,7 +613,7 @@
         return { enabled: Boolean(head?.scope), unlocked };
     }
 
-    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, newCommandId, enqueue, listCommands, clear, status, verifySession });
+    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, newCommandId, enqueue, listCommands, select, sync, resolveConflict, clear, status, verifySession });
     if (!supported()) return;
     if (typeof BroadcastChannel === 'function') {
         channel = new BroadcastChannel(name);
@@ -385,7 +623,12 @@
     }
     global.addEventListener('storage', event => { if (event.key === signalKey) lock(); });
     global.addEventListener('pagehide', lock);
-    global.addEventListener('online', () => { void verifySession().catch(() => notify('verification_failed')); });
+    global.addEventListener('online', () => {
+        if (!key) { void verifySession().catch(() => notify('verification_failed')); return; }
+        void sync().then(() => notify('sync_finished')).catch(cause => {
+            if (cause.code !== 'busy') notify('sync_failed');
+        });
+    });
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
             if (key) { try { live(); } catch (_) { /* Срок закончился. */ } }

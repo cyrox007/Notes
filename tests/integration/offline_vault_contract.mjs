@@ -17,11 +17,18 @@ const db={createObjectStore(){},close(){},transaction(){
 const idb={open(){const req={result:db};setImmediate(()=>req.onsuccess());return req;}};
 const channels=new Set();
 class Channel{constructor(){channels.add(this);}postMessage(data){for(const c of channels)if(c!==this)c.onmessage?.({data});}}
-let clockOffset=0;
-function tab(){
+let clockOffset=0, transport=null, lockHeld=false;
+const locks={async request(_name,options,callback){
+    assert.equal(options.ifAvailable,true);assert.equal(options.mode,'exclusive');
+    if(lockHeld)return callback(null);
+    lockHeld=true;try{return await callback({name:_name});}finally{lockHeld=false;}
+}};
+function tab(withLocks=true){
     class LocalDate extends Date {static now(){return Date.now()+clockOffset;}}
     const handlers=new Map(), listeners=new Map();
-    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{onLine:false},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>setTimeout(fn,ms).unref(),clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(){},localStorage:{setItem(){},removeItem(){}},fetch:async(url,options)=>{assert.equal(url,'/app/api/offline/session');assert.equal(options.cache,'no-store');if(!network)throw Error('offline');return{status:http,ok:http===200,json:async()=>({status:http===200?'ok':'error',scope})};}};
+    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{onLine:false,locks:withLocks?locks:undefined},wspace:{security:{getCSRFToken:()=> 'test-csrf'}},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>ms===250?setTimeout(fn,0):setTimeout(fn,ms).unref(),clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(){},localStorage:{setItem(){},removeItem(){}},fetch:async(url,options)=>{assert.equal(options.cache,'no-store');if(!network)throw Error('offline');
+        if(url!=='/app/api/offline/session'){assert.ok(transport);return transport(url,options);}
+        return{status:http,ok:http===200,json:async()=>({status:http===200?'ok':'error',scope})};}};
     context.window=context;vm.runInNewContext(source,context);return context.wspace.offlineVault;
 }
 const pass='test phrase 123456',uid='b'.repeat(32),nid='c'.repeat(32),task={version:1,title:'PRIVATE_TASK_SENTINEL',description:null,priority:'medium',due_date:null,status:'pending'},note={revision:'d'.repeat(64),notename:'PRIVATE_NOTE_SENTINEL',content:'PRIVATE_BODY_SENTINEL'};
@@ -84,4 +91,79 @@ const shared=taskCommand({status:'review'});await Promise.all([a.enqueue(shared)
 for(let i=6;i<100;i++)await c.enqueue(taskCommand({description:'edit '+i}));same((await c.listCommands()).length,100);same((await c.get('tasks',uid)).description,'edit 99');
 await fails(()=>c.enqueue(taskCommand({description:'overflow'})),'quota');same((await c.get('tasks',uid)).description,'edit 99');same(await c.enqueue(first),saved);
 http=401;same(await c.verifySession(),false);same('ciphertext' in head,false);await fails(()=>a.listCommands(),'locked');http=200;
+// К10.4: реальная криптография и модель сервера с идемпотентной квитанцией.
+scope='1'.repeat(64);await a.enable(pass);
+const clone=value=>JSON.parse(JSON.stringify(value));
+const server={tasks:clone(task),notes:clone(note)}, receipts=new Map(), posts=[];
+const denied=new Set();let failResponse=false,failAck=false,stall=null,applied=0;
+const response=(status,body)=>({status,ok:status>=200&&status<300,json:async()=>clone(body)});
+transport=async(url,options)=>{
+    const parts=url.split('/'),kind=parts.at(-2),id=parts.at(-1);
+    assert.equal(options.headers['X-Offline-Scope'],scope);assert.equal(options.redirect,'error');
+    if(denied.has(kind)||id!==(kind==='tasks'?uid:nid))return response(404,{success:false,code:'offline_unavailable'});
+    const version=kind==='tasks'?'version':'revision', field=kind==='tasks'?'expected_version':'revision', appliedField=kind==='tasks'?'applied_version':'applied_revision';
+    if(options.method==='GET')return response(200,{success:true,scope,current:server[kind]});
+    assert.equal(options.headers['X-CSRF-Token'],'test-csrf');
+    const command=JSON.parse(options.body);posts.push(command);
+    if(stall){const wait=stall;stall=null;wait.enter();await wait.release;}
+    let receipt=receipts.get(command.command_id);
+    if(receipt){assert.deepEqual(command,receipt.command);}
+    else {
+        const conflict=server[kind][version]!==command[field];
+        if(!conflict){server[kind]={...server[kind],...command.changes,
+            [version]:kind==='tasks'?server[kind].version+1:(++revisionCounter).toString(16).padStart(64,'0')};applied++;}
+        receipt={command,conflict,applied:conflict?null:server[kind][version]};receipts.set(command.command_id,receipt);
+    }
+    if(failResponse){failResponse=false;throw Error('Ответ потерян после COMMIT');}
+    if(failAck){failAck=false;failPut=true;}
+    return response(receipt.conflict?409:200,{success:!receipt.conflict,code:receipt.conflict?'version_conflict':'applied',
+        scope,[appliedField]:receipt.applied,current:server[kind]});
+};
+let revisionCounter=0;
+same(await a.select('tasks',uid),task);same(await a.select('notes',nid),note);
+await fails(()=>a.select('tasks','a'.repeat(32)),'denied');
+same(await a.get('tasks','a'.repeat(32)),null);
+const noLocks=tab(false);await noLocks.unlock(pass);await fails(()=>noLocks.sync(),'unavailable');
+const firstSync=taskCommand({title:'aggregate'}),secondSync=taskCommand({priority:'high'});
+await a.enqueue(firstSync);await a.enqueue(secondSync);await a.enqueue(noteCommand({content:'new note'}));
+failResponse=true;failAck=true;
+const lost=await a.sync();same(lost,[{kind:'tasks',uid,state:'quota'}]);
+same(applied,1);same(posts.length,2);same(posts[0],posts[1]);same(posts[0].command_id,firstSync.command_id);
+same(posts[0].changes,{title:'aggregate',priority:'high'});same((await a.listCommands())[0].state,'sending');
+failPut=false;await fails(()=>a.enqueue(taskCommand({status:'review'})),'pending');
+a.lock();await a.unlock(pass);same((await a.listCommands())[0].state,'sending');
+// Более новая серверная версия после квитанции не заменяется историческим ответом.
+server.tasks={...server.tasks,version:3,status:'review'};
+same(await a.sync(),[{kind:'tasks',uid,state:'applied'},{kind:'notes',uid:nid,state:'applied'}]);
+same(applied,2);same(await a.listCommands(),[]);same(await a.get('tasks',uid),server.tasks);same(await a.get('notes',nid),server.notes);
+same(posts[0],posts[2]);
+// Конфликт не отправляется повторно, даже если сеть вернулась.
+const localConflict=taskCommand({status:'completed'},a.newCommandId(),3);await a.enqueue(localConflict);
+server.tasks={...server.tasks,version:4,status:'pending'};
+same(await a.sync(),[{kind:'tasks',uid,state:'conflict'},{kind:'notes',uid:nid,state:'refreshed'}]);
+let conflict=(await a.listCommands())[0];same(conflict.state,'conflict');same(conflict.base.version,3);same(conflict.local.status,'completed');same(conflict.current,server.tasks);
+let beforePosts=posts.length;await a.sync();same(posts.length,beforePosts);
+server.tasks={...server.tasks,version:5,description:'fresh'};
+await fails(()=>a.resolveConflict('tasks',uid,'local'),'conflict_changed');
+same((await a.listCommands())[0].current,server.tasks);
+const merged=await a.resolveConflict('tasks',uid,'merge',{status:'completed'});
+same(merged.state,'pending');same(merged.record.command.expected_version,5);same(merged.record.command.command_id===localConflict.command_id,false);
+same(merged.record.local.description,'fresh');await a.sync();same((await a.get('tasks',uid)).version,6);
+const noteVersion=server.notes.revision, noteConflict={...noteCommand({content:'local alternative'}),revision:noteVersion};
+await a.enqueue(noteConflict);server.notes={...server.notes,revision:'9'.repeat(64),content:'server alternative'};
+await a.sync();same((await a.listCommands())[0].state,'conflict');
+same((await a.resolveConflict('notes',nid,'server')).state,'resolved');same(await a.get('notes',nid),server.notes);same(await a.listCommands(),[]);
+// Межвкладочный отправитель, замороженный payload и атомарное подтверждение.
+const other=tab();await other.unlock(pass);
+const parallel=taskCommand({status:'review'},a.newCommandId(),6);await a.enqueue(parallel);
+let enter,release;const entered=new Promise(resolve=>enter=resolve),released=new Promise(resolve=>release=resolve);
+stall={enter,release:released};
+const sending=a.sync();await entered;
+try{await fails(()=>other.sync(),'busy');await fails(()=>other.enqueue(taskCommand({status:'pending'},other.newCommandId(),6)),'pending');}
+finally{release();}
+await sending;same(await other.get('tasks',uid),server.tasks);same(await a.listCommands(),[]);
+const revoked={...noteCommand({content:'secret local'}),revision:server.notes.revision};await a.enqueue(revoked);denied.add('notes');
+same(await a.sync(),[{kind:'tasks',uid,state:'refreshed'},{kind:'notes',uid:nid,state:'unavailable'}]);
+same(await a.get('notes',nid),null);same(await a.listCommands(),[]);same(await a.get('tasks',uid),server.tasks);same((await other.status()).unlocked,false);
+await a.clear();same(await a.status(),{enabled:false,unlocked:false});
 console.log(n+'/'+n+' проверок: настоящий Web Crypto, модель IndexedDB и HTTP');

@@ -446,8 +446,7 @@ class AuthController extends Controller
         }
         $this->responseJson([
             'status' => 'ok',
-            'scope' => hash('sha256', 'offline-v1:' . $nonce . ':' . (int) $request->session('user_id')
-                . ':' . (int) $request->session('auth_session_epoch', 1)),
+            'scope' => \Core\SessionSecurity::offlineScope($request),
         ]);
     }
 
