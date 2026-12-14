@@ -1971,7 +1971,17 @@ try {
     assert.equal(journalResponse.status(), 200);
     const journal = page.getByRole('dialog', { name: 'Журнал автоматизации' });
     const checkRule = journal.getByRole('button', { name: 'Проверить правило', exact: true });
-    await journal.getByText('У вас пока нет личных правил.', { exact: true }).waitFor();
+    const priorRules = (await journalResponse.json()).rules;
+    const journalSelector = journal.getByLabel('Личное правило');
+    if (priorRules.length === 0) {
+        await journal.getByText('У вас пока нет личных правил.', { exact: true }).waitFor();
+        assert.equal(await journalSelector.isDisabled(), true);
+    } else {
+        // A previous browser may have left its disabled test rule in this database.
+        await journalSelector.locator('option').nth(priorRules.length).waitFor({ state: 'attached' });
+        assert.equal(await journalSelector.locator('option').count(), priorRules.length + 1);
+    }
+    assert.equal(await journalSelector.inputValue(), '');
     assert.equal(await checkRule.isDisabled(), true);
     await page.keyboard.press('Escape');
     // During the closing animation the inert dialog is already absent from
