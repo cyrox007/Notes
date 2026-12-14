@@ -11,7 +11,9 @@ if (channel && executablePath) throw new Error('Укажите либо кана
 const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
 const stamp = Date.now();
 try {
-    const page = await browser.newPage(process.env.E2E_ADMIN_NOTIFICATION_REVIEW === '1' ? {hasTouch:true,isMobile:true} : {});
+    // Явный контекст нужен для проверки общего IndexedDB в нескольких вкладках.
+    const context = await browser.newContext(process.env.E2E_ADMIN_NOTIFICATION_REVIEW === '1' ? {hasTouch:true,isMobile:true} : {});
+    const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/auth/login/');
@@ -2210,7 +2212,7 @@ try {
         finally{Date.now=original;}
     }),{enabled:true,unlocked:false});
     await page.evaluate(pass=>wspace.offlineVault.unlock(pass),vaultPass);
-    const vaultTab=await page.context().newPage();
+    const vaultTab=await context.newPage();
     try {
         await vaultTab.goto(base+'/');
         await vaultTab.waitForFunction(()=>!!window.wspace?.offlineVault);
