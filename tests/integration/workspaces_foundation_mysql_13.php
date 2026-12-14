@@ -1589,7 +1589,8 @@ foreach (['', 'test_'] as $prefix) {
     putenv('DBPREFIX=' . $prefix);
     $pdo = new PrefixPDO($dsn, $user, $pass, $options);
     $db = DatabaseManager::forConnection($pdo);
-    $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active');
+    $pdo->exec("CREATE TABLE users(id INT PRIMARY KEY,is_active TINYINT DEFAULT 1,account_status VARCHAR(20) DEFAULT 'active',
+            deletion_requested_at DATETIME NULL,anonymized_at DATETIME NULL);
         CREATE TABLE roles(id INT PRIMARY KEY,code VARCHAR(32));
         CREATE TABLE permissions(id INT AUTO_INCREMENT PRIMARY KEY,code VARCHAR(96) UNIQUE,module_id VARCHAR(64),description TEXT);
         CREATE TABLE user_roles(user_id INT,role_id INT);
@@ -1646,10 +1647,39 @@ foreach (['', 'test_'] as $prefix) {
             && $db->fetchValue('SELECT role FROM project_workspace_members WHERE workspace_uid=:uid', [':uid' => $old]) === 'viewer',
             'Миграция приглашений не меняет существующие пространства или членство');
         $pdo->exec((string) file_get_contents($root . '/database/migrations/20261017_mutation_commands.sql'));
+        $pdo->exec((string) file_get_contents($root . '/database/notifications_schema.sql'));
         $service = new WorkspaceService($db);
         $uid = str_repeat('a',32);
         wsAssert($service->create(1,$uid,'Проект','create-project-001')['version'] === 1,'Создание');
         wsAssert($service->create(1,$uid,'Проект','create-project-001')['replayed'] === true,'Повтор создания');
+        $eventSpace = md5('workspace-archive-events-test');
+        $service->create(1,$eventSpace,'Приватное название стенда','event-space-create');
+        $service->changeMember(1,$eventSpace,2,'viewer',1,'event-user-two');
+        $service->changeMember(1,$eventSpace,3,'viewer',2,'event-user-three');
+        $pdo->exec("INSERT INTO notification_channel_configs(channel,owner_scope,label,enabled,config_json)
+            VALUES('email',0,'Test only',1,'{}')");
+        $pdo->exec("INSERT INTO notification_subscriptions(user_id,category,enabled,in_app_enabled,email_enabled)
+            VALUES(2,'workspaces.lifecycle',1,1,1),(3,'workspaces.lifecycle',1,1,1)");
+        $service->changeArchiveState(1,$eventSpace,true,3,'event-archive');
+        wsAssert($service->changeArchiveState(1,$eventSpace,true,3,'event-archive')['replayed'] === true,
+            'Повтор архива не создаёт второе уведомление');
+        $service->changeMember(1,$eventSpace,2,null,4,'event-member-revoke');
+        wsDenied(fn() => $service->showWorkspace(2,$eventSpace));
+        $service->changeArchiveState(1,$eventSpace,false,5,'event-restore');
+        $rows = $db->fetchAll("SELECT e.event_name,n.recipient_user_id,n.title,n.body,n.target_path
+            FROM notification_events e JOIN notifications n ON n.event_id=e.id
+            WHERE e.source_name='workspaces' ORDER BY e.id,n.recipient_user_id");
+        wsAssert(array_map(static fn(array $r): array => [$r['event_name'],(int)$r['recipient_user_id']],$rows)
+            === [['workspaces.archived',2],['workspaces.archived',3],['workspaces.restored',3]],
+            'Новое событие получает только оставшийся участник; автор, посторонний и исключённый его не получают');
+        foreach ($rows as $row) {
+            wsAssert(!str_contains($row['title'] . $row['body'], 'Приватное название стенда')
+                && $row['target_path'] === '/workspaces/?workspace=' . $eventSpace,
+                'Сообщение без содержимого пространства и с безопасной ссылкой');
+        }
+        wsAssert((int) $db->fetchValue('SELECT COUNT(*) FROM notification_delivery_jobs') === 0,
+            'Уведомления жизненного цикла не ставятся во внешнюю очередь');
+        echo '[OK] Workspaces: события архива и возврата, исключённый новых уведомлений не получил' . PHP_EOL;
         $searchProjects = [
             md5('ws-search-active-owned') => [1, 'Поиск %_ свой', 'active'],
             md5('ws-search-active-member') => [2, 'Поиск %_ участник', 'active'],
@@ -1782,8 +1812,8 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert((int)$db->fetchValue('SELECT COUNT(*) FROM project_workspace_members WHERE user_id=1') === 0,'Владелец продублирован');
         $pdo->exec("ALTER TABLE users ADD uid CHAR(32), ADD username VARCHAR(80), ADD email VARCHAR(80),
             ADD firstname VARCHAR(80), ADD lastname VARCHAR(80), ADD patronymic VARCHAR(80), ADD phone VARCHAR(50),
-            ADD role INT, ADD avatar VARCHAR(80), ADD deletion_requested_at DATETIME, ADD purge_after DATETIME,
-            ADD anonymized_at DATETIME, ADD updated_at DATETIME, ADD auth_session_epoch INT NOT NULL DEFAULT 1,
+            ADD role INT, ADD avatar VARCHAR(80), ADD purge_after DATETIME,
+            ADD updated_at DATETIME, ADD auth_session_epoch INT NOT NULL DEFAULT 1,
             ADD password_hash VARCHAR(255), ADD property TEXT, ADD totp_enabled INT NOT NULL DEFAULT 0,
             ADD totp_confirmed_at DATETIME, ADD created_at DATETIME;
             CREATE TABLE system_settings(setting_key VARCHAR(64) PRIMARY KEY,setting_value TEXT);
@@ -1884,7 +1914,7 @@ foreach (['', 'test_'] as $prefix) {
         wsHttp($name, $user, $pass, $prefix, $pdo);
         echo '[OK] Основа пространства, повторы, отзыв, конфликт и два соединения; DBPREFIX=' . $prefix . PHP_EOL;
     } finally {
-        foreach (['calendar_event_reminder_offsets','calendar_events','notes','user_files','visual_board_checkpoints','visual_board_events','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','task_api_access_log','task_api_rate_buckets','task_api_tokens','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
+        foreach (['notification_sms_quota','notification_action_tokens','notification_receipt_attestations','notification_push_subscriptions','notification_runtime_state','notification_delivery_attempts','notification_delivery_jobs','notification_channel_configs','notification_subscriptions','notifications','notification_events','calendar_event_reminder_offsets','calendar_events','notes','user_files','visual_board_checkpoints','visual_board_events','visual_board_replies','visual_board_threads','visual_board_presence','visual_board_objects','visual_board_invitations','visual_board_members','visual_boards','project_workspace_task_watchers','project_workspace_invitations','project_workspace_links','project_workspace_members','project_workspaces','task_board_assignees','task_board_items','task_board_members','task_boards','tasks','task_api_access_log','task_api_rate_buckets','task_api_tokens','module_lifecycle','user_fields','system_settings','mutation_commands','role_module_policies','role_permissions','user_roles','permissions','roles','users'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS `' . $table . '`');
         }
     }
