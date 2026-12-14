@@ -7,6 +7,8 @@ namespace App\Services;
 use Core\DatabaseManager;
 use Core\ModuleRuntimeLoader;
 use Core\ORM;
+use Core\PersonalTaskAutomationProvider;
+use Core\CalendarAutomationSourceProvider;
 use DomainException;
 use InvalidArgumentException;
 
@@ -76,18 +78,26 @@ final class AutomationRuleService
 
     public function create(int $actor, array $input): array
     {
-        if (array_diff(array_keys($input), ['event', 'condition', 'action']) !== []) {
+        if (array_diff(array_keys($input), ['event', 'condition', 'action', 'scenario']) !== []) {
             throw new InvalidArgumentException('Правило содержит неподдерживаемые поля');
         }
         $event = self::identifier($input['event'] ?? null);
         $action = self::identifier($input['action'] ?? null);
         $condition = ($input['condition'] ?? null) === null ? null : self::identifier($input['condition']);
 
-        return $this->accounts->run([$actor], function () use ($actor, $event, $condition, $action): array {
+        $scenario = array_key_exists('scenario', $input) ? self::parseScenario($input['scenario'], $event, $condition, $action) : null;
+
+        return $this->accounts->run([$actor], function () use ($actor, $event, $condition, $action, $scenario): array {
             $this->requireActive($actor);
             $catalog = $this->catalog($actor);
             if (self::unavailableComponent($catalog, $event, $condition, $action) !== null) {
                 throw new DomainException('Один из компонентов правила недоступен', 403);
+            }
+            if ($scenario !== null) {
+                $this->runtime->capabilities()->require('workspace.calendar', CalendarAutomationSourceProvider::class)
+                    ->assertAutomationSource($this->db, $actor, $scenario['calendar_event_uid']);
+                $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class)
+                    ->assertAutomationTarget($this->db, $actor, $scenario['task_uid'], $scenario['expected_version']);
             }
             // Тот же замок владельца сериализует создание и отключение правил.
             $quota = $this->owned($actor)->where('rule.enabled', '=', 1)
@@ -101,6 +111,7 @@ final class AutomationRuleService
                 'owner_user_id' => $actor, 'event_id' => $event, 'condition_id' => $condition,
                 'action_id' => $action, 'enabled' => 1,
                 'start_after_event_id' => (int) ($latestEvent['id'] ?? 0),
+                'scenario_json' => $scenario === null ? null : json_encode($scenario, JSON_THROW_ON_ERROR),
             ];
             ORM::insertRow($this->db, self::TABLE, $fields);
             $id = (int) $this->db->lastInsertId();
@@ -143,7 +154,7 @@ final class AutomationRuleService
     private function owned(int $actor): ORM
     {
         return ORM::fromTable($this->db, self::TABLE, 'rule', 'rule.id', 'rule.owner_user_id',
-            'rule.event_id', 'rule.condition_id', 'rule.action_id', 'rule.enabled')
+            'rule.event_id', 'rule.condition_id', 'rule.action_id', 'rule.enabled', 'rule.scenario_json')
             ->where('rule.owner_user_id', '=', $actor);
     }
 
@@ -151,6 +162,22 @@ final class AutomationRuleService
     {
         return $this->owned($actor)->where('rule.id', '=', $ruleId)->firstRow()
             ?? throw new DomainException('Правило не найдено', 404);
+    }
+
+    /** Явный первый сценарий, без произвольного набора параметров и условий. */
+    private static function parseScenario(mixed $value, string $event, ?string $condition, string $action): array
+    {
+        if ($event !== 'calendar.reminder_due' || $action !== 'tasks.complete_personal' || $condition !== null
+            || !is_array($value) || count($value) !== 3
+            || array_diff(array_keys($value), ['calendar_event_uid', 'task_uid', 'expected_version']) !== []
+            || !is_string($value['calendar_event_uid'] ?? null)
+            || preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $value['calendar_event_uid']) !== 1
+            || !is_string($value['task_uid'] ?? null) || preg_match('/^[a-f0-9]{32}$/D', $value['task_uid']) !== 1
+            || !is_int($value['expected_version'] ?? null) || $value['expected_version'] < 1) {
+            throw new InvalidArgumentException('Для сценария Calendar → Tasks нужны UID события, UID задачи и её версия; условия пока не поддерживаются');
+        }
+        return ['calendar_event_uid' => $value['calendar_event_uid'], 'task_uid' => $value['task_uid'],
+            'expected_version' => $value['expected_version']];
     }
 
     private static function identifier(mixed $value): string
@@ -177,11 +204,20 @@ final class AutomationRuleService
         $reason = $enabled
             ? self::unavailableComponent($catalog, $row['event_id'], $row['condition_id'], $row['action_id'])
             : 'disabled';
+        $scenario = null;
+        if ($row['scenario_json'] !== null) {
+            try {
+                $scenario = self::parseScenario(json_decode($row['scenario_json'], true), $row['event_id'], $row['condition_id'], $row['action_id']);
+            } catch (InvalidArgumentException) {
+                $reason ??= 'scenario_invalid';
+            }
+        }
         return [
             'id' => (int) $row['id'], 'owner_user_id' => (int) $row['owner_user_id'], 'scope' => 'personal',
             'event' => $row['event_id'], 'condition' => $row['condition_id'], 'action' => $row['action_id'],
             'enabled' => $enabled,
             'valid' => $reason === null, 'invalid_reason' => $reason,
+            ...($scenario === null ? [] : ['scenario' => $scenario]),
         ];
     }
 }

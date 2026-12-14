@@ -152,7 +152,9 @@ final class NotificationDeliveryRuntime
                     new \Core\ModuleLifecycleStore($this->db, new LicenseModuleEntitlementService(new LicenseService($this->db))));
                 \Core\ModuleRuntimeLoader::boot($registry, $registry->enabledComposition());
             }
-            (new \App\Services\AutomationOperationQueue($this->db, \Core\ModuleRuntimeLoader::getInstance()))->run($limit);
+            $queue = new \App\Services\AutomationOperationQueue($this->db, \Core\ModuleRuntimeLoader::getInstance());
+            $queue->run($limit);
+            $queue->runConfigured($limit);
         } catch (\Throwable $error) {
             // Сбой подготовки не останавливает внешние уведомления; журнал сохраняется.
             error_log('Подготовка операций автоматизации отложена: ' . $error::class);

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Services\Tasks;
 
 use Core\MutationCommandStore;
+use App\Services\PermissionService;
+use DomainException;
 use InvalidArgumentException;
 use PDO;
 use Core\DatabaseManager;
@@ -83,6 +85,49 @@ final class TaskVersionMutationService
         ));
     }
 
+    /** Проверка явной цели при сохранении; та же блокировка используется при выполнении. */
+    public function assertAutomationTarget(int $actor, string $uid, int $version): void
+    {
+        $target = $this->automationTarget($actor, $uid, $version);
+        if ($target === null) {
+            throw new DomainException('Личная активная задача не найдена или недоступна', 404);
+        }
+        if ((int) $target['version'] !== $version) {
+            throw new DomainException('Версия задачи изменилась', 409);
+        }
+    }
+
+    /** Только предметное изменение в уже открытой защищённой транзакции. */
+    public function completeAutomation(int $actor, string $uid, int $version, string $commandId): bool
+    {
+        $target = $this->automationTarget($actor, $uid, $version);
+        if ($target === null || (int) $target['version'] !== $version) {
+            return false;
+        }
+        $changes = ['status' => 'completed'];
+        $hash = $this->commands->requestHash(['expected_version' => $version, 'changes' => $changes]);
+        $result = $this->mutateOwnedAttempt($actor, $uid, $version, $commandId,
+            'task.automation.complete', $changes, $hash, false);
+        return $result['success'] === true;
+    }
+
+    private function automationTarget(int $actor, string $uid, int $version): ?array
+    {
+        if (!$this->db->inTransaction()) {
+            throw new RuntimeException('Цель автоматизации требует общую транзакцию');
+        }
+        if ($actor < 1 || $version < 1 || preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1) {
+            throw new InvalidArgumentException('Некорректная цель автоматизации');
+        }
+        (new PermissionService($this->db))->requirePermission($actor, 'tasks.use');
+        $task = $this->lockTask($actor, $uid);
+        if ($task === null || (int) $task['is_deleted'] !== 0 || $task['archived_at'] !== null
+            || !in_array($task['status'], ['pending', 'studying', 'in_progress', 'review'], true)) {
+            return null;
+        }
+        return $task;
+    }
+
     private function mutateOwnedAttempt(
         int $userId,
         string $taskUid,
@@ -90,13 +135,14 @@ final class TaskVersionMutationService
         string $commandId,
         string $action,
         array $normalized,
-        string $requestHash
+        string $requestHash,
+        bool $ownsTransaction = true
     ): array {
-        $this->db->beginTransaction();
+        if ($ownsTransaction) $this->db->beginTransaction();
         try {
             $receipt = $this->commands->acquire(
                 $this->db,
-                'user:' . $userId,
+                ($ownsTransaction ? 'user:' : 'automation:user:') . $userId,
                 $commandId,
                 'tasks',
                 $action,
@@ -116,7 +162,7 @@ final class TaskVersionMutationService
             }
             if (!$receipt['owner']) {
                 $response = $this->commands->storedResponse($receipt['record']);
-                $this->db->endTransaction();
+                if ($ownsTransaction) $this->db->endTransaction();
                 return $response;
             }
 
@@ -139,14 +185,14 @@ final class TaskVersionMutationService
                     $response,
                     $currentVersion
                 );
-                $this->db->endTransaction();
+                if ($ownsTransaction) $this->db->endTransaction();
                 return $response;
             }
 
             $now = date('Y-m-d H:i:s');
             // Внешний API не принимает completed_at от клиента. Время завершения
             // вычисляется внутри той же блокировки строки, что и смена статуса.
-            if ($action === 'task.api.update' && array_key_exists('status', $normalized)) {
+            if (in_array($action, ['task.api.update', 'task.automation.complete'], true) && array_key_exists('status', $normalized)) {
                 $newStatus = (string) $normalized['status'];
                 $normalized['completed_at'] = $newStatus === 'completed'
                     ? (($task['status'] ?? '') === 'completed' ? $task['completed_at'] : $now)
@@ -197,12 +243,12 @@ final class TaskVersionMutationService
                 $response,
                 $resultVersion
             );
-            $this->db->endTransaction();
+            if ($ownsTransaction) $this->db->endTransaction();
             return $response;
         } catch (Throwable $exception) {
             // После дедлока MySQL мог уже откатить транзакцию. Сбрасываем
             // также локальное состояние менеджера перед безопасным повтором.
-            $this->db->endTransaction(false);
+            if ($ownsTransaction) $this->db->endTransaction(false);
             throw $exception;
         }
     }

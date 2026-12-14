@@ -9,6 +9,7 @@ use App\Services\Notifications\NotificationRetryPolicy;
 use Core\DatabaseManager;
 use Core\ModuleRuntimeLoader;
 use Core\ORM;
+use Core\PersonalTaskAutomationProvider;
 use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
@@ -30,7 +31,7 @@ final class AutomationOperationQueue
     private readonly DatabaseNotificationRecipientResolver $recipients;
     private readonly NotificationRetryPolicy $retry;
 
-    public function __construct(private readonly DatabaseManager $db, ModuleRuntimeLoader $runtime)
+    public function __construct(private readonly DatabaseManager $db, private readonly ModuleRuntimeLoader $runtime)
     {
         $this->accounts = new AccountStateTransaction($db);
         $this->rules = new AutomationRuleService($db, $runtime);
@@ -82,6 +83,54 @@ final class AutomationOperationQueue
             ++$stats[$state];
         }
         return $stats;
+    }
+
+    /** Отдельный ограниченный проход только по явно настроенным сценариям. */
+    public function runConfigured(int $limit = 20, ?DateTimeImmutable $now = null): array
+    {
+        if (self::$executingId !== null || $limit < 1 || $limit > 100) {
+            throw new LogicException('Недопустимый проход выполнения автоматизации');
+        }
+        $now = ($now ?? new DateTimeImmutable('now'))->setTimezone(new DateTimeZone('UTC'));
+        $at = $now->format('Y-m-d H:i:s');
+        $stats = ['completed' => 0, 'cancelled' => 0, 'retry' => 0, 'failed' => 0, 'skipped' => 0];
+        $ready = ORM::fromTable($this->db, self::TABLE, 'o', 'o.id', 'o.attempts', 'r.owner_user_id')
+            ->joinTable('automation_rules', 'r', 'r.id', 'o.rule_id')
+            ->where('o.state', '=', 'ready')->where('r.scenario_json', 'IS NOT', null)
+            ->where('o.next_attempt_at', '<=', $at)->orderBy('o.id')->limit($limit)->rows();
+        foreach ($ready as $candidate) {
+            $actor = (int) $candidate['owner_user_id'];
+            try {
+                $state = $this->executeReady($actor, (int) $candidate['id'], function (array $context) use ($actor): bool {
+                    $scenario = $context['rule']['scenario'] ?? null;
+                    if ($scenario === null) return false;
+                    $provider = $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class);
+                    return $provider->completeAutomationTarget($this->db, $actor, $scenario['task_uid'],
+                        $scenario['expected_version'], $context['command_id']);
+                });
+            } catch (PDOException) {
+                // SQL-исключение откатывает и задачу, и квитанцию, и состояние операции.
+                $state = $this->scheduleExecutionRetry($candidate, $now);
+            }
+            ++$stats[$state];
+        }
+        return $stats;
+    }
+
+    private function scheduleExecutionRetry(array $candidate, DateTimeImmutable $now): string
+    {
+        return $this->accounts->run([(int) $candidate['owner_user_id']], function () use ($candidate, $now): string {
+            $row = ORM::fromTable($this->db, self::TABLE, 'o', 'o.*')->where('o.id', '=', $candidate['id'])->firstRowForUpdate();
+            if ($row === null || $row['state'] !== 'ready' || (int) $row['attempts'] !== (int) $candidate['attempts']) {
+                return 'skipped';
+            }
+            $attempt = max(1, (int) $row['attempts']);
+            $state = $attempt < self::MAX_ATTEMPTS ? 'retry' : 'failed';
+            // Следующая подготовка увеличит тот же счётчик; двойного увеличения нет.
+            $this->update((int) $row['id'], ['state' => $state,
+                'next_attempt_at' => $this->retry->nextAttemptAt($attempt, $now)->format('Y-m-d H:i:s')]);
+            return $state;
+        });
     }
 
     private function enqueue(array $candidate, string $at): bool
@@ -157,7 +206,7 @@ final class AutomationOperationQueue
             if ($row === null) return 'skipped';
             $rule = ORM::fromTable($this->db, 'automation_rules', 'r', 'r.event_id', 'r.condition_id', 'r.action_id')
                 ->where('r.id', '=', $row['rule_id'])->where('r.owner_user_id', '=', $actor)->firstRowForUpdate();
-            $context = $rule !== null && $this->lockEnabledModules($rule) ? $this->authorizedContext($actor, $row) : null;
+            $context = $rule !== null && $this->lockEnabledModules($rule) ? $this->authorizedContext($actor, $row, true) : null;
             if ($context === null) {
                 $this->update($operationId, ['state' => 'cancelled']);
                 return 'cancelled';
@@ -165,9 +214,10 @@ final class AutomationOperationQueue
             self::$executingId = $operationId;
             self::$executingDb = $this->db;
             try {
-                $action($context + ['operation_id' => $operationId, 'command_id' => 'automation:' . $operationId]);
-                $this->update($operationId, ['state' => 'completed']);
-                return 'completed';
+                $applied = $action($context + ['operation_id' => $operationId, 'command_id' => 'automation:' . $operationId]);
+                $state = $applied === false ? 'cancelled' : 'completed';
+                $this->update($operationId, ['state' => $state]);
+                return $state;
             } finally {
                 self::$executingId = null;
                 self::$executingDb = null;
@@ -190,7 +240,7 @@ final class AutomationOperationQueue
         return true;
     }
 
-    private function authorizedContext(int $actor, array $row): ?array
+    private function authorizedContext(int $actor, array $row, bool $lockSource = false): ?array
     {
         try {
             $rule = $this->rules->check($actor, (int) $row['rule_id']);
@@ -204,7 +254,8 @@ final class AutomationOperationQueue
             $payload = json_decode((string) $event['payload_json'], true);
             // Только корневые события; потомок любого правила не начинает новую цепочку.
             if (!is_array($payload) || array_key_exists(self::ORIGIN_KEY, $payload)
-                || !$this->recipients->canDeliver($event)) return null;
+                || (isset($rule['scenario']) && ($payload['event_uid'] ?? null) !== $rule['scenario']['calendar_event_uid'])
+                || !$this->recipients->canDeliver($event, $lockSource)) return null;
             return ['rule' => $rule, 'event' => $event];
         } catch (DomainException $error) {
             if (!in_array($error->getCode(), [401, 403, 404], true)) throw $error;

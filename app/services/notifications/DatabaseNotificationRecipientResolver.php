@@ -56,7 +56,7 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
      * Для известных предметных событий читаются только признаки доступности,
      * без загрузки содержимого задачи, события или сообщения.
      */
-    public function canDeliver(array $job): bool
+    public function canDeliver(array $job, bool $lockCalendar = false): bool
     {
         $userId = (int) ($job['recipient_user_id'] ?? 0);
         if ($userId < 1 || $this->eligibleUserIds([$userId]) === []) {
@@ -126,7 +126,7 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                 }
                 return $this->db->fetchValue($sql . ' LIMIT 1', $params) !== null;
             case 'calendar.reminder_due':
-                return $source === 'calendar' && $this->calendarReminderIsCurrent($userId, $payload, (int) ($job['event_version'] ?? 1));
+                return $source === 'calendar' && $this->calendarReminderIsCurrent($userId, $payload, (int) ($job['event_version'] ?? 1), $lockCalendar);
             case 'messenger.message_received':
                 $dialog = $payload['dialog_uid'] ?? null;
                 $message = $payload['message_uid'] ?? null;
@@ -157,7 +157,7 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
     }
 
     /** Проверяет конкретный экземпляр и действующий набор смещений, в том числе старые события v1. */
-    private function calendarReminderIsCurrent(int $userId, array $payload, int $version): bool
+    private function calendarReminderIsCurrent(int $userId, array $payload, int $version, bool $lock = false): bool
     {
         $uid = $payload['event_uid'] ?? null;
         $occurrence = $payload['occurrence_start_utc'] ?? null;
@@ -191,7 +191,10 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
                 WHERE n.event_name='calendar.reminder_due' AND n.idempotency_key=CONCAT(:legacy_key, ':r', r.id))";
             $params[':legacy_key'] = 'calendar.reminder:' . $uid . ':' . $start->format('Ymd\\THis\\Z') . ':' . $offset;
         }
-        $row = $this->db->fetchOne($sql . ' LIMIT 1', $params);
+        if ($lock && !$this->db->inTransaction()) {
+            throw new \LogicException('Проверка источника автоматизации требует транзакцию');
+        }
+        $row = $this->db->fetchOne($sql . ' LIMIT 1' . ($lock ? ' LOCK IN SHARE MODE' : ''), $params);
         if ($row === null || ($payload['timezone'] ?? null) !== $row['timezone']) {
             return false;
         }

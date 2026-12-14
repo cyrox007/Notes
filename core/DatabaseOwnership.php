@@ -21,6 +21,7 @@ final class DatabaseOwnership
     private const AUTOMATION_RULES_MIGRATION = '20261213_automation_rules.sql';
     private const AUTOMATION_OPERATIONS_MIGRATION = '20261213_automation_operations.sql';
     private const AUTOMATION_EXECUTION_MIGRATION = '20261214_automation_execution_guard.sql';
+    private const AUTOMATION_SCENARIO_MIGRATION = '20261214_automation_calendar_tasks.sql';
     private const SEARCH_STATE_MIGRATION = '20261208_workspace_search_generation_state.sql';
 
     /** @var list<string> */
@@ -91,6 +92,7 @@ final class DatabaseOwnership
         self::AUTOMATION_RULES_MIGRATION,
         self::AUTOMATION_OPERATIONS_MIGRATION,
         self::AUTOMATION_EXECUTION_MIGRATION,
+        self::AUTOMATION_SCENARIO_MIGRATION,
     ];
 
     /**
@@ -225,6 +227,8 @@ final class DatabaseOwnership
                 ? ['database/migrations/' . self::AUTOMATION_OPERATIONS_MIGRATION] : []),
             ...(in_array('database/migrations/' . self::AUTOMATION_EXECUTION_MIGRATION, $this->packageCoreMigrations, true)
                 ? ['database/migrations/' . self::AUTOMATION_EXECUTION_MIGRATION] : []),
+            ...(in_array('database/migrations/' . self::AUTOMATION_SCENARIO_MIGRATION, $this->packageCoreMigrations, true)
+                ? ['database/migrations/' . self::AUTOMATION_SCENARIO_MIGRATION] : []),
         ], 'schema', static fn (ModuleManifest $m): array => $m->databaseSchemas());
     }
 

@@ -51,7 +51,7 @@ $files = DatabaseOwnership::fromPackageRoot($root)->schemaFiles();
 $installer->importSchemas($host, $port, $name, $user, $pass, array_map(fn ($path) => "$root/$path", $files));
 $schema = 'database/migrations/20261213_automation_rules.sql';
 ruleAssert(in_array($schema, DatabaseOwnership::fromPackageRoot($root)->migrationFiles(), true), 'Upgrade must own rules migration');
-$installer->importSchemas($host, $port, $name, $user, $pass, ["$root/$schema", "$root/database/migrations/20261213_automation_operations.sql", "$root/database/migrations/20261214_automation_execution_guard.sql"]); // Безопасный повтор.
+$installer->importSchemas($host, $port, $name, $user, $pass, ["$root/$schema", "$root/database/migrations/20261213_automation_operations.sql", "$root/database/migrations/20261214_automation_execution_guard.sql", "$root/database/migrations/20261214_automation_calendar_tasks.sql"]); // Безопасный повтор.
 ruleAssert(in_array('automation_rules', $installer->existingTables($pdo), true), 'Installer creates the rule table');
 
 $fixture = $pdo->prepare("INSERT INTO users (uid, username, email, password_hash) VALUES (UUID(), ?, ?, 'fixture')");
@@ -140,7 +140,7 @@ $runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks']);
 $service = new AutomationRuleService($db, $runtime);
 $queue = new \App\Services\AutomationOperationQueue($db, $runtime);
 $publisher = new \App\Services\Notifications\NotificationService(new \App\Services\Notifications\DatabaseNotificationStore($db));
-$publishReminder = static function (int $serial, ?int $recipient = null) use ($pdo, $other, $publisher): \App\Services\Notifications\NotificationEvent {
+$publishReminder = static function (int $serial, ?int $recipient = null, bool $publish = true) use ($pdo, $other, $publisher): \App\Services\Notifications\NotificationEvent {
     $recipient ??= $other;
     $uid = sprintf('00000000-0000-4000-8000-%012d', $serial);
     $pdo->prepare("INSERT INTO calendar_events (uid,owner_user_id,title,starts_at_utc) VALUES (?,?,'Проверка','2026-12-13 12:00:00')")
@@ -154,7 +154,7 @@ $publishReminder = static function (int $serial, ?int $recipient = null) use ($p
         'calendar.reminder:' . $uid . ':20261213T120000Z:0:r' . $reminderId, 'calendar', 'calendar.reminders', 'normal',
         'Проверка', 'Напоминание', [$recipient], ['event_uid' => $uid, 'reminder_id' => $reminderId,
             'occurrence_start_utc' => '2026-12-13T12:00:00Z', 'timezone' => 'UTC', 'offset_seconds' => 0]);
-    $publisher->publish($event);
+    if ($publish) $publisher->publish($event);
     return $event;
 };
 $clock = new DateTimeImmutable('2026-12-13 13:00:00', new DateTimeZone('UTC'));
@@ -460,6 +460,116 @@ ruleAssert($queue->run(20, $probeAt)['queued'] === 0 && $forEvent->fetchAll() ==
     'Производное событие не создаёт второе поколение операций');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Предметный обработчик ещё не подключён');
 
+// Первое реальное действие: только явное личное правило и указанное событие.
+$service->disable($peer, $bounded['id']);
+$scenarioEvent = $publishReminder(401, $peer, false);
+$foreignEvent = $publishReminder(402, $other, false);
+$taskUid = str_repeat('a', 32);
+$foreignUid = str_repeat('b', 32);
+$makeTask = $pdo->prepare("INSERT INTO tasks (uid,user_id,title,status) VALUES (?,?,'Автоматизация','pending')");
+$makeTask->execute([$taskUid, $peer]);
+$makeTask->execute([$foreignUid, $other]);
+$configured = ['event' => 'calendar.reminder_due', 'action' => 'tasks.complete_personal', 'scenario' => [
+    'calendar_event_uid' => $scenarioEvent->payload['event_uid'], 'task_uid' => $taskUid, 'expected_version' => 1,
+]];
+$bad = $configured;
+$bad['scenario']['task_uid'] = $foreignUid;
+ruleReject(fn () => $service->create($peer, $bad), 404);
+$bad = $configured;
+$bad['scenario']['calendar_event_uid'] = $foreignEvent->payload['event_uid'];
+ruleReject(fn () => $service->create($peer, $bad), 404);
+$bad = $configured;
+$bad['scenario']['expected_version'] = 2;
+ruleReject(fn () => $service->create($peer, $bad), 409);
+ruleReject(fn () => $service->create($peer, $configured + ['condition' => 'tasks.status_is']), 422);
+$real = $service->create($peer, $configured);
+ruleAssert($real['scenario'] === $configured['scenario'], 'Явная цель сохранена без неявного повышения версии');
+$legacy = $service->create($peer, $definition);
+$otherReminder = $publishReminder(403, $peer);
+$queue->run(20, $probeAt);
+ruleAssert($queue->runConfigured(20, $probeAt)['completed'] === 0, 'Другое напоминание и старое правило не запускают действие');
+
+$publisher->publish($scenarioEvent);
+$queue->run(20, $probeAt);
+$operationFor = static function (int $ruleId, \App\Services\Notifications\NotificationEvent $event) use ($pdo): array {
+    $stmt = $pdo->prepare('SELECT id,state,attempts FROM automation_operations WHERE rule_id=? AND event_key=?');
+    $stmt->execute([$ruleId, $event->idempotencyKey]);
+    $rows = $stmt->fetchAll();
+    ruleAssert(count($rows) === 1, 'Одна операция на событие и правило');
+    return $rows[0];
+};
+$prepared = $operationFor($real['id'], $scenarioEvent);
+ruleAssert($prepared['state'] === 'ready', 'Действие подготовлено до выполнения');
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
+    BEGIN IF NEW.state='completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='action rollback fixture'; END IF; END");
+try {
+    ruleAssert($queue->runConfigured(20, $probeAt)['retry'] === 1, 'Ошибка завершения назначает повтор');
+    ruleAssert((int) $pdo->query("SELECT version FROM tasks WHERE uid='$taskUid'")->fetchColumn() === 1, 'Версия не изменилась после отката');
+    ruleAssert((int) $pdo->query("SELECT COUNT(*) FROM mutation_commands WHERE actor_key='automation:user:$peer'")->fetchColumn() === 0,
+        'Квитанция откатывается вместе с задачей');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+$nextAt = $probeAt->modify('+60 seconds');
+$queue->run(20, $nextAt);
+ruleAssert($queue->runConfigured(20, $nextAt)['completed'] === 1, 'Повтор завершает задачу');
+$row = $pdo->query("SELECT status,version,completed_at FROM tasks WHERE uid='$taskUid'")->fetch();
+ruleAssert($row['status'] === 'completed' && (int) $row['version'] === 2 && $row['completed_at'] !== null,
+    'Штатная версионная команда завершила только указанную задачу');
+$done = $operationFor($real['id'], $scenarioEvent);
+ruleAssert($done['id'] === $prepared['id'] && $done['state'] === 'completed', 'Операция завершена атомарно с той же идентичностью');
+$publisher->publish($scenarioEvent);
+$queue->run(20, $nextAt);
+ruleAssert($queue->runConfigured(20, $nextAt)['completed'] === 0 && $operationFor($real['id'], $scenarioEvent) === $done
+    && (int) $pdo->query("SELECT version FROM tasks WHERE uid='$taskUid'")->fetchColumn() === 2,
+    'Повтор источника не меняет задачу второй раз');
+ruleAssert((int) $pdo->query("SELECT COUNT(*) FROM mutation_commands WHERE actor_key='automation:user:$peer' AND status='applied'")->fetchColumn() === 1,
+    'Одна квитанция команды автоматизации в отдельном пространстве идентичности');
+$service->disable($peer, $legacy['id']);
+$service->disable($peer, $real['id']);
+
+$staleUid = str_repeat('c', 32);
+$makeTask->execute([$staleUid, $peer]);
+$staleEvent = $publishReminder(404, $peer, false);
+$stale = $configured;
+$stale['scenario'] = ['calendar_event_uid' => $staleEvent->payload['event_uid'], 'task_uid' => $staleUid, 'expected_version' => 1];
+$staleRule = $service->create($peer, $stale);
+(new \App\Services\Tasks\TaskVersionMutationService($db))->mutateOwned($peer, $staleUid, 1, 'manual-edit-404', 'task.api.update', ['title' => 'Изменено вручную']);
+$publisher->publish($staleEvent);
+$queue->run(20, $nextAt);
+ruleAssert($queue->runConfigured(20, $nextAt)['cancelled'] === 1
+    && $operationFor($staleRule['id'], $staleEvent)['state'] === 'cancelled', 'Конфликт версии отменяет действие');
+ruleAssert($pdo->query("SELECT status FROM tasks WHERE uid='$staleUid'")->fetchColumn() === 'pending', 'Новая версия не перезаписана');
+$service->disable($peer, $staleRule['id']);
+
+$revokeEvent = $publishReminder(405, $peer, false);
+$revoke = $stale;
+$revoke['scenario']['calendar_event_uid'] = $revokeEvent->payload['event_uid'];
+$revoke['scenario']['expected_version'] = 2;
+$revokeRule = $service->create($peer, $revoke);
+$publisher->publish($revokeEvent);
+$queue->run(20, $nextAt);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+ruleAssert($queue->runConfigured(20, $nextAt)['cancelled'] === 1
+    && $operationFor($revokeRule['id'], $revokeEvent)['state'] === 'cancelled', 'Отзыв Tasks после подготовки блокирует реальное действие');
+$admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+$service->disable($peer, $revokeRule['id']);
+
+$stopEvent = $publishReminder(406, $peer, false);
+$stop = $revoke;
+$stop['scenario']['calendar_event_uid'] = $stopEvent->payload['event_uid'];
+$stopRule = $service->create($peer, $stop);
+$publisher->publish($stopEvent);
+$queue->run(20, $nextAt);
+$service->disable($peer, $stopRule['id']);
+ruleAssert($queue->runConfigured(20, $nextAt)['completed'] === 0
+    && $operationFor($stopRule['id'], $stopEvent)['state'] === 'cancelled'
+    && $pdo->query("SELECT status FROM tasks WHERE uid='$staleUid'")->fetchColumn() === 'pending',
+    'Отключение после подготовки не меняет задачу');
+ruleAssert($pdo->query("SELECT status FROM tasks WHERE uid='$foreignUid'")->fetchColumn() === 'pending',
+    'Чужая задача осталась неизменной');
+
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);
@@ -471,5 +581,6 @@ $tail = $service->operations($other, $queueRule['id'], (int) $page['next_before'
 ruleAssert(count($tail['operations']) === 3 && $tail['next_before'] === null
     && array_intersect(array_column($page['operations'], 'id'), array_column($tail['operations'], 'id')) === [],
     'Следующая страница не повторяет операции');
+
 echo "Адресный отзыв Tasks штатным Admin при сохранении доступа Calendar: пройден (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";

@@ -264,6 +264,7 @@ $newMigrations = [
     '20261213_automation_rules.sql',
     '20261213_automation_operations.sql',
     '20261214_automation_execution_guard.sql',
+    '20261214_automation_calendar_tasks.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -295,13 +296,15 @@ $searchStateSchema = 'database/migrations/20261208_workspace_search_generation_s
 $automationRulesSchema = 'database/migrations/20261213_automation_rules.sql';
 $automationOperationsSchema = 'database/migrations/20261213_automation_operations.sql';
 $automationExecutionSchema = 'database/migrations/20261214_automation_execution_guard.sql';
+$automationScenarioSchema = 'database/migrations/20261214_automation_calendar_tasks.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchStateSchema, $targetSchemas, true)
     && in_array($automationRulesSchema, $targetSchemas, true)
     && in_array($automationOperationsSchema, $targetSchemas, true)
     && in_array($automationExecutionSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($automationScenarioSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {

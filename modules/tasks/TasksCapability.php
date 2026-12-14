@@ -4,17 +4,21 @@ declare(strict_types=1);
 
 namespace Modules\Tasks;
 
+require_once dirname(__DIR__, 2) . '/core/PersonalTaskAutomationProvider.php';
+
 use App\Services\PermissionService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
 use Core\AccountDeactivationGuard;
 use Core\ProfileContentProvider;
 use Core\WorkspaceTaskCreator;
+use Core\PersonalTaskAutomationProvider;
+use App\Services\Tasks\TaskVersionMutationService;
 use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
 
-final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCreator, AccountDeactivationGuard
+final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCreator, AccountDeactivationGuard, PersonalTaskAutomationProvider
 {
     public function __construct(private ?DatabaseManager $database = null)
     {
@@ -233,6 +237,16 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
             'priority' => $priority,
             'due_date' => $normalizedDueDate,
         ];
+    }
+
+    public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version): void
+    {
+        (new TaskVersionMutationService($db))->assertAutomationTarget($actor, $uid, $version);
+    }
+
+    public function completeAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, string $commandId): bool
+    {
+        return (new TaskVersionMutationService($db))->completeAutomation($actor, $uid, $version, $commandId);
     }
 
     private function db(): DatabaseManager
