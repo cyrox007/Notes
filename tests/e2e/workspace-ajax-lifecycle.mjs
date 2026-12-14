@@ -174,7 +174,9 @@ try {
         let fieldPosts = 0;
         let fieldNavigations = 0;
         const onFieldRequest = (request) => {
-          if (request.method() === 'POST') fieldPosts++;
+          // The global Messenger reconnects independently of the local fields.
+          // Its socket ticket is read-only despite using POST.
+          if (request.method() === 'POST' && request.url() !== base + '/messenger/socket-ticket') fieldPosts++;
           if (request.isNavigationRequest()) fieldNavigations++;
         };
         page.on('request', onFieldRequest);
