@@ -47,6 +47,9 @@ ob_start();
             <h1>Профиль</h1>
         </div>
         <div class="profile__header-actions">
+            <button type="button" class="profile__public-preview ui-button" data-automation-journal aria-haspopup="dialog">
+                Журнал автоматизации
+            </button>
             <a class="profile__public-preview" href="<?= $view->e($view->route('profile-users')) ?>">
                 <i class="fa fa-users" aria-hidden="true"></i>
                 Пользователи
@@ -344,6 +347,26 @@ ob_start();
             'workspaceAccess' => $access,
         ]) ?>
     </div>
+    <template id="profile-automation-journal">
+        <dialog class="profile-public-view profile-automation-journal" aria-labelledby="profile-automation-journal-title">
+            <div class="profile-public-view__header">
+                <h2 id="profile-automation-journal-title">Журнал автоматизации</h2>
+                <button type="button" class="profile-public__file-open" data-journal-close>Закрыть</button>
+            </div>
+            <div class="profile-public-view__body">
+                <label for="profile-automation-rule">Личное правило</label>
+                <select id="profile-automation-rule" class="profile__card-info--edit--set-input" disabled>
+                    <option value="">Выберите правило</option>
+                </select>
+                <p class="profile-public-view__meta" role="status" data-journal-rules-status></p>
+                <button type="button" class="profile-public__file-open" data-journal-rules-more hidden>Ещё правила</button>
+                <p class="profile-public-view__meta">Журнал показывает подготовку, а не выполнение действий.</p>
+                <p class="profile-public-view__meta" role="status" data-journal-status></p>
+                <ol aria-label="Операции" data-journal-operations></ol>
+                <button type="button" class="profile-public__file-open" data-journal-more hidden>Более ранние операции</button>
+            </div>
+        </dialog>
+    </template>
 </section>
 <?php
 $content = (string) ob_get_clean();

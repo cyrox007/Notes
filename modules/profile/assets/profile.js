@@ -103,4 +103,128 @@ pageScope.listen(document, 'click', async (event) => {
     } catch(error) {if(error.name!=='AbortError'){title.textContent='Не удалось открыть';body.textContent=error.message || 'Попробуйте ещё раз';}}
     finally {body.removeAttribute('aria-busy');}
 });
+
+// Личный журнал читает готовые записи подготовки, не запускает правила.
+pageScope.listen(document, 'click', (event) => {
+    const trigger = event.target.closest('[data-automation-journal]');
+    if (!trigger || document.getElementById('profile-automation-journal-title')) return;
+    const template = document.getElementById('profile-automation-journal');
+    const dialog = template.content.firstElementChild.cloneNode(true);
+    const close = dialog.querySelector('[data-journal-close]');
+    const rule = dialog.querySelector('select');
+    const rulesStatus = dialog.querySelector('[data-journal-rules-status]');
+    const rulesMore = dialog.querySelector('[data-journal-rules-more]');
+    const status = dialog.querySelector('[data-journal-status]');
+    const operations = dialog.querySelector('[data-journal-operations]');
+    const more = dialog.querySelector('[data-journal-more]');
+    const life = new AbortController();
+    const api = '/api/automation/rules';
+    const states = {
+        pending: 'Ожидает подготовки', retry: 'Ожидает повтора',
+        ready: 'Подготовлена', cancelled: 'Отменена', failed: 'Не удалось подготовить',
+    };
+    const utc = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short', timeZone: 'UTC' });
+    let ruleCursor = null;
+    let operationCursor = null;
+    let operationRequest = null;
+    let rulesLoading = false;
+
+    async function read(path, cursor, signal) {
+        const query = cursor === null ? '' : '?before=' + encodeURIComponent(cursor);
+        const unavailable = 'Не удалось загрузить. Попробуйте ещё раз.';
+        const response = await pageScope.fetch(path + query, {
+            cache: 'no-store', headers: { Accept: 'application/json' }, signal,
+        }).catch(() => { throw new Error(unavailable); });
+        if (response.status === 401 || response.redirected) throw new Error('Войдите в систему заново.');
+        if (!response.ok) throw new Error(unavailable);
+        const data = await response.json().catch(() => { throw new Error(unavailable); });
+        if (data?.status !== 'ok') throw new Error(unavailable);
+        return data;
+    }
+
+    async function loadRules() {
+        if (rulesLoading) return;
+        rulesLoading = true;
+        rulesMore.setAttribute('aria-disabled', 'true');
+        rulesStatus.textContent = 'Загрузка правил…';
+        try {
+            const data = await read(api, ruleCursor, life.signal);
+            for (const item of data.rules) {
+                const label = '№' + item.id + ' · ' + item.event + ' → ' + item.action;
+                rule.add(new Option(label + (item.enabled ? '' : ' · отключено'), item.id));
+            }
+            ruleCursor = data.next_before;
+            rule.disabled = rule.options.length === 1;
+            rulesStatus.textContent = rule.disabled ? 'У вас пока нет личных правил.' : '';
+            if (ruleCursor === null && document.activeElement === rulesMore) (rule.disabled ? close : rule).focus();
+            rulesMore.hidden = ruleCursor === null;
+            rulesMore.textContent = 'Ещё правила';
+        } catch (error) {
+            if (life.signal.aborted) return;
+            rulesStatus.textContent = error.message;
+            rulesMore.hidden = false;
+            rulesMore.textContent = 'Повторить загрузку правил';
+        } finally {
+            rulesLoading = false;
+            rulesMore.removeAttribute('aria-disabled');
+        }
+    }
+
+    async function loadOperations() {
+        if (!rule.value || operationRequest) return;
+        const request = new AbortController();
+        operationRequest = request;
+        more.setAttribute('aria-disabled', 'true');
+        status.textContent = 'Загрузка операций…';
+        try {
+            const data = await read(api + '/' + encodeURIComponent(rule.value) + '/operations', operationCursor, request.signal);
+            if (request.signal.aborted) return;
+            for (const item of data.operations) {
+                const row = document.createElement('li');
+                const next = item.retry_at_utc ? new Date(item.retry_at_utc) : null;
+                const retry = next && Number.isFinite(next.getTime()) ? ' · повтор: ' + utc.format(next) + ' UTC' : '';
+                const label = Object.hasOwn(states, item.state) ? states[item.state] : 'Неизвестное состояние';
+                row.textContent = '№' + item.id + ' · ' + label + ' · попыток: ' + item.attempts + retry;
+                operations.append(row);
+            }
+            operationCursor = data.next_before;
+            status.textContent = operations.children.length ? 'Показано операций: ' + operations.children.length : 'Операций пока нет.';
+            if (operationCursor === null && document.activeElement === more) rule.focus();
+            more.hidden = operationCursor === null;
+            more.textContent = 'Более ранние операции';
+        } catch (error) {
+            if (request.signal.aborted) return;
+            status.textContent = error.message;
+            more.hidden = false;
+            more.textContent = 'Повторить загрузку операций';
+        } finally {
+            if (operationRequest === request) {
+                operationRequest = null;
+                more.removeAttribute('aria-disabled');
+            }
+        }
+    }
+
+    const dismiss = () => window.wspace.modalMotion.closeDialog(dialog);
+    const abort = () => { life.abort(); operationRequest?.abort(); };
+    pageScope.onDispose(abort);
+    close.addEventListener('click', dismiss);
+    dialog.addEventListener('close', () => { abort(); dialog.remove(); trigger.focus(); });
+    rulesMore.addEventListener('click', loadRules);
+    more.addEventListener('click', loadOperations);
+    rule.addEventListener('change', () => {
+        operationRequest?.abort();
+        operationRequest = null;
+        operationCursor = null;
+        operations.replaceChildren();
+        more.hidden = true;
+        more.removeAttribute('aria-disabled');
+        status.textContent = '';
+        void loadOperations();
+    });
+    pageScope.append(dialog);
+    window.wspace.modalMotion.openDialog(dialog);
+    void loadRules();
+});
+
 });

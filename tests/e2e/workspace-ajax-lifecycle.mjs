@@ -174,7 +174,9 @@ try {
         let fieldPosts = 0;
         let fieldNavigations = 0;
         const onFieldRequest = (request) => {
-          if (request.method() === 'POST') fieldPosts++;
+          // The global Messenger reconnects independently of the local fields.
+          // Its socket ticket is read-only despite using POST.
+          if (request.method() === 'POST' && request.url() !== base + '/messenger/socket-ticket') fieldPosts++;
           if (request.isNavigationRequest()) fieldNavigations++;
         };
         page.on('request', onFieldRequest);
@@ -1960,6 +1962,22 @@ try {
     assert.deepEqual(downloaded, { status: 200, text: fileContent, noStore: true }, 'Файл не совпадает или допускает кэширование');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
     await visit('profile');
+    const journalTrigger = page.getByRole('button', { name: 'Журнал автоматизации', exact: true });
+    const journalLoads = await page.evaluate(() => window.ajaxLoads);
+    const [journalResponse] = await Promise.all([
+        page.waitForResponse(r => r.url() === base + '/api/automation/rules'),
+        journalTrigger.press('Enter'),
+    ]);
+    assert.equal(journalResponse.status(), 200);
+    const journal = page.getByRole('dialog', { name: 'Журнал автоматизации' });
+    await journal.getByText('У вас пока нет личных правил.', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    // During the closing animation the inert dialog is already absent from
+    // role selectors, but the close handler has not yet restored focus.
+    await page.locator('dialog.profile-automation-journal').waitFor({ state: 'detached' });
+    assert.equal(await journalTrigger.evaluate(el => el === document.activeElement), true);
+    assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads],
+        'Журнал личных операций не должен заменять страницу');
     await page.locator('.profile__edit_user-info').click();
     const profileName = 'AjaxUpdated' + stamp;
     await page.locator('#user-name').fill(profileName);
