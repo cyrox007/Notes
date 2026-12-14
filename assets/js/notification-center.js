@@ -441,8 +441,7 @@
                 complete.disabled = true;
                 complete.textContent = 'Сохраняем…';
                 try {
-                    const template = document.querySelector('#csrf-token-template input[name="csrf_token"]');
-                    const token = template?.value;
+                    const token = window.wspace?.security?.getCSRFToken?.();
                     if (!token) throw new Error('Защитный токен недоступен. Обновите страницу.');
                     const destination = (typeof window.wspace?.path === 'function'
                         ? window.wspace.path('/tasks/notification/' + notificationId + '/complete')
