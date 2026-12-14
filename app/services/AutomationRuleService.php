@@ -51,6 +51,29 @@ final class AutomationRuleService
         return $this->view($this->requiredRule($actor, $ruleId), $this->catalog($actor));
     }
 
+    /** Личный журнал подготовки, без данных исходного уведомления и без записи. */
+    public function operations(int $actor, int $ruleId, ?int $before = null): array
+    {
+        $this->requireActive($actor);
+        $this->requiredRule($actor, $ruleId);
+        $query = ORM::fromTable($this->db, 'automation_operations', 'o', 'o.id', 'o.state',
+            'o.attempts', 'o.next_attempt_at')
+            ->where('o.rule_id', '=', $ruleId)->orderBy('o.id', 'DESC')->limit(self::PAGE_SIZE + 1);
+        if ($before !== null) {
+            $query->where('o.id', '<', $before);
+        }
+        $rows = $query->rows();
+        $operations = array_map(static fn (array $row): array => [
+            'id' => (string) $row['id'], 'state' => $row['state'], 'attempts' => (int) $row['attempts'],
+            'retry_at_utc' => $row['state'] === 'retry'
+                ? str_replace(' ', 'T', $row['next_attempt_at']) . 'Z' : null,
+        ], array_slice($rows, 0, self::PAGE_SIZE));
+        return [
+            'operations' => $operations,
+            'next_before' => count($rows) > self::PAGE_SIZE ? $operations[array_key_last($operations)]['id'] : null,
+        ];
+    }
+
     public function create(int $actor, array $input): array
     {
         if (array_diff(array_keys($input), ['event', 'condition', 'action']) !== []) {
