@@ -158,6 +158,15 @@ final class VehicleService
             'can_view_finance'=>$owner || (int) ($assignment['can_view_finance'] ?? 0) === 1];
     }
 
+    /** Автоматизация ТО доступна только владельцу активного личного автомобиля. */
+    public function automationVehicle(int $actor, string $uid, bool $lock = true): array
+    {
+        $this->permissions->requirePermission($actor, 'auto.use');
+        $query = $this->vehicles()->where('v.uid', '=', $this->uid($uid))
+            ->where('v.owner_user_id', '=', $actor)->where('v.usage_mode', '=', 'personal')->where('v.archived', '=', 0);
+        return ($lock ? $query->firstRowForUpdate() : $query->firstRow()) ?? throw $this->notFound();
+    }
+
     /** Запись журнала и отзыв доступа используют ту же блокировку владельца. */
     public function withJournalWrite(int $actor, string $uid, callable $operation): mixed
     {

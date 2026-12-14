@@ -130,6 +130,11 @@ moduleAssert(
     'Files catalogue must expose the personal upload event'
 );
 
+moduleAssert(
+    $registry->get('auto')->automation()['events'] === ['auto.maintenance_due' => 'auto.use'],
+    'Auto catalogue must expose the existing maintenance reminder'
+);
+
 moduleAssert($registry->resolveComposition(['defects']) === ['defects'], 'Defects composition failed');
 moduleAssert($registry->resolveComposition(['auto']) === ['auto'], 'Auto must be independently composable');
 moduleAssert($registry->resolveComposition(['calendar']) === ['calendar'], 'Calendar composition failed');

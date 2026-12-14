@@ -11,6 +11,7 @@ use Core\UserActionLog;
 use Core\PersonalTaskAutomationProvider;
 use Core\SharedTaskAutomationProvider;
 use Core\FileAutomationSourceProvider;
+use Core\AutoAutomationSourceProvider;
 use Core\CalendarAutomationSourceProvider;
 use DomainException;
 use InvalidArgumentException;
@@ -151,7 +152,10 @@ final class AutomationRuleService
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
             if ($scenario !== null) {
-                if ($event === 'files.personal_uploaded') {
+                if ($event === 'auto.maintenance_due') {
+                    $this->runtime->capabilities()->require('workspace.auto', AutoAutomationSourceProvider::class)
+                        ->assertMaintenanceVehicle($this->db, $actor, $scenario['source_vehicle_uid']);
+                } elseif ($event === 'files.personal_uploaded') {
                     $this->runtime->capabilities()->require('workspace.files', FileAutomationSourceProvider::class)
                         ->assertUploadFolder($this->db, $actor, $scenario['source_folder_uid']);
                 } elseif ($event === 'tasks.board_completed') {
@@ -291,7 +295,7 @@ final class AutomationRuleService
 
     private static function requiresScenario(string $event, string $action): bool
     {
-        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed', 'files.personal_uploaded'], true)
+        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed', 'files.personal_uploaded', 'auto.maintenance_due'], true)
             || in_array($action, ['tasks.create_personal', 'tasks.notify_board_member'], true);
     }
 
@@ -308,11 +312,12 @@ final class AutomationRuleService
             }
             return ['source_task_uid' => $value['source_task_uid'], 'recipient_user_id' => $value['recipient_user_id']];
         }
-        if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed', 'files.personal_uploaded'], true)
+        if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed', 'files.personal_uploaded', 'auto.maintenance_due'], true)
             && $action === 'tasks.create_personal' && $condition === null) {
             [$sourceKey, $pattern] = match ($event) {
                 'tasks.personal_completed' => ['source_task_uid', '/^[a-f0-9]{32}$/D'],
                 'files.personal_uploaded' => ['source_folder_uid', '/^[a-f0-9]{64}$/D'],
+                'auto.maintenance_due' => ['source_vehicle_uid', '/^[a-f0-9]{32}$/D'],
                 default => ['calendar_event_uid', '/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D'],
             };
             if (!is_array($value) || count($value) !== 2

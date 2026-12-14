@@ -1108,6 +1108,121 @@ try {
     putenv($previousRoot === false ? 'PRIVATE_STORAGE_PATH' : 'PRIVATE_STORAGE_PATH=' . $previousRoot);
 }
 
+// Auto: штатное напоминание о ТО запускает личную задачу без второго планировщика.
+$pdo->exec("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+    VALUES ('auto','1.3.0',REPEAT('a',64),'enabled','enabled') ON DUPLICATE KEY UPDATE effective_state='enabled'");
+$runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks', 'files', 'auto']);
+$service = new AutomationRuleService($db, $runtime);
+$queue = new \App\Services\AutomationOperationQueue($db, $runtime);
+$vehicles = new \Modules\Auto\Services\VehicleService($db);
+$maintenance = new \Modules\Auto\Services\MaintenanceJournalService($db);
+$reminders = new \Modules\Auto\Services\MaintenanceReminderService($db, $publisher);
+$vehicleUid = str_repeat('a', 32);
+$anotherVehicle = str_repeat('b', 32);
+$foreignVehicle = str_repeat('c', 32);
+$fleetVehicle = str_repeat('d', 32);
+foreach ([[$vehicleUid, $peer, 'personal'], [$anotherVehicle, $peer, 'personal'],
+    [$foreignVehicle, $other, 'personal'], [$fleetVehicle, $peer, 'fleet']] as [$uid, $actor, $mode]) {
+    $vehicles->command($actor, $uid, ['action' => 'create', 'command_id' => 'auto-rule-create:' . $uid,
+        'expected_version' => 0, 'title' => 'Машина для автоматизации', 'usage_mode' => $mode,
+        'time_zone' => 'Europe/Moscow', 'currency_code' => 'RUB']);
+}
+$autoDefinition = ['event' => 'auto.maintenance_due', 'action' => 'tasks.create_personal', 'scenario' => [
+    'source_vehicle_uid' => $vehicleUid, 'task_template' => ['title' => 'Провести ТО автомобиля'],
+]];
+foreach ([$foreignVehicle, $fleetVehicle] as $uid) {
+    $bad = $autoDefinition;
+    $bad['scenario']['source_vehicle_uid'] = $uid;
+    ruleReject(fn () => $service->create($peer, $bad), 404);
+}
+$bad = $autoDefinition;
+$bad['scenario']['source_vehicle_uid'] = 'all';
+ruleReject(fn () => $service->create($peer, $bad), 422);
+$autoRule = $service->create($peer, $autoDefinition);
+ruleAssert($autoRule['scenario']['source_vehicle_uid'] === $vehicleUid, 'Правило хранит UID личной машины');
+$addMaintenance = static function (string $uid, string $vehicle, string $at, string $km,
+    ?string $date = null, string $dueKm = '') use ($maintenance, $peer): void {
+    $maintenance->record($peer, $vehicle, ['uid' => $uid, 'command_id' => 'auto-rule-maint:' . $uid,
+        'kind' => 'service', 'title' => 'Проверка', 'at' => $at, 'odometer_km' => $km,
+        'due_on' => $date, 'due_odometer_km' => $dueKm]);
+};
+$dateEntry = str_repeat('1', 32);
+$distanceEntry = str_repeat('2', 32);
+$addMaintenance($dateEntry, $vehicleUid, '2026-12-01T09:00', '1000', '2026-12-20');
+$addMaintenance($distanceEntry, $vehicleUid, '2026-12-01T10:00', '1000', '2026-12-21', '1100');
+$readAutoEvents = static fn (): array => $pdo->query("SELECT id,idempotency_key,payload_json FROM notification_events
+    WHERE event_name='auto.maintenance_due' ORDER BY id")->fetchAll();
+$readAutoTasks = static fn (): array => $pdo->query("SELECT user_id,status,version FROM tasks
+    WHERE title='Провести ТО автомобиля' ORDER BY id")->fetchAll();
+$autoAt = new DateTimeImmutable('2026-12-19T21:00:00Z');
+ruleAssert($reminders->run(20, $autoAt->modify('-1 minute')) === 0 && $readAutoEvents() === [],
+    'До местного срока и порога пробега нет события');
+ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'source_unavailable', 'До публикации прогноз не создаёт задачу');
+ruleAssert($reminders->run(20, $autoAt) === 1 && $reminders->run(20, $autoAt) === 0, 'Местная дата публикует напоминание один раз');
+$autoEvents = $readAutoEvents();
+ruleAssert(count($autoEvents) === 1 && $autoEvents[0]['idempotency_key'] === 'auto:maintenance:' . $dateEntry
+    && json_decode($autoEvents[0]['payload_json'], true) === ['vehicle_uid' => $vehicleUid, 'maintenance_uid' => $dateEntry],
+    'Штатное событие содержит только идентификаторы источника');
+$beforeAutoPreview = $previewSnapshot();
+ruleAssert($service->preview($peer, $autoRule['id'])['would_execute'] && $previewSnapshot() === $beforeAutoPreview,
+    'Прогноз проверяет срок без записи');
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 1, 'Дата запускает одно действие');
+$autoTasks = $readAutoTasks();
+ruleAssert(count($autoTasks) === 1 && (int) $autoTasks[0]['user_id'] === $peer
+    && $autoTasks[0]['status'] === 'pending', 'Создана личная задача на ТО');
+
+$addMaintenance(str_repeat('3', 32), $vehicleUid, '2026-12-02T09:00', '1100');
+$autoAt = $autoAt->modify('+1 minute');
+ruleAssert($reminders->run(20, $autoAt) === 1 && $reminders->run(20, $autoAt) === 0,
+    'Достижение пробега до календарного срока публикует одно событие');
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 1 && count($readAutoTasks()) === 2, 'Порог пробега создаёт вторую задачу');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 0, 'Наступление даты уже отправленного ТО не дублирует событие');
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 0 && count($readAutoTasks()) === 2, 'Повтор очереди не дублирует задачу');
+
+$addMaintenance(str_repeat('4', 32), $anotherVehicle, '2026-12-01T09:00', '1000', '2026-12-22');
+$addMaintenance(str_repeat('5', 32), $fleetVehicle, '2026-12-01T09:00', '1000', '2026-12-22');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 2, 'Штатные напоминания другой машины и автопарка сохранены');
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 0 && count($readAutoTasks()) === 2,
+    'Правило не создаёт задачи для другой машины или автопарка');
+
+$addMaintenance(str_repeat('6', 32), $vehicleUid, '2026-12-03T09:00', '1100', null, '1150');
+$sampleUid = str_repeat('7', 32);
+$addMaintenance($sampleUid, $vehicleUid, '2026-12-04T09:00', '1200');
+ruleAssert($reminders->run(20, $autoAt) === 1, 'Новый порог наступил');
+$queue->run(20, $autoAt);
+$vehicles->changeOdometer($peer, $vehicleUid, ['action' => 'correct_maintenance', 'expected_version' => 1,
+    'command_id' => 'auto-rule-correct', 'reason' => 'Исправление показания', 'entry_uid' => $sampleUid, 'odometer_km' => '1140']);
+ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'source_unavailable', 'Исправление пробега отменяет прогноз');
+ruleAssert($queue->runConfigured(20, $autoAt)['cancelled'] === 1 && count($readAutoTasks()) === 2,
+    'Исправленный до исполнения пробег не создаёт ложную задачу');
+
+$addMaintenance(str_repeat('8', 32), $vehicleUid, '2026-12-05T09:00', '1140', '2026-12-23');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 1, 'Подготовлено очередное напоминание');
+$queue->run(20, $autoAt);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+try {
+    ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'access_revoked', 'Отзыв права учитывается прогнозом');
+    ruleAssert($queue->runConfigured(20, $autoAt)['cancelled'] === 1 && count($readAutoTasks()) === 2, 'Отзыв прав отменяет создание');
+} finally {
+    $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+}
+$addMaintenance(str_repeat('9', 32), $vehicleUid, '2026-12-06T09:00', '1140', '2026-12-24');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 1, 'Ещё один срок подготовлен');
+$queue->run(20, $autoAt);
+$vehicles->command($peer, $vehicleUid, ['action' => 'archive', 'expected_version' => 2, 'command_id' => 'auto-rule-archive']);
+ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'source_unavailable', 'Архивирование исключает источник');
+ruleAssert($queue->runConfigured(20, $autoAt)['cancelled'] === 1 && count($readAutoTasks()) === 2, 'Архивная машина не создаёт задачу');
+ruleReject(fn () => $service->create($peer, $autoDefinition), 404);
+$service->disable($peer, $autoRule['id']);
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

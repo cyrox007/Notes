@@ -12,6 +12,7 @@ use Core\ORM;
 use Core\PersonalTaskAutomationProvider;
 use Core\SharedTaskAutomationProvider;
 use Core\FileAutomationSourceProvider;
+use Core\AutoAutomationSourceProvider;
 use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
@@ -60,7 +61,8 @@ final class AutomationOperationQueue
                 ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'calendar.reminder_due')->where('e.source_name', '=', 'calendar'))
                 ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.personal_completed')->where('e.source_name', '=', 'tasks'), or: true)
                 ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.board_completed')->where('e.source_name', '=', 'tasks'), or: true)
-                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'files.personal_uploaded')->where('e.source_name', '=', 'files'), or: true))
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'files.personal_uploaded')->where('e.source_name', '=', 'files'), or: true)
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'auto.maintenance_due')->where('e.source_name', '=', 'auto'), or: true))
             ->whereColumn('r.event_id', '=', 'e.event_name')->where('r.enabled', '=', 1)
             ->whereColumn('e.id', '>', 'r.start_after_event_id')
             // Не допускаем потомков автоматизации к постановке, даже при свободной квоте.
@@ -161,6 +163,7 @@ final class AutomationOperationQueue
                 $sourceKey = match ($rule['event']) {
                     'calendar.reminder_due' => 'calendar_event_uid',
                     'files.personal_uploaded' => 'source_folder_uid',
+                    'auto.maintenance_due' => 'source_vehicle_uid',
                     default => 'source_task_uid',
                 };
                 $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario'][$sourceKey] . '"')
@@ -395,9 +398,25 @@ final class AutomationOperationQueue
             [$payloadKey, $sourceKey] = match ($rule['event']) {
                 'calendar.reminder_due' => ['event_uid', 'calendar_event_uid'],
                 'files.personal_uploaded' => ['folder_uid', 'source_folder_uid'],
+                'auto.maintenance_due' => ['vehicle_uid', 'source_vehicle_uid'],
                 default => ['task_uid', 'source_task_uid'],
             };
             if (($payload[$payloadKey] ?? null) !== $rule['scenario'][$sourceKey]) return 'source_mismatch';
+        }
+        if ($rule['event'] === 'auto.maintenance_due') {
+            $uid = $payload['maintenance_uid'] ?? null;
+            if ((int) $event['event_version'] !== 1 || !is_string($uid)
+                || preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1
+                || $event['idempotency_key'] !== 'auto:maintenance:' . $uid) return 'invalid_event';
+            try {
+                $this->runtime->capabilities()->require('workspace.auto', AutoAutomationSourceProvider::class)
+                    ->assertMaintenanceSource($this->db, (int) $event['recipient_user_id'],
+                        $rule['scenario']['source_vehicle_uid'], $uid, (string) $event['occurred_at'], $lockSource);
+            } catch (DomainException $error) {
+                if (in_array($error->getCode(), [401, 403, 404], true)) return 'source_unavailable';
+                throw $error;
+            }
+            return null;
         }
         if ($rule['event'] === 'files.personal_uploaded') {
             $uid = $payload['file_uid'] ?? null;
