@@ -1233,6 +1233,112 @@ ruleAssert($queue->runConfigured(20, $autoAt)['cancelled'] === 1 && count($readA
 ruleReject(fn () => $service->create($peer, $autoDefinition), 404);
 $service->disable($peer, $autoRule['id']);
 
+// Boards: переход выбранной карточки в настроенный цвет завершает связанную личную задачу.
+$pdo->exec("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+    VALUES ('boards','1.3.0',REPEAT('a',64),'enabled','enabled') ON DUPLICATE KEY UPDATE effective_state='enabled'");
+$runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks', 'files', 'auto', 'boards']);
+$service = new AutomationRuleService($db, $runtime);
+$queue = new \App\Services\AutomationOperationQueue($db, $runtime);
+$visualLinks = new \Core\ModuleCapabilityRegistry();
+$visualLinks->register('tasks', 'workspace.tasks.calendar-links', new \Modules\Tasks\TasksCalendarLinkProvider($db));
+$visual = new \Modules\Boards\Services\BoardMetadataService($db, $visualLinks);
+$visualUid = str_repeat('ac', 16);
+$cardUid = str_repeat('bc', 16);
+$visualTask = str_repeat('cd', 16);
+$visualOtherTask = str_repeat('de', 16);
+$makeTask->execute([$visualTask, $peer]);
+$makeTask->execute([$visualOtherTask, $peer]);
+$visual->change($peer, $visualUid, 'create', 'visual-auto-create', title:'Автоматизация');
+$card = ['uid'=>$cardUid,'type'=>'resource','color'=>'yellow','x'=>0,'y'=>0,'width'=>240,'height'=>76,
+    'resource_kind'=>'task','resource_uid'=>$visualTask];
+$visual->change($peer, $visualUid, 'object_save', 'visual-auto-card', 1, object:$card);
+$visualDefinition = ['event'=>'boards.task_card_color_changed','action'=>'tasks.complete_personal','scenario'=>[
+    'source_board_uid'=>$visualUid,'source_object_uid'=>$cardUid,'task_uid'=>$visualTask,'color'=>'green','expected_version'=>1,
+]];
+$bad = $visualDefinition;
+$bad['scenario']['task_uid'] = $visualOtherTask;
+ruleReject(fn () => $service->create($peer,$bad), 404);
+$bad = $visualDefinition;
+$bad['scenario']['color'] = 'done';
+ruleReject(fn () => $service->create($peer,$bad), 422);
+ruleReject(fn () => $service->create($other,$visualDefinition), 404);
+$visualRule = $service->create($peer,$visualDefinition);
+ruleAssert($visualRule['scenario'] === $visualDefinition['scenario'], 'Сохранена конкретная связь и цвет');
+$readVisualEvents = static fn (): array => $pdo->query("SELECT id,idempotency_key,payload_json FROM notification_events
+    WHERE event_name='boards.task_card_color_changed' ORDER BY id")->fetchAll();
+$readVisualTask = $pdo->prepare('SELECT status,version FROM tasks WHERE uid=?');
+$visualTaskState = static function (string $uid) use ($readVisualTask): array {
+    $readVisualTask->execute([$uid]);
+    return $readVisualTask->fetch();
+};
+$card['x'] = 10;
+$visual->change($peer,$visualUid,'object_save','visual-auto-move',2,object:$card);
+ruleAssert($readVisualEvents() === [], 'Перемещение без изменения цвета не публикует событие');
+$card['color'] = 'blue';
+$visual->change($peer,$visualUid,'object_save','visual-auto-blue',3,object:$card);
+ruleAssert($readVisualEvents() === [], 'Ненастроенный цвет не публикует событие');
+$card['color'] = 'green';
+$conflict = $visual->change($peer,$visualUid,'object_save','visual-auto-conflict',3,object:$card);
+ruleAssert(!$conflict['success'] && $readVisualEvents() === [], 'Конфликт версии не публикует событие');
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE INSERT ON `{$eventTable}` FOR EACH ROW
+    BEGIN IF NEW.event_name='boards.task_card_color_changed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='board color rollback'; END IF; END");
+try {
+    try {
+        $visual->change($peer,$visualUid,'object_save','visual-auto-green',4,object:$card);
+        throw new RuntimeException('Изменение без события не должно фиксироваться');
+    } catch (PDOException $error) {
+        ruleAssert($error->getCode() === '45000', 'Отказ вызван публикацией события');
+    }
+    ruleAssert($readVisualEvents() === [] && (int)$pdo->query("SELECT version FROM visual_boards WHERE uid='$visualUid'")->fetchColumn() === 4,
+        'Версия доски и событие откатились вместе');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+$visual->change($peer,$visualUid,'object_save','visual-auto-green',4,object:$card);
+$visualEvents = $readVisualEvents();
+ruleAssert(count($visualEvents) === 1 && $visualEvents[0]['idempotency_key'] === 'boards:task-color:' . $visualUid . ':' . $cardUid . ':v5',
+    'Событие фактической смены цвета имеет ключ доски, карточки и версии');
+$visual->change($peer,$visualUid,'object_save','visual-auto-green',4,object:$card);
+$visual->change($peer,$visualUid,'object_save','visual-auto-save',5,object:$card);
+ruleAssert($readVisualEvents() === $visualEvents, 'Повтор команды и сохранение цвета не публикуют событие');
+ruleAssert($service->preview($peer,$visualRule['id'])['would_execute'], 'Прогноз проверяет доску, карточку и задачу');
+$queue->run(20,$autoAt);
+ruleAssert($visualTaskState($visualTask)['status'] === 'pending', 'Подготовка не изменяет задачу');
+ruleAssert($queue->runConfigured(20,$autoAt)['completed'] === 1
+    && $visualTaskState($visualTask)['status'] === 'completed'
+    && (int)$visualTaskState($visualTask)['version'] === 2, 'Связанная задача завершена штатной командой');
+ruleAssert($visualTaskState($visualOtherTask)['status'] === 'pending', 'Посторонняя задача не изменена');
+$queue->run(20,$autoAt);
+ruleAssert($queue->runConfigured(20,$autoAt)['completed'] === 0 && $readVisualEvents() === $visualEvents, 'Повтор не создаёт действие или цепочку');
+$service->disable($peer,$visualRule['id']);
+
+// После смены связи или отзыва права подготовленная операция не исполняется.
+$card['resource_uid'] = $visualOtherTask;
+$card['color'] = 'yellow';
+$visual->change($peer,$visualUid,'object_save','visual-auto-relink',6,object:$card);
+$visualDefinition['scenario']['task_uid'] = $visualOtherTask;
+$visualRule = $service->create($peer,$visualDefinition);
+$card['color'] = 'green';
+$visual->change($peer,$visualUid,'object_save','visual-auto-green2',7,object:$card);
+$queue->run(20,$autoAt);
+$card['color'] = 'blue';
+$visual->change($peer,$visualUid,'object_save','visual-auto-blue2',8,object:$card);
+ruleAssert($service->preview($peer,$visualRule['id'])['reason_code'] === 'source_unavailable', 'Текущий цвет уже не соответствует правилу');
+ruleAssert($queue->runConfigured(20,$autoAt)['cancelled'] === 1 && $visualTaskState($visualOtherTask)['status'] === 'pending',
+    'Устаревший источник не завершает задачу');
+$card['color'] = 'green';
+$visual->change($peer,$visualUid,'object_save','visual-auto-green3',9,object:$card);
+$queue->run(20,$autoAt);
+$admin->assignRoles($other,$peer,[$calendarRole]);
+try {
+    ruleAssert($service->preview($peer,$visualRule['id'])['reason_code'] === 'access_revoked', 'Отзыв права учитывается прогнозом');
+    ruleAssert($queue->runConfigured(20,$autoAt)['cancelled'] === 1 && $visualTaskState($visualOtherTask)['status'] === 'pending',
+        'Отзыв полномочий отменяет действие');
+} finally {
+    $admin->assignRoles($other,$peer,[(int)$ownerRole['id']]);
+}
+$service->disable($peer,$visualRule['id']);
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

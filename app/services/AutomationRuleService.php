@@ -12,6 +12,7 @@ use Core\PersonalTaskAutomationProvider;
 use Core\SharedTaskAutomationProvider;
 use Core\FileAutomationSourceProvider;
 use Core\AutoAutomationSourceProvider;
+use Core\BoardAutomationSourceProvider;
 use Core\CalendarAutomationSourceProvider;
 use DomainException;
 use InvalidArgumentException;
@@ -152,7 +153,11 @@ final class AutomationRuleService
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
             if ($scenario !== null) {
-                if ($event === 'auto.maintenance_due') {
+                if ($event === 'boards.task_card_color_changed') {
+                    $this->runtime->capabilities()->require('workspace.boards', BoardAutomationSourceProvider::class)
+                        ->assertAutomationCard($this->db, $actor, $scenario['source_board_uid'],
+                            $scenario['source_object_uid'], $scenario['task_uid']);
+                } elseif ($event === 'auto.maintenance_due') {
                     $this->runtime->capabilities()->require('workspace.auto', AutoAutomationSourceProvider::class)
                         ->assertMaintenanceVehicle($this->db, $actor, $scenario['source_vehicle_uid']);
                 } elseif ($event === 'files.personal_uploaded') {
@@ -249,7 +254,13 @@ final class AutomationRuleService
         return $this->hasSourceRule($actor, 'files.personal_uploaded', 'tasks.create_personal', 'source_folder_uid', $uid);
     }
 
-    private function hasSourceRule(int $actor, string $event, string $action, string $key, string $uid): bool
+    public function hasBoardColorRule(int $actor, string $board, string $object, string $task, string $color): bool
+    {
+        return $this->hasSourceRule($actor, 'boards.task_card_color_changed', 'tasks.complete_personal',
+            'source_object_uid', $object, ['source_board_uid' => $board, 'task_uid' => $task, 'color' => $color]);
+    }
+
+    private function hasSourceRule(int $actor, string $event, string $action, string $key, string $uid, array $extra = []): bool
     {
         $rows = $this->owned($actor)->where('rule.enabled', '=', 1)
             ->where('rule.event_id', '=', $event)->where('rule.action_id', '=', $action)->rows();
@@ -260,7 +271,8 @@ final class AutomationRuleService
             } catch (InvalidArgumentException) {
                 continue;
             }
-            if (($scenario[$key] ?? null) === $uid) return true;
+            if (($scenario[$key] ?? null) === $uid
+                && array_diff_assoc($extra, array_intersect_key($scenario, $extra)) === []) return true;
         }
         return false;
     }
@@ -295,13 +307,29 @@ final class AutomationRuleService
 
     private static function requiresScenario(string $event, string $action): bool
     {
-        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed', 'files.personal_uploaded', 'auto.maintenance_due'], true)
+        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed', 'files.personal_uploaded', 'auto.maintenance_due', 'boards.task_card_color_changed'], true)
             || in_array($action, ['tasks.create_personal', 'tasks.notify_board_member'], true);
     }
 
     /** Только явно разрешённые сценарии, без произвольных параметров и условий. */
     private static function parseScenario(mixed $value, string $event, ?string $condition, string $action): array
     {
+        if ($event === 'boards.task_card_color_changed' && $action === 'tasks.complete_personal' && $condition === null) {
+            $keys = ['source_board_uid', 'source_object_uid', 'task_uid', 'color', 'expected_version'];
+            if (!is_array($value) || count($value) !== count($keys) || array_diff(array_keys($value), $keys) !== []) {
+                throw new InvalidArgumentException('Требуются доска, карточка, связанная задача, цвет и версия задачи');
+            }
+            foreach (['source_board_uid', 'source_object_uid', 'task_uid'] as $key) {
+                if (!is_string($value[$key] ?? null) || preg_match('/^[a-f0-9]{32}$/D', $value[$key]) !== 1) {
+                    throw new InvalidArgumentException('Некорректный UID источника или задачи');
+                }
+            }
+            if (!is_string($value['color'] ?? null) || !in_array($value['color'], ['yellow','blue','green','pink','white','ink'], true)
+                || !is_int($value['expected_version'] ?? null) || $value['expected_version'] < 1) {
+                throw new InvalidArgumentException('Некорректный цвет карточки или версия задачи');
+            }
+            return array_replace(array_fill_keys($keys, null), $value);
+        }
         if ($event === 'tasks.board_completed' && $action === 'tasks.notify_board_member' && $condition === null) {
             if (!is_array($value) || count($value) !== 2
                 || array_diff(array_keys($value), ['source_task_uid', 'recipient_user_id']) !== []

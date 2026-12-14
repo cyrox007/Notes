@@ -135,6 +135,11 @@ moduleAssert(
     'Auto catalogue must expose the existing maintenance reminder'
 );
 
+moduleAssert(
+    $registry->get('boards')->automation()['events'] === ['boards.task_card_color_changed' => 'boards.use'],
+    'Boards catalogue must expose task card color transitions'
+);
+
 moduleAssert($registry->resolveComposition(['defects']) === ['defects'], 'Defects composition failed');
 moduleAssert($registry->resolveComposition(['auto']) === ['auto'], 'Auto must be independently composable');
 moduleAssert($registry->resolveComposition(['calendar']) === ['calendar'], 'Calendar composition failed');

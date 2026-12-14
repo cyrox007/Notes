@@ -76,7 +76,7 @@ final readonly class NotificationEvent
 
     public static function isInAppOnly(string $category): bool
     {
-        return in_array($category, ['boards.discussions', 'auto.maintenance', 'tasks.automation', 'files.automation'], true);
+        return in_array($category, ['boards.discussions', 'auto.maintenance', 'tasks.automation', 'files.automation', 'boards.automation'], true);
     }
 
     public function occurredAtSql(): string

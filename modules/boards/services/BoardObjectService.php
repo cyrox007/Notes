@@ -213,10 +213,34 @@ final class BoardObjectService
         return array_map(self::decode(...),$rows);
     }
 
-    private function selectOne(string $board, string $uid): ?array
+    private function selectOne(string $board, string $uid, bool $lock = false): ?array
     {
-        $row = $this->query($board)->where('o.uid','=',$uid)->firstRow();
+        $query = $this->query($board)->where('o.uid','=',$uid);
+        $row = $lock ? $query->firstRowForUpdate() : $query->firstRow();
         return $row === null ? null : self::decode($row);
+    }
+
+    /** Смена цвета существующей карточки без подмены связанной задачи. */
+    public function taskColorTransitions(string $board, array $updates): array
+    {
+        $changes = [];
+        foreach ($updates as $card) {
+            if ($card['type'] !== 'resource' || $card['resource_kind'] !== 'task') continue;
+            $before = $this->selectOne($board,$card['uid']);
+            if ($before === null || $before['type'] !== 'resource' || $before['resource_kind'] !== 'task'
+                || $before['resource_uid'] !== $card['resource_uid'] || $before['color'] === $card['color']) continue;
+            $changes[] = $card;
+        }
+        return $changes;
+    }
+
+    public function assertTaskCard(string $board, string $uid, string $task, ?string $color, bool $lock): void
+    {
+        $card = $this->selectOne($board,$uid,$lock);
+        if ($card === null || $card['type'] !== 'resource' || $card['resource_kind'] !== 'task'
+            || $card['resource_uid'] !== $task || ($color !== null && $card['color'] !== $color)) {
+            throw new DomainException('Связанная карточка задачи недоступна или изменилась',404);
+        }
     }
 
     public function put(string $board, array $object): void

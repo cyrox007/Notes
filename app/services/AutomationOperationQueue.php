@@ -13,6 +13,7 @@ use Core\PersonalTaskAutomationProvider;
 use Core\SharedTaskAutomationProvider;
 use Core\FileAutomationSourceProvider;
 use Core\AutoAutomationSourceProvider;
+use Core\BoardAutomationSourceProvider;
 use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
@@ -62,7 +63,8 @@ final class AutomationOperationQueue
                 ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.personal_completed')->where('e.source_name', '=', 'tasks'), or: true)
                 ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.board_completed')->where('e.source_name', '=', 'tasks'), or: true)
                 ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'files.personal_uploaded')->where('e.source_name', '=', 'files'), or: true)
-                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'auto.maintenance_due')->where('e.source_name', '=', 'auto'), or: true))
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'auto.maintenance_due')->where('e.source_name', '=', 'auto'), or: true)
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'boards.task_card_color_changed')->where('e.source_name', '=', 'boards'), or: true))
             ->whereColumn('r.event_id', '=', 'e.event_name')->where('r.enabled', '=', 1)
             ->whereColumn('e.id', '>', 'r.start_after_event_id')
             // Не допускаем потомков автоматизации к постановке, даже при свободной квоте.
@@ -164,10 +166,15 @@ final class AutomationOperationQueue
                     'calendar.reminder_due' => 'calendar_event_uid',
                     'files.personal_uploaded' => 'source_folder_uid',
                     'auto.maintenance_due' => 'source_vehicle_uid',
+                    'boards.task_card_color_changed' => 'source_object_uid',
                     default => 'source_task_uid',
                 };
-                $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario'][$sourceKey] . '"')
-                    ->orderBy('e.id', 'DESC');
+                $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario'][$sourceKey] . '"');
+                if ($rule['event'] === 'boards.task_card_color_changed') {
+                    // UID объекта может совпадать у исходной доски и её копии.
+                    $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario']['source_board_uid'] . '"');
+                }
+                $query->orderBy('e.id', 'DESC');
             }
             $event = $query->firstRow();
             if ($event === null) return self::previewResult('source_unavailable');
@@ -399,9 +406,30 @@ final class AutomationOperationQueue
                 'calendar.reminder_due' => ['event_uid', 'calendar_event_uid'],
                 'files.personal_uploaded' => ['folder_uid', 'source_folder_uid'],
                 'auto.maintenance_due' => ['vehicle_uid', 'source_vehicle_uid'],
+                'boards.task_card_color_changed' => ['object_uid', 'source_object_uid'],
                 default => ['task_uid', 'source_task_uid'],
             };
             if (($payload[$payloadKey] ?? null) !== $rule['scenario'][$sourceKey]) return 'source_mismatch';
+        }
+        if ($rule['event'] === 'boards.task_card_color_changed') {
+            $scenario = $rule['scenario'];
+            if (($payload['board_uid'] ?? null) !== $scenario['source_board_uid']
+                || ($payload['task_uid'] ?? null) !== $scenario['task_uid']
+                || ($payload['color'] ?? null) !== $scenario['color']) return 'source_mismatch';
+            $version = $payload['board_version'] ?? null;
+            if ((int) $event['event_version'] !== 1 || !is_int($version) || $version < 1
+                || $event['idempotency_key'] !== 'boards:task-color:' . $scenario['source_board_uid']
+                    . ':' . $scenario['source_object_uid'] . ':v' . $version) return 'invalid_event';
+            try {
+                $this->runtime->capabilities()->require('workspace.boards', BoardAutomationSourceProvider::class)
+                    ->assertAutomationCard($this->db, (int) $event['recipient_user_id'],
+                        $scenario['source_board_uid'], $scenario['source_object_uid'], $scenario['task_uid'],
+                        $scenario['color'], $lockSource, $version);
+            } catch (DomainException $error) {
+                if (in_array($error->getCode(), [401, 403, 404], true)) return 'source_unavailable';
+                throw $error;
+            }
+            return null;
         }
         if ($rule['event'] === 'auto.maintenance_due') {
             $uid = $payload['maintenance_uid'] ?? null;

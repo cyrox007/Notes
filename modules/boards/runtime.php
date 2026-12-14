@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+require_once dirname(__DIR__, 2) . '/core/BoardAutomationSourceProvider.php';
 require_once __DIR__ . '/services/BoardAccessService.php';
 require_once __DIR__ . '/services/BoardObjectService.php';
 require_once __DIR__ . '/services/BoardDiscussionService.php';
