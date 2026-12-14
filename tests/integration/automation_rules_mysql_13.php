@@ -51,7 +51,7 @@ $files = DatabaseOwnership::fromPackageRoot($root)->schemaFiles();
 $installer->importSchemas($host, $port, $name, $user, $pass, array_map(fn ($path) => "$root/$path", $files));
 $schema = 'database/migrations/20261213_automation_rules.sql';
 ruleAssert(in_array($schema, DatabaseOwnership::fromPackageRoot($root)->migrationFiles(), true), 'Upgrade must own rules migration');
-$installer->importSchemas($host, $port, $name, $user, $pass, ["$root/$schema", "$root/database/migrations/20261213_automation_operations.sql"]); // Безопасный повтор.
+$installer->importSchemas($host, $port, $name, $user, $pass, ["$root/$schema", "$root/database/migrations/20261213_automation_operations.sql", "$root/database/migrations/20261214_automation_execution_guard.sql"]); // Безопасный повтор.
 ruleAssert(in_array('automation_rules', $installer->existingTables($pdo), true), 'Installer creates the rule table');
 
 $fixture = $pdo->prepare("INSERT INTO users (uid, username, email, password_hash) VALUES (UUID(), ?, ?, 'fixture')");
@@ -350,6 +350,116 @@ ruleAssert($forEvent->fetchAll() === $records, 'The same event still has only it
 $publishReminder(210, $peer);
 ruleAssert($queue->run(20, $probeAt)['ready'] === 1, 'A subsequent new event is prepared after access returns');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'No task mutation introduced');
+// Проверка границы после подготовки, без предметного исполнителя.
+foreach (['calendar', 'tasks'] as $module) {
+    $pdo->prepare("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+        VALUES (?,'1.3.0',REPEAT('a',64),'enabled','enabled') ON DUPLICATE KEY UPDATE effective_state='enabled'")->execute([$module]);
+}
+$findOperation = static function (\App\Services\Notifications\NotificationEvent $event) use ($pdo, $bounded): int {
+    $stmt = $pdo->prepare('SELECT id FROM automation_operations WHERE rule_id=? AND event_key=?');
+    $stmt->execute([$bounded['id'], $event->idempotencyKey]);
+    $id = (int) $stmt->fetchColumn();
+    ruleAssert($id > 0, 'Операция существует');
+    return $id;
+};
+$unexpected = static function (): void { throw new RuntimeException('Обработчик не должен запускаться'); };
+$guardEvent = $publishReminder(301, $peer);
+$queue->run(20, $probeAt);
+$guardId = $findOperation($guardEvent);
+ruleAssert($queue->executeReady($other, $guardId, $unexpected) === 'skipped', 'Чужая операция недоступна');
+$admin->assignRoles($other, $peer, [$calendarRole]);
+ruleAssert($queue->executeReady($peer, $guardId, $unexpected) === 'cancelled', 'Отзыв Tasks после подготовки отменяет операцию');
+$admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+ruleAssert($queue->executeReady($peer, $guardId, $unexpected) === 'skipped', 'Возврат права не оживляет отменённую операцию');
+
+$guardEvent = $publishReminder(302, $peer);
+$queue->run(20, $probeAt);
+$guardId = $findOperation($guardEvent);
+$pdo->exec("UPDATE module_lifecycle SET effective_state='disabled' WHERE module_id='tasks'");
+ruleAssert($queue->executeReady($peer, $guardId, $unexpected) === 'cancelled', 'Даже загруженный поставщик не обходит отключение модуля');
+$pdo->exec("UPDATE module_lifecycle SET effective_state='enabled' WHERE module_id='tasks'");
+
+// Изменение состава существующей роли, а не только переназначение.
+$taskPermission = (int) $pdo->query("SELECT id FROM permissions WHERE code='tasks.use'")->fetchColumn();
+ruleAssert($taskPermission > 0, 'Право Tasks зарегистрировано');
+$pdo->prepare('INSERT INTO role_permissions (role_id,permission_id) VALUES (?,?)')->execute([$calendarRole, $taskPermission]);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+$guardEvent = $publishReminder(306, $peer);
+$queue->run(20, $probeAt);
+$guardId = $findOperation($guardEvent);
+$revoker = $installer->connect($host, $port, $name, $user, $pass);
+$revoker->exec('SET SESSION innodb_lock_wait_timeout=1');
+try {
+    $queue->executeReady($peer, $guardId, static function () use ($revoker, $calendarRole, $taskPermission): void {
+        try {
+            $revoker->prepare('DELETE FROM role_permissions WHERE role_id=? AND permission_id=?')->execute([$calendarRole, $taskPermission]);
+            throw new RuntimeException('Конкурентный отзыв не встретил блокировку выдачи');
+        } catch (PDOException $error) {
+            ruleAssert((int) ($error->errorInfo[1] ?? 0) === 1205, 'Выдача права защищена до завершения действия');
+        }
+        throw new RuntimeException('Проверочный откат замка');
+    });
+    throw new RuntimeException('Ожидался проверочный откат замка');
+} catch (RuntimeException $error) {
+    ruleAssert($error->getMessage() === 'Проверочный откат замка', 'После проверки замка операция остаётся готовой');
+} finally {
+    $revoker = null;
+}
+$admin->updateRole($other, $calendarRole, 'Только календарь', '', []);
+ruleAssert($permissions->hasPermission($peer, 'calendar.use') && !$permissions->hasPermission($peer, 'tasks.use'),
+    'Штатное изменение роли отозвало Tasks без переназначения');
+ruleAssert($queue->executeReady($peer, $guardId, $unexpected) === 'cancelled', 'После изменения выдач права проверяются снова');
+$admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+
+$guardEvent = $publishReminder(303, $peer);
+$queue->run(20, $probeAt);
+$guardId = $findOperation($guardEvent);
+$derived = null;
+$invoked = 0;
+try {
+    $queue->executeReady($peer, $guardId, static function () use ($queue, $peer, $guardId): void {
+        $queue->executeReady($peer, $guardId, static fn () => null);
+    });
+    throw new RuntimeException('Вложенный вызов не отклонён');
+} catch (LogicException) {
+    ruleAssert(\App\Services\AutomationOperationQueue::currentOperationId() === null, 'Контекст очищен при откате');
+}
+try {
+    $queue->executeReady($peer, $guardId, static function () use ($publisher, $guardEvent): void {
+        $publisher->publish($guardEvent);
+    });
+    throw new RuntimeException('Повтор корневого события из действия не отклонён');
+} catch (LogicException) {
+    ruleAssert(\App\Services\AutomationOperationQueue::currentOperationId() === null, 'Коллизия ключа откатывается');
+}
+try {
+    $queue->executeReady($peer, $guardId, static function () use ($peer, $publishReminder): void {
+        $publishReminder(305, $peer);
+        throw new RuntimeException('Проверочный откат');
+    });
+    throw new RuntimeException('Ожидалось исключение обработчика');
+} catch (RuntimeException $error) {
+    ruleAssert($error->getMessage() === 'Проверочный откат', 'Исключение обработчика не подменяется');
+}
+ruleAssert((int) $pdo->query("SELECT COUNT(*) FROM calendar_events WHERE uid='00000000-0000-4000-8000-000000000305'")->fetchColumn() === 0,
+    'Предметная запись и публикация откатываются вместе с операцией');
+ruleAssert($queue->executeReady($peer, $guardId, static function (array $context) use (&$invoked, &$derived, $guardId, $peer, $publishReminder, $db): void {
+    ruleAssert($db->inTransaction() && $context['command_id'] === 'automation:' . $guardId
+        && $context['rule']['owner_user_id'] === $peer, 'Обработчик получает стабильный ID в общей транзакции');
+    ++$invoked;
+    $derived = $publishReminder(304, $peer);
+}) === 'completed', 'Успешная транзакционная заглушка завершает операцию');
+ruleAssert($queue->executeReady($peer, $guardId, $unexpected) === 'skipped' && $invoked === 1,
+    'Терминальная операция не запускает обработчик повторно');
+$payload = $pdo->prepare('SELECT payload_json FROM notification_events WHERE idempotency_key=?');
+$payload->execute([$derived->idempotencyKey]);
+ruleAssert(json_decode((string) $payload->fetchColumn(), true)[\App\Services\AutomationOperationQueue::ORIGIN_KEY] === (string) $guardId,
+    'Событие, опубликованное из обработчика, автоматически получает происхождение');
+$forEvent->execute([$derived->idempotencyKey]);
+ruleAssert($queue->run(20, $probeAt)['queued'] === 0 && $forEvent->fetchAll() === [],
+    'Производное событие не создаёт второе поколение операций');
+ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'Предметный обработчик ещё не подключён');
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

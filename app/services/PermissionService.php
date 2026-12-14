@@ -21,6 +21,25 @@ final class PermissionService
         $this->db ??= DatabaseManager::getInstance();
     }
 
+    /**
+     * Удерживает текущие назначения и выдачи прав до конца изменяющей транзакции.
+     * Вызывать после блокировки аккаунта, до первого обычного чтения RBAC.
+     */
+    public function lockGrantsForUser(int $userId): void
+    {
+        if (!$this->db->inTransaction()) {
+            throw new \LogicException('Блокировка полномочий требует активную транзакцию');
+        }
+        $roles = $this->db->fetchAll('SELECT r.id FROM user_roles ur JOIN roles r ON r.id=ur.role_id
+            WHERE ur.user_id=:user ORDER BY r.id LOCK IN SHARE MODE', [':user' => $userId]);
+        foreach ($roles as $role) {
+            // updateRole удаляет прежние выдачи даже для системных ролей:
+            // разделяемый замок этих строк не позволяет отозвать их до COMMIT.
+            $this->db->fetchAll('SELECT permission_id FROM role_permissions WHERE role_id=:role
+                ORDER BY permission_id LOCK IN SHARE MODE', [':role' => $role['id']]);
+        }
+    }
+
     public function hasPermission(int $userId, string $permissionCode): bool
     {
         if ($userId <= 0) {

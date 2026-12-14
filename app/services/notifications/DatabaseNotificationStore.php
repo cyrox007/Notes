@@ -12,6 +12,7 @@ require_once __DIR__ . '/DatabaseNotificationRecipientResolver.php';
 require_once __DIR__ . '/NotificationDeliveryQueue.php';
 require_once __DIR__ . '/DatabaseNotificationDeliveryQueue.php';
 
+use App\Services\AutomationOperationQueue;
 use Core\DatabaseManager;
 use Throwable;
 
@@ -64,8 +65,10 @@ final class DatabaseNotificationStore implements NotificationStore
 
     private function persistEvent(NotificationEvent $event): int
     {
+        $origin = class_exists(AutomationOperationQueue::class, false) ? AutomationOperationQueue::currentOperationId() : null;
+        $eventPayload = $origin === null ? $event->payload : AutomationOperationQueue::publicationPayload($this->db, $event->payload);
         $payload = json_encode(
-            $event->payload,
+            $eventPayload,
             JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
         );
 
@@ -104,7 +107,16 @@ final class DatabaseNotificationStore implements NotificationStore
             ]
         );
 
-        return (int) $this->db->getPdo()->lastInsertId();
+        $eventId = (int) $this->db->getPdo()->lastInsertId();
+        if ($origin !== null) {
+            // При повторном ключе нельзя присоединить новых получателей к прежнему корневому событию.
+            $stored = json_decode((string) $this->db->fetchValue(
+                'SELECT payload_json FROM notification_events WHERE id=:id FOR UPDATE', [':id' => $eventId]), true);
+            if (!is_array($stored) || ($stored[AutomationOperationQueue::ORIGIN_KEY] ?? null) !== (string) $origin) {
+                throw new \LogicException('Ключ события уже принадлежит другой операции или корневому событию');
+            }
+        }
+        return $eventId;
     }
 
     /**

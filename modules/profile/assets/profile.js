@@ -121,7 +121,7 @@ pageScope.listen(document, 'click', (event) => {
     const api = '/api/automation/rules';
     const states = {
         pending: 'Ожидает подготовки', retry: 'Ожидает повтора',
-        ready: 'Подготовлена', cancelled: 'Отменена', failed: 'Не удалось подготовить',
+        ready: 'Подготовлена', completed: 'Завершена', cancelled: 'Отменена', failed: 'Не удалось подготовить',
     };
     const utc = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short', timeZone: 'UTC' });
     let ruleCursor = null;

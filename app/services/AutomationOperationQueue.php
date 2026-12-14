@@ -13,12 +13,16 @@ use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
 use InvalidArgumentException;
+use LogicException;
 use PDOException;
 
-/** Подготовка операций из общего журнала событий, без исполнения действий. */
+/** Подготовка операций и защищённая граница будущих предметных обработчиков. */
 final class AutomationOperationQueue
 {
     private const TABLE = 'automation_operations';
+    public const ORIGIN_KEY = '_automation_origin_operation_id';
+    private static ?int $executingId = null;
+    private static ?DatabaseManager $executingDb = null;
     private const MAX_ATTEMPTS = 5;
     private const MAX_ACTIVE_PER_OWNER = 100;
     private readonly AccountStateTransaction $accounts;
@@ -36,6 +40,9 @@ final class AutomationOperationQueue
 
     public function run(int $limit = 20, ?DateTimeImmutable $now = null): array
     {
+        if (self::$executingId !== null) {
+            throw new LogicException('Вложенный проход автоматизации запрещён');
+        }
         if ($limit < 1 || $limit > 100) {
             throw new InvalidArgumentException('Размер прохода автоматизации должен быть от 1 до 100');
         }
@@ -49,6 +56,9 @@ final class AutomationOperationQueue
             ->where('e.event_name', '=', 'calendar.reminder_due')->where('e.source_name', '=', 'calendar')
             ->whereColumn('r.event_id', '=', 'e.event_name')->where('r.enabled', '=', 1)
             ->whereColumn('e.id', '>', 'r.start_after_event_id')
+            // Не допускаем потомков автоматизации к постановке, даже при свободной квоте.
+            ->whereExists('notification_events', 'derived', static fn (ORM $q) => $q
+                ->whereColumn('derived.id', '=', 'e.id')->whereContainsLiteral('derived.payload_json', '"' . self::ORIGIN_KEY . '"'), negated: true)
             ->whereExists(self::TABLE, 'o', static fn (ORM $q) => $q->whereColumn('o.rule_id', '=', 'r.id')
                 ->whereColumn('o.event_key', '=', 'e.idempotency_key'), negated: true)
             // Exclude a saturated owner before the batch limit, not after it.
@@ -109,27 +119,106 @@ final class AutomationOperationQueue
             ->offset(self::MAX_ACTIVE_PER_OWNER - 1);
     }
 
+    public static function currentOperationId(): ?int
+    {
+        return self::$executingId;
+    }
+
+    public static function publicationPayload(DatabaseManager $db, array $payload): array
+    {
+        if (self::$executingId === null) return $payload;
+        if (self::$executingDb !== $db || !$db->inTransaction()) {
+            throw new LogicException('Публикация автоматизации требует общую транзакцию');
+        }
+        $payload[self::ORIGIN_KEY] = (string) self::$executingId;
+        return $payload;
+    }
+
+    /**
+     * Внутренний контракт для доверенного обработчика SQL, не маршрут HTTP.
+     * Обработчик обязан проверить цель, версию и предметные полномочия в этой же
+     * транзакции; запрещены самостоятельный COMMIT, сеть и отложенные цепочки.
+     * Возврат означает успешное завершение; исключение откатывает всё действие.
+     */
+    public function executeReady(int $actor, int $operationId, callable $action): string
+    {
+        if (self::$executingId !== null) {
+            throw new LogicException('Вложенное выполнение автоматизации запрещено');
+        }
+        if ($actor < 1 || $operationId < 1) return 'skipped';
+        return $this->accounts->run([$actor], function () use ($actor, $operationId, $action): string {
+            // Блокировки до первого обычного чтения снимка RBAC.
+            (new PermissionService($this->db))->lockGrantsForUser($actor);
+            $row = ORM::fromTable($this->db, self::TABLE, 'o', 'o.*')
+                ->where('o.id', '=', $operationId)->where('o.state', '=', 'ready')
+                ->whereExists('automation_rules', 'r', static fn (ORM $q) => $q
+                    ->whereColumn('r.id', '=', 'o.rule_id')->where('r.owner_user_id', '=', $actor))
+                ->firstRowForUpdate();
+            if ($row === null) return 'skipped';
+            $rule = ORM::fromTable($this->db, 'automation_rules', 'r', 'r.event_id', 'r.condition_id', 'r.action_id')
+                ->where('r.id', '=', $row['rule_id'])->where('r.owner_user_id', '=', $actor)->firstRowForUpdate();
+            $context = $rule !== null && $this->lockEnabledModules($rule) ? $this->authorizedContext($actor, $row) : null;
+            if ($context === null) {
+                $this->update($operationId, ['state' => 'cancelled']);
+                return 'cancelled';
+            }
+            self::$executingId = $operationId;
+            self::$executingDb = $this->db;
+            try {
+                $action($context + ['operation_id' => $operationId, 'command_id' => 'automation:' . $operationId]);
+                $this->update($operationId, ['state' => 'completed']);
+                return 'completed';
+            } finally {
+                self::$executingId = null;
+                self::$executingDb = null;
+            }
+        });
+    }
+
+    private function lockEnabledModules(array $rule): bool
+    {
+        $modules = [];
+        foreach ($rule as $identifier) {
+            if (is_string($identifier)) $modules[] = explode('.', $identifier, 2)[0];
+        }
+        $modules = array_unique($modules);
+        sort($modules, SORT_STRING);
+        foreach ($modules as $module) {
+            if ($this->db->fetchValue('SELECT effective_state FROM module_lifecycle WHERE module_id=:module LOCK IN SHARE MODE',
+                [':module' => $module]) !== 'enabled') return false;
+        }
+        return true;
+    }
+
+    private function authorizedContext(int $actor, array $row): ?array
+    {
+        try {
+            $rule = $this->rules->check($actor, (int) $row['rule_id']);
+            if (!$rule['valid']) return null;
+            $event = ORM::fromTable($this->db, 'notification_events', 'e', 'e.event_name', 'e.event_version',
+                'e.source_name', 'e.payload_json', 'n.recipient_user_id')
+                ->joinTable('notifications', 'n', 'n.event_id', 'e.id')
+                ->where('e.id', '=', $row['notification_event_id'])->where('e.idempotency_key', '=', $row['event_key'])
+                ->where('e.event_name', '=', $rule['event'])->where('n.recipient_user_id', '=', $actor)->firstRow();
+            if ($event === null) return null;
+            $payload = json_decode((string) $event['payload_json'], true);
+            // Только корневые события; потомок любого правила не начинает новую цепочку.
+            if (!is_array($payload) || array_key_exists(self::ORIGIN_KEY, $payload)
+                || !$this->recipients->canDeliver($event)) return null;
+            return ['rule' => $rule, 'event' => $event];
+        } catch (DomainException $error) {
+            if (!in_array($error->getCode(), [401, 403, 404], true)) throw $error;
+            return null;
+        }
+    }
+
     private function process(array $candidate, string $at): string
     {
         $actor = (int) $candidate['owner_user_id'];
         return $this->accounts->run([$actor], function () use ($candidate, $actor, $at): string {
             $row = $this->lockDue($candidate, $at);
             if ($row === null) return 'skipped';
-            $valid = false;
-            try {
-                $rule = $this->rules->check($actor, (int) $row['rule_id']);
-                if ($rule['valid']) {
-                    $event = ORM::fromTable($this->db, 'notification_events', 'e', 'e.event_name', 'e.event_version',
-                        'e.source_name', 'e.payload_json', 'n.recipient_user_id')
-                        ->joinTable('notifications', 'n', 'n.event_id', 'e.id')
-                        ->where('e.id', '=', $row['notification_event_id'])->where('e.idempotency_key', '=', $row['event_key'])
-                        ->where('e.event_name', '=', $rule['event'])->where('n.recipient_user_id', '=', $actor)->firstRow();
-                    $valid = $event !== null && $this->recipients->canDeliver($event);
-                }
-            } catch (DomainException $error) {
-                if (!in_array($error->getCode(), [401, 403, 404], true)) throw $error;
-            }
-            $state = $valid ? 'ready' : 'cancelled';
+            $state = $this->authorizedContext($actor, $row) !== null ? 'ready' : 'cancelled';
             $this->update((int) $row['id'], ['state' => $state, 'attempts' => (int) $row['attempts'] + 1]);
             return $state;
         });
