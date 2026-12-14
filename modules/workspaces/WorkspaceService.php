@@ -3,6 +3,9 @@ declare(strict_types=1);
 namespace Modules\Workspaces;
 
 use App\Services\AccountStateTransaction;
+use App\Services\Notifications\DatabaseNotificationStore;
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
 use App\Services\PermissionService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
@@ -339,6 +342,9 @@ final class WorkspaceService implements WorkspaceAccessProvider, WorkspaceSearch
                         WHERE workspace_uid=:uid AND state='pending' AND expires_at>UTC_TIMESTAMP()", [':uid' => $uid]);
                 }
                 ++$version;
+                if ($operation === 'archive' || $operation === 'restore_archive') {
+                    $this->publishArchiveChange($uid, $version, $state === 'archived');
+                }
                 $result = ['success' => true, 'uid' => $uid, 'state' => $state, 'version' => $version];
                 $commands->complete($db, (int) $receipt['record']['id'], $receipt['token'],
                     MutationCommandStore::STATUS_APPLIED, $result, $version);
@@ -349,6 +355,39 @@ final class WorkspaceService implements WorkspaceAccessProvider, WorkspaceSearch
             $db->endTransaction(false);
             throw $e;
         }
+    }
+
+    /** Вызывается под той же блокировкой пространства, что и отзыв членства. */
+    private function publishArchiveChange(string $uid, int $version, bool $archived): void
+    {
+        $db = $this->db();
+        $permissions = new PermissionService($db);
+        $recipients = [];
+        foreach (ORM::fromTable($db, 'project_workspace_members', 'member', 'member.user_id')
+            ->where('member.workspace_uid', '=', $uid)->rows() as $row) {
+            $userId = (int) $row['user_id'];
+            if ($permissions->hasPermission($userId, 'workspaces.use')) {
+                $recipients[] = $userId;
+            }
+        }
+        if ($recipients === []) {
+            return;
+        }
+
+        // Имя пространства и данные его ресурсов не копируются в уведомление.
+        // Переход по ссылке повторно проверяет текущий доступ к пространству.
+        (new NotificationService(new DatabaseNotificationStore($db)))->publish(new NotificationEvent(
+            name: $archived ? 'workspaces.archived' : 'workspaces.restored',
+            version: 1,
+            idempotencyKey: 'workspaces:archive-state:' . $uid . ':' . $version,
+            source: 'workspaces',
+            category: 'workspaces.lifecycle',
+            importance: NotificationEvent::IMPORTANCE_LOW,
+            title: $archived ? 'Рабочее пространство архивировано' : 'Рабочее пространство возвращено из архива',
+            body: 'Откройте рабочее пространство, чтобы посмотреть его текущее состояние.',
+            recipientUserIds: $recipients,
+            targetPath: '/workspaces/?workspace=' . $uid,
+        ));
     }
 
     /** Проверяется под общей блокировкой строки пространства. */
