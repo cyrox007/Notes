@@ -1960,6 +1960,20 @@ try {
     assert.deepEqual(downloaded, { status: 200, text: fileContent, noStore: true }, 'Файл не совпадает или допускает кэширование');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
     await visit('profile');
+    const journalTrigger = page.getByRole('button', { name: 'Журнал автоматизации', exact: true });
+    const journalLoads = await page.evaluate(() => window.ajaxLoads);
+    const [journalResponse] = await Promise.all([
+        page.waitForResponse(r => r.url() === base + '/api/automation/rules'),
+        journalTrigger.press('Enter'),
+    ]);
+    assert.equal(journalResponse.status(), 200);
+    const journal = page.getByRole('dialog', { name: 'Журнал автоматизации' });
+    await journal.getByText('У вас пока нет личных правил.', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await journal.waitFor({ state: 'detached' });
+    assert.equal(await journalTrigger.evaluate(el => el === document.activeElement), true);
+    assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads],
+        'Журнал личных операций не должен заменять страницу');
     await page.locator('.profile__edit_user-info').click();
     const profileName = 'AjaxUpdated' + stamp;
     await page.locator('#user-name').fill(profileName);
