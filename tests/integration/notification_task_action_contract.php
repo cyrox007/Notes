@@ -47,6 +47,7 @@ actionCheck(str_contains($center, 'NotificationActionAvailability($this->db)')
     && str_contains($availability, 'complete_task'),
     'Внутреннее событие не должно читаться непосредственно из API центра');
 actionCheck(str_contains($ui, "item.actions.includes('complete_task')")
+    && str_contains($ui, "window.wspace?.security?.getCSRFToken?.()")
     && str_contains($ui, "'X-CSRF-Token': token")
     && str_contains($ui, "method: 'POST'"),
     'Интерфейс запускает действие через защищённый POST');
