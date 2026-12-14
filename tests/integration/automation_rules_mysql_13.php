@@ -799,49 +799,6 @@ try {
 }
 $service->disable($peer, $createRevokedRule['id']);
 
-// Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
-for ($i = 0; $i < 51; ++$i) {
-    $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);
-}
-$pdo->exec("UPDATE automation_operations SET reason_code='private-sql-marker' WHERE event_key='history-fixture-50'");
-$page = $service->operations($other, $queueRule['id']);
-ruleAssert($page['operations'][0]['reason_code'] === null && $page['operations'][1]['reason_code'] === null
-    && !str_contains(json_encode($page, JSON_THROW_ON_ERROR), 'private-sql-marker'),
-    'Старые и неизвестные причины не реконструируются и не выдаются');
-ruleAssert(count($page['operations']) === 50 && $page['next_before'] === $page['operations'][49]['id']
-    && $page['operations'][0]['retry_at_utc'] === '2026-12-14T00:00:00Z', 'Граница журнала и UTC повтора');
-$tail = $service->operations($other, $queueRule['id'], (int) $page['next_before']);
-ruleAssert(count($tail['operations']) === 3 && $tail['next_before'] === null
-    && array_intersect(array_column($page['operations'], 'id'), array_column($tail['operations'], 'id')) === [],
-    'Следующая страница не повторяет операции');
-
-// Изолированная проверка пагинации и фильтров старого аудита, не создающая новые правила.
-$audit = new \Core\UserActionLog($db);
-$audit->record($other, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => $historyRuleId]);
-$audit->record($owner, 'http.automation_rule_disable', 'core', 'http', 'success', 200, ['rule_id' => $historyRuleId]);
-$audit->record($owner, 'automation.rule.created', 'core', 'system', 'failure', null, ['rule_id' => $historyRuleId]);
-$audit->record($owner, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => (int) ($historyRuleId . '0')]);
-ruleAssert($service->history($owner, $historyRuleId) === $changed, 'Фильтры исключают чужой, HTTP, неуспешный и соседний аудит');
-for ($i = 0; $i < 51; ++$i) {
-    $audit->record($owner, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => $historyRuleId]);
-}
-$historyPage = $service->history($owner, $historyRuleId);
-$historyTail = $service->history($owner, $historyRuleId, (int) $historyPage['next_before']);
-ruleAssert(count($historyPage['history']) === 50 && count($historyTail['history']) === 3
-    && $historyTail['next_before'] === null && array_intersect(array_column($historyPage['history'], 'id'),
-        array_column($historyTail['history'], 'id')) === [], 'История имеет устойчивую пагинацию по ID');
-
-// Правило из прежней версии без аудита не получает вымышленную историю.
-$legacyHistoryId = $accounts->run([$owner], static function () use ($db, $owner, $definition): int {
-    \Core\ORM::insertRow($db, 'automation_rules', [
-        'owner_user_id' => $owner, 'event_id' => $definition['event'], 'action_id' => $definition['action'],
-        'enabled' => 0,
-    ]);
-    return (int) $db->lastInsertId();
-});
-ruleAssert($service->history($owner, $legacyHistoryId) === ['history' => [], 'next_before' => null],
-    'У старых правил отсутствующая история не реконструируется');
-
 // Событие фактического завершения личной задачи, а не повторного сохранения.
 $firstUid = str_repeat('e', 32);
 $derivedTaskUid = str_repeat('f', 32);
@@ -933,6 +890,49 @@ $nextRows->execute();
 ruleAssert($nextRows->fetchAll() === $nextTasks, 'Цепочка не создала дополнительных задач');
 $service->disable($peer, $derivedRule['id']);
 $service->disable($peer, $derivedCalendarRule['id']);
+
+// Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
+for ($i = 0; $i < 51; ++$i) {
+    $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);
+}
+$pdo->exec("UPDATE automation_operations SET reason_code='private-sql-marker' WHERE event_key='history-fixture-50'");
+$page = $service->operations($other, $queueRule['id']);
+ruleAssert($page['operations'][0]['reason_code'] === null && $page['operations'][1]['reason_code'] === null
+    && !str_contains(json_encode($page, JSON_THROW_ON_ERROR), 'private-sql-marker'),
+    'Старые и неизвестные причины не реконструируются и не выдаются');
+ruleAssert(count($page['operations']) === 50 && $page['next_before'] === $page['operations'][49]['id']
+    && $page['operations'][0]['retry_at_utc'] === '2026-12-14T00:00:00Z', 'Граница журнала и UTC повтора');
+$tail = $service->operations($other, $queueRule['id'], (int) $page['next_before']);
+ruleAssert(count($tail['operations']) === 3 && $tail['next_before'] === null
+    && array_intersect(array_column($page['operations'], 'id'), array_column($tail['operations'], 'id')) === [],
+    'Следующая страница не повторяет операции');
+
+// Изолированная проверка пагинации и фильтров старого аудита, не создающая новые правила.
+$audit = new \Core\UserActionLog($db);
+$audit->record($other, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => $historyRuleId]);
+$audit->record($owner, 'http.automation_rule_disable', 'core', 'http', 'success', 200, ['rule_id' => $historyRuleId]);
+$audit->record($owner, 'automation.rule.created', 'core', 'system', 'failure', null, ['rule_id' => $historyRuleId]);
+$audit->record($owner, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => (int) ($historyRuleId . '0')]);
+ruleAssert($service->history($owner, $historyRuleId) === $changed, 'Фильтры исключают чужой, HTTP, неуспешный и соседний аудит');
+for ($i = 0; $i < 51; ++$i) {
+    $audit->record($owner, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => $historyRuleId]);
+}
+$historyPage = $service->history($owner, $historyRuleId);
+$historyTail = $service->history($owner, $historyRuleId, (int) $historyPage['next_before']);
+ruleAssert(count($historyPage['history']) === 50 && count($historyTail['history']) === 3
+    && $historyTail['next_before'] === null && array_intersect(array_column($historyPage['history'], 'id'),
+        array_column($historyTail['history'], 'id')) === [], 'История имеет устойчивую пагинацию по ID');
+
+// Правило из прежней версии без аудита не получает вымышленную историю.
+$legacyHistoryId = $accounts->run([$owner], static function () use ($db, $owner, $definition): int {
+    \Core\ORM::insertRow($db, 'automation_rules', [
+        'owner_user_id' => $owner, 'event_id' => $definition['event'], 'action_id' => $definition['action'],
+        'enabled' => 0,
+    ]);
+    return (int) $db->lastInsertId();
+});
+ruleAssert($service->history($owner, $legacyHistoryId) === ['history' => [], 'next_before' => null],
+    'У старых правил отсутствующая история не реконструируется');
 
 echo "Адресный отзыв Tasks штатным Admin при сохранении доступа Calendar: пройден (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
