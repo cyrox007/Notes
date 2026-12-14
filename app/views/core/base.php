@@ -162,6 +162,7 @@ if (is_file($controlsPath) && is_readable($controlsPath)) {
     <script data-workspace-runtime nonce="<?= $view->e($cspNonce) ?>">window.wspaceRuntime = <?= $runtimeConfig ?>; window.wspace = window.wspace || {};</script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/page-runtime.js')) ?>"></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/common.js')) ?>" defer></script>
+    <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/offline-vault.js')) ?>" data-offline-base="<?= $view->e($basePath) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/modal-motion.js')) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/theme-mode.js')) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/local-transcription.js')) ?>" defer></script>

@@ -383,7 +383,9 @@ jobs:
 
       - name: Контракт PWA и отсутствия перехвата приватных запросов
         if: env.E2E_BACKUP_FOCUSED != '1'
-        run: node tests/integration/notification_pwa_push_12.mjs
+        run: |
+          node tests/integration/notification_pwa_push_12.mjs
+          node tests/integration/offline_vault_contract.mjs
 
       - name: Проверить обмен сообщениями в штатных Chrome, Edge, Opera и Яндекс Браузере
         if: env.E2E_BACKUP_FOCUSED != '1'

@@ -80,10 +80,20 @@ test "$STATUS" = '302'
 STATUS="$(curl -sS -o "$BEFORE_HTML" -w '%{http_code}' -c "$COOKIE" -b "$COOKIE" "${BASE_URL}/notes/")"
 test "$STATUS" = '200'
 
+# Область локального хранилища подтверждается только активным сеансом.
+SCOPE_BEFORE="$(curl -fsS -c "$COOKIE" -b "$COOKIE" "$BASE_URL/api/offline/session" | php -r '$v=json_decode(stream_get_contents(STDIN),true); if(($v["status"]??null)!=="ok")exit(1); echo $v["scope"]??"";')"
+[[ "$SCOPE_BEFORE" =~ ^[a-f0-9]{64}$ ]]
+SCOPE_REPEAT="$(curl -fsS -c "$COOKIE" -b "$COOKIE" "$BASE_URL/api/offline/session" | php -r '$v=json_decode(stream_get_contents(STDIN),true); echo $v["scope"]??"";')"
+test "$SCOPE_BEFORE" = "$SCOPE_REPEAT"
+
 # Отзыв версии сеансов прекращает доступ прежней cookie без блокировки
 # самого аккаунта. Новая авторизация получает текущую версию из users.
 "${mysql_cmd[@]}" -e "UPDATE users SET auth_session_epoch=auth_session_epoch+1 WHERE id=${USER_ID}"
 test "$("${mysql_cmd[@]}" -N -B -e "SELECT auth_session_epoch FROM users WHERE id=${USER_ID}")" = '2'
+STATUS="$(curl -sS -o "$AFTER_HTML" -D "$PROTECTED_HEADERS" -w '%{http_code}' -c "$COOKIE" -b "$COOKIE" "$BASE_URL/api/offline/session")"
+test "$STATUS" = '401'
+grep -qi '^Cache-Control:.*no-store' "$PROTECTED_HEADERS"
+! grep -q '"scope"' "$AFTER_HTML"
 STATUS="$(curl -sS -o "$AFTER_HTML" -D "$PROTECTED_HEADERS" -w '%{http_code}' \
   -c "$COOKIE" -b "$COOKIE" "${BASE_URL}/notes/")"
 test "$STATUS" = '302'
@@ -107,6 +117,10 @@ test "$STATUS" = '302'
 STATUS="$(curl -sS -o "$BEFORE_HTML" -w '%{http_code}' \
   -c "$COOKIE" -b "$COOKIE" "${BASE_URL}/notes/")"
 test "$STATUS" = '200'
+
+SCOPE_AFTER="$(curl -fsS -c "$COOKIE" -b "$COOKIE" "$BASE_URL/api/offline/session" | php -r '$v=json_decode(stream_get_contents(STDIN),true); echo $v["scope"]??"";')"
+[[ "$SCOPE_AFTER" =~ ^[a-f0-9]{64}$ ]]
+test "$SCOPE_BEFORE" != "$SCOPE_AFTER"
 
 # Блокировка аккаунта по-прежнему действует независимо от версии сеанса
 # и сохранённых назначений ролей.

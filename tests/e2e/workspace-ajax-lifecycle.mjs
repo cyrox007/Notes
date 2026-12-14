@@ -2143,6 +2143,100 @@ try {
     assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(key =>
         key.startsWith('wspace:messenger-dialogs:v1:') || key.startsWith('wspace:messenger-active:v1:'))), false,
         'Приватный кэш Messenger сохранён повторно');
+    // К10.2: настоящие IndexedDB и Web Crypto, без подключения предметных редакторов.
+    const vaultPass = 'Проверочная локальная фраза 2026';
+    const vaultTaskUid = 'a'.repeat(32), vaultNoteUid = 'b'.repeat(32);
+    const vaultTask = {version:1,title:'PRIVATE_TASK_VAULT',description:null,priority:'medium',due_date:null,status:'pending'};
+    const vaultNote = {revision:'c'.repeat(64),notename:'PRIVATE_NOTE_VAULT',content:'PRIVATE_BODY_VAULT'};
+    const vaultScopeRoute = '**/api/offline/session';
+    await page.waitForFunction(() => !!window.wspace?.offlineVault);
+    assert.deepEqual(await page.evaluate(() => wspace.offlineVault.status()),{enabled:false,unlocked:false});
+    await page.evaluate(async ({pass,taskUid,noteUid,task,note}) => {
+        await wspace.offlineVault.enable(pass);
+        await wspace.offlineVault.put('tasks',taskUid,task);
+        await wspace.offlineVault.put('notes',noteUid,note);
+    },{pass:vaultPass,taskUid:vaultTaskUid,noteUid:vaultNoteUid,task:vaultTask,note:vaultNote});
+    assert.deepEqual(await page.evaluate(uid=>wspace.offlineVault.get('notes',uid),vaultNoteUid),vaultNote);
+    const rawVault = await page.evaluate(path => new Promise((resolve,reject) => {
+        const open = indexedDB.open('notes-offline-v1:' + path);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+            const db=open.result, query=db.transaction('vault').objectStore('vault').get('head');
+            query.onerror=()=>{db.close();reject(query.error);};
+            query.onsuccess=()=>{
+                const head=query.result;
+                resolve({fields:Object.keys(head).sort(),raw:new TextDecoder().decode(head.ciphertext),
+                    salt:head.salt.length,iv:head.iv.length});
+                db.close();
+            };
+        };
+    }),new URL(base).pathname.replace(/\/+$/,''));
+    assert.deepEqual(rawVault.fields,['ciphertext','generation','iv','salt','scope','version']);
+    assert.equal(rawVault.salt,16);assert.equal(rawVault.iv,12);
+    assert.ok(!rawVault.raw.includes('PRIVATE_')&&!rawVault.raw.includes(vaultNoteUid));
+    const vaultFailures = await page.evaluate(async ({taskUid,noteUid,task,note}) => {
+        const attempt=async fn=>{try{await fn();return 'unexpected';}catch(error){return error.code;}};
+        return [
+            await attempt(()=>wspace.offlineVault.put('files',taskUid,task)),
+            await attempt(()=>wspace.offlineVault.put('tasks',taskUid,{...task,owner:123})),
+            await attempt(()=>wspace.offlineVault.put('notes',noteUid,{...note,content:'x'.repeat(10*1024*1024)})),
+        ];
+    },{taskUid:vaultTaskUid,noteUid:vaultNoteUid,task:vaultTask,note:vaultNote});
+    assert.deepEqual(vaultFailures,['record','record','quota']);
+    assert.deepEqual(await page.evaluate(uid=>wspace.offlineVault.get('notes',uid),vaultNoteUid),vaultNote);
+    await page.evaluate(async ({task})=>{
+        for(let i=0;i<48;i++)await wspace.offlineVault.put('tasks',i.toString(16).padStart(32,'0'),task);
+    },{task:vaultTask});
+    assert.equal(await page.evaluate(async task=>{try{await wspace.offlineVault.put('tasks','f'.repeat(32),task);return false;}catch(e){return e.code==='quota';}},vaultTask),true);
+    await page.reload();
+    await page.waitForFunction(()=>!!window.wspace?.offlineVault);
+    assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.status()),{enabled:true,unlocked:false});
+    await page.route(vaultScopeRoute,route=>route.abort('connectionreset'));
+    try {
+        assert.equal(await page.evaluate(async pass=>{try{await wspace.offlineVault.unlock(pass);return false;}catch(_){return true;}},vaultPass),true);
+        assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.status()),{enabled:true,unlocked:false});
+    } finally { await page.unroute(vaultScopeRoute); }
+    assert.equal(await page.evaluate(async()=>{try{await wspace.offlineVault.unlock('Неверная локальная фраза');return false;}catch(e){return e.code==='decrypt';}}),true);
+    await page.evaluate(pass=>wspace.offlineVault.unlock(pass),vaultPass);
+    assert.deepEqual(await page.evaluate(uid=>wspace.offlineVault.get('tasks',uid),vaultTaskUid),vaultTask);
+    await page.route(vaultScopeRoute,route=>route.abort('connectionreset'));
+    try {
+        await page.evaluate(({uid,task})=>wspace.offlineVault.put('tasks',uid,{...task,status:'completed'}),{uid:vaultTaskUid,task:vaultTask});
+        assert.equal(await page.evaluate(async uid=>(await wspace.offlineVault.get('tasks',uid)).status,vaultTaskUid),'completed');
+    } finally { await page.unroute(vaultScopeRoute); }
+    assert.deepEqual(await page.evaluate(async()=>{
+        const original=Date.now, now=original();
+        try {Date.now=()=>now+3600001;return await wspace.offlineVault.status();}
+        finally{Date.now=original;}
+    }),{enabled:true,unlocked:false});
+    await page.evaluate(pass=>wspace.offlineVault.unlock(pass),vaultPass);
+    const vaultTab=await page.context().newPage();
+    try {
+        await vaultTab.goto(base+'/');
+        await vaultTab.waitForFunction(()=>!!window.wspace?.offlineVault);
+        await vaultTab.evaluate(pass=>wspace.offlineVault.unlock(pass),vaultPass);
+        assert.deepEqual(await vaultTab.evaluate(uid=>wspace.offlineVault.get('notes',uid),vaultNoteUid),vaultNote);
+        await page.evaluate(()=>wspace.offlineVault.clear());
+        await vaultTab.waitForFunction(async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
+    } finally {await vaultTab.close();}
+    await page.bringToFront();
+    // Имитируем подтверждённую смену области без изменения серверного аккаунта.
+    await page.route(vaultScopeRoute,route=>route.fulfill({json:{status:'ok',scope:'e'.repeat(64)}}));
+    try {
+        await page.evaluate(async ({pass,uid,note})=>{
+            await wspace.offlineVault.enable(pass);
+            await wspace.offlineVault.put('notes',uid,note);
+        },{pass:vaultPass,uid:vaultNoteUid,note:vaultNote});
+    } finally {await page.unroute(vaultScopeRoute);}
+    assert.equal(await page.evaluate(()=>wspace.offlineVault.verifySession()),false);
+    assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.status()),{enabled:false,unlocked:false});
+    // Следующий штатный выход должен удалить и новую локальную копию.
+    await page.evaluate(async ({pass,uid,note})=>{
+        await wspace.offlineVault.enable(pass);
+        await wspace.offlineVault.put('notes',uid,note);
+    },{pass:vaultPass,uid:vaultNoteUid,note:vaultNote});
+    page.once('dialog',dialog=>dialog.accept());
+    console.log('Offline vault: encryption, allowlist, limits, reload, lock, cross-tab and session isolation OK.');
     // Старые копии могли остаться от предыдущей версии в этом же браузере.
     // Проверяем очистку именно при штатном выходе, не очищая весь origin.
     await page.evaluate(path => {
@@ -2155,6 +2249,7 @@ try {
         page.locator('.navbar__logout-form button[type="submit"]').click(),
     ]);
     await page.locator('#login').waitFor();
+    await page.waitForFunction(async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
     assert.deepEqual(await page.evaluate(path => [
         localStorage.getItem('workspace.note.draft:' + path),
         sessionStorage.getItem('wspace:messenger-dialogs:v1:legacy'),
