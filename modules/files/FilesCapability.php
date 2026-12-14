@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Modules\Files;
 
+require_once dirname(__DIR__, 2) . '/core/FileAutomationSourceProvider.php';
+
 use App\Services\PermissionService;
 use App\Services\FileShareService;
 use App\Services\RolePolicyService;
@@ -13,12 +15,14 @@ use Core\PrivateStoragePath;
 use Core\ProfileContentProvider;
 use Core\ServiceLog;
 use Core\WorkspaceFileProvider;
+use Core\FileAutomationSourceProvider;
+use App\Services\FileLifecycleService;
 use DomainException;
 use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
 
-final class FilesCapability implements ProfileContentProvider, WorkspaceFileProvider
+final class FilesCapability implements ProfileContentProvider, WorkspaceFileProvider, FileAutomationSourceProvider
 {
     public function moduleId(): string
     {
@@ -283,6 +287,16 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
                 'path' => (string) $row['path'],
             ],
         ];
+    }
+
+    public function assertUploadFolder(DatabaseManager $db, int $actor, string $folderUid): void
+    {
+        (new FileLifecycleService($db))->automationFolder($actor, $folderUid);
+    }
+
+    public function assertUploadedSource(DatabaseManager $db, int $actor, string $folderUid, string $fileUid, bool $lock = true): void
+    {
+        (new FileLifecycleService($db))->assertUploadedSource($actor, $folderUid, $fileUid, $lock);
     }
 
     private function requireFilesUse(int $userId): void

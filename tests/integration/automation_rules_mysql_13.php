@@ -994,6 +994,120 @@ try {
 }
 $service->disable($other, $revokedBoardRule['id']);
 
+// Files: проверяем реальное содержимое и транзакционную регистрацию личной загрузки.
+$pdo->prepare("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+    VALUES ('files','1.3.0',REPEAT('a',64),'enabled','enabled') ON DUPLICATE KEY UPDATE effective_state='enabled'")->execute();
+$runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks', 'files']);
+$service = new AutomationRuleService($db, $runtime);
+$queue = new \App\Services\AutomationOperationQueue($db, $runtime);
+$files = new \App\Services\FileLifecycleService($db);
+$folderUid = str_repeat('5', 64);
+$otherFolderUid = str_repeat('6', 64);
+$foreignFolderUid = str_repeat('7', 64);
+$folderInsert = $pdo->prepare("INSERT INTO user_files (uid,user_id,name,type) VALUES (?,?,'Автоматизация','folder')");
+$folderInsert->execute([$folderUid, $peer]);
+$folderId = (int) $pdo->lastInsertId();
+$folderInsert->execute([$otherFolderUid, $peer]);
+$otherFolderId = (int) $pdo->lastInsertId();
+$folderInsert->execute([$foreignFolderUid, $other]);
+$fileDefinition = ['event' => 'files.personal_uploaded', 'action' => 'tasks.create_personal', 'scenario' => [
+    'source_folder_uid' => $folderUid, 'task_template' => ['title' => 'Проверить новый документ'],
+]];
+$bad = $fileDefinition;
+$bad['scenario']['source_folder_uid'] = $foreignFolderUid;
+ruleReject(fn () => $service->create($peer, $bad), 404);
+$bad = $fileDefinition;
+$bad['scenario']['source_folder_uid'] = 'root';
+ruleReject(fn () => $service->create($peer, $bad), 422);
+$fileRule = $service->create($peer, $fileDefinition);
+ruleAssert($fileRule['scenario']['source_folder_uid'] === $folderUid, 'Правило хранит UID выбранной папки');
+
+$privateRoot = sys_get_temp_dir() . '/notes-automation-files-' . bin2hex(random_bytes(6));
+mkdir($privateRoot, 0700);
+$previousRoot = getenv('PRIVATE_STORAGE_PATH');
+putenv('PRIVATE_STORAGE_PATH=' . $privateRoot);
+$makeUpload = static function (string $uid, ?int $parent, string $contents = 'document') use ($privateRoot, $peer): array {
+    $path = $privateRoot . '/' . bin2hex(random_bytes(8)) . '.txt';
+    file_put_contents($path, $contents);
+    return ['uid' => $uid, 'user_id' => $peer, 'parent_id' => $parent, 'name' => 'Документ',
+        'type' => 'document', 'mime_type' => 'text/plain', 'size' => strlen($contents), 'path' => $path, 'extension' => 'txt'];
+};
+$readUploads = static fn (): array => $pdo->query("SELECT id,idempotency_key,payload_json FROM notification_events
+    WHERE event_name='files.personal_uploaded' ORDER BY id")->fetchAll();
+$readFileTasks = static fn (): array => $pdo->query("SELECT user_id,status,version FROM tasks
+    WHERE title='Проверить новый документ' ORDER BY id")->fetchAll();
+try {
+    $files->registerUploadedFile($makeUpload(str_repeat('8', 64), $otherFolderId));
+    $files->registerUploadedFile($makeUpload(str_repeat('9', 64), null));
+    ruleAssert($readUploads() === [], 'Другая папка и корень не публикуют событие правила');
+    $fileUid = str_repeat('a', 64);
+    $file = $makeUpload($fileUid, $folderId);
+    $fileCommand = 'file-upload:' . str_repeat('a', 32);
+    $invalid = $file;
+    $invalid['size']++;
+    try {
+        $files->registerUploadedFile($invalid, $fileCommand);
+        throw new RuntimeException('Неполная загрузка должна быть отклонена');
+    } catch (RuntimeException $error) {
+        ruleAssert(str_contains($error->getMessage(), 'не полностью'), 'Неполная загрузка отклонена до транзакции');
+    }
+    ruleAssert($readUploads() === [], 'Неполная загрузка не публикует событие');
+    $pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE INSERT ON `{$eventTable}` FOR EACH ROW
+        BEGIN IF NEW.event_name='files.personal_uploaded' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='file upload rollback'; END IF; END");
+    try {
+        try {
+            $files->registerUploadedFile($file, $fileCommand);
+            throw new RuntimeException('Запись файла без события не должна фиксироваться');
+        } catch (PDOException $error) {
+            ruleAssert($error->getCode() === '45000', 'Отказ вызван публикацией файла');
+        }
+        $fileExists = $pdo->prepare('SELECT COUNT(*) FROM user_files WHERE uid=?');
+        $fileExists->execute([$fileUid]);
+        ruleAssert((int) $fileExists->fetchColumn() === 0 && $readUploads() === [], 'Событие, файл и квитанция откатились');
+    } finally {
+        $pdo->exec("DROP TRIGGER `{$trigger}`");
+    }
+    $registered = $files->registerUploadedFile($file, $fileCommand);
+    $uploads = $readUploads();
+    ruleAssert(!$registered['replayed'] && count($uploads) === 1 && $uploads[0]['idempotency_key'] === 'files.personal_uploaded:' . $fileUid,
+        'Успешная загрузка публикует одно событие по UID файла');
+    $repeated = $files->registerUploadedFile($makeUpload(str_repeat('b', 64), $folderId), $fileCommand);
+    ruleAssert($repeated['replayed'] && $repeated['id'] === $registered['id'] && $repeated['uid'] === $fileUid && $readUploads() === $uploads,
+        'Повтор команды возвращает исходный файл без нового события');
+    ruleReject(fn () => $files->registerUploadedFile($makeUpload(str_repeat('c', 64), $folderId, 'different'), $fileCommand), 422);
+    ruleAssert($service->preview($peer, $fileRule['id'])['would_execute'], 'Прогноз проверяет загруженный файл и выбранную папку');
+    $queue->run(20, $boardAt);
+    ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 1, 'Загрузка запускает создание задачи');
+    $fileTasks = $readFileTasks();
+    ruleAssert(count($fileTasks) === 1 && (int) $fileTasks[0]['user_id'] === $peer
+        && $fileTasks[0]['status'] === 'pending', 'Создана личная задача по шаблону');
+    $queue->run(20, $boardAt);
+    ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 0 && $readFileTasks() === $fileTasks, 'Повтор прохода не дублирует задачу');
+
+    $deletedUid = str_repeat('d', 64);
+    $files->registerUploadedFile($makeUpload($deletedUid, $folderId), 'file-upload:' . str_repeat('d', 32));
+    $queue->run(20, $boardAt);
+    $pdo->prepare('UPDATE user_files SET is_deleted=1 WHERE uid=?')->execute([$deletedUid]);
+    ruleAssert($service->preview($peer, $fileRule['id'])['reason_code'] === 'source_unavailable', 'Удаление файла отменяет прогноз');
+    ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readFileTasks() === $fileTasks, 'Удалённый файл не создаёт задачу');
+
+    $files->registerUploadedFile($makeUpload(str_repeat('e', 64), $folderId), 'file-upload:' . str_repeat('e', 32));
+    $queue->run(20, $boardAt);
+    $admin->assignRoles($other, $peer, [$calendarRole]);
+    try {
+        ruleAssert($service->preview($peer, $fileRule['id'])['reason_code'] === 'access_revoked', 'Отзыв прав отменяет прогноз');
+        ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readFileTasks() === $fileTasks,
+            'Отзыв полномочий после подготовки не создаёт задачу');
+    } finally {
+        $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+    }
+    $service->disable($peer, $fileRule['id']);
+} finally {
+    foreach (glob($privateRoot . '/*') ?: [] as $path) unlink($path);
+    rmdir($privateRoot);
+    putenv($previousRoot === false ? 'PRIVATE_STORAGE_PATH' : 'PRIVATE_STORAGE_PATH=' . $previousRoot);
+}
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

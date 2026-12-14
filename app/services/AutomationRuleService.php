@@ -10,6 +10,7 @@ use Core\ORM;
 use Core\UserActionLog;
 use Core\PersonalTaskAutomationProvider;
 use Core\SharedTaskAutomationProvider;
+use Core\FileAutomationSourceProvider;
 use Core\CalendarAutomationSourceProvider;
 use DomainException;
 use InvalidArgumentException;
@@ -150,7 +151,10 @@ final class AutomationRuleService
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
             if ($scenario !== null) {
-                if ($event === 'tasks.board_completed') {
+                if ($event === 'files.personal_uploaded') {
+                    $this->runtime->capabilities()->require('workspace.files', FileAutomationSourceProvider::class)
+                        ->assertUploadFolder($this->db, $actor, $scenario['source_folder_uid']);
+                } elseif ($event === 'tasks.board_completed') {
                     $this->runtime->capabilities()->require('workspace.tasks', SharedTaskAutomationProvider::class)
                         ->assertBoardNotificationTarget($this->db, $actor, $scenario['source_task_uid'], $scenario['recipient_user_id']);
                 } elseif ($event === 'tasks.personal_completed') {
@@ -232,9 +236,19 @@ final class AutomationRuleService
     /** Публикуем завершение только для явно настроенного источника. */
     public function hasTaskCompletionRule(int $actor, string $uid, bool $shared = false): bool
     {
+        return $this->hasSourceRule($actor, $shared ? 'tasks.board_completed' : 'tasks.personal_completed',
+            $shared ? 'tasks.notify_board_member' : 'tasks.create_personal', 'source_task_uid', $uid);
+    }
+
+    public function hasFileUploadRule(int $actor, string $uid): bool
+    {
+        return $this->hasSourceRule($actor, 'files.personal_uploaded', 'tasks.create_personal', 'source_folder_uid', $uid);
+    }
+
+    private function hasSourceRule(int $actor, string $event, string $action, string $key, string $uid): bool
+    {
         $rows = $this->owned($actor)->where('rule.enabled', '=', 1)
-            ->where('rule.event_id', '=', $shared ? 'tasks.board_completed' : 'tasks.personal_completed')
-            ->where('rule.action_id', '=', $shared ? 'tasks.notify_board_member' : 'tasks.create_personal')->rows();
+            ->where('rule.event_id', '=', $event)->where('rule.action_id', '=', $action)->rows();
         foreach ($rows as $row) {
             try {
                 $scenario = self::parseScenario(json_decode((string) $row['scenario_json'], true),
@@ -242,7 +256,7 @@ final class AutomationRuleService
             } catch (InvalidArgumentException) {
                 continue;
             }
-            if ($scenario['source_task_uid'] === $uid) return true;
+            if (($scenario[$key] ?? null) === $uid) return true;
         }
         return false;
     }
@@ -277,7 +291,7 @@ final class AutomationRuleService
 
     private static function requiresScenario(string $event, string $action): bool
     {
-        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed'], true)
+        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed', 'files.personal_uploaded'], true)
             || in_array($action, ['tasks.create_personal', 'tasks.notify_board_member'], true);
     }
 
@@ -294,10 +308,13 @@ final class AutomationRuleService
             }
             return ['source_task_uid' => $value['source_task_uid'], 'recipient_user_id' => $value['recipient_user_id']];
         }
-        if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed'], true)
+        if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed', 'files.personal_uploaded'], true)
             && $action === 'tasks.create_personal' && $condition === null) {
-            $sourceKey = $event === 'tasks.personal_completed' ? 'source_task_uid' : 'calendar_event_uid';
-            $pattern = $event === 'tasks.personal_completed' ? '/^[a-f0-9]{32}$/D' : '/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D';
+            [$sourceKey, $pattern] = match ($event) {
+                'tasks.personal_completed' => ['source_task_uid', '/^[a-f0-9]{32}$/D'],
+                'files.personal_uploaded' => ['source_folder_uid', '/^[a-f0-9]{64}$/D'],
+                default => ['calendar_event_uid', '/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D'],
+            };
             if (!is_array($value) || count($value) !== 2
                 || array_diff(array_keys($value), [$sourceKey, 'task_template']) !== []
                 || !is_string($value[$sourceKey] ?? null)

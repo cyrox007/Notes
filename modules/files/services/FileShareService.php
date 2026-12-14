@@ -434,12 +434,12 @@ final class FileShareService
     }
 
     /** Проверяет цепочку от объекта до корня личного хранилища. */
-    public function assertActiveAncestors(array $item): void
+    public function assertActiveAncestors(array $item, bool $lock = false): void
     {
-        $this->assertAncestorChain($item);
+        $this->assertAncestorChain($item, null, $lock);
     }
 
-    private function assertAncestorChain(array $item, ?array $parents = null): void
+    private function assertAncestorChain(array $item, ?array $parents = null, bool $lock = false): void
     {
         $parentId = (int) ($item['parent_id'] ?? 0);
         $seen = [(int) $item['id'] => true];
@@ -450,7 +450,8 @@ final class FileShareService
             }
             $seen[$parentId] = true;
             $parent = $parents !== null ? ($parents[$parentId] ?? null) : $this->db()->fetchOne(
-                "SELECT parent_id FROM user_files WHERE id=:id AND user_id=:owner AND type='folder' AND is_deleted=0 LIMIT 1",
+                "SELECT parent_id FROM user_files WHERE id=:id AND user_id=:owner AND type='folder' AND is_deleted=0 LIMIT 1"
+                    . ($lock ? ' FOR UPDATE' : ''),
                 [':id' => $parentId, ':owner' => (int) $item['user_id']]
             );
             if (!$parent) throw new DomainException('Объект недоступен', 404);

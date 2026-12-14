@@ -11,6 +11,7 @@ use App\Services\ListQuery;
 use App\Services\Files\FileUploadTypes;
 use App\Services\RolePolicyService;
 use App\Services\FileShareService;
+use App\Services\FileLifecycleService;
 use App\Services\Files\FileDownloadStream;
 use Core\Controller;
 use Core\DatabaseManager;
@@ -267,6 +268,12 @@ class FileController extends Controller
             $parentId = null;
         }
 
+        $uploadId = $request->post('upload_id', '');
+        if (!is_string($uploadId) || ($uploadId !== '' && preg_match('/^[a-f0-9]{32}$/D', $uploadId) !== 1)) {
+            $this->jsonError('Некорректный идентификатор загрузки', 422);
+            return;
+        }
+
         $originalName = basename((string) ($file['name'] ?? 'file'));
         $extension = strtolower((string) pathinfo($originalName, PATHINFO_EXTENSION));
         $nameWithoutExt = trim((string) pathinfo($originalName, PATHINFO_FILENAME));
@@ -310,19 +317,13 @@ class FileController extends Controller
                 'extension' => $extension,
             ];
 
-            $dbManager = DatabaseManager::getInstance();
-            $dbManager->queueInsert($newFile, 'user_files');
-            $writeResult = $dbManager->commit();
-            $fileId = (int) ($writeResult[0]['last_insert_id'] ?? 0);
-            if ($fileId < 1) {
-                // В разных драйверах подтверждение записи имеет разную форму.
-                $fileId = (int) $dbManager->fetchValue(
-                    'SELECT id FROM user_files WHERE uid=:uid AND user_id=:owner',
-                    [':uid' => $newFile['uid'], ':owner' => (int) $user->id]
-                );
-            }
-            if ($fileId < 1) {
-                throw new Exception('Созданному файлу не назначен числовой идентификатор');
+            $result = (new FileLifecycleService())->registerUploadedFile($newFile,
+                $uploadId === '' ? null : 'file-upload:' . $uploadId);
+            $fileId = $result['id'];
+            $newFile['uid'] = $result['uid'];
+            if ($result['replayed']) {
+                // Повторная передача не заменяет ранее сохранённый файл.
+                if (!@unlink($filePath)) error_log('Не удалось удалить временный повтор загрузки');
             }
 
             $publicFile = [
@@ -336,12 +337,14 @@ class FileController extends Controller
                 'extension' => $newFile['extension'],
             ];
             $this->jsonSuccess(['message' => 'Файл загружен успешно', 'file' => $publicFile]);
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             error_log('Error uploading file: ' . $e->getMessage());
             if (is_file($filePath)) {
                 @unlink($filePath);
             }
-            $this->jsonError('Ошибка при загрузке файла', 500);
+            $status = $e instanceof \InvalidArgumentException ? 422
+                : ($e instanceof \DomainException && in_array($e->getCode(), [401, 403, 404], true) ? $e->getCode() : 500);
+            $this->jsonError($status === 500 ? 'Ошибка при загрузке файла' : $e->getMessage(), $status);
         }
     }
 

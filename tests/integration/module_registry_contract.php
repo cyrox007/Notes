@@ -125,6 +125,11 @@ moduleAssert(
     'Tasks catalogue drifted'
 );
 
+moduleAssert(
+    $registry->get('files')->automation()['events'] === ['files.personal_uploaded' => 'files.use'],
+    'Files catalogue must expose the personal upload event'
+);
+
 moduleAssert($registry->resolveComposition(['defects']) === ['defects'], 'Defects composition failed');
 moduleAssert($registry->resolveComposition(['auto']) === ['auto'], 'Auto must be independently composable');
 moduleAssert($registry->resolveComposition(['calendar']) === ['calendar'], 'Calendar composition failed');
