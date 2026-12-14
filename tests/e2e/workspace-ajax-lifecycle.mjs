@@ -1970,7 +1970,19 @@ try {
     ]);
     assert.equal(journalResponse.status(), 200);
     const journal = page.getByRole('dialog', { name: 'Журнал автоматизации' });
-    await journal.getByText('У вас пока нет личных правил.', { exact: true }).waitFor();
+    const checkRule = journal.getByRole('button', { name: 'Проверить правило', exact: true });
+    const priorRules = (await journalResponse.json()).rules;
+    const journalSelector = journal.getByLabel('Личное правило');
+    if (priorRules.length === 0) {
+        await journal.getByText('У вас пока нет личных правил.', { exact: true }).waitFor();
+        assert.equal(await journalSelector.isDisabled(), true);
+    } else {
+        // A previous browser may have left its disabled test rule in this database.
+        await journalSelector.locator('option').nth(priorRules.length).waitFor({ state: 'attached' });
+        assert.equal(await journalSelector.locator('option').count(), priorRules.length + 1);
+    }
+    assert.equal(await journalSelector.inputValue(), '');
+    assert.equal(await checkRule.isDisabled(), true);
     await page.keyboard.press('Escape');
     // During the closing animation the inert dialog is already absent from
     // role selectors, but the close handler has not yet restored focus.
@@ -1978,6 +1990,37 @@ try {
     assert.equal(await journalTrigger.evaluate(el => el === document.activeElement), true);
     assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads],
         'Журнал личных операций не должен заменять страницу');
+    const rulesUrl = base + '/api/automation/rules';
+    const headers = { 'X-CSRF-Token': await page.locator('form[name="changeProfile"] input[name="csrf_token"]').inputValue() };
+    const newRule = await page.request.post(rulesUrl, { headers, data: {
+        event: 'calendar.reminder_due', action: 'tasks.complete_personal',
+    } });
+    assert.equal(newRule.status(), 201);
+    const ruleId = String((await newRule.json()).rule.id);
+    const checkUrl = rulesUrl + '/' + ruleId;
+    try {
+        await journalTrigger.press('Enter');
+        await journal.getByLabel('Личное правило').selectOption(ruleId);
+        const [checked] = await Promise.all([
+            page.waitForResponse(r => r.url() === checkUrl && r.request().method() === 'GET'),
+            checkRule.press('Enter'),
+        ]);
+        assert.equal(checked.status(), 200);
+        assert.equal(checked.headers()['cache-control'], 'no-store');
+        await journal.getByText('Компоненты правила доступны. Действие не запускалось.', { exact: true }).waitFor();
+        assert.equal(await checkRule.evaluate(el => el === document.activeElement), true);
+    } finally {
+        const disabled = await page.request.post(checkUrl + '/disable', { headers });
+        assert.equal(disabled.status(), 200);
+    }
+    await checkRule.press('Enter');
+    await journal.getByText('Правило отключено.', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('dialog.profile-automation-journal').waitFor({ state: 'detached' });
+    assert.equal(await journalTrigger.evaluate(el => el === document.activeElement), true);
+    assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads],
+        'Проверка правила не должна заменять страницу');
+    console.log('Profile rule check: live GET, updated status after disable, no navigation.');
     await page.locator('.profile__edit_user-info').click();
     const profileName = 'AjaxUpdated' + stamp;
     await page.locator('#user-name').fill(profileName);

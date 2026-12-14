@@ -360,6 +360,9 @@ ob_start();
                 </select>
                 <p class="profile-public-view__meta" role="status" data-journal-rules-status></p>
                 <button type="button" class="profile-public__file-open" data-journal-rules-more hidden>Ещё правила</button>
+                <button type="button" class="profile-public__file-open" data-journal-check disabled>Проверить правило</button>
+                <p class="profile-public-view__meta">Проверяется доступность компонентов и права. Действие не запускается.</p>
+                <p class="profile-public-view__meta" role="status" data-journal-check-status></p>
                 <p class="profile-public-view__meta">Журнал показывает подготовку, а не выполнение действий.</p>
                 <p class="profile-public-view__meta" role="status" data-journal-status></p>
                 <ol aria-label="Операции" data-journal-operations></ol>
