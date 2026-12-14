@@ -363,7 +363,14 @@ ob_start();
                 <button type="button" class="profile-public__file-open" data-journal-check disabled>Проверить правило</button>
                 <p class="profile-public-view__meta">Проверяется доступность компонентов и права. Действие не запускается.</p>
                 <p class="profile-public-view__meta" role="status" data-journal-check-status></p>
-                <p class="profile-public-view__meta">Журнал показывает подготовку, а не выполнение действий.</p>
+                <p class="profile-public-view__meta">Журнал показывает подготовку и выполнение операций, причины отказа и время следующего повтора.</p>
+                <p class="profile-public-view__meta">Тестовый прогон проверяет последнее опубликованное напоминание выбранного правила без изменения задачи. Это прогноз, а не запуск.</p>
+                <button type="button" class="profile-public__file-open" data-journal-preview disabled>Тестовый прогон</button>
+                <p class="profile-public-view__meta" role="status" data-journal-preview-status></p>
+                <h3>История изменений правила</h3>
+                <button type="button" class="profile-public__file-open" data-journal-history-more disabled>Показать историю</button>
+                <p class="profile-public-view__meta" role="status" data-journal-history-status></p>
+                <ol aria-label="История изменений правила" data-journal-history></ol>
                 <p class="profile-public-view__meta" role="status" data-journal-status></p>
                 <ol aria-label="Операции" data-journal-operations></ol>
                 <button type="button" class="profile-public__file-open" data-journal-more hidden>Более ранние операции</button>

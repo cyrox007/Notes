@@ -104,7 +104,7 @@ pageScope.listen(document, 'click', async (event) => {
     finally {body.removeAttribute('aria-busy');}
 });
 
-// Личный журнал читает готовые записи подготовки, не запускает правила.
+// Личный журнал и тестовый прогон только читают данные, не запускают правила.
 pageScope.listen(document, 'click', (event) => {
     const trigger = event.target.closest('[data-automation-journal]');
     if (!trigger || document.getElementById('profile-automation-journal-title')) return;
@@ -118,24 +118,50 @@ pageScope.listen(document, 'click', (event) => {
     const checkStatus = dialog.querySelector('[data-journal-check-status]');
     const status = dialog.querySelector('[data-journal-status]');
     const operations = dialog.querySelector('[data-journal-operations]');
+    const preview = dialog.querySelector('[data-journal-preview]');
+    const previewStatus = dialog.querySelector('[data-journal-preview-status]');
+    const historyMore = dialog.querySelector('[data-journal-history-more]');
+    const historyStatus = dialog.querySelector('[data-journal-history-status]');
+    const history = dialog.querySelector('[data-journal-history]');
     const more = dialog.querySelector('[data-journal-more]');
     const life = new AbortController();
     const api = '/api/automation/rules';
     const states = {
         pending: 'Ожидает подготовки', retry: 'Ожидает повтора',
-        ready: 'Подготовлена', cancelled: 'Отменена', failed: 'Не удалось подготовить',
+        ready: 'Подготовлена', completed: 'Завершена', cancelled: 'Отменена', failed: 'Не выполнена',
     };
     const reasons = {
-        disabled: 'Правило отключено.',
-        event_unavailable: 'Событие недоступно.',
-        condition_unavailable: 'Условие недоступно.',
-        action_unavailable: 'Действие недоступно.',
+        rule_disabled: 'Правило отключено',
+        rule_unavailable: 'Правило больше недоступно',
+        access_revoked: 'Необходимые полномочия отозваны или аккаунт недоступен',
+        module_unavailable: 'Необходимый модуль отключён или недоступен',
+        event_unavailable: 'Событие больше недоступно в реестре',
+        action_unavailable: 'Действие больше недоступно в реестре',
+        condition_unavailable: 'Условие больше недоступно в реестре',
+        scenario_invalid: 'Настройки сценария недействительны',
+        source_unavailable: 'Исходное событие недоступно или уже неактуально',
+        source_mismatch: 'Событие относится к другому источнику',
+        invalid_event: 'Некорректное исходное событие',
+        cycle_blocked: 'Производное событие не может запустить следующее правило',
+        target_unavailable: 'Личная задача недоступна или уже неактивна',
+        version_conflict: 'Версия задачи изменилась после настройки правила',
+        target_quota_exceeded: 'Достигнут лимит личных задач',
+        action_rejected: 'Действие отклонено',
+        temporary_failure: 'Временный сбой, назначен повтор',
+        retry_exhausted: 'Исчерпано допустимое число попыток',
+        event_before_rule: 'Событие опубликовано до включения правила',
+        already_processed: 'Операция по этому событию уже завершена или отменена',
+        quota_deferred: 'Свободного места в очереди пока нет',
+        retry_deferred: 'Время следующей попытки ещё не наступило',
     };
     const utc = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short', timeZone: 'UTC' });
     let ruleCursor = null;
     let operationCursor = null;
     let operationRequest = null;
     let checkRequest = null;
+    let previewRequest = null;
+    let historyRequest = null;
+    let historyCursor = null;
     let rulesLoading = false;
 
     async function read(path, cursor, signal) {
@@ -193,7 +219,10 @@ pageScope.listen(document, 'click', (event) => {
                 const next = item.retry_at_utc ? new Date(item.retry_at_utc) : null;
                 const retry = next && Number.isFinite(next.getTime()) ? ' · повтор: ' + utc.format(next) + ' UTC' : '';
                 const label = Object.hasOwn(states, item.state) ? states[item.state] : 'Неизвестное состояние';
-                row.textContent = '№' + item.id + ' · ' + label + ' · попыток: ' + item.attempts + retry;
+                const hasReason = ['retry', 'cancelled', 'failed'].includes(item.state);
+                const reason = hasReason ? ' · причина: ' + (Object.hasOwn(reasons, item.reason_code)
+                    ? reasons[item.reason_code] : 'Причина не сохранена') : '';
+                row.textContent = '№' + item.id + ' · ' + label + ' · попыток: ' + item.attempts + retry + reason;
                 operations.append(row);
             }
             operationCursor = data.next_before;
@@ -229,7 +258,8 @@ pageScope.listen(document, 'click', (event) => {
                 throw new Error('Не удалось проверить правило. Попробуйте ещё раз.');
             }
             checkStatus.textContent = result.valid ? 'Компоненты правила доступны. Действие не запускалось.'
-                : (Object.hasOwn(reasons, result.invalid_reason) ? reasons[result.invalid_reason] : 'Правило недоступно.');
+                : (result.invalid_reason === 'disabled' ? 'Правило отключено.'
+                    : Object.hasOwn(reasons, result.invalid_reason) ? reasons[result.invalid_reason] + '.' : 'Правило недоступно.');
         } catch (error) {
             if (!request.signal.aborted) checkStatus.textContent = error.message;
         } finally {
@@ -240,14 +270,83 @@ pageScope.listen(document, 'click', (event) => {
         }
     }
 
+    async function loadHistory() {
+        if (!rule.value || historyRequest) return;
+        const request = new AbortController();
+        historyRequest = request;
+        historyMore.setAttribute('aria-disabled', 'true');
+        historyStatus.textContent = 'Загрузка истории…';
+        try {
+            const data = await read(api + '/' + encodeURIComponent(rule.value) + '/history', historyCursor, request.signal);
+            if (request.signal.aborted) return;
+            for (const item of data.history) {
+                const label = item.change === 'created' ? 'Правило создано'
+                    : item.change === 'disabled' ? 'Правило отключено' : null;
+                if (label === null) continue;
+                const row = document.createElement('li');
+                // Аудит хранит время сервера, не присваиваем ему неизвестный часовой пояс.
+                const stamp = typeof item.occurred_at === 'string'
+                    && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/.test(item.occurred_at)
+                    ? item.occurred_at.slice(0, 19) + ' (время сервера)' : 'Время не указано';
+                row.textContent = label + ' · ' + stamp;
+                history.append(row);
+            }
+            historyCursor = data.next_before;
+            historyStatus.textContent = history.children.length
+                ? 'Показано изменений: ' + history.children.length : 'Сохранённых изменений нет.';
+            if (historyCursor === null && document.activeElement === historyMore) rule.focus();
+            historyMore.hidden = historyCursor === null;
+            historyMore.textContent = 'Более ранние изменения';
+        } catch (error) {
+            if (request.signal.aborted) return;
+            historyStatus.textContent = error.message;
+            historyMore.hidden = false;
+            historyMore.textContent = 'Повторить загрузку истории';
+        } finally {
+            if (historyRequest === request) {
+                historyRequest = null;
+                historyMore.removeAttribute('aria-disabled');
+            }
+        }
+    }
+
+    async function runPreview() {
+        if (!rule.value || previewRequest) return;
+        const request = new AbortController();
+        previewRequest = request;
+        preview.disabled = true;
+        previewStatus.textContent = 'Проверка сценария…';
+        try {
+            const data = await read(api + '/' + encodeURIComponent(rule.value) + '/preview', null, request.signal);
+            if (request.signal.aborted) return;
+            const result = data.preview;
+            if (typeof result?.would_execute !== 'boolean') throw new Error('Не удалось проверить сценарий.');
+            const reason = Object.hasOwn(reasons, result.reason_code) ? reasons[result.reason_code] : 'Причина не определена';
+            const date = result.occurred_at_utc ? new Date(result.occurred_at_utc) : null;
+            const source = result.event_id && date && Number.isFinite(date.getTime())
+                ? ' · напоминание №' + result.event_id + ', ' + utc.format(date) + ' UTC' : '';
+            previewStatus.textContent = (result.would_execute ? 'Проверка пройдена: задача может быть завершена.'
+                : 'Действие не будет выполнено: ' + reason + '.') + source + ' Данные не изменены.';
+        } catch (error) {
+            if (!request.signal.aborted) previewStatus.textContent = error.message;
+        } finally {
+            if (previewRequest === request) {
+                previewRequest = null;
+                preview.disabled = !rule.value;
+            }
+        }
+    }
+
     const dismiss = () => window.wspace.modalMotion.closeDialog(dialog);
-    const abort = () => { life.abort(); operationRequest?.abort(); checkRequest?.abort(); };
+    const abort = () => { life.abort(); operationRequest?.abort(); previewRequest?.abort(); historyRequest?.abort(); checkRequest?.abort(); };
     pageScope.onDispose(abort);
     close.addEventListener('click', dismiss);
     dialog.addEventListener('close', () => { abort(); dialog.remove(); trigger.focus(); });
     rulesMore.addEventListener('click', loadRules);
     more.addEventListener('click', loadOperations);
     check.addEventListener('click', checkRule);
+    preview.addEventListener('click', runPreview);
+    historyMore.addEventListener('click', loadHistory);
     rule.addEventListener('change', () => {
         checkRequest?.abort();
         checkRequest = null;
@@ -255,6 +354,19 @@ pageScope.listen(document, 'click', (event) => {
         check.removeAttribute('aria-disabled');
         checkStatus.textContent = '';
         operationRequest?.abort();
+        previewRequest?.abort();
+        previewRequest = null;
+        historyRequest?.abort();
+        historyRequest = null;
+        historyCursor = null;
+        history.replaceChildren();
+        historyStatus.textContent = '';
+        historyMore.textContent = 'Показать историю';
+        historyMore.hidden = false;
+        historyMore.removeAttribute('aria-disabled');
+        historyMore.disabled = !rule.value;
+        preview.disabled = !rule.value;
+        previewStatus.textContent = '';
         operationRequest = null;
         operationCursor = null;
         operations.replaceChildren();

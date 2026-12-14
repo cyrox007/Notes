@@ -269,6 +269,9 @@ try {
         '20261208_workspace_search_generation_state.sql',
         '20261213_automation_rules.sql',
         '20261213_automation_operations.sql',
+        '20261214_automation_execution_guard.sql',
+        '20261214_automation_calendar_tasks.sql',
+        '20261214_automation_operation_reasons.sql',
     ];
     $pendingCore = array_intersect($knownCoreAdditions, (new Core\MigrationManifest($candidate))->names());
     if ($pendingCore !== []) {

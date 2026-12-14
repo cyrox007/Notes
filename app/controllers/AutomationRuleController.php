@@ -44,17 +44,40 @@ final class AutomationRuleController extends Controller
             ['rule' => $service->check($actor, $ruleId)]);
     }
 
-    public function operations(Request $request, int $ruleId): void
+    public function preview(Request $request, int $ruleId): void
     {
         $this->handle($request, static function (AutomationRuleService $service, int $actor) use ($request, $ruleId): array {
-            $before = $request->get('before');
-            $cursor = $before === null ? null : (is_string($before) && ctype_digit($before)
-                ? filter_var($before, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false);
-            if ($cursor === false) {
-                throw new InvalidArgumentException('Некорректный курсор журнала');
+            $raw = $request->get('event_id');
+            $eventId = $raw === null ? null : (is_string($raw) && ctype_digit($raw)
+                ? filter_var($raw, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false);
+            if ($eventId === false) {
+                throw new InvalidArgumentException('Некорректный ID напоминания');
             }
-            return $service->operations($actor, $ruleId, $cursor);
+            return ['preview' => $service->preview($actor, $ruleId, $eventId)];
         });
+    }
+
+    public function history(Request $request, int $ruleId): void
+    {
+        $this->handle($request, fn (AutomationRuleService $service, int $actor): array =>
+            $service->history($actor, $ruleId, $this->journalCursor($request)));
+    }
+
+    private function journalCursor(Request $request): ?int
+    {
+        $before = $request->get('before');
+        $cursor = $before === null ? null : (is_string($before) && ctype_digit($before)
+            ? filter_var($before, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false);
+        if ($cursor === false) {
+            throw new InvalidArgumentException('Некорректный курсор журнала');
+        }
+        return $cursor;
+    }
+
+    public function operations(Request $request, int $ruleId): void
+    {
+        $this->handle($request, fn (AutomationRuleService $service, int $actor): array =>
+            $service->operations($actor, $ruleId, $this->journalCursor($request)));
     }
 
     public function disable(Request $request, int $ruleId): void

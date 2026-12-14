@@ -5,6 +5,13 @@ declare(strict_types=1);
 namespace App\Services\Tasks;
 
 use Core\MutationCommandStore;
+use Core\ModuleRuntimeLoader;
+use App\Services\AutomationRuleService;
+use App\Services\Notifications\DatabaseNotificationStore;
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
+use App\Services\PermissionService;
+use DomainException;
 use InvalidArgumentException;
 use PDO;
 use Core\DatabaseManager;
@@ -83,6 +90,61 @@ final class TaskVersionMutationService
         ));
     }
 
+    /** Источник будущего завершения должен быть личным и доступным. */
+    public function assertCompletionSource(int $actor, string $uid): void
+    {
+        if (!$this->db->inTransaction()) {
+            throw new RuntimeException('Источник автоматизации требует общую транзакцию');
+        }
+        (new PermissionService($this->db))->requirePermission($actor, 'tasks.use');
+        $task = $this->lockTask($actor, $uid);
+        if ($task === null || (int) $task['is_deleted'] !== 0 || $task['archived_at'] !== null) {
+            throw new DomainException('Личный источник не найден или недоступен', 404);
+        }
+    }
+
+    /** Проверка явной цели при сохранении; та же блокировка используется при выполнении. */
+    public function assertAutomationTarget(int $actor, string $uid, int $version, bool $lock = true): void
+    {
+        $target = $this->automationTarget($actor, $uid, $version, $lock);
+        if ($target === null) {
+            throw new DomainException('Личная активная задача не найдена или недоступна', 404);
+        }
+        if ((int) $target['version'] !== $version) {
+            throw new DomainException('Версия задачи изменилась', 409);
+        }
+    }
+
+    /** Только предметное изменение в уже открытой защищённой транзакции. */
+    public function completeAutomation(int $actor, string $uid, int $version, string $commandId): ?string
+    {
+        $target = $this->automationTarget($actor, $uid, $version);
+        if ($target === null) return 'target_unavailable';
+        if ((int) $target['version'] !== $version) return 'version_conflict';
+        $changes = ['status' => 'completed'];
+        $hash = $this->commands->requestHash(['expected_version' => $version, 'changes' => $changes]);
+        $result = $this->mutateOwnedAttempt($actor, $uid, $version, $commandId,
+            'task.automation.complete', $changes, $hash, false);
+        return $result['success'] === true ? null : 'version_conflict';
+    }
+
+    private function automationTarget(int $actor, string $uid, int $version, bool $lock = true): ?array
+    {
+        if (!$this->db->inTransaction()) {
+            throw new RuntimeException('Цель автоматизации требует общую транзакцию');
+        }
+        if ($actor < 1 || $version < 1 || preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1) {
+            throw new InvalidArgumentException('Некорректная цель автоматизации');
+        }
+        (new PermissionService($this->db))->requirePermission($actor, 'tasks.use');
+        $task = $this->lockTask($actor, $uid, $lock);
+        if ($task === null || (int) $task['is_deleted'] !== 0 || $task['archived_at'] !== null
+            || !in_array($task['status'], ['pending', 'studying', 'in_progress', 'review'], true)) {
+            return null;
+        }
+        return $task;
+    }
+
     private function mutateOwnedAttempt(
         int $userId,
         string $taskUid,
@@ -90,13 +152,14 @@ final class TaskVersionMutationService
         string $commandId,
         string $action,
         array $normalized,
-        string $requestHash
+        string $requestHash,
+        bool $ownsTransaction = true
     ): array {
-        $this->db->beginTransaction();
+        if ($ownsTransaction) $this->db->beginTransaction();
         try {
             $receipt = $this->commands->acquire(
                 $this->db,
-                'user:' . $userId,
+                ($ownsTransaction ? 'user:' : 'automation:user:') . $userId,
                 $commandId,
                 'tasks',
                 $action,
@@ -116,7 +179,7 @@ final class TaskVersionMutationService
             }
             if (!$receipt['owner']) {
                 $response = $this->commands->storedResponse($receipt['record']);
-                $this->db->endTransaction();
+                if ($ownsTransaction) $this->db->endTransaction();
                 return $response;
             }
 
@@ -139,14 +202,14 @@ final class TaskVersionMutationService
                     $response,
                     $currentVersion
                 );
-                $this->db->endTransaction();
+                if ($ownsTransaction) $this->db->endTransaction();
                 return $response;
             }
 
             $now = date('Y-m-d H:i:s');
             // Внешний API не принимает completed_at от клиента. Время завершения
             // вычисляется внутри той же блокировки строки, что и смена статуса.
-            if ($action === 'task.api.update' && array_key_exists('status', $normalized)) {
+            if (in_array($action, ['task.api.update', 'task.automation.complete'], true) && array_key_exists('status', $normalized)) {
                 $newStatus = (string) $normalized['status'];
                 $normalized['completed_at'] = $newStatus === 'completed'
                     ? (($task['status'] ?? '') === 'completed' ? $task['completed_at'] : $now)
@@ -181,6 +244,7 @@ final class TaskVersionMutationService
                 throw new RuntimeException('Задача исчезла после изменяющей команды');
             }
             $resultVersion = (int) $current['version'];
+            $this->publishCompletion($userId, $task, $current);
             $response = [
                 'success' => true,
                 'task_uid' => $taskUid,
@@ -197,14 +261,37 @@ final class TaskVersionMutationService
                 $response,
                 $resultVersion
             );
-            $this->db->endTransaction();
+            if ($ownsTransaction) $this->db->endTransaction();
             return $response;
         } catch (Throwable $exception) {
             // После дедлока MySQL мог уже откатить транзакцию. Сбрасываем
             // также локальное состояние менеджера перед безопасным повтором.
-            $this->db->endTransaction(false);
+            if ($ownsTransaction) $this->db->endTransaction(false);
             throw $exception;
         }
+    }
+
+    /** Событие и изменяющая команда фиксируются одной транзакцией. */
+    private function publishCompletion(int $actor, array $before, array $after): void
+    {
+        if ($before['status'] === 'completed' || $after['status'] !== 'completed'
+            || (int) $after['is_deleted'] !== 0 || $after['archived_at'] !== null
+            || $after['completed_at'] === null) return;
+
+        // Изолированный сервис без загруженной платформы не публикует события.
+        if (!class_exists(ModuleRuntimeLoader::class) || !ModuleRuntimeLoader::isBooted()) return;
+        $rules = new AutomationRuleService($this->db, ModuleRuntimeLoader::getInstance());
+        $uid = (string) $after['uid'];
+        if (!$rules->hasTaskCompletionRule($actor, $uid)) return;
+
+        $version = (int) $after['version'];
+        $event = new NotificationEvent(
+            'tasks.personal_completed', 1, 'tasks.personal_completed:' . $uid . ':v' . $version,
+            'tasks', 'tasks.automation', NotificationEvent::IMPORTANCE_LOW,
+            'Личная задача завершена', 'Зарегистрировано завершение для правила автоматизации.', [$actor],
+            ['task_uid' => $uid, 'task_version' => $version, 'completed_at' => (string) $after['completed_at']]
+        );
+        (new NotificationService(new DatabaseNotificationStore($this->db)))->publish($event);
     }
 
     /** @param array<string,mixed> $changes @return array<string,mixed> */
@@ -222,14 +309,14 @@ final class TaskVersionMutationService
     }
 
     /** @return array<string,mixed>|null */
-    private function lockTask(int $userId, string $taskUid): ?array
+    private function lockTask(int $userId, string $taskUid, bool $lock = true): ?array
     {
         $statement = $this->db->prepare(
             'SELECT id,uid,user_id,title,description,status,priority,due_date,completed_at,
                     archived_at,is_deleted,deleted_at,version,created_at,updated_at
              FROM tasks
              WHERE uid=:uid AND user_id=:user_id
-             LIMIT 1 FOR UPDATE'
+             LIMIT 1' . ($lock ? ' FOR UPDATE' : '')
         );
         $statement->execute([':uid' => $taskUid, ':user_id' => $userId]);
         $row = $statement->fetch(PDO::FETCH_ASSOC);

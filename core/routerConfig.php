@@ -30,6 +30,8 @@ $router->group('/api/automation/rules')
     ->add('POST', '/', [AutomationRuleController::class, 'create'], [ApiLoginRequired::class, CSRFMiddleware::class], 'automation_rule_create')
     ->add('GET', '/{int:ruleId}', [AutomationRuleController::class, 'check'], [ApiLoginRequired::class], 'automation_rule_check')
     ->add('GET', '/{int:ruleId}/operations', [AutomationRuleController::class, 'operations'], [ApiLoginRequired::class], 'automation_rule_operations')
+    ->add('GET', '/{int:ruleId}/preview', [AutomationRuleController::class, 'preview'], [ApiLoginRequired::class], 'automation_rule_preview')
+    ->add('GET', '/{int:ruleId}/history', [AutomationRuleController::class, 'history'], [ApiLoginRequired::class], 'automation_rule_history')
     ->add('POST', '/{int:ruleId}/disable', [AutomationRuleController::class, 'disable'], [ApiLoginRequired::class, CSRFMiddleware::class], 'automation_rule_disable')
     ->endGroup();
 

@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Modules\Calendar;
 
+require_once dirname(__DIR__, 2) . '/core/CalendarAutomationSourceProvider.php';
+
 use App\Services\PermissionService;
 use App\Services\LicenseModuleEntitlementService;
 use Core\DatabaseManager;
+use Core\CalendarAutomationSourceProvider;
 use Core\ModuleEntitlementResolver;
 use Core\ModuleManifest;
 use Core\ORM;
@@ -20,7 +23,7 @@ use Modules\Calendar\Services\CalendarReminderPlanner;
 use Modules\Calendar\Services\CalendarReminderPublisher;
 use Modules\Calendar\Services\CalendarReminderScheduler;
 
-final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
+final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider, CalendarAutomationSourceProvider
 {
     private const SEARCH_SEED_WINDOW = 50;
     private const SEARCH_VERIFY_LIMIT = 500;
@@ -91,6 +94,12 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             "SELECT uid FROM calendar_events WHERE owner_user_id=:user AND status='active' AND title LIKE :query ORDER BY id DESC LIMIT " . max(1,min(50,$limit)),
             [':user' => $userId, ':query' => '%' . $query . '%']);
         return array_values($this->resolveCalendarLinkTargets($userId, array_column($rows,'uid')));
+    }
+
+    public function assertAutomationSource(DatabaseManager $db, int $actor, string $uid): void
+    {
+        $this->requireAccess($actor, $db);
+        (new \Modules\Calendar\Services\CalendarEventService($db))->detailForUser($actor, $uid);
     }
 
     public function resolveCalendarLinkTarget(int $userId, string $uid): array
