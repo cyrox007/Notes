@@ -277,6 +277,26 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
         return (new TaskBoardService($db))->notifyAutomationMember($actor, $uid, $recipient, $commandId);
     }
 
+    public function automationTasks(DatabaseManager $db, int $actor, string $query, int $offset, ?string $uid = null): array
+    {
+        (new PermissionService($db))->requirePermission($actor,'tasks.use');
+        $rows = \Core\ORM::fromTable($db,'tasks','t','t.uid','t.title','t.version','t.status')
+            ->where('t.user_id','=',$actor)->where('t.is_deleted','=',0)->where('t.archived_at','IS',null);
+        if ($uid !== null) $rows->where('t.uid','=',$uid);
+        if ($query !== '') $rows->whereContainsLiteral('t.title',$query);
+        return $rows->orderBy('t.id','DESC')->offset($offset)->limit(51)->rows();
+    }
+
+    public function automationSharedTasks(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        return (new TaskBoardService($db))->automationSharedTasks($actor,$query,$offset);
+    }
+
+    public function automationRecipients(DatabaseManager $db, int $actor, string $task, string $query, int $offset): array
+    {
+        return (new TaskBoardService($db))->automationRecipients($actor,$task,$query,$offset);
+    }
+
     private function db(): DatabaseManager
     {
         return $this->database ??= DatabaseManager::getInstance();

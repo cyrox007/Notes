@@ -2070,7 +2070,7 @@ try {
       await page.locator('[data-automation-journal]').click();
       const reasonJournal = page.getByRole('dialog', { name: 'Журнал автоматизации' });
       await reasonJournal.locator('select option[value="987"]').waitFor({ state: 'attached' });
-      await reasonJournal.locator('select').selectOption('987');
+      await reasonJournal.getByLabel('Личное правило').selectOption('987');
       const operations = reasonJournal.locator('[data-journal-operations] li');
       await operations.nth(8).waitFor({ state: 'visible', timeout: 5000 });
       for (const [index, label] of [
@@ -2103,7 +2103,7 @@ try {
       await history.filter({ hasText: 'Правило создано' }).waitFor();
       assert.equal(await history.count(), 2);
       assert.equal(historyReads, 2);
-      await reasonJournal.locator('select').selectOption('');
+      await reasonJournal.getByLabel('Личное правило').selectOption('');
       assert.equal(await history.count(), 0);
       assert.equal(await reasonJournal.getByRole('button', { name: 'Показать историю', exact: true }).isDisabled(), true);
       assert.equal(await previewButton.isDisabled(), true);
@@ -2119,6 +2119,89 @@ try {
     }
 
     // Реальный маршрут использует проверку владельца, а не только подменённый ответ UI.
+    {
+    // Все семь пар проверяются в штатном диалоге, включая зависимый подбор.
+    const builderRoute = /\/api\/automation\/rules(?:[/?].*)?$/;
+    const eventId = '12345678-1234-1234-1234-123456789abc';
+    const taskId = 'a'.repeat(32), folderId = 'b'.repeat(64), vehicleId = 'c'.repeat(32);
+    const sharedTaskId = 'd'.repeat(32), visualBoardId = 'e'.repeat(32), visualCardId = 'f'.repeat(32);
+    const builderChoices = {
+        events:[{id:eventId,title:'Календарь'}],tasks:[{id:taskId,title:'Личная задача',status:'pending',version:3}],
+        shared_tasks:[{id:sharedTaskId,title:'Общая задача',board_name:'Доска'}],
+        recipients:[{id:'42',title:'Участник'}],folders:[{id:folderId,title:'Папка'}],
+        vehicles:[{id:vehicleId,title:'Автомобиль'}],boards:[{id:visualBoardId,title:'Доска'}],
+        cards:[{id:visualCardId,title:'Личная задача',task_uid:taskId,version:3,color:'yellow'}],
+    };
+    const template = {title:'Новая задача',description:'Описание',priority:'high'};
+    const builderCases = [
+        ['calendar.reminder_due','tasks.complete_personal','events',{calendar_event_uid:eventId,task_uid:taskId,expected_version:3}],
+        ['calendar.reminder_due','tasks.create_personal','events',{calendar_event_uid:eventId,task_template:template}],
+        ['tasks.personal_completed','tasks.create_personal','tasks',{source_task_uid:taskId,task_template:template}],
+        ['tasks.board_completed','tasks.notify_board_member','shared_tasks',{source_task_uid:sharedTaskId,recipient_user_id:42}],
+        ['files.personal_uploaded','tasks.create_personal','folders',{source_folder_uid:folderId,task_template:template}],
+        ['auto.maintenance_due','tasks.create_personal','vehicles',{source_vehicle_uid:vehicleId,task_template:template}],
+        ['boards.task_card_color_changed','tasks.complete_personal','boards',{source_board_uid:visualBoardId,
+            source_object_uid:visualCardId,task_uid:taskId,color:'green',expected_version:3}],
+    ];
+    const savedBuilderRules = [];
+    let builderWrites = 0, builderDisables = 0;
+    await page.route(builderRoute, async route => {
+        const url = new URL(route.request().url()), method = route.request().method();
+        const kind = url.searchParams.get('choices');
+        if (kind) {
+            assert.equal(method,'GET');
+            if(kind==='recipients')assert.equal(url.searchParams.get('parent'),sharedTaskId);
+            if(kind==='cards')assert.equal(url.searchParams.get('parent'),visualBoardId);
+            return route.fulfill({json:{status:'ok',items:builderChoices[kind],next_offset:null}});
+        }
+        if(url.pathname.endsWith('/disable')){
+            assert.equal(method,'POST');
+            builderDisables++;
+            const item=savedBuilderRules.find(r=>url.pathname.endsWith('/'+r.id+'/disable'));
+            item.enabled=false;item.valid=false;
+            return route.fulfill({json:{status:'ok',rule:item}});
+        }
+        if(url.pathname.endsWith('/operations'))return route.fulfill({json:{status:'ok',operations:[],next_before:null}});
+        if(method==='POST'){
+            const input=route.request().postDataJSON();
+            assert.deepEqual(input,{event:builderCases[builderWrites][0],action:builderCases[builderWrites][1],scenario:builderCases[builderWrites][3]});
+            assert.ok(route.request().headers()['x-csrf-token']);
+            const item={id:9000+builderWrites++,enabled:true,valid:true,...input};
+            savedBuilderRules.push(item);
+            return route.fulfill({status:201,json:{status:'ok',rule:item}});
+        }
+        return route.fulfill({json:{status:'ok',catalog:{events:[...new Set(builderCases.map(c=>c[0]))],
+            actions:[...new Set(builderCases.map(c=>c[1]))],conditions:[]},rules:savedBuilderRules,next_before:null}});
+    });
+    try {
+        await journalTrigger.press('Enter');
+        await journal.getByText('Создать правило автоматизации',{exact:true}).click();
+        const form=journal.locator('[data-builder-form]');
+        for(const [event,action,kind,scenario] of builderCases){
+            await form.locator('[data-builder-event]').selectOption(event);
+            await form.locator('[data-builder-action]').selectOption(action);
+            await form.locator('[name="source"]').selectOption(builderChoices[kind][0].id);
+            if(scenario.task_template){
+                await form.locator('[name="title"]').fill(template.title);
+                await form.locator('[name="description"]').fill(template.description);
+                await form.locator('[name="priority"]').selectOption(template.priority);
+            }else if(kind==='shared_tasks')await form.locator('[name="recipient"]').selectOption('42');
+            else if(kind==='boards')await form.locator('[name="card"]').selectOption(visualCardId);
+            else await form.locator('[name="target"]').selectOption(taskId);
+            await form.locator('[data-builder-save]').click();
+            await form.getByText('Правило создано.',{exact:true}).waitFor();
+            assert.equal(await journal.getByLabel('Личное правило').inputValue(),String(savedBuilderRules.at(-1).id));
+            await journal.locator('[data-journal-disable]').click();
+            await journal.locator('[data-journal-mutation-status]').filter({hasText:'Правило отключено.'}).waitFor();
+        }
+        assert.equal(builderWrites,7);assert.equal(builderDisables,7);
+        await page.keyboard.press('Escape');
+        await page.locator('dialog.profile-automation-journal').waitFor({state:'detached'});
+        assert.deepEqual(await page.evaluate(()=>[window.ajaxDocumentMarker,window.ajaxLoads]),[marker,journalLoads]);
+    } finally { await page.unroute(builderRoute); }
+    console.log('Profile automation builder: seven scenario payloads, AJAX creation and disable.');
+
+    }
     const unavailablePreview = await page.request.get(base + '/api/automation/rules/2147483647/preview');
     assert.equal(unavailablePreview.status(), 404);
     assert.match(unavailablePreview.headers()['cache-control'] || '', /no-store/);

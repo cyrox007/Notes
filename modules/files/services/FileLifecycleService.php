@@ -71,6 +71,21 @@ final class FileLifecycleService
         });
     }
 
+    public function automationFolders(int $actor, string $query, int $offset): array
+    {
+        (new PermissionService($this->db))->requirePermission($actor,'files.use');
+        $rows = ORM::fromTable($this->db,'user_files','f','f.uid','f.name AS title','f.id','f.parent_id','f.user_id')
+            ->where('f.user_id','=',$actor)->where('f.type','=','folder')->where('f.is_deleted','=',0);
+        if ($query !== '') $rows->whereContainsLiteral('f.name',$query);
+        $ancestors = new FileShareService($this->db);
+        return array_map(static function (array $row) use ($ancestors): ?array {
+            if (preg_match('/^[a-f0-9]{64}$/D',(string)$row['uid']) !== 1) return null;
+            try { $ancestors->assertActiveAncestors($row); }
+            catch (DomainException $error) { if ($error->getCode() === 404) return null; throw $error; }
+            return ['uid'=>$row['uid'],'title'=>$row['title']];
+        },$rows->orderBy('f.id','DESC')->offset($offset)->limit(51)->rows());
+    }
+
     /** Проверяем личную папку, включая цепочку родителей. */
     public function automationFolder(int $actor, string $uid, bool $lock = true): array
     {

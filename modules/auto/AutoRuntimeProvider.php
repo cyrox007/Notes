@@ -28,6 +28,11 @@ final class AutoRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSearc
         return ['workspace.auto' => $this, self::CAPABILITY_PREFIX . 'auto' => $this];
     }
 
+    public function automationVehicles(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        return (new VehicleService($db))->automationVehicles($actor,$query,$offset);
+    }
+
     public function assertMaintenanceVehicle(DatabaseManager $db, int $actor, string $vehicleUid): void
     {
         (new VehicleService($db))->automationVehicle($actor, $vehicleUid);

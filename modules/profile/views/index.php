@@ -354,6 +354,19 @@ ob_start();
                 <button type="button" class="profile-public__file-open" data-journal-close>Закрыть</button>
             </div>
             <div class="profile-public-view__body">
+                <details data-rule-builder>
+                    <summary>Создать правило автоматизации</summary>
+                    <form data-builder-form>
+                        <label for="profile-rule-event">Событие</label>
+                        <select id="profile-rule-event" data-builder-event disabled><option value="">Выберите событие</option></select>
+                        <label for="profile-rule-action">Действие</label>
+                        <select id="profile-rule-action" data-builder-action disabled><option value="">Выберите действие</option></select>
+                        <p class="profile-public-view__meta" data-builder-description></p>
+                        <div data-builder-fields></div>
+                        <button type="submit" class="profile-public__file-open" data-builder-save disabled>Создать правило</button>
+                        <p class="profile-public-view__meta" role="status" data-builder-status></p>
+                    </form>
+                </details>
                 <label for="profile-automation-rule">Личное правило</label>
                 <select id="profile-automation-rule" class="profile__card-info--edit--set-input" disabled>
                     <option value="">Выберите правило</option>
@@ -363,8 +376,11 @@ ob_start();
                 <button type="button" class="profile-public__file-open" data-journal-check disabled>Проверить правило</button>
                 <p class="profile-public-view__meta">Проверяется доступность компонентов и права. Действие не запускается.</p>
                 <p class="profile-public-view__meta" role="status" data-journal-check-status></p>
+                <p class="profile-public-view__meta" data-journal-summary></p>
+                <button type="button" class="profile-public__file-open" data-journal-disable disabled>Отключить правило</button>
+                <p class="profile-public-view__meta" role="status" data-journal-mutation-status></p>
                 <p class="profile-public-view__meta">Журнал показывает подготовку и выполнение операций, причины отказа и время следующего повтора.</p>
-                <p class="profile-public-view__meta">Тестовый прогон проверяет последнее опубликованное напоминание выбранного правила без изменения задачи. Это прогноз, а не запуск.</p>
+                <p class="profile-public-view__meta">Тестовый прогон проверяет последнее подходящее событие выбранного правила без изменения данных. Это прогноз, а не запуск.</p>
                 <button type="button" class="profile-public__file-open" data-journal-preview disabled>Тестовый прогон</button>
                 <p class="profile-public-view__meta" role="status" data-journal-preview-status></p>
                 <h3>История изменений правила</h3>

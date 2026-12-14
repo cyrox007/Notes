@@ -59,6 +59,63 @@ final class AutomationRuleService
         ];
     }
 
+    /** Подбор ресурсов только через активные предметные поставщики и в снимке без записи. */
+    public function choices(int $actor, string $kind, string $query, int $offset, ?string $parent = null): array
+    {
+        $map = [
+            'events'=>['calendar','calendar.reminder_due','events',CalendarAutomationSourceProvider::class,'automationEvents'],
+            'tasks'=>['tasks','tasks.complete_personal','actions',PersonalTaskAutomationProvider::class,'automationTasks'],
+            'shared_tasks'=>['tasks','tasks.notify_board_member','actions',SharedTaskAutomationProvider::class,'automationSharedTasks'],
+            'recipients'=>['tasks','tasks.notify_board_member','actions',SharedTaskAutomationProvider::class,'automationRecipients'],
+            'folders'=>['files','files.personal_uploaded','events',FileAutomationSourceProvider::class,'automationFolders'],
+            'vehicles'=>['auto','auto.maintenance_due','events',AutoAutomationSourceProvider::class,'automationVehicles'],
+            'boards'=>['boards','boards.task_card_color_changed','events',BoardAutomationSourceProvider::class,'automationBoards'],
+            'cards'=>['boards','boards.task_card_color_changed','events',BoardAutomationSourceProvider::class,'automationCards'],
+        ];
+        if (!isset($map[$kind]) || $offset < 0 || $offset > 100000 || $offset % 50 !== 0
+            || !mb_check_encoding($query,'UTF-8') || mb_strlen($query)>100 || preg_match('/[\x00-\x1f\x7f]/',$query)
+            || (in_array($kind,['recipients','cards'],true) !== ($parent !== null))
+            || ($parent !== null && preg_match('/^[a-f0-9]{32}$/D',$parent) !== 1)) {
+            throw new InvalidArgumentException('Некорректные параметры подбора');
+        }
+        [$module,$component,$group,$interface,$method] = $map[$kind];
+        $this->db->beginReadSnapshot();
+        try {
+            $this->requireActive($actor);
+            $catalog = $this->catalog($actor);
+            if (!isset($catalog[$group][$component])
+                && !($kind === 'tasks' && isset($catalog['events']['tasks.personal_completed']))) {
+                throw new DomainException('Компонент правила недоступен',403);
+            }
+            $provider = $this->runtime->capabilities()->require('workspace.'.$module,$interface);
+            $rows = match ($kind) {
+                'recipients' => $provider->$method($this->db,$actor,$parent,$query,$offset),
+                'cards' => $provider->$method($this->db,$actor,$parent,$offset),
+                default => $provider->$method($this->db,$actor,$query,$offset),
+            };
+            $more = count($rows)>50;
+            $items = [];
+            foreach (array_slice($rows,0,50) as $row) {
+                if ($row === null) continue;
+                if ($kind === 'cards') {
+                    if (!isset($catalog['actions']['tasks.complete_personal'])) continue;
+                    $tasks = $this->runtime->capabilities()->require('workspace.tasks',PersonalTaskAutomationProvider::class);
+                    $task = $tasks->automationTasks($this->db,$actor,'',0,$row['task_uid'])[0] ?? null;
+                    if ($task === null || !in_array($task['status'],['pending','studying','in_progress','review'],true)) continue;
+                    $row += ['title'=>$task['title'],'version'=>$task['version']];
+                }
+                $item = ['id'=>(string)($row['uid'] ?? $row['id']),'title'=>(string)$row['title']];
+                foreach (['version','status','task_uid','color','board_name'] as $field) {
+                    if (isset($row[$field])) $item[$field] = $field === 'version' ? (int)$row[$field] : (string)$row[$field];
+                }
+                $items[] = $item;
+            }
+            return ['items'=>$items,'next_offset'=>$more && $offset<100000 ? $offset+50 : null];
+        } finally {
+            $this->db->endTransaction(false);
+        }
+    }
+
     public function check(int $actor, int $ruleId): array
     {
         $this->requireActive($actor);

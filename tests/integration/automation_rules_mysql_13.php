@@ -1339,6 +1339,42 @@ try {
 }
 $service->disable($peer,$visualRule['id']);
 
+// Конструктор: все списки читаются через те же границы модулей, что и настройка.
+$choiceIds = static fn (array $page): array => array_column($page['items'],'id');
+$beforeChoices = $previewSnapshot();
+$eventChoices = $choiceIds($service->choices($peer,'events','',0));
+ruleAssert(in_array($createEvent->payload['event_uid'],$eventChoices,true)
+    && !in_array($foreignEvent->payload['event_uid'],$eventChoices,true), 'Только свои календарные события');
+$taskChoices = $choiceIds($service->choices($peer,'tasks','',0));
+ruleAssert(in_array($visualOtherTask,$taskChoices,true) && !in_array($foreignUid,$taskChoices,true),'Только личные задачи');
+ruleAssert(in_array($boardTaskUid,$choiceIds($service->choices($other,'shared_tasks','',0)),true)
+    && !in_array($boardTaskUid,$choiceIds($service->choices($peer,'shared_tasks','',0)),true),'Только задачи досок владельца');
+ruleAssert($choiceIds($service->choices($other,'recipients','',0,$boardTaskUid)) === [(string)$peer], 'Только явный доступный участник');
+ruleReject(fn () => $service->choices($peer,'recipients','',0,$boardTaskUid),404);
+$folderChoices = $choiceIds($service->choices($peer,'folders','',0));
+ruleAssert(in_array($folderUid,$folderChoices,true) && !in_array($foreignFolderUid,$folderChoices,true),'Только действующие личные папки');
+$vehicleChoices = $choiceIds($service->choices($peer,'vehicles','',0));
+ruleAssert(in_array($anotherVehicle,$vehicleChoices,true) && !in_array($foreignVehicle,$vehicleChoices,true)
+    && !in_array($vehicleUid,$vehicleChoices,true) && !in_array($fleetVehicle,$vehicleChoices,true),'Только активные личные машины');
+ruleAssert(in_array($visualUid,$choiceIds($service->choices($peer,'boards','',0)),true),'Собственная визуальная доска');
+$cards = $service->choices($peer,'cards','',0,$visualUid)['items'];
+ruleAssert(count($cards) === 1 && $cards[0]['id'] === $cardUid && $cards[0]['task_uid'] === $visualOtherTask
+    && $cards[0]['version'] === 1,'Карточка содержит UID и актуальную версию доступной задачи');
+ruleReject(fn () => $service->choices($other,'cards','',0,$visualUid),404);
+ruleReject(fn () => $service->choices($peer,'tasks','',1),422);
+ruleReject(fn () => $service->choices($peer,'unknown','',0),422);
+ruleAssert($service->choices($peer,'tasks','нет такого названия',0) === ['items'=>[],'next_offset'=>null],'Пустой поиск');
+ruleAssert($previewSnapshot() === $beforeChoices,'Подбор не создаёт операции и не меняет задачи');
+$admin->assignRoles($other,$peer,[$calendarRole]);
+try {
+    ruleReject(fn () => $service->choices($peer,'tasks','',0),403);
+    ruleReject(fn () => $service->choices($peer,'folders','',0),403);
+    ruleReject(fn () => $service->choices($peer,'vehicles','',0),403);
+    ruleReject(fn () => $service->choices($peer,'boards','',0),403);
+} finally {
+    $admin->assignRoles($other,$peer,[(int)$ownerRole['id']]);
+}
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

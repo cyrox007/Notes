@@ -676,6 +676,33 @@ final class TaskBoardService
                     ->where('participant.account_status', '=', 'active')), or: true);
     }
 
+    public function automationSharedTasks(int $actor, string $query, int $offset): array
+    {
+        (new \App\Services\PermissionService($this->db))->requirePermission($actor,'tasks.use');
+        $rows = ORM::fromTable($this->db,'task_board_items','i','i.uid','i.title','b.name AS board_name')
+            ->joinTable('task_boards','b','b.id','i.board_id')->where('b.owner_user_id','=',$actor)
+            ->where('b.is_archived','=',0)->where('i.is_deleted','=',0)->where('i.archived_at','IS',null);
+        if ($query !== '') $rows->whereContainsLiteral('i.title',$query);
+        return $rows->orderBy('i.id','DESC')->offset($offset)->limit(51)->rows();
+    }
+
+    public function automationRecipients(int $actor, string $task, string $query, int $offset): array
+    {
+        $permissions = new \App\Services\PermissionService($this->db);
+        $permissions->requirePermission($actor,'tasks.use');
+        $source = ORM::fromTable($this->db,'task_board_items','i','b.id')
+            ->joinTable('task_boards','b','b.id','i.board_id')->where('i.uid','=',$task)
+            ->where('b.owner_user_id','=',$actor)->where('b.is_archived','=',0)
+            ->where('i.is_deleted','=',0)->where('i.archived_at','IS',null)->firstRow();
+        if ($source === null) throw new DomainException('Общая задача недоступна',404);
+        $rows = ORM::fromTable($this->db,'task_board_members','m','u.id','u.username AS title')
+            ->joinTable('users','u','u.id','m.user_id')->where('m.board_id','=',(int)$source['id'])
+            ->where('u.id','<>',$actor)->where('u.is_active','=',1)->where('u.account_status','=','active');
+        if ($query !== '') $rows->whereContainsLiteral('u.username',$query);
+        return array_map(static fn (array $row): ?array => $permissions->hasPermission((int)$row['id'],'tasks.use')
+            ? $row : null,$rows->orderBy('u.id')->offset($offset)->limit(51)->rows());
+    }
+
     /** Правило настраивает владелец, адресат — другой явный участник доски. */
     public function automationNotificationTarget(int $actor, string $uid, int $recipient, bool $lock = true): array
     {

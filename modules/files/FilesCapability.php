@@ -289,6 +289,11 @@ final class FilesCapability implements ProfileContentProvider, WorkspaceFileProv
         ];
     }
 
+    public function automationFolders(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        return (new FileLifecycleService($db))->automationFolders($actor,$query,$offset);
+    }
+
     public function assertUploadFolder(DatabaseManager $db, int $actor, string $folderUid): void
     {
         (new FileLifecycleService($db))->automationFolder($actor, $folderUid);

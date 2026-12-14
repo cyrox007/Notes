@@ -82,12 +82,12 @@ final class ApplicationEntryPoint
         });
     }
 
-    /** Проверка сценария не должна косвенно запускать фоновые предметные действия. */
+    /** Подбор ресурсов и проверка сценария не должны косвенно запускать фоновые предметные действия. */
     public static function isAutomationPreviewRequest(): bool
     {
         $path = preg_replace('~/+~', '/', self::requestPath());
         return strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'GET'
-            && preg_match('~(?:^|/)api/automation/rules/[0-9]+/preview/?$~D', $path) === 1;
+            && preg_match('~(?:^|/)api/automation/rules(?:/[0-9]+/preview)?/?$~D', $path) === 1;
     }
 
     private static function shouldScheduleNotificationHttpFallback(): bool

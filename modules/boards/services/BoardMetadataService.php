@@ -28,6 +28,27 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
     private const PAGE_SIZE = 50;
     public function __construct(private ?DatabaseManager $db = null, private ?ModuleCapabilityRegistry $capabilities = null) {}
 
+    public function automationBoards(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        (new PermissionService($db))->requirePermission($actor,'boards.use');
+        $rows = ORM::fromTable($db,'visual_boards','b','b.uid','b.title')
+            ->where('b.owner_user_id','=',$actor)->where('b.lifecycle_state','=','active');
+        if ($query !== '') $rows->whereContainsLiteral('b.title',$query);
+        return $rows->orderBy('b.uid')->offset($offset)->limit(51)->rows();
+    }
+
+    public function automationCards(DatabaseManager $db, int $actor, string $board, int $offset): array
+    {
+        (new PermissionService($db))->requirePermission($actor,'boards.use');
+        $row = ORM::fromTable($db,'visual_boards','b','b.uid')->where('b.uid','=',$board)
+            ->where('b.owner_user_id','=',$actor)->where('b.lifecycle_state','=','active')->firstRow();
+        if ($row === null) throw new DomainException('Доска недоступна',404);
+        $cards = array_values(array_filter((new BoardObjectService($db))->visible($board,$actor),
+            static fn (array $card): bool => $card['type'] === 'resource' && $card['resource_kind'] === 'task'));
+        return array_map(static fn (array $card): array => ['uid'=>$card['uid'],'task_uid'=>$card['resource_uid'],
+            'color'=>$card['color']],array_slice($cards,$offset,51));
+    }
+
     /** Источник только на активной доске владельца и с неизменённой связью. */
     public function assertAutomationCard(DatabaseManager $db, int $actor, string $board, string $object,
         string $task, ?string $color = null, bool $lock = true, int $minimumVersion = 0): void

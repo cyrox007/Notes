@@ -7,6 +7,8 @@ namespace Core;
 /** Предметная граница личной задачи; использует соединение вызывающей транзакции. */
 interface PersonalTaskAutomationProvider
 {
+    public function automationTasks(DatabaseManager $db, int $actor, string $query, int $offset, ?string $uid = null): array;
+
     /** $lock=false — только проверка в неизменяемом снимке. */
     public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, bool $lock = true): void;
 
