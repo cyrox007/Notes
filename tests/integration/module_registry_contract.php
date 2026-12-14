@@ -118,9 +118,9 @@ moduleAssert(
 );
 moduleAssert(
     $registry->get('tasks')->automation() === [
-        'events' => ['tasks.personal_completed' => 'tasks.use'],
+        'events' => ['tasks.board_completed' => 'tasks.use', 'tasks.personal_completed' => 'tasks.use'],
         'conditions' => ['tasks.status_is' => 'tasks.use'],
-        'actions' => ['tasks.complete_personal' => 'tasks.use', 'tasks.create_personal' => 'tasks.use'],
+        'actions' => ['tasks.complete_personal' => 'tasks.use', 'tasks.create_personal' => 'tasks.use', 'tasks.notify_board_member' => 'tasks.use'],
     ],
     'Tasks catalogue drifted'
 );

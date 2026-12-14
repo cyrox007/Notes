@@ -891,6 +891,109 @@ ruleAssert($nextRows->fetchAll() === $nextTasks, 'Цепочка не созда
 $service->disable($peer, $derivedRule['id']);
 $service->disable($peer, $derivedCalendarRule['id']);
 
+// Общая задача: владелец настраивает уведомление другому участнику.
+$boardUid = str_repeat('1', 32);
+$boardTaskUid = str_repeat('2', 32);
+$removedTaskUid = str_repeat('3', 32);
+$revokedTaskUid = str_repeat('4', 32);
+$pdo->prepare("INSERT INTO task_boards (uid,owner_user_id,name,audience) VALUES (?,?,'Автоматизация','members')")
+    ->execute([$boardUid, $other]);
+$boardId = (int) $pdo->lastInsertId();
+$memberInsert = $pdo->prepare("INSERT INTO task_board_members (board_id,user_id,role) VALUES (?,?,'member')");
+$memberInsert->execute([$boardId, $peer]);
+$boardItemInsert = $pdo->prepare("INSERT INTO task_board_items (uid,board_id,creator_user_id,title,status)
+    VALUES (?,?,?,'Закрытый заголовок общей задачи','pending')");
+foreach ([$boardTaskUid, $removedTaskUid, $revokedTaskUid] as $boardItemUid) {
+    $boardItemInsert->execute([$boardItemUid, $boardId, $other]);
+}
+$boardDefinition = ['event' => 'tasks.board_completed', 'action' => 'tasks.notify_board_member', 'scenario' => [
+    'source_task_uid' => $boardTaskUid, 'recipient_user_id' => $peer,
+]];
+$bad = $boardDefinition;
+$bad['scenario']['recipient_user_id'] = $owner;
+ruleReject(fn () => $service->create($other, $bad), 404);
+$bad['scenario']['recipient_user_id'] = $other;
+ruleReject(fn () => $service->create($peer, $bad), 404);
+$bad = $boardDefinition;
+$bad['scenario']['recipient_user_id'] = (string) $peer;
+ruleReject(fn () => $service->create($other, $bad), 422);
+$boardRule = $service->create($other, $boardDefinition);
+ruleAssert($boardRule['scenario'] === $boardDefinition['scenario'], 'Выбранный адресат сохранён');
+ruleAssert($preview($other, $boardRule['id'])['reason_code'] === 'source_unavailable', 'До завершения источник отсутствует');
+$boardMutator = new \App\Services\Tasks\TaskBoardVersionMutationService($db);
+$boardEvents = $pdo->prepare("SELECT id,idempotency_key FROM notification_events
+    WHERE event_name='tasks.board_completed' AND idempotency_key LIKE ? ORDER BY id");
+$readBoardEvents = static function (string $uid) use ($boardEvents): array {
+    $boardEvents->execute(['tasks.board_completed:' . $uid . ':v%']);
+    return $boardEvents->fetchAll();
+};
+$notices = $pdo->prepare("SELECT n.id,n.recipient_user_id,n.title,n.body,n.target_path,e.payload_json
+    FROM notifications n JOIN notification_events e ON e.id=n.event_id
+    WHERE e.event_name='tasks.board_completion_notice' ORDER BY n.id");
+$readBoardNotices = static function () use ($notices): array {
+    $notices->execute();
+    return $notices->fetchAll();
+};
+$conflict = $boardMutator->mutate($peer, $boardTaskUid, 2, 'board-auto-conflict', 'task.board.update', ['status' => 'completed']);
+ruleAssert(!$conflict['success'] && $readBoardEvents($boardTaskUid) === [], 'Конфликт не публикует завершение');
+$boardMutator->mutate($peer, $boardTaskUid, 1, 'board-auto-finish', 'task.board.update', ['status' => 'completed']);
+$boardCompletion = $readBoardEvents($boardTaskUid);
+ruleAssert(count($boardCompletion) === 1 && $boardCompletion[0]['idempotency_key'] === 'tasks.board_completed:' . $boardTaskUid . ':v2',
+    'Фактическое завершение участником публикует событие владельцу');
+$boardMutator->mutate($peer, $boardTaskUid, 1, 'board-auto-finish', 'task.board.update', ['status' => 'completed']);
+$boardMutator->mutate($peer, $boardTaskUid, 2, 'board-auto-save', 'task.board.update', ['status' => 'completed']);
+ruleAssert($readBoardEvents($boardTaskUid) === $boardCompletion, 'Повтор сохранения не публикует новое событие');
+ruleAssert($preview($other, $boardRule['id'])['would_execute'], 'Прогноз проверяет доступ адресата');
+$queue->run(20, $createAt);
+ruleAssert($readBoardNotices() === [], 'Подготовка не создаёт уведомление адресату');
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
+    BEGIN IF NEW.state='completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='board notice rollback'; END IF; END");
+try {
+    ruleAssert($queue->runConfigured(20, $createAt)['retry'] === 1 && $readBoardNotices() === [],
+        'Отказ фиксации откатывает уведомление');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+$boardAt = $createAt->modify('+60 seconds');
+$queue->run(20, $boardAt);
+ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 1, 'После повтора уведомление доставлено внутри приложения');
+$boardNotices = $readBoardNotices();
+ruleAssert(count($boardNotices) === 1 && (int) $boardNotices[0]['recipient_user_id'] === $peer
+    && !str_contains($boardNotices[0]['body'], 'Закрытый заголовок')
+    && $boardNotices[0]['target_path'] === '/tasks/boards?board=' . $boardUid . '&task=' . $boardTaskUid,
+    'Только выбранный участник получает нейтральное сообщение и защищённую ссылку');
+ruleAssert(isset(json_decode($boardNotices[0]['payload_json'], true)[\App\Services\AutomationOperationQueue::ORIGIN_KEY]),
+    'Уведомление помечено производным событием');
+$queue->run(20, $boardAt);
+ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 0 && $readBoardNotices() === $boardNotices,
+    'Повтор прохода не дублирует уведомление');
+$service->disable($other, $boardRule['id']);
+
+$boardDefinition['scenario']['source_task_uid'] = $removedTaskUid;
+$removedRule = $service->create($other, $boardDefinition);
+$boardMutator->mutate($peer, $removedTaskUid, 1, 'board-auto-remove', 'task.board.update', ['status' => 'completed']);
+$queue->run(20, $boardAt);
+$pdo->prepare('DELETE FROM task_board_members WHERE board_id=? AND user_id=?')->execute([$boardId, $peer]);
+ruleAssert($preview($other, $removedRule['id'])['reason_code'] === 'target_unavailable', 'Удаление участника учитывается прогнозом');
+ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readBoardNotices() === $boardNotices,
+    'Удалённый участник не получает уведомление');
+$service->disable($other, $removedRule['id']);
+$memberInsert->execute([$boardId, $peer]);
+
+$boardDefinition['scenario']['source_task_uid'] = $revokedTaskUid;
+$revokedBoardRule = $service->create($other, $boardDefinition);
+$boardMutator->mutate($other, $revokedTaskUid, 1, 'board-auto-revoke', 'task.board.update', ['status' => 'completed']);
+$queue->run(20, $boardAt);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+try {
+    ruleAssert($preview($other, $revokedBoardRule['id'])['reason_code'] === 'target_unavailable', 'Отзыв права адресата учитывается прогнозом');
+    ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readBoardNotices() === $boardNotices,
+        'Отзыв права адресата до исполнения отменяет доставку');
+} finally {
+    $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+}
+$service->disable($other, $revokedBoardRule['id']);
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

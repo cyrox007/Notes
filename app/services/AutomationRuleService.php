@@ -9,6 +9,7 @@ use Core\ModuleRuntimeLoader;
 use Core\ORM;
 use Core\UserActionLog;
 use Core\PersonalTaskAutomationProvider;
+use Core\SharedTaskAutomationProvider;
 use Core\CalendarAutomationSourceProvider;
 use DomainException;
 use InvalidArgumentException;
@@ -138,8 +139,8 @@ final class AutomationRuleService
 
         $scenario = array_key_exists('scenario', $input) ? self::parseScenario($input['scenario'], $event, $condition, $action) : null;
 
-        if (($action === 'tasks.create_personal' || $event === 'tasks.personal_completed') && $scenario === null) {
-            throw new InvalidArgumentException('Для создания задачи требуется явный шаблон');
+        if (self::requiresScenario($event, $action) && $scenario === null) {
+            throw new InvalidArgumentException('Требуется явно настроенный сценарий');
         }
 
         return $this->accounts->run([$actor], function () use ($actor, $event, $condition, $action, $scenario): array {
@@ -149,7 +150,10 @@ final class AutomationRuleService
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
             if ($scenario !== null) {
-                if ($event === 'tasks.personal_completed') {
+                if ($event === 'tasks.board_completed') {
+                    $this->runtime->capabilities()->require('workspace.tasks', SharedTaskAutomationProvider::class)
+                        ->assertBoardNotificationTarget($this->db, $actor, $scenario['source_task_uid'], $scenario['recipient_user_id']);
+                } elseif ($event === 'tasks.personal_completed') {
                     $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class)
                         ->assertCompletionSource($this->db, $actor, $scenario['source_task_uid']);
                 } else {
@@ -225,12 +229,12 @@ final class AutomationRuleService
         return self::publicOperationReason($reason) ?? 'rule_unavailable';
     }
 
-    /** Публикуем завершение только для явно настроенного личного источника. */
-    public function hasTaskCompletionRule(int $actor, string $uid): bool
+    /** Публикуем завершение только для явно настроенного источника. */
+    public function hasTaskCompletionRule(int $actor, string $uid, bool $shared = false): bool
     {
         $rows = $this->owned($actor)->where('rule.enabled', '=', 1)
-            ->where('rule.event_id', '=', 'tasks.personal_completed')
-            ->where('rule.action_id', '=', 'tasks.create_personal')->rows();
+            ->where('rule.event_id', '=', $shared ? 'tasks.board_completed' : 'tasks.personal_completed')
+            ->where('rule.action_id', '=', $shared ? 'tasks.notify_board_member' : 'tasks.create_personal')->rows();
         foreach ($rows as $row) {
             try {
                 $scenario = self::parseScenario(json_decode((string) $row['scenario_json'], true),
@@ -271,9 +275,25 @@ final class AutomationRuleService
             ?? throw new DomainException('Правило не найдено', 404);
     }
 
+    private static function requiresScenario(string $event, string $action): bool
+    {
+        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed'], true)
+            || in_array($action, ['tasks.create_personal', 'tasks.notify_board_member'], true);
+    }
+
     /** Только явно разрешённые сценарии, без произвольных параметров и условий. */
     private static function parseScenario(mixed $value, string $event, ?string $condition, string $action): array
     {
+        if ($event === 'tasks.board_completed' && $action === 'tasks.notify_board_member' && $condition === null) {
+            if (!is_array($value) || count($value) !== 2
+                || array_diff(array_keys($value), ['source_task_uid', 'recipient_user_id']) !== []
+                || !is_string($value['source_task_uid'] ?? null)
+                || preg_match('/^[a-f0-9]{32}$/D', $value['source_task_uid']) !== 1
+                || !is_int($value['recipient_user_id'] ?? null) || $value['recipient_user_id'] < 1) {
+                throw new InvalidArgumentException('Требуются UID общей задачи и ID участника');
+            }
+            return ['source_task_uid' => $value['source_task_uid'], 'recipient_user_id' => $value['recipient_user_id']];
+        }
         if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed'], true)
             && $action === 'tasks.create_personal' && $condition === null) {
             $sourceKey = $event === 'tasks.personal_completed' ? 'source_task_uid' : 'calendar_event_uid';
@@ -337,8 +357,7 @@ final class AutomationRuleService
             ? self::unavailableComponent($catalog, $row['event_id'], $row['condition_id'], $row['action_id'])
             : 'disabled';
         $scenario = null;
-        if ($row['scenario_json'] === null
-            && ($row['action_id'] === 'tasks.create_personal' || $row['event_id'] === 'tasks.personal_completed')) {
+        if ($row['scenario_json'] === null && self::requiresScenario($row['event_id'], $row['action_id'])) {
             $reason ??= 'scenario_invalid';
         }
         if ($row['scenario_json'] !== null) {

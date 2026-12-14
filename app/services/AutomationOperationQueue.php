@@ -10,6 +10,7 @@ use Core\DatabaseManager;
 use Core\ModuleRuntimeLoader;
 use Core\ORM;
 use Core\PersonalTaskAutomationProvider;
+use Core\SharedTaskAutomationProvider;
 use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
@@ -56,7 +57,8 @@ final class AutomationOperationQueue
             ->joinTable('automation_rules', 'r', 'r.owner_user_id', 'n.recipient_user_id')
             ->whereGroup(static fn (ORM $q) => $q
                 ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'calendar.reminder_due')->where('e.source_name', '=', 'calendar'))
-                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.personal_completed')->where('e.source_name', '=', 'tasks'), or: true))
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.personal_completed')->where('e.source_name', '=', 'tasks'), or: true)
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.board_completed')->where('e.source_name', '=', 'tasks'), or: true))
             ->whereColumn('r.event_id', '=', 'e.event_name')->where('r.enabled', '=', 1)
             ->whereColumn('e.id', '>', 'r.start_after_event_id')
             // Не допускаем потомков автоматизации к постановке, даже при свободной квоте.
@@ -106,6 +108,11 @@ final class AutomationOperationQueue
                 $state = $this->executeReady($actor, (int) $candidate['id'], function (array $context) use ($actor): ?string {
                     $scenario = $context['rule']['scenario'] ?? null;
                     if ($scenario === null) return 'scenario_invalid';
+                    if ($context['rule']['action'] === 'tasks.notify_board_member') {
+                        return $this->runtime->capabilities()->require('workspace.tasks', SharedTaskAutomationProvider::class)
+                            ->notifyBoardMember($this->db, $actor, $scenario['source_task_uid'],
+                                $scenario['recipient_user_id'], $context['command_id']);
+                    }
                     $provider = $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class);
                     return match ($context['rule']['action']) {
                         'tasks.create_personal' => $provider->createAutomationTask($this->db, $actor,
@@ -149,7 +156,7 @@ final class AutomationOperationQueue
             if ($eventId !== null) {
                 $query->where('e.id', '=', $eventId);
             } else {
-                $sourceKey = $rule['event'] === 'tasks.personal_completed' ? 'source_task_uid' : 'calendar_event_uid';
+                $sourceKey = $rule['event'] === 'calendar.reminder_due' ? 'calendar_event_uid' : 'source_task_uid';
                 $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario'][$sourceKey] . '"')
                     ->orderBy('e.id', 'DESC');
             }
@@ -168,13 +175,18 @@ final class AutomationOperationQueue
             }
             $scenario = $rule['scenario'];
             try {
-                $provider = $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class);
-                if ($rule['action'] === 'tasks.create_personal') {
-                    if (!$provider->canCreateAutomationTask($this->db, $actor)) {
-                        return self::previewResult('target_quota_exceeded', $event);
-                    }
+                if ($rule['action'] === 'tasks.notify_board_member') {
+                    $this->runtime->capabilities()->require('workspace.tasks', SharedTaskAutomationProvider::class)
+                        ->assertBoardNotificationTarget($this->db, $actor, $scenario['source_task_uid'], $scenario['recipient_user_id'], false);
                 } else {
-                    $provider->assertAutomationTarget($this->db, $actor, $scenario['task_uid'], $scenario['expected_version'], false);
+                    $provider = $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class);
+                    if ($rule['action'] === 'tasks.create_personal') {
+                        if (!$provider->canCreateAutomationTask($this->db, $actor)) {
+                            return self::previewResult('target_quota_exceeded', $event);
+                        }
+                    } else {
+                        $provider->assertAutomationTarget($this->db, $actor, $scenario['task_uid'], $scenario['expected_version'], false);
+                    }
                 }
             } catch (DomainException $error) {
                 return self::previewResult(match ($error->getCode()) {
@@ -294,8 +306,16 @@ final class AutomationOperationQueue
                     ->whereColumn('r.id', '=', 'o.rule_id')->where('r.owner_user_id', '=', $actor))
                 ->firstRowForUpdate();
             if ($row === null) return 'skipped';
-            $rule = ORM::fromTable($this->db, 'automation_rules', 'r', 'r.event_id', 'r.condition_id', 'r.action_id')
+            $rule = ORM::fromTable($this->db, 'automation_rules', 'r', 'r.event_id', 'r.condition_id', 'r.action_id', 'r.scenario_json')
                 ->where('r.id', '=', $row['rule_id'])->where('r.owner_user_id', '=', $actor)->firstRowForUpdate();
+            // До первого снимка RBAC удерживаем также аккаунт и полномочия адресата.
+            if (($rule['action_id'] ?? null) === 'tasks.notify_board_member') {
+                $recipient = json_decode((string) $rule['scenario_json'], true)['recipient_user_id'] ?? null;
+                if (is_int($recipient) && $recipient > 0) {
+                    $this->accounts->lockAccounts([$recipient], false);
+                    (new PermissionService($this->db))->lockGrantsForUser($recipient);
+                }
+            }
             $context = $rule === null ? 'rule_unavailable' : ($this->enabledModules($rule, true)
                 ? $this->authorizedContext($actor, $row, true) : 'module_unavailable');
             if (is_string($context)) {
@@ -366,7 +386,7 @@ final class AutomationOperationQueue
         if (!is_array($payload)) return 'invalid_event';
         if (array_key_exists(self::ORIGIN_KEY, $payload)) return 'cycle_blocked';
         if (isset($rule['scenario'])) {
-            $taskSource = $rule['event'] === 'tasks.personal_completed';
+            $taskSource = in_array($rule['event'], ['tasks.personal_completed', 'tasks.board_completed'], true);
             $payloadKey = $taskSource ? 'task_uid' : 'event_uid';
             $sourceKey = $taskSource ? 'source_task_uid' : 'calendar_event_uid';
             if (($payload[$payloadKey] ?? null) !== $rule['scenario'][$sourceKey]) return 'source_mismatch';

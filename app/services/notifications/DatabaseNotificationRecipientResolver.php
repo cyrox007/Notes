@@ -78,6 +78,27 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
         $payload = is_array($payload) ? $payload : [];
         $uid = $payload['task_uid'] ?? null;
         switch ($event) {
+            case 'tasks.board_completed':
+                $version = $payload['task_version'] ?? null;
+                $completedAt = $payload['completed_at'] ?? null;
+                if ($source !== 'tasks' || (int) ($job['event_version'] ?? 0) !== 1
+                    || !is_string($uid) || preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1
+                    || !is_int($version) || $version < 1 || !is_string($completedAt)) return false;
+                return $this->db->fetchValue(
+                    "SELECT 1 FROM task_board_items i JOIN task_boards b ON b.id=i.board_id
+                     WHERE i.uid=:uid AND b.owner_user_id=:user AND b.is_archived=0
+                       AND i.is_deleted=0 AND i.archived_at IS NULL AND i.status='completed'
+                       AND i.version>=:version AND i.completed_at=:completed LIMIT 1" . ($lockCalendar ? ' FOR UPDATE' : ''),
+                    [':uid' => $uid, ':user' => $userId, ':version' => $version, ':completed' => $completedAt]
+                ) !== null;
+            case 'tasks.board_completion_notice':
+                if ($source !== 'tasks' || !is_string($uid) || preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1) return false;
+                return $this->db->fetchValue(
+                    "SELECT 1 FROM task_board_items i JOIN task_boards b ON b.id=i.board_id
+                     JOIN task_board_members m ON m.board_id=b.id AND m.user_id=:user
+                     WHERE i.uid=:uid AND i.is_deleted=0 AND i.archived_at IS NULL AND b.is_archived=0 LIMIT 1",
+                    [':uid' => $uid, ':user' => $userId]
+                ) !== null;
             case 'tasks.personal_completed':
                 $version = $payload['task_version'] ?? null;
                 $completedAt = $payload['completed_at'] ?? null;

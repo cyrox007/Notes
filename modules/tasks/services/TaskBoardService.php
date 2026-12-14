@@ -676,6 +676,55 @@ final class TaskBoardService
                     ->where('participant.account_status', '=', 'active')), or: true);
     }
 
+    /** Правило настраивает владелец, адресат — другой явный участник доски. */
+    public function automationNotificationTarget(int $actor, string $uid, int $recipient, bool $lock = true): array
+    {
+        if (!$this->db->inTransaction()) {
+            throw new \LogicException('Проверка участника требует транзакции или снимка');
+        }
+        if ($recipient === $actor) {
+            throw new DomainException('Укажите другого участника доски', 404);
+        }
+        $permissions = new \App\Services\PermissionService($this->db);
+        $permissions->requirePermission($actor, 'tasks.use');
+        $task = $this->db->fetchOne(
+            "SELECT i.status,b.uid AS board_uid FROM task_board_items i
+             JOIN task_boards b ON b.id=i.board_id
+             JOIN task_board_members m ON m.board_id=b.id AND m.user_id=:recipient
+             JOIN users u ON u.id=m.user_id AND u.is_active=1 AND u.account_status='active'
+             WHERE i.uid=:uid AND b.owner_user_id=:owner AND b.is_archived=0
+               AND i.is_deleted=0 AND i.archived_at IS NULL LIMIT 1" . ($lock ? ' FOR UPDATE' : ''),
+            [':recipient' => $recipient, ':uid' => $uid, ':owner' => $actor]
+        );
+        if ($task === null || !$permissions->hasPermission($recipient, 'tasks.use')) {
+            throw new DomainException('Общая задача или участник недоступны', 404);
+        }
+        return $task;
+    }
+
+    public function notifyAutomationMember(int $actor, string $uid, int $recipient, string $commandId): ?string
+    {
+        try {
+            $task = $this->automationNotificationTarget($actor, $uid, $recipient);
+        } catch (DomainException $error) {
+            if (in_array($error->getCode(), [401, 403, 404], true)) return 'target_unavailable';
+            throw $error;
+        }
+        if ($task['status'] !== 'completed') return 'target_unavailable';
+
+        // Не помещаем название и описание задачи в сохраняемое уведомление.
+        // Открытие цели проходит обычную проверку доступа к доске.
+        $event = new NotificationEvent(
+            'tasks.board_completion_notice', 1, 'tasks.board_completion_notice:' . $commandId,
+            'tasks', 'tasks.automation', NotificationEvent::IMPORTANCE_NORMAL,
+            'Общая задача завершена', 'Откройте задачу, чтобы ознакомиться с результатом.', [$recipient],
+            ['task_uid' => $uid, 'board_uid' => $task['board_uid']],
+            '/tasks/boards?board=' . rawurlencode($task['board_uid']) . '&task=' . rawurlencode($uid)
+        );
+        (new NotificationService(new DatabaseNotificationStore($this->db)))->publish($event);
+        return null;
+    }
+
     /** @param array<string,mixed> $task already authorized by taskForUser() */
     public function sharedTaskRoleSnapshot(int $actorId, array $task): array
     {

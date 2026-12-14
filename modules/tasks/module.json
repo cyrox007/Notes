@@ -19,11 +19,15 @@
     "workspace.tasks.shared-task-roles"
   ],
   "automation": {
-    "events": [{"name": "personal_completed", "permission": "tasks.use"}],
+    "events": [
+      {"name": "board_completed", "permission": "tasks.use"},
+      {"name": "personal_completed", "permission": "tasks.use"}
+    ],
     "conditions": [{"name": "status_is", "permission": "tasks.use"}],
     "actions": [
       {"name": "complete_personal", "permission": "tasks.use"},
-      {"name": "create_personal", "permission": "tasks.use"}
+      {"name": "create_personal", "permission": "tasks.use"},
+      {"name": "notify_board_member", "permission": "tasks.use"}
     ]
   },
   "package": {
