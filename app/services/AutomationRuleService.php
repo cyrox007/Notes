@@ -138,7 +138,7 @@ final class AutomationRuleService
 
         $scenario = array_key_exists('scenario', $input) ? self::parseScenario($input['scenario'], $event, $condition, $action) : null;
 
-        if ($action === 'tasks.create_personal' && $scenario === null) {
+        if (($action === 'tasks.create_personal' || $event === 'tasks.personal_completed') && $scenario === null) {
             throw new InvalidArgumentException('Для создания задачи требуется явный шаблон');
         }
 
@@ -149,8 +149,13 @@ final class AutomationRuleService
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
             if ($scenario !== null) {
-                $this->runtime->capabilities()->require('workspace.calendar', CalendarAutomationSourceProvider::class)
-                    ->assertAutomationSource($this->db, $actor, $scenario['calendar_event_uid']);
+                if ($event === 'tasks.personal_completed') {
+                    $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class)
+                        ->assertCompletionSource($this->db, $actor, $scenario['source_task_uid']);
+                } else {
+                    $this->runtime->capabilities()->require('workspace.calendar', CalendarAutomationSourceProvider::class)
+                        ->assertAutomationSource($this->db, $actor, $scenario['calendar_event_uid']);
+                }
                 if ($action === 'tasks.complete_personal') {
                     $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class)
                         ->assertAutomationTarget($this->db, $actor, $scenario['task_uid'], $scenario['expected_version']);
@@ -220,6 +225,24 @@ final class AutomationRuleService
         return self::publicOperationReason($reason) ?? 'rule_unavailable';
     }
 
+    /** Публикуем завершение только для явно настроенного личного источника. */
+    public function hasTaskCompletionRule(int $actor, string $uid): bool
+    {
+        $rows = $this->owned($actor)->where('rule.enabled', '=', 1)
+            ->where('rule.event_id', '=', 'tasks.personal_completed')
+            ->where('rule.action_id', '=', 'tasks.create_personal')->rows();
+        foreach ($rows as $row) {
+            try {
+                $scenario = self::parseScenario(json_decode((string) $row['scenario_json'], true),
+                    $row['event_id'], $row['condition_id'], $row['action_id']);
+            } catch (InvalidArgumentException) {
+                continue;
+            }
+            if ($scenario['source_task_uid'] === $uid) return true;
+        }
+        return false;
+    }
+
     private function catalog(int $actor): array
     {
         return $this->runtime->automationCatalog($this->permissions->permissionsForUser($actor));
@@ -251,13 +274,16 @@ final class AutomationRuleService
     /** Только явно разрешённые сценарии, без произвольных параметров и условий. */
     private static function parseScenario(mixed $value, string $event, ?string $condition, string $action): array
     {
-        if ($event === 'calendar.reminder_due' && $action === 'tasks.create_personal' && $condition === null) {
+        if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed'], true)
+            && $action === 'tasks.create_personal' && $condition === null) {
+            $sourceKey = $event === 'tasks.personal_completed' ? 'source_task_uid' : 'calendar_event_uid';
+            $pattern = $event === 'tasks.personal_completed' ? '/^[a-f0-9]{32}$/D' : '/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D';
             if (!is_array($value) || count($value) !== 2
-                || array_diff(array_keys($value), ['calendar_event_uid', 'task_template']) !== []
-                || !is_string($value['calendar_event_uid'] ?? null)
-                || preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $value['calendar_event_uid']) !== 1
+                || array_diff(array_keys($value), [$sourceKey, 'task_template']) !== []
+                || !is_string($value[$sourceKey] ?? null)
+                || preg_match($pattern, $value[$sourceKey]) !== 1
                 || !is_array($value['task_template'] ?? null)) {
-                throw new InvalidArgumentException('Для создания задачи нужны UID события и шаблон');
+                throw new InvalidArgumentException('Для создания задачи нужны UID источника и шаблон');
             }
             $template = $value['task_template'];
             $title = $template['title'] ?? null;
@@ -269,7 +295,7 @@ final class AutomationRuleService
                 || !is_string($priority) || !in_array($priority, ['low', 'medium', 'high', 'urgent'], true)) {
                 throw new InvalidArgumentException('Некорректный шаблон личной задачи');
             }
-            return ['calendar_event_uid' => $value['calendar_event_uid'], 'task_template' => [
+            return [$sourceKey => $value[$sourceKey], 'task_template' => [
                 'title' => $title, 'description' => $description, 'priority' => $priority,
             ]];
         }
@@ -311,7 +337,8 @@ final class AutomationRuleService
             ? self::unavailableComponent($catalog, $row['event_id'], $row['condition_id'], $row['action_id'])
             : 'disabled';
         $scenario = null;
-        if ($row['scenario_json'] === null && $row['action_id'] === 'tasks.create_personal') {
+        if ($row['scenario_json'] === null
+            && ($row['action_id'] === 'tasks.create_personal' || $row['event_id'] === 'tasks.personal_completed')) {
             $reason ??= 'scenario_invalid';
         }
         if ($row['scenario_json'] !== null) {

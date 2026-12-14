@@ -78,6 +78,18 @@ final class DatabaseNotificationRecipientResolver implements NotificationRecipie
         $payload = is_array($payload) ? $payload : [];
         $uid = $payload['task_uid'] ?? null;
         switch ($event) {
+            case 'tasks.personal_completed':
+                $version = $payload['task_version'] ?? null;
+                $completedAt = $payload['completed_at'] ?? null;
+                if ($source !== 'tasks' || (int) ($job['event_version'] ?? 0) !== 1
+                    || !is_string($uid) || preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1
+                    || !is_int($version) || $version < 1 || !is_string($completedAt)) return false;
+                return $this->db->fetchValue(
+                    "SELECT 1 FROM tasks WHERE uid=:uid AND user_id=:user
+                       AND is_deleted=0 AND archived_at IS NULL AND status='completed'
+                       AND version>=:version AND completed_at=:completed LIMIT 1" . ($lockCalendar ? ' FOR UPDATE' : ''),
+                    [':uid' => $uid, ':user' => $userId, ':version' => $version, ':completed' => $completedAt]
+                ) !== null;
             case 'tasks.morning_digest':
                 // Согласие на сводку независимо от подписки на канал и интервала повторов.
                 return $source === 'tasks' && $this->db->fetchValue(

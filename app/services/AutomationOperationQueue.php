@@ -54,7 +54,9 @@ final class AutomationOperationQueue
             'e.idempotency_key AS event_key', 'r.id AS rule_id', 'r.owner_user_id')
             ->joinTable('notifications', 'n', 'n.event_id', 'e.id')
             ->joinTable('automation_rules', 'r', 'r.owner_user_id', 'n.recipient_user_id')
-            ->where('e.event_name', '=', 'calendar.reminder_due')->where('e.source_name', '=', 'calendar')
+            ->whereGroup(static fn (ORM $q) => $q
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'calendar.reminder_due')->where('e.source_name', '=', 'calendar'))
+                ->whereGroup(static fn (ORM $s) => $s->where('e.event_name', '=', 'tasks.personal_completed')->where('e.source_name', '=', 'tasks'), or: true))
             ->whereColumn('r.event_id', '=', 'e.event_name')->where('r.enabled', '=', 1)
             ->whereColumn('e.id', '>', 'r.start_after_event_id')
             // Не допускаем потомков автоматизации к постановке, даже при свободной квоте.
@@ -143,11 +145,12 @@ final class AutomationOperationQueue
             if ($stored === null) return self::previewResult('rule_unavailable');
             if (!$this->enabledModules($stored, false)) return self::previewResult('module_unavailable');
 
-            $query = $this->sourceQuery($actor, $rule['event'])->where('e.source_name', '=', 'calendar');
+            $query = $this->sourceQuery($actor, $rule['event']);
             if ($eventId !== null) {
                 $query->where('e.id', '=', $eventId);
             } else {
-                $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario']['calendar_event_uid'] . '"')
+                $sourceKey = $rule['event'] === 'tasks.personal_completed' ? 'source_task_uid' : 'calendar_event_uid';
+                $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario'][$sourceKey] . '"')
                     ->orderBy('e.id', 'DESC');
             }
             $event = $query->firstRow();
@@ -351,7 +354,8 @@ final class AutomationOperationQueue
         return ORM::fromTable($this->db, 'notification_events', 'e', 'e.id', 'e.idempotency_key', 'e.occurred_at',
             'e.event_name', 'e.event_version', 'e.source_name', 'e.payload_json', 'n.recipient_user_id')
             ->joinTable('notifications', 'n', 'n.event_id', 'e.id')
-            ->where('e.event_name', '=', $eventName)->where('n.recipient_user_id', '=', $actor);
+            ->where('e.event_name', '=', $eventName)->where('e.source_name', '=', explode('.', $eventName, 2)[0])
+            ->where('n.recipient_user_id', '=', $actor);
     }
 
     private function sourceReason(array $rule, ?array $event, bool $lockSource = false): ?string
@@ -361,8 +365,11 @@ final class AutomationOperationQueue
         // Только корневые события; потомок любого правила не начинает новую цепочку.
         if (!is_array($payload)) return 'invalid_event';
         if (array_key_exists(self::ORIGIN_KEY, $payload)) return 'cycle_blocked';
-        if (isset($rule['scenario']) && ($payload['event_uid'] ?? null) !== $rule['scenario']['calendar_event_uid']) {
-            return 'source_mismatch';
+        if (isset($rule['scenario'])) {
+            $taskSource = $rule['event'] === 'tasks.personal_completed';
+            $payloadKey = $taskSource ? 'task_uid' : 'event_uid';
+            $sourceKey = $taskSource ? 'source_task_uid' : 'calendar_event_uid';
+            if (($payload[$payloadKey] ?? null) !== $rule['scenario'][$sourceKey]) return 'source_mismatch';
         }
         return $this->recipients->canDeliver($event, $lockSource) ? null : 'source_unavailable';
     }

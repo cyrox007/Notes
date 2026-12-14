@@ -5,6 +5,11 @@ declare(strict_types=1);
 namespace App\Services\Tasks;
 
 use Core\MutationCommandStore;
+use Core\ModuleRuntimeLoader;
+use App\Services\AutomationRuleService;
+use App\Services\Notifications\DatabaseNotificationStore;
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
 use App\Services\PermissionService;
 use DomainException;
 use InvalidArgumentException;
@@ -83,6 +88,19 @@ final class TaskVersionMutationService
         return $this->db->retryRolledBackWrite(fn (): array => $this->mutateOwnedAttempt(
             $userId, $taskUid, $expectedVersion, $commandId, $action, $normalized, $requestHash
         ));
+    }
+
+    /** Источник будущего завершения должен быть личным и доступным. */
+    public function assertCompletionSource(int $actor, string $uid): void
+    {
+        if (!$this->db->inTransaction()) {
+            throw new RuntimeException('Источник автоматизации требует общую транзакцию');
+        }
+        (new PermissionService($this->db))->requirePermission($actor, 'tasks.use');
+        $task = $this->lockTask($actor, $uid);
+        if ($task === null || (int) $task['is_deleted'] !== 0 || $task['archived_at'] !== null) {
+            throw new DomainException('Личный источник не найден или недоступен', 404);
+        }
     }
 
     /** Проверка явной цели при сохранении; та же блокировка используется при выполнении. */
@@ -226,6 +244,7 @@ final class TaskVersionMutationService
                 throw new RuntimeException('Задача исчезла после изменяющей команды');
             }
             $resultVersion = (int) $current['version'];
+            $this->publishCompletion($userId, $task, $current);
             $response = [
                 'success' => true,
                 'task_uid' => $taskUid,
@@ -250,6 +269,29 @@ final class TaskVersionMutationService
             if ($ownsTransaction) $this->db->endTransaction(false);
             throw $exception;
         }
+    }
+
+    /** Событие и изменяющая команда фиксируются одной транзакцией. */
+    private function publishCompletion(int $actor, array $before, array $after): void
+    {
+        if ($before['status'] === 'completed' || $after['status'] !== 'completed'
+            || (int) $after['is_deleted'] !== 0 || $after['archived_at'] !== null
+            || $after['completed_at'] === null) return;
+
+        // Изолированный сервис без загруженной платформы не публикует события.
+        if (!class_exists(ModuleRuntimeLoader::class) || !ModuleRuntimeLoader::isBooted()) return;
+        $rules = new AutomationRuleService($this->db, ModuleRuntimeLoader::getInstance());
+        $uid = (string) $after['uid'];
+        if (!$rules->hasTaskCompletionRule($actor, $uid)) return;
+
+        $version = (int) $after['version'];
+        $event = new NotificationEvent(
+            'tasks.personal_completed', 1, 'tasks.personal_completed:' . $uid . ':v' . $version,
+            'tasks', 'tasks.automation', NotificationEvent::IMPORTANCE_LOW,
+            'Личная задача завершена', 'Зарегистрировано завершение для правила автоматизации.', [$actor],
+            ['task_uid' => $uid, 'task_version' => $version, 'completed_at' => (string) $after['completed_at']]
+        );
+        (new NotificationService(new DatabaseNotificationStore($this->db)))->publish($event);
     }
 
     /** @param array<string,mixed> $changes @return array<string,mixed> */

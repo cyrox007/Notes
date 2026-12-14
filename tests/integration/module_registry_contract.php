@@ -118,7 +118,7 @@ moduleAssert(
 );
 moduleAssert(
     $registry->get('tasks')->automation() === [
-        'events' => [],
+        'events' => ['tasks.personal_completed' => 'tasks.use'],
         'conditions' => ['tasks.status_is' => 'tasks.use'],
         'actions' => ['tasks.complete_personal' => 'tasks.use', 'tasks.create_personal' => 'tasks.use'],
     ],

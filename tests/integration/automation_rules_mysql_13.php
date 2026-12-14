@@ -842,5 +842,97 @@ $legacyHistoryId = $accounts->run([$owner], static function () use ($db, $owner,
 ruleAssert($service->history($owner, $legacyHistoryId) === ['history' => [], 'next_before' => null],
     'У старых правил отсутствующая история не реконструируется');
 
+// Событие фактического завершения личной задачи, а не повторного сохранения.
+$firstUid = str_repeat('e', 32);
+$derivedTaskUid = str_repeat('f', 32);
+$makeTask->execute([$firstUid, $peer]);
+$makeTask->execute([$derivedTaskUid, $peer]);
+$nextDefinition = ['event' => 'tasks.personal_completed', 'action' => 'tasks.create_personal', 'scenario' => [
+    'source_task_uid' => $firstUid,
+    'task_template' => ['title' => 'Следующий этап проекта'],
+]];
+$bad = $nextDefinition;
+$bad['scenario']['source_task_uid'] = $foreignUid;
+ruleReject(fn () => $service->create($peer, $bad), 404);
+ruleReject(fn () => $service->create($peer, ['event' => 'tasks.personal_completed', 'action' => 'tasks.complete_personal']), 422);
+$nextRule = $service->create($peer, $nextDefinition);
+ruleAssert($nextRule['scenario']['task_template']['priority'] === 'medium', 'Шаблон нормализован');
+ruleAssert($preview($peer, $nextRule['id'])['reason_code'] === 'source_unavailable', 'До завершения источник отсутствует');
+$mutator = new \App\Services\Tasks\TaskVersionMutationService($db);
+$completionEvents = $pdo->prepare("SELECT id,idempotency_key,payload_json FROM notification_events
+    WHERE event_name='tasks.personal_completed' AND idempotency_key LIKE ? ORDER BY id");
+$readCompletions = static function (string $uid) use ($completionEvents): array {
+    $completionEvents->execute(['tasks.personal_completed:' . $uid . ':v%']);
+    return $completionEvents->fetchAll();
+};
+$conflict = $mutator->mutateOwned($peer, $firstUid, 2, 'next-conflict-001', 'task.api.update', ['status' => 'completed']);
+ruleAssert(!$conflict['success'] && $readCompletions($firstUid) === [], 'Конфликт не публикует событие');
+$completionTrigger = $pdo->namespace->name('task_completion_publish_probe');
+$eventTable = $pdo->namespace->name('notification_events');
+$pdo->exec("CREATE TRIGGER `{$completionTrigger}` BEFORE INSERT ON `{$eventTable}` FOR EACH ROW
+    BEGIN IF NEW.event_name='tasks.personal_completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='completion publish probe'; END IF; END");
+try {
+    try {
+        $mutator->mutateOwned($peer, $firstUid, 1, 'next-finish-001', 'task.api.update', ['status' => 'completed']);
+        throw new RuntimeException('Завершение без публикации не должно фиксироваться');
+    } catch (PDOException $error) {
+        ruleAssert($error->getCode() === '45000', 'Отказ вызван публикацией события');
+    }
+    ruleAssert(!$db->inTransaction() && $readCompletions($firstUid) === []
+        && $pdo->query("SELECT status FROM tasks WHERE uid='$firstUid'")->fetchColumn() === 'pending'
+        && (int) $pdo->query("SELECT version FROM tasks WHERE uid='$firstUid'")->fetchColumn() === 1,
+        'Отказ публикации откатывает переход и позволяет повторить команду');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$completionTrigger}`");
+}
+$finish = $mutator->mutateOwned($peer, $firstUid, 1, 'next-finish-001', 'task.api.update', ['status' => 'completed']);
+ruleAssert($finish['success'], 'Выбранная задача завершена штатной командой');
+$completion = $readCompletions($firstUid);
+ruleAssert(count($completion) === 1 && $completion[0]['idempotency_key'] === 'tasks.personal_completed:' . $firstUid . ':v2',
+    'Событие имеет стабильный ключ перехода');
+$delivery = $pdo->prepare('SELECT COUNT(*) FROM notification_delivery_jobs j JOIN notifications n ON n.id=j.notification_id WHERE n.event_id=?');
+$delivery->execute([(int) $completion[0]['id']]);
+ruleAssert((int) $delivery->fetchColumn() === 0, 'Служебное событие не создаёт внешнюю доставку');
+$mutator->mutateOwned($peer, $firstUid, 1, 'next-finish-001', 'task.api.update', ['status' => 'completed']);
+$mutator->mutateOwned($peer, $firstUid, 2, 'next-finish-002', 'task.api.update', ['status' => 'completed']);
+ruleAssert($readCompletions($firstUid) === $completion, 'Повтор команды и сохранение completed не создают событие');
+ruleAssert($preview($peer, $nextRule['id'])['would_execute'], 'Прогноз использует завершение исходной задачи');
+$queue->run(20, $createAt);
+ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 1, 'Выполнено одно действие следующего этапа');
+$nextRows = $pdo->prepare("SELECT user_id,status,version FROM tasks WHERE title='Следующий этап проекта'");
+$nextRows->execute();
+$nextTasks = $nextRows->fetchAll();
+ruleAssert(count($nextTasks) === 1 && (int) $nextTasks[0]['user_id'] === $peer
+    && $nextTasks[0]['status'] === 'pending' && (int) $nextTasks[0]['version'] === 1, 'Следующая задача принадлежит владельцу правила');
+$queue->run(20, $createAt);
+ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 0, 'Повтор прохода не создаёт дубликат');
+$nextRows->execute();
+ruleAssert($nextRows->fetchAll() === $nextTasks, 'Количество созданных задач не меняется');
+$service->disable($peer, $nextRule['id']);
+
+// Завершение, вызванное другим правилом, не запускает цепочку.
+$nextDefinition['scenario']['source_task_uid'] = $derivedTaskUid;
+$derivedRule = $service->create($peer, $nextDefinition);
+$derivedReminder = $publishReminder(411, $peer, false);
+$derivedConfig = $configured;
+$derivedConfig['scenario'] = [
+    'calendar_event_uid' => $derivedReminder->payload['event_uid'],
+    'task_uid' => $derivedTaskUid, 'expected_version' => 1,
+];
+$derivedCalendarRule = $service->create($peer, $derivedConfig);
+$publisher->publish($derivedReminder);
+$queue->run(20, $createAt);
+ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 1, 'Календарное правило завершило источник');
+$derivedEvents = $readCompletions($derivedTaskUid);
+ruleAssert(count($derivedEvents) === 1 && isset(json_decode($derivedEvents[0]['payload_json'], true)[\App\Services\AutomationOperationQueue::ORIGIN_KEY]),
+    'Событие завершения автоматически помечено производным');
+ruleAssert($preview($peer, $derivedRule['id'])['reason_code'] === 'cycle_blocked', 'Прогноз не допускает производное событие');
+$queue->run(20, $createAt);
+ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 0, 'Производное событие не запускает следующее правило');
+$nextRows->execute();
+ruleAssert($nextRows->fetchAll() === $nextTasks, 'Цепочка не создала дополнительных задач');
+$service->disable($peer, $derivedRule['id']);
+$service->disable($peer, $derivedCalendarRule['id']);
+
 echo "Адресный отзыв Tasks штатным Admin при сохранении доступа Calendar: пройден (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";

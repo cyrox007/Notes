@@ -10,6 +10,9 @@ interface PersonalTaskAutomationProvider
     /** $lock=false — только проверка в неизменяемом снимке. */
     public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, bool $lock = true): void;
 
+    /** Проверка личного источника будущего завершения при настройке правила. */
+    public function assertCompletionSource(DatabaseManager $db, int $actor, string $uid): void;
+
     /** Проверяет право и квоту в транзакции или неизменяемом снимке. */
     public function canCreateAutomationTask(DatabaseManager $db, int $actor): bool;
 
