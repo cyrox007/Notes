@@ -1970,7 +1970,9 @@ try {
     const journal = page.getByRole('dialog', { name: 'Журнал автоматизации' });
     await journal.getByText('У вас пока нет личных правил.', { exact: true }).waitFor();
     await page.keyboard.press('Escape');
-    await journal.waitFor({ state: 'detached' });
+    // During the closing animation the inert dialog is already absent from
+    // role selectors, but the close handler has not yet restored focus.
+    await page.locator('dialog.profile-automation-journal').waitFor({ state: 'detached' });
     assert.equal(await journalTrigger.evaluate(el => el === document.activeElement), true);
     assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads],
         'Журнал личных операций не должен заменять страницу');
