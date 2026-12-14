@@ -118,6 +118,9 @@ pageScope.listen(document, 'click', (event) => {
     const operations = dialog.querySelector('[data-journal-operations]');
     const preview = dialog.querySelector('[data-journal-preview]');
     const previewStatus = dialog.querySelector('[data-journal-preview-status]');
+    const historyMore = dialog.querySelector('[data-journal-history-more]');
+    const historyStatus = dialog.querySelector('[data-journal-history-status]');
+    const history = dialog.querySelector('[data-journal-history]');
     const more = dialog.querySelector('[data-journal-more]');
     const life = new AbortController();
     const api = '/api/automation/rules';
@@ -153,6 +156,8 @@ pageScope.listen(document, 'click', (event) => {
     let operationCursor = null;
     let operationRequest = null;
     let previewRequest = null;
+    let historyRequest = null;
+    let historyCursor = null;
     let rulesLoading = false;
 
     async function read(path, cursor, signal) {
@@ -234,6 +239,46 @@ pageScope.listen(document, 'click', (event) => {
         }
     }
 
+    async function loadHistory() {
+        if (!rule.value || historyRequest) return;
+        const request = new AbortController();
+        historyRequest = request;
+        historyMore.setAttribute('aria-disabled', 'true');
+        historyStatus.textContent = 'Загрузка истории…';
+        try {
+            const data = await read(api + '/' + encodeURIComponent(rule.value) + '/history', historyCursor, request.signal);
+            if (request.signal.aborted) return;
+            for (const item of data.history) {
+                const label = item.change === 'created' ? 'Правило создано'
+                    : item.change === 'disabled' ? 'Правило отключено' : null;
+                if (label === null) continue;
+                const row = document.createElement('li');
+                // Аудит хранит время сервера, не присваиваем ему неизвестный часовой пояс.
+                const stamp = typeof item.occurred_at === 'string'
+                    && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/.test(item.occurred_at)
+                    ? item.occurred_at.slice(0, 19) + ' (время сервера)' : 'Время не указано';
+                row.textContent = label + ' · ' + stamp;
+                history.append(row);
+            }
+            historyCursor = data.next_before;
+            historyStatus.textContent = history.children.length
+                ? 'Показано изменений: ' + history.children.length : 'Сохранённых изменений нет.';
+            if (historyCursor === null && document.activeElement === historyMore) rule.focus();
+            historyMore.hidden = historyCursor === null;
+            historyMore.textContent = 'Более ранние изменения';
+        } catch (error) {
+            if (request.signal.aborted) return;
+            historyStatus.textContent = error.message;
+            historyMore.hidden = false;
+            historyMore.textContent = 'Повторить загрузку истории';
+        } finally {
+            if (historyRequest === request) {
+                historyRequest = null;
+                historyMore.removeAttribute('aria-disabled');
+            }
+        }
+    }
+
     async function runPreview() {
         if (!rule.value || previewRequest) return;
         const request = new AbortController();
@@ -262,17 +307,27 @@ pageScope.listen(document, 'click', (event) => {
     }
 
     const dismiss = () => window.wspace.modalMotion.closeDialog(dialog);
-    const abort = () => { life.abort(); operationRequest?.abort(); previewRequest?.abort(); };
+    const abort = () => { life.abort(); operationRequest?.abort(); previewRequest?.abort(); historyRequest?.abort(); };
     pageScope.onDispose(abort);
     close.addEventListener('click', dismiss);
     dialog.addEventListener('close', () => { abort(); dialog.remove(); trigger.focus(); });
     rulesMore.addEventListener('click', loadRules);
     more.addEventListener('click', loadOperations);
     preview.addEventListener('click', runPreview);
+    historyMore.addEventListener('click', loadHistory);
     rule.addEventListener('change', () => {
         operationRequest?.abort();
         previewRequest?.abort();
         previewRequest = null;
+        historyRequest?.abort();
+        historyRequest = null;
+        historyCursor = null;
+        history.replaceChildren();
+        historyStatus.textContent = '';
+        historyMore.textContent = 'Показать историю';
+        historyMore.hidden = false;
+        historyMore.removeAttribute('aria-disabled');
+        historyMore.disabled = !rule.value;
         preview.disabled = !rule.value;
         previewStatus.textContent = '';
         operationRequest = null;

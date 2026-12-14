@@ -75,6 +75,7 @@ $owner = $ids['owner'];
 $other = $ids['other'];
 $rule = $service->create($owner, $definition);
 $id = $rule['id'];
+$historyRuleId = $id;
 ruleAssert($rule['owner_user_id'] === $owner && $rule['scope'] === 'personal' && $rule['valid'], 'Owner and scope are server-bound');
 ruleAssert(array_key_exists('invalid_reason', $rule) && $rule['invalid_reason'] === null, 'Доступное правило не имеет причины недоступности');
 ruleAssert($service->check($owner, $id) === $rule, 'Validation must read the stored rule without executing it');
@@ -89,6 +90,36 @@ ruleReject(fn () => $service->create($ids['narrow'], $definition), 403);
 ruleReject(fn () => $service->listing($ids['blocked']), 401);
 ruleReject(fn () => $service->create(0, $definition), 401);
 ruleAssert($service->check($owner, $id)['enabled'], 'Rejected operations must not change the original rule');
+$createdHistory = $service->history($owner, $id);
+ruleAssert(count($createdHistory['history']) === 1 && $createdHistory['next_before'] === null
+    && $createdHistory['history'][0]['change'] === 'created'
+    && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/D', $createdHistory['history'][0]['occurred_at']) === 1
+    && array_keys($createdHistory['history'][0]) === ['id', 'change', 'occurred_at'],
+    'История создания содержит только разрешённые поля');
+ruleReject(fn () => $service->history($other, $id), 404);
+ruleReject(fn () => $service->history($ids['blocked'], $id), 401);
+ruleReject(fn () => $service->history($owner, $id, 0), 422);
+$historyTrigger = $pdo->namespace->name('automation_history_probe');
+$auditTable = $pdo->namespace->name('user_action_log');
+$pdo->exec("CREATE TRIGGER `{$historyTrigger}` BEFORE INSERT ON `{$auditTable}` FOR EACH ROW
+    BEGIN IF NEW.action IN ('automation.rule.created','automation.rule.disabled') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='history probe';
+    END IF; END");
+try {
+    foreach ([fn () => $service->create($owner, $definition), fn () => $service->disable($owner, $id)] as $mutation) {
+        try {
+            $mutation();
+            throw new RuntimeException('Изменение без аудита не должно фиксироваться');
+        } catch (PDOException $error) {
+            ruleAssert($error->getCode() === '45000', 'Отказ вызван записью аудита');
+        }
+    }
+    ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM automation_rules')->fetchColumn() === 1
+        && $service->check($owner, $id)['enabled'] && $service->history($owner, $id) === $createdHistory
+        && !$db->inTransaction(), 'Создание и отключение откатываются при отказе аудита');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$historyTrigger}`");
+}
 
 // Историческая запись после удаления условия из реестра: создать её через API уже нельзя.
 $accounts = new \App\Services\AccountStateTransaction($db);
@@ -123,8 +154,16 @@ $disabled = $service->disable($owner, $id);
 ruleAssert(!$disabled['enabled'] && !$disabled['valid'] && $disabled['invalid_reason'] === 'disabled'
     && $service->disable($owner, $id) === $disabled,
     'Owner can stop a now-invalid rule; repeat is harmless');
+ruleAssert(array_column($service->history($owner, $id)['history'], 'change') === ['disabled', 'created'],
+    'История личного правила доступна и при отозванном праве на модуль');
 $role->execute([$owner, 'user']);
 ruleAssert(!$service->check($owner, $id)['valid'], 'Returning permissions does not reactivate the rule');
+$changed = $service->history($owner, $id);
+ruleAssert(array_column($changed['history'], 'change') === ['disabled', 'created']
+    && $changed['history'][1] === $createdHistory['history'][0],
+    'Повторное отключение не создаёт дубль, история доступна после отзыва прав');
+ruleAssert($service->history($owner, $id, (int) $changed['history'][0]['id'])['history'] === $createdHistory['history'],
+    'Курсор исключает уже прочитанную запись');
 
 for ($i = 0; $i < 50; $i++) {
     $service->create($owner, array_replace($definition, ['condition' => null]));
@@ -198,6 +237,22 @@ try {
     throw new RuntimeException('Чужой журнал доступен');
 } catch (DomainException $error) {
     ruleAssert($error->getCode() === 404, 'Чужой журнал не существует для пользователя');
+}
+$queueBeforeDisable = $service->operations($other, $queueRule['id']);
+$pdo->exec("CREATE TRIGGER `{$historyTrigger}` BEFORE INSERT ON `{$auditTable}` FOR EACH ROW
+    BEGIN IF NEW.action='automation.rule.disabled' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='history probe'; END IF; END");
+try {
+    try {
+        $service->disable($other, $queueRule['id']);
+        throw new RuntimeException('Отключение без аудита');
+    } catch (PDOException $error) {
+        ruleAssert($error->getCode() === '45000', 'Отказ аудита отключения');
+    }
+    ruleAssert($service->check($other, $queueRule['id'])['enabled']
+        && $service->operations($other, $queueRule['id']) === $queueBeforeDisable,
+        'Отмена операций откатывается вместе с правилом');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$historyTrigger}`");
 }
 $service->disable($other, $queueRule['id']);
 ruleAssert(array_column($service->operations($other, $queueRule['id'])['operations'], 'state') === ['cancelled', 'cancelled'],
@@ -499,7 +554,7 @@ $legacy = $service->create($peer, $definition);
 $previewSnapshot = static function () use ($pdo): array {
     $snapshot = [];
     foreach (['tasks', 'automation_rules', 'automation_operations', 'mutation_commands',
-        'notification_events', 'notifications', 'calendar_events', 'calendar_reminders'] as $tableName) {
+        'notification_events', 'notifications', 'calendar_events', 'calendar_reminders', 'user_action_log'] as $tableName) {
         $snapshot[$tableName] = $pdo->query('SELECT * FROM ' . $tableName . ' ORDER BY id')->fetchAll();
     }
     return $snapshot;
@@ -684,6 +739,31 @@ $tail = $service->operations($other, $queueRule['id'], (int) $page['next_before'
 ruleAssert(count($tail['operations']) === 3 && $tail['next_before'] === null
     && array_intersect(array_column($page['operations'], 'id'), array_column($tail['operations'], 'id')) === [],
     'Следующая страница не повторяет операции');
+
+// Изолированная проверка пагинации и фильтров старого аудита, не создающая новые правила.
+$audit = new \Core\UserActionLog($db);
+$audit->record($other, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => $historyRuleId]);
+$audit->record($owner, 'http.automation_rule_disable', 'core', 'http', 'success', 200, ['rule_id' => $historyRuleId]);
+$audit->record($owner, 'automation.rule.created', 'core', 'system', 'failure', null, ['rule_id' => $historyRuleId]);
+$audit->record($owner, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => (int) ($historyRuleId . '0')]);
+ruleAssert($service->history($owner, $historyRuleId) === $changed, 'Фильтры исключают чужой, HTTP, неуспешный и соседний аудит');
+for ($i = 0; $i < 51; ++$i) {
+    $audit->record($owner, 'automation.rule.created', 'core', 'system', 'success', null, ['rule_id' => $historyRuleId]);
+}
+$historyPage = $service->history($owner, $historyRuleId);
+$historyTail = $service->history($owner, $historyRuleId, (int) $historyPage['next_before']);
+ruleAssert(count($historyPage['history']) === 50 && count($historyTail['history']) === 3
+    && $historyTail['next_before'] === null && array_intersect(array_column($historyPage['history'], 'id'),
+        array_column($historyTail['history'], 'id')) === [], 'История имеет устойчивую пагинацию по ID');
+
+// Правило из прежней версии без аудита не получает вымышленную историю.
+\Core\ORM::insertRow($db, 'automation_rules', [
+    'owner_user_id' => $owner, 'event_id' => $definition['event'], 'action_id' => $definition['action'],
+    'enabled' => 0,
+]);
+$legacyHistoryId = (int) $db->lastInsertId();
+ruleAssert($service->history($owner, $legacyHistoryId) === ['history' => [], 'next_before' => null],
+    'У старых правил отсутствующая история не реконструируется');
 
 echo "Адресный отзыв Tasks штатным Admin при сохранении доступа Calendar: пройден (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";

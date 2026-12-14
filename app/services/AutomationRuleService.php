@@ -7,6 +7,7 @@ namespace App\Services;
 use Core\DatabaseManager;
 use Core\ModuleRuntimeLoader;
 use Core\ORM;
+use Core\UserActionLog;
 use Core\PersonalTaskAutomationProvider;
 use Core\CalendarAutomationSourceProvider;
 use DomainException;
@@ -18,6 +19,7 @@ final class AutomationRuleService
     private const TABLE = 'automation_rules';
     private const PAGE_SIZE = 50;
     private const MAX_ENABLED_PER_OWNER = 100;
+    private const HISTORY_ACTIONS = ['automation.rule.created' => 'created', 'automation.rule.disabled' => 'disabled'];
     private const OPERATION_REASONS = [
         'rule_disabled', 'rule_unavailable', 'access_revoked', 'module_unavailable',
         'event_unavailable', 'action_unavailable', 'condition_unavailable', 'scenario_invalid',
@@ -90,6 +92,41 @@ final class AutomationRuleService
         ];
     }
 
+    /** Только фактически зафиксированные изменения личного правила, без содержимого аудита. */
+    public function history(int $actor, int $ruleId, ?int $before = null): array
+    {
+        $this->requireActive($actor);
+        $this->requiredRule($actor, $ruleId);
+        if ($before !== null && $before < 1) {
+            throw new InvalidArgumentException('Некорректный курсор истории');
+        }
+        // ORM пока не поддерживает точное сравнение JSON-поля; не используем LIKE по details.
+        $sql = "SELECT id,action,occurred_at FROM user_action_log
+            WHERE actor_id=:actor AND module_id='core' AND outcome='success'
+              AND action IN ('automation.rule.created','automation.rule.disabled')
+              AND JSON_TYPE(JSON_EXTRACT(details,'$.rule_id'))='INTEGER'
+              AND JSON_UNQUOTE(JSON_EXTRACT(details,'$.rule_id'))=:rule_id";
+        $params = [':actor' => $actor, ':rule_id' => (string) $ruleId];
+        if ($before !== null) {
+            $sql .= ' AND id < :before';
+            $params[':before'] = $before;
+        }
+        $rows = $this->db->fetchAll($sql . ' ORDER BY id DESC LIMIT ' . (self::PAGE_SIZE + 1), $params);
+        $items = array_map(static fn (array $row): array => [
+            'id' => (string) $row['id'], 'change' => self::HISTORY_ACTIONS[$row['action']],
+            'occurred_at' => $row['occurred_at'],
+        ], array_slice($rows, 0, self::PAGE_SIZE));
+        return ['history' => $items, 'next_before' => count($rows) > self::PAGE_SIZE
+            ? $items[array_key_last($items)]['id'] : null];
+    }
+
+    private function recordHistory(int $actor, int $ruleId, string $action): void
+    {
+        // record, а не emit: ошибка аудита должна откатить само изменение.
+        (new UserActionLog($this->db))->record($actor, $action, 'core', 'system',
+            'success', null, ['rule_id' => $ruleId]);
+    }
+
     public function create(int $actor, array $input): array
     {
         if (array_diff(array_keys($input), ['event', 'condition', 'action', 'scenario']) !== []) {
@@ -129,6 +166,7 @@ final class AutomationRuleService
             ];
             ORM::insertRow($this->db, self::TABLE, $fields);
             $id = (int) $this->db->lastInsertId();
+            $this->recordHistory($actor, $id, 'automation.rule.created');
             return $this->view($this->requiredRule($actor, $id), $catalog);
         });
     }
@@ -144,6 +182,7 @@ final class AutomationRuleService
                     ->whereGroup(static fn (ORM $q) => $q->where('o.state', '=', 'pending')
                         ->whereOR('o.state', '=', 'retry')->whereOR('o.state', '=', 'ready'))
                     ->updateMatchingRows(['state' => 'cancelled', 'reason_code' => 'rule_disabled']);
+                $this->recordHistory($actor, $ruleId, 'automation.rule.disabled');
                 $row['enabled'] = 0;
             }
             return $this->view($row, $this->catalog($actor));

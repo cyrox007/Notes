@@ -1982,6 +1982,18 @@ try {
     const journalRules = '**/api/automation/rules';
     const journalOperations = '**/api/automation/rules/987/operations';
     const journalPreview = '**/api/automation/rules/987/preview';
+    const journalHistory = '**/api/automation/rules/987/history*';
+    let historyReads = 0;
+    await page.route(journalHistory, route => {
+      assert.equal(route.request().method(), 'GET');
+      const before = new URL(route.request().url()).searchParams.get('before');
+      historyReads++;
+      assert.equal(before, historyReads === 1 ? null : '52');
+      return route.fulfill({ json: { status: 'ok', next_before: before === null ? '52' : null, history: [
+        { id: before === null ? '52' : '51', change: before === null ? 'disabled' : 'created',
+          occurred_at: '2026-12-14 12:00:00.123456' },
+      ] } });
+    });
     let previewCount = 0;
     await page.route(journalPreview, route => {
       assert.equal(route.request().method(), 'GET');
@@ -2037,7 +2049,17 @@ try {
       assert.match(await previewStatus.innerText(), /Данные не изменены/);
       assert.equal(previewCount, 2);
       assert.equal(await operations.count(), 9);
+      const history = reasonJournal.locator('[data-journal-history] li');
+      await reasonJournal.getByRole('button', { name: 'Показать историю', exact: true }).click();
+      await history.filter({ hasText: 'Правило отключено' }).waitFor();
+      assert.match(await history.first().innerText(), /2026-12-14 12:00:00/);
+      await reasonJournal.getByRole('button', { name: 'Более ранние изменения', exact: true }).click();
+      await history.filter({ hasText: 'Правило создано' }).waitFor();
+      assert.equal(await history.count(), 2);
+      assert.equal(historyReads, 2);
       await reasonJournal.locator('select').selectOption('');
+      assert.equal(await history.count(), 0);
+      assert.equal(await reasonJournal.getByRole('button', { name: 'Показать историю', exact: true }).isDisabled(), true);
       assert.equal(await previewButton.isDisabled(), true);
       assert.equal(await previewStatus.innerText(), '');
       await reasonJournal.getByRole('button', { name: 'Закрыть' }).click();
@@ -2047,12 +2069,18 @@ try {
       await page.unroute(journalRules);
       await page.unroute(journalOperations);
       await page.unroute(journalPreview);
+      await page.unroute(journalHistory);
     }
 
     // Реальный маршрут использует проверку владельца, а не только подменённый ответ UI.
     const unavailablePreview = await page.request.get(base + '/api/automation/rules/2147483647/preview');
     assert.equal(unavailablePreview.status(), 404);
     assert.match(unavailablePreview.headers()['cache-control'] || '', /no-store/);
+    const unavailableHistory = await page.request.get(base + '/api/automation/rules/2147483647/history');
+    assert.equal(unavailableHistory.status(), 404);
+    assert.match(unavailableHistory.headers()['cache-control'] || '', /no-store/);
+    const invalidHistory = await page.request.get(base + '/api/automation/rules/1/history?before=0');
+    assert.equal(invalidHistory.status(), 422);
     const invalidPreview = await page.request.get(base + '/api/automation/rules/1/preview?event_id=0');
     assert.equal(invalidPreview.status(), 422);
     await page.locator('.profile__edit_user-info').click();
