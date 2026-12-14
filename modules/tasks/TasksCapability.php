@@ -249,6 +249,16 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
         return (new TaskVersionMutationService($db))->completeAutomation($actor, $uid, $version, $commandId);
     }
 
+    public function canCreateAutomationTask(DatabaseManager $db, int $actor): bool
+    {
+        return (new TaskApiCreateService($db))->canCreateForAutomation($actor);
+    }
+
+    public function createAutomationTask(DatabaseManager $db, int $actor, array $template, string $commandId): ?string
+    {
+        return (new TaskApiCreateService($db))->createForAutomation($actor, $commandId, $template);
+    }
+
     private function db(): DatabaseManager
     {
         return $this->database ??= DatabaseManager::getInstance();

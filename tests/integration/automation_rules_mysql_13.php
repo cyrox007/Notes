@@ -724,6 +724,81 @@ ruleAssert($queue->runConfigured(20, $nextAt)['cancelled'] === 1
     'Отменённое напоминание получает отдельный безопасный код');
 $service->disable($peer, $sourceRule['id']);
 
+// Второе действие: создание личной задачи из явного шаблона.
+$createEvent = $publishReminder(409, $peer, false);
+$createDefinition = ['event' => 'calendar.reminder_due', 'action' => 'tasks.create_personal', 'scenario' => [
+    'calendar_event_uid' => $createEvent->payload['event_uid'],
+    'task_template' => ['title' => 'Проверить резервную копию', 'description' => 'По календарю', 'priority' => 'high'],
+]];
+ruleReject(fn () => $service->create($peer, ['event' => 'calendar.reminder_due', 'action' => 'tasks.create_personal']), 422);
+$bad = $createDefinition;
+$bad['scenario']['task_template']['owner_user_id'] = $other;
+ruleReject(fn () => $service->create($peer, $bad), 422);
+$bad = $createDefinition;
+$bad['scenario']['task_template']['title'] = ' ';
+ruleReject(fn () => $service->create($peer, $bad), 422);
+$bad = $createDefinition;
+$bad['scenario']['calendar_event_uid'] = $foreignEvent->payload['event_uid'];
+ruleReject(fn () => $service->create($peer, $bad), 404);
+ruleReject(fn () => $service->create($peer, $createDefinition + ['condition' => 'tasks.status_is']), 422);
+$createRule = $service->create($peer, $createDefinition);
+ruleAssert($createRule['scenario'] === $createDefinition['scenario'], 'Явный шаблон сохраняется');
+ruleAssert(in_array('tasks.create_personal', $service->listing($peer)['catalog']['actions'], true), 'Действие опубликовано в каталоге');
+ruleAssert($preview($peer, $createRule['id'])['reason_code'] === 'source_unavailable', 'До публикации новая задача не прогнозируется');
+$publisher->publish($createEvent);
+ruleAssert($preview($peer, $createRule['id'])['would_execute'], 'Прогноз создания задачи доступен без записи');
+$queue->run(20, $nextAt);
+$createdRows = $pdo->prepare("SELECT user_id,title,description,priority,status,version FROM tasks WHERE title=?");
+$createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
+ruleAssert($createdRows->fetchAll() === [], 'Подготовка не создаёт задачу');
+$receiptCount = $pdo->prepare("SELECT COUNT(*) FROM mutation_commands WHERE actor_key=? AND action='task.automation.create'");
+$receiptCount->execute(['automation:user:' . $peer]);
+ruleAssert((int) $receiptCount->fetchColumn() === 0, 'До исполнения нет квитанции создания');
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
+    BEGIN IF NEW.state='completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='create rollback fixture'; END IF; END");
+try {
+    ruleAssert($queue->runConfigured(20, $nextAt)['retry'] === 1, 'Отказ завершения откатывает создание задачи');
+    $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
+    $receiptCount->execute(['automation:user:' . $peer]);
+    ruleAssert($createdRows->fetchAll() === [] && (int) $receiptCount->fetchColumn() === 0, 'Задача и квитанция откатились вместе');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+$createAt = $nextAt->modify('+60 seconds');
+$queue->run(20, $createAt);
+ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 1, 'Повтор создаёт одну задачу');
+$createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
+$created = $createdRows->fetchAll();
+ruleAssert(count($created) === 1 && (int) $created[0]['user_id'] === $peer
+    && $created[0]['description'] === 'По календарю' && $created[0]['priority'] === 'high'
+    && $created[0]['status'] === 'pending' && (int) $created[0]['version'] === 1, 'Создана личная незавершённая задача по шаблону');
+$receiptCount->execute(['automation:user:' . $peer]);
+ruleAssert((int) $receiptCount->fetchColumn() === 1, 'Одна квитанция новой команды');
+$publisher->publish($createEvent);
+$queue->run(20, $createAt);
+ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 0
+    && $operationFor($createRule['id'], $createEvent)['state'] === 'completed', 'Повтор публикации не создаёт новую задачу');
+$createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
+ruleAssert($createdRows->fetchAll() === $created, 'Дубликатов задач нет');
+$service->disable($peer, $createRule['id']);
+
+$createRevoked = $publishReminder(410, $peer, false);
+$createDefinition['scenario']['calendar_event_uid'] = $createRevoked->payload['event_uid'];
+$createRevokedRule = $service->create($peer, $createDefinition);
+$publisher->publish($createRevoked);
+$queue->run(20, $createAt);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+try {
+    ruleAssert($preview($peer, $createRevokedRule['id'])['reason_code'] === 'access_revoked', 'Прогноз учитывает отзыв Tasks');
+    ruleAssert($queue->runConfigured(20, $createAt)['cancelled'] === 1
+        && $operationFor($createRevokedRule['id'], $createRevoked)['reason_code'] === 'access_revoked', 'Отзыв после подготовки останавливает создание');
+    $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
+    ruleAssert($createdRows->fetchAll() === $created, 'Отозванное право не создаёт задачу');
+} finally {
+    $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+}
+$service->disable($peer, $createRevokedRule['id']);
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

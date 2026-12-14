@@ -145,6 +145,7 @@ pageScope.listen(document, 'click', (event) => {
         cycle_blocked: 'Производное событие не может запустить следующее правило',
         target_unavailable: 'Личная задача недоступна или уже неактивна',
         version_conflict: 'Версия задачи изменилась после настройки правила',
+        target_quota_exceeded: 'Достигнут лимит личных задач',
         action_rejected: 'Действие отклонено',
         temporary_failure: 'Временный сбой, назначен повтор',
         retry_exhausted: 'Исчерпано допустимое число попыток',

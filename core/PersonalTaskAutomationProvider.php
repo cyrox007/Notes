@@ -10,6 +10,12 @@ interface PersonalTaskAutomationProvider
     /** $lock=false — только проверка в неизменяемом снимке. */
     public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, bool $lock = true): void;
 
+    /** Проверяет право и квоту в транзакции или неизменяемом снимке. */
+    public function canCreateAutomationTask(DatabaseManager $db, int $actor): bool;
+
+    /** Создание по явному шаблону в общей транзакции; null — успех. */
+    public function createAutomationTask(DatabaseManager $db, int $actor, array $template, string $commandId): ?string;
+
     /** null — успех; target_unavailable или version_conflict — отказ без изменения задачи. */
     public function completeAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, string $commandId): ?string;
 }

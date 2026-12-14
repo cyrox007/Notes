@@ -6,6 +6,7 @@ namespace Modules\Tasks;
 
 use Core\DatabaseManager;
 use App\Services\RolePolicyService;
+use App\Services\PermissionService;
 use Core\MutationCommandStore;
 use InvalidArgumentException;
 use RuntimeException;
@@ -24,6 +25,40 @@ final class TaskApiCreateService
 
     /** @return array<string,mixed> */
     public function create(int $owner, string $commandId, array $input): array
+    {
+        return $this->createAttempt($owner, $commandId, $input, true);
+    }
+
+    /** Проверка без записи пригодна и для прогнозирования в READ ONLY. */
+    public function canCreateForAutomation(int $owner): bool
+    {
+        if (!$this->db->inTransaction()) {
+            throw new RuntimeException('Создание задачи автоматизацией требует общую транзакцию');
+        }
+        (new PermissionService($this->db))->requirePermission($owner, 'tasks.use');
+        return $this->hasCapacity($owner);
+    }
+
+    public function createForAutomation(int $owner, string $commandId, array $input): ?string
+    {
+        // Отказываем по квоте до получения квитанции, не оставляя частичных записей.
+        if (!$this->canCreateForAutomation($owner)) return 'target_quota_exceeded';
+        $this->createAttempt($owner, $commandId, $input, false);
+        return null;
+    }
+
+    private function hasCapacity(int $owner): bool
+    {
+        $limit = (int) (new RolePolicyService($this->db))->effectiveValue($owner, 'tasks', 'max_personal_tasks');
+        if ($limit <= 0) return true;
+        $count = (int) $this->db->fetchValue(
+            'SELECT COUNT(*) FROM tasks WHERE user_id=:owner AND is_deleted=0',
+            [':owner' => $owner]
+        );
+        return $count < $limit;
+    }
+
+    private function createAttempt(int $owner, string $commandId, array $input, bool $ownsTransaction): array
     {
         if ($owner <= 0) {
             throw new InvalidArgumentException('Некорректный пользователь');
@@ -51,14 +86,14 @@ final class TaskApiCreateService
 
         $payload = compact('title', 'description', 'priority', 'due');
         $fingerprint = $this->commands->requestHash($payload);
-        if ($this->db->inTransaction()) {
-            throw new RuntimeException('Команда требует самостоятельную транзакцию');
+        if ($ownsTransaction === $this->db->inTransaction()) {
+            throw new RuntimeException('Некорректная транзакционная граница создания задачи');
         }
-        $this->db->beginTransaction();
+        if ($ownsTransaction) $this->db->beginTransaction();
         try {
             $receipt = $this->commands->acquire(
-                $this->db, 'user:' . $owner, $commandId, 'tasks',
-                'task.api.create', 'task', 'new', $fingerprint
+                $this->db, ($ownsTransaction ? 'user:' : 'automation:user:') . $owner, $commandId, 'tasks',
+                $ownsTransaction ? 'task.api.create' : 'task.automation.create', 'task', 'new', $fingerprint
             );
             if (!$receipt['owner']) {
                 $answer = $this->commands->storedResponse($receipt['record']);
@@ -70,18 +105,11 @@ final class TaskApiCreateService
                 if (!$task) {
                     throw new \DomainException('Задача не найдена или недоступна', 404);
                 }
-                $this->db->endTransaction();
+                if ($ownsTransaction) $this->db->endTransaction();
                 return $answer;
             }
-            $limit = (int) (new RolePolicyService())->effectiveValue($owner, 'tasks', 'max_personal_tasks');
-            if ($limit > 0) {
-                $count = (int) $this->db->fetchValue(
-                    'SELECT COUNT(*) FROM tasks WHERE user_id=:owner AND is_deleted=0',
-                    [':owner' => $owner]
-                );
-                if ($count >= $limit) {
-                    throw new \DomainException('Достигнут лимит личных задач', 403);
-                }
+            if ($ownsTransaction && !$this->hasCapacity($owner)) {
+                throw new \DomainException('Достигнут лимит личных задач', 403);
             }
             $uid = bin2hex(random_bytes(16));
             $now = gmdate('Y-m-d H:i:s');
@@ -102,10 +130,10 @@ final class TaskApiCreateService
                 $this->db, (int) $receipt['record']['id'], $receipt['token'],
                 MutationCommandStore::STATUS_APPLIED, $answer, 1
             );
-            $this->db->endTransaction();
+            if ($ownsTransaction) $this->db->endTransaction();
             return $answer;
         } catch (Throwable $error) {
-            if ($this->db->inTransaction()) {
+            if ($ownsTransaction && $this->db->inTransaction()) {
                 $this->db->endTransaction(false);
             }
             throw $error;

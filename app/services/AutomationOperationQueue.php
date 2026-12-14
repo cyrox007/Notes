@@ -105,8 +105,13 @@ final class AutomationOperationQueue
                     $scenario = $context['rule']['scenario'] ?? null;
                     if ($scenario === null) return 'scenario_invalid';
                     $provider = $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class);
-                    return $provider->completeAutomationTarget($this->db, $actor, $scenario['task_uid'],
-                        $scenario['expected_version'], $context['command_id']);
+                    return match ($context['rule']['action']) {
+                        'tasks.create_personal' => $provider->createAutomationTask($this->db, $actor,
+                            $scenario['task_template'], $context['command_id']),
+                        'tasks.complete_personal' => $provider->completeAutomationTarget($this->db, $actor,
+                            $scenario['task_uid'], $scenario['expected_version'], $context['command_id']),
+                        default => 'scenario_invalid',
+                    };
                 });
             } catch (PDOException) {
                 // SQL-исключение откатывает и задачу, и квитанцию, и состояние операции.
@@ -160,8 +165,14 @@ final class AutomationOperationQueue
             }
             $scenario = $rule['scenario'];
             try {
-                $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class)
-                    ->assertAutomationTarget($this->db, $actor, $scenario['task_uid'], $scenario['expected_version'], false);
+                $provider = $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class);
+                if ($rule['action'] === 'tasks.create_personal') {
+                    if (!$provider->canCreateAutomationTask($this->db, $actor)) {
+                        return self::previewResult('target_quota_exceeded', $event);
+                    }
+                } else {
+                    $provider->assertAutomationTarget($this->db, $actor, $scenario['task_uid'], $scenario['expected_version'], false);
+                }
             } catch (DomainException $error) {
                 return self::previewResult(match ($error->getCode()) {
                     401, 403 => 'access_revoked',
@@ -293,7 +304,7 @@ final class AutomationOperationQueue
             try {
                 $applied = $action($context + ['operation_id' => $operationId, 'command_id' => 'automation:' . $operationId]);
                 $reason = $applied === false || is_string($applied)
-                    ? (in_array($applied, ['target_unavailable', 'version_conflict', 'scenario_invalid'], true) ? $applied : 'action_rejected')
+                    ? (in_array($applied, ['target_unavailable', 'version_conflict', 'target_quota_exceeded', 'scenario_invalid'], true) ? $applied : 'action_rejected')
                     : null;
                 $state = $reason === null ? 'completed' : 'cancelled';
                 $this->update($operationId, ['state' => $state, 'reason_code' => $reason]);

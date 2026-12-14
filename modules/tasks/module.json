@@ -20,7 +20,10 @@
   ],
   "automation": {
     "conditions": [{"name": "status_is", "permission": "tasks.use"}],
-    "actions": [{"name": "complete_personal", "permission": "tasks.use"}]
+    "actions": [
+      {"name": "complete_personal", "permission": "tasks.use"},
+      {"name": "create_personal", "permission": "tasks.use"}
+    ]
   },
   "package": {
     "bundled": true,
