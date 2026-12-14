@@ -114,6 +114,8 @@ pageScope.listen(document, 'click', (event) => {
     const rule = dialog.querySelector('select');
     const rulesStatus = dialog.querySelector('[data-journal-rules-status]');
     const rulesMore = dialog.querySelector('[data-journal-rules-more]');
+    const check = dialog.querySelector('[data-journal-check]');
+    const checkStatus = dialog.querySelector('[data-journal-check-status]');
     const status = dialog.querySelector('[data-journal-status]');
     const operations = dialog.querySelector('[data-journal-operations]');
     const preview = dialog.querySelector('[data-journal-preview]');
@@ -155,6 +157,7 @@ pageScope.listen(document, 'click', (event) => {
     let ruleCursor = null;
     let operationCursor = null;
     let operationRequest = null;
+    let checkRequest = null;
     let previewRequest = null;
     let historyRequest = null;
     let historyCursor = null;
@@ -239,6 +242,33 @@ pageScope.listen(document, 'click', (event) => {
         }
     }
 
+    async function checkRule() {
+        const selected = rule.value;
+        if (!selected || checkRequest) return;
+        const request = new AbortController();
+        checkRequest = request;
+        check.setAttribute('aria-disabled', 'true');
+        checkStatus.textContent = 'Проверяем правило…';
+        try {
+            const data = await read(api + '/' + encodeURIComponent(selected), null, request.signal);
+            if (request.signal.aborted) return;
+            const result = data.rule;
+            if (String(result?.id) !== selected || typeof result.valid !== 'boolean') {
+                throw new Error('Не удалось проверить правило. Попробуйте ещё раз.');
+            }
+            checkStatus.textContent = result.valid ? 'Компоненты правила доступны. Действие не запускалось.'
+                : (result.invalid_reason === 'disabled' ? 'Правило отключено.'
+                    : Object.hasOwn(reasons, result.invalid_reason) ? reasons[result.invalid_reason] + '.' : 'Правило недоступно.');
+        } catch (error) {
+            if (!request.signal.aborted) checkStatus.textContent = error.message;
+        } finally {
+            if (checkRequest === request) {
+                checkRequest = null;
+                check.removeAttribute('aria-disabled');
+            }
+        }
+    }
+
     async function loadHistory() {
         if (!rule.value || historyRequest) return;
         const request = new AbortController();
@@ -307,15 +337,21 @@ pageScope.listen(document, 'click', (event) => {
     }
 
     const dismiss = () => window.wspace.modalMotion.closeDialog(dialog);
-    const abort = () => { life.abort(); operationRequest?.abort(); previewRequest?.abort(); historyRequest?.abort(); };
+    const abort = () => { life.abort(); operationRequest?.abort(); previewRequest?.abort(); historyRequest?.abort(); checkRequest?.abort(); };
     pageScope.onDispose(abort);
     close.addEventListener('click', dismiss);
     dialog.addEventListener('close', () => { abort(); dialog.remove(); trigger.focus(); });
     rulesMore.addEventListener('click', loadRules);
     more.addEventListener('click', loadOperations);
+    check.addEventListener('click', checkRule);
     preview.addEventListener('click', runPreview);
     historyMore.addEventListener('click', loadHistory);
     rule.addEventListener('change', () => {
+        checkRequest?.abort();
+        checkRequest = null;
+        check.disabled = !rule.value;
+        check.removeAttribute('aria-disabled');
+        checkStatus.textContent = '';
         operationRequest?.abort();
         previewRequest?.abort();
         previewRequest = null;
