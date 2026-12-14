@@ -1166,6 +1166,16 @@ ruleAssert(count($autoEvents) === 1 && $autoEvents[0]['idempotency_key'] === 'au
 $beforeAutoPreview = $previewSnapshot();
 ruleAssert($service->preview($peer, $autoRule['id'])['would_execute'] && $previewSnapshot() === $beforeAutoPreview,
     'Прогноз проверяет срок без записи');
+// Обе ветви предметной проверки используют одинаковые фильтры, но прогноз не блокирует строки.
+$autoSentAt = $autoAt->format('Y-m-d H:i:s');
+$reminders->assertPublishedSource($peer, $vehicleUid, $dateEntry, $autoSentAt, false);
+ruleReject(fn () => $reminders->assertPublishedSource($peer, $vehicleUid, $distanceEntry, $autoSentAt, false), 404);
+(new \App\Services\AccountStateTransaction($db))->run([$peer], static function () use (
+    $reminders, $peer, $vehicleUid, $dateEntry, $distanceEntry, $autoSentAt
+): void {
+    $reminders->assertPublishedSource($peer, $vehicleUid, $dateEntry, $autoSentAt);
+    ruleReject(fn () => $reminders->assertPublishedSource($peer, $vehicleUid, $distanceEntry, $autoSentAt), 404);
+});
 $queue->run(20, $autoAt);
 ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 1, 'Дата запускает одно действие');
 $autoTasks = $readAutoTasks();

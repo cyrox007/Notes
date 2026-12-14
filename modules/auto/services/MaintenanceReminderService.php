@@ -54,11 +54,20 @@ final class MaintenanceReminderService
         string $occurredAt, bool $lock = true): void
     {
         $vehicle = $this->vehicles->automationVehicle($actor, $vehicleUid, $lock);
-        $query = $this->reminderRows()->where('v.id','=', (int)$vehicle['id'])
-            ->where('v.owner_user_id','=', $actor)->where('m.uid','=', $entryUid)
-            ->where('r.sent_at','=', $occurredAt);
-        $row = $lock ? $query->firstRowForUpdate() : $query->firstRow();
-        if ($row === null || !$this->isDue($row, (int)$vehicle['id'],
+        // ORM разрешает блокировку только одной таблицы за запрос.
+        // Владелец и автомобиль уже проверены; далее блокируем запись ТО и её напоминание.
+        $vehicleId = (int)$vehicle['id'];
+        $entryQuery = ORM::fromTable($this->db, 'auto_maintenance', 'm',
+            'm.id', 'm.due_on', 'm.due_odometer_m', 'm.occurred_at')
+            ->where('m.vehicle_id','=', $vehicleId)->where('m.uid','=', $entryUid);
+        $entry = $lock ? $entryQuery->firstRowForUpdate() : $entryQuery->firstRow();
+        if ($entry === null) {
+            throw new DomainException('Напоминание о ТО недоступно или неактуально', 404);
+        }
+        $reminderQuery = ORM::fromTable($this->db, 'auto_maintenance_reminders', 'r', 'r.id')
+            ->where('r.maintenance_id','=', (int)$entry['id'])->where('r.sent_at','=', $occurredAt);
+        $reminder = $lock ? $reminderQuery->firstRowForUpdate() : $reminderQuery->firstRow();
+        if ($reminder === null || !$this->isDue($entry + ['time_zone'=>$vehicle['time_zone']], $vehicleId,
             new DateTimeImmutable($occurredAt, new DateTimeZone('UTC')))) {
             throw new DomainException('Напоминание о ТО недоступно или неактуально', 404);
         }
