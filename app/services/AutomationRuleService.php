@@ -59,6 +59,12 @@ final class AutomationRuleService
         return $this->view($this->requiredRule($actor, $ruleId), $this->catalog($actor));
     }
 
+    /** Прогноз по реальному источнику без постановки или исполнения операции. */
+    public function preview(int $actor, int $ruleId, ?int $eventId = null, ?\DateTimeImmutable $now = null): array
+    {
+        return (new AutomationOperationQueue($this->db, $this->runtime))->preview($actor, $ruleId, $eventId, $now);
+    }
+
     /** Личный журнал подготовки, без данных исходного уведомления и без записи. */
     public function operations(int $actor, int $ruleId, ?int $before = null): array
     {

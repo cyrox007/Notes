@@ -361,6 +361,9 @@ ob_start();
                 <p class="profile-public-view__meta" role="status" data-journal-rules-status></p>
                 <button type="button" class="profile-public__file-open" data-journal-rules-more hidden>Ещё правила</button>
                 <p class="profile-public-view__meta">Журнал показывает подготовку и выполнение операций, причины отказа и время следующего повтора.</p>
+                <p class="profile-public-view__meta">Тестовый прогон проверяет последнее опубликованное напоминание выбранного правила без изменения задачи. Это прогноз, а не запуск.</p>
+                <button type="button" class="profile-public__file-open" data-journal-preview disabled>Тестовый прогон</button>
+                <p class="profile-public-view__meta" role="status" data-journal-preview-status></p>
                 <p class="profile-public-view__meta" role="status" data-journal-status></p>
                 <ol aria-label="Операции" data-journal-operations></ol>
                 <button type="button" class="profile-public__file-open" data-journal-more hidden>Более ранние операции</button>

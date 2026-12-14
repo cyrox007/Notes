@@ -239,9 +239,9 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
         ];
     }
 
-    public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version): void
+    public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, bool $lock = true): void
     {
-        (new TaskVersionMutationService($db))->assertAutomationTarget($actor, $uid, $version);
+        (new TaskVersionMutationService($db))->assertAutomationTarget($actor, $uid, $version, $lock);
     }
 
     public function completeAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, string $commandId): ?string

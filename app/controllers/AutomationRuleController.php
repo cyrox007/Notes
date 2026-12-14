@@ -44,6 +44,19 @@ final class AutomationRuleController extends Controller
             ['rule' => $service->check($actor, $ruleId)]);
     }
 
+    public function preview(Request $request, int $ruleId): void
+    {
+        $this->handle($request, static function (AutomationRuleService $service, int $actor) use ($request, $ruleId): array {
+            $raw = $request->get('event_id');
+            $eventId = $raw === null ? null : (is_string($raw) && ctype_digit($raw)
+                ? filter_var($raw, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false);
+            if ($eventId === false) {
+                throw new InvalidArgumentException('Некорректный ID напоминания');
+            }
+            return ['preview' => $service->preview($actor, $ruleId, $eventId)];
+        });
+    }
+
     public function operations(Request $request, int $ruleId): void
     {
         $this->handle($request, static function (AutomationRuleService $service, int $actor) use ($request, $ruleId): array {

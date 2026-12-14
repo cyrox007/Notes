@@ -1981,6 +1981,16 @@ try {
     // Проверяем представление причин в существующем диалоге, без изменения реальных правил.
     const journalRules = '**/api/automation/rules';
     const journalOperations = '**/api/automation/rules/987/operations';
+    const journalPreview = '**/api/automation/rules/987/preview';
+    let previewCount = 0;
+    await page.route(journalPreview, route => {
+      assert.equal(route.request().method(), 'GET');
+      previewCount++;
+      return route.fulfill({ json: { status: 'ok', preview: {
+        would_execute: previewCount === 1, reason_code: previewCount === 1 ? null : 'version_conflict',
+        event_id: '412', occurred_at_utc: '2026-12-14T12:00:00Z',
+      } } });
+    });
     await page.route(journalRules, route => route.fulfill({ json: {
       status: 'ok', rules: [{ id: 987, enabled: true, event: 'calendar.reminder_due', action: 'tasks.complete_personal' }],
       next_before: null,
@@ -2017,14 +2027,34 @@ try {
       if (allText.includes('private-sql-marker') || (await operations.nth(8).innerText()).includes('причина:')) {
         throw new Error('Неизвестный код или устаревшая причина успешной операции раскрыты');
       }
+      const previewButton = reasonJournal.getByRole('button', { name: 'Тестовый прогон', exact: true });
+      const previewStatus = reasonJournal.locator('[data-journal-preview-status]');
+      await previewButton.click();
+      await previewStatus.filter({ hasText: 'Проверка пройдена: задача может быть завершена.' }).waitFor();
+      assert.match(await previewStatus.innerText(), /напоминание №412/);
+      await previewButton.click();
+      await previewStatus.filter({ hasText: 'Версия задачи изменилась' }).waitFor();
+      assert.match(await previewStatus.innerText(), /Данные не изменены/);
+      assert.equal(previewCount, 2);
+      assert.equal(await operations.count(), 9);
+      await reasonJournal.locator('select').selectOption('');
+      assert.equal(await previewButton.isDisabled(), true);
+      assert.equal(await previewStatus.innerText(), '');
       await reasonJournal.getByRole('button', { name: 'Закрыть' }).click();
       await page.locator('dialog.profile-automation-journal').waitFor({ state: 'detached' });
       assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads]);
     } finally {
       await page.unroute(journalRules);
       await page.unroute(journalOperations);
+      await page.unroute(journalPreview);
     }
 
+    // Реальный маршрут использует проверку владельца, а не только подменённый ответ UI.
+    const unavailablePreview = await page.request.get(base + '/api/automation/rules/2147483647/preview');
+    assert.equal(unavailablePreview.status(), 404);
+    assert.match(unavailablePreview.headers()['cache-control'] || '', /no-store/);
+    const invalidPreview = await page.request.get(base + '/api/automation/rules/1/preview?event_id=0');
+    assert.equal(invalidPreview.status(), 422);
     await page.locator('.profile__edit_user-info').click();
     const profileName = 'AjaxUpdated' + stamp;
     await page.locator('#user-name').fill(profileName);

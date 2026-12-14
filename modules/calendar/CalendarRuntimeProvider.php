@@ -8,6 +8,7 @@ use App\Middlewares\ApiCredentialRateLimit;
 use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\LoginRequared;
+use Core\ApplicationEntryPoint;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
 use Modules\Calendar\Controllers\CalendarApiController;
@@ -31,7 +32,7 @@ final class CalendarRuntimeProvider implements ModuleRuntimeProvider
 
     public function boot(): void
     {
-        if (PHP_SAPI === 'cli') {
+        if (PHP_SAPI === 'cli' || ApplicationEntryPoint::isAutomationPreviewRequest()) {
             return;
         }
 

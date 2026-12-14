@@ -117,6 +117,81 @@ final class AutomationOperationQueue
         return $stats;
     }
 
+    /**
+     * Проверяет конкретное опубликованное напоминание в одном READ ONLY снимке.
+     * Не захватывает операцию, не вызывает исполнитель и не создаёт квитанцию.
+     */
+    public function preview(int $actor, int $ruleId, ?int $eventId = null, ?DateTimeImmutable $now = null): array
+    {
+        if (self::$executingId !== null) throw new LogicException('Вложенный тестовый прогон запрещён');
+        if ($eventId !== null && $eventId < 1) throw new InvalidArgumentException('Некорректный ID напоминания');
+
+        $this->db->beginReadSnapshot();
+        try {
+            // check возвращает 401/404 для неактивного аккаунта/чужого правила.
+            $rule = $this->rules->check($actor, $ruleId);
+            if (!$rule['valid']) return self::previewResult($this->rules->operationInvalidReason($rule));
+            if (!isset($rule['scenario'])) return self::previewResult('scenario_invalid');
+            $stored = ORM::fromTable($this->db, 'automation_rules', 'r', 'r.start_after_event_id',
+                'r.event_id', 'r.condition_id', 'r.action_id')
+                ->where('r.id', '=', $ruleId)->where('r.owner_user_id', '=', $actor)->firstRow();
+            if ($stored === null) return self::previewResult('rule_unavailable');
+            if (!$this->enabledModules($stored, false)) return self::previewResult('module_unavailable');
+
+            $query = $this->sourceQuery($actor, $rule['event'])->where('e.source_name', '=', 'calendar');
+            if ($eventId !== null) {
+                $query->where('e.id', '=', $eventId);
+            } else {
+                $query->whereContainsLiteral('e.payload_json', '"' . $rule['scenario']['calendar_event_uid'] . '"')
+                    ->orderBy('e.id', 'DESC');
+            }
+            $event = $query->firstRow();
+            if ($event === null) return self::previewResult('source_unavailable');
+            $reason = $this->sourceReason($rule, $event);
+            // Не раскрываем метаданные недоступного или постороннего источника.
+            if ($reason !== null) return self::previewResult($reason);
+            if ($stored['start_after_event_id'] === null || (int) $event['id'] <= (int) $stored['start_after_event_id']) {
+                return self::previewResult('event_before_rule', $event);
+            }
+            $operation = ORM::fromTable($this->db, self::TABLE, 'o', 'o.state', 'o.next_attempt_at')
+                ->where('o.rule_id', '=', $ruleId)->where('o.event_key', '=', $event['idempotency_key'])->firstRow();
+            if ($operation !== null && in_array($operation['state'], ['completed', 'cancelled', 'failed'], true)) {
+                return self::previewResult('already_processed', $event);
+            }
+            $scenario = $rule['scenario'];
+            try {
+                $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class)
+                    ->assertAutomationTarget($this->db, $actor, $scenario['task_uid'], $scenario['expected_version'], false);
+            } catch (DomainException $error) {
+                return self::previewResult(match ($error->getCode()) {
+                    401, 403 => 'access_revoked',
+                    404 => 'target_unavailable',
+                    409 => 'version_conflict',
+                    default => throw $error,
+                }, $event);
+            }
+            if ($operation === null && self::activeOwnerOperations(ORM::fromTable($this->db, self::TABLE, 'quota_op', 'quota_op.id'))
+                ->where('quota_rule.owner_user_id', '=', $actor)->firstRow() !== null) {
+                return self::previewResult('quota_deferred', $event);
+            }
+            if ($operation !== null && $operation['next_attempt_at'] > ($now ?? new DateTimeImmutable('now'))->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s')) {
+                return self::previewResult('retry_deferred', $event);
+            }
+            return self::previewResult(null, $event);
+        } finally {
+            $this->db->endTransaction(false);
+        }
+    }
+
+    private static function previewResult(?string $reason, ?array $event = null): array
+    {
+        return [
+            'would_execute' => $reason === null, 'reason_code' => $reason,
+            'event_id' => $event === null ? null : (string) $event['id'],
+            'occurred_at_utc' => $event === null ? null : str_replace(' ', 'T', $event['occurred_at']) . 'Z',
+        ];
+    }
+
     private function scheduleExecutionRetry(array $candidate, DateTimeImmutable $now): string
     {
         return $this->accounts->run([(int) $candidate['owner_user_id']], function () use ($candidate, $now): string {
@@ -207,7 +282,7 @@ final class AutomationOperationQueue
             if ($row === null) return 'skipped';
             $rule = ORM::fromTable($this->db, 'automation_rules', 'r', 'r.event_id', 'r.condition_id', 'r.action_id')
                 ->where('r.id', '=', $row['rule_id'])->where('r.owner_user_id', '=', $actor)->firstRowForUpdate();
-            $context = $rule === null ? 'rule_unavailable' : ($this->lockEnabledModules($rule)
+            $context = $rule === null ? 'rule_unavailable' : ($this->enabledModules($rule, true)
                 ? $this->authorizedContext($actor, $row, true) : 'module_unavailable');
             if (is_string($context)) {
                 $this->update($operationId, ['state' => 'cancelled', 'reason_code' => $context]);
@@ -230,16 +305,16 @@ final class AutomationOperationQueue
         });
     }
 
-    private function lockEnabledModules(array $rule): bool
+    private function enabledModules(array $rule, bool $lock): bool
     {
         $modules = [];
-        foreach ($rule as $identifier) {
+        foreach ([$rule['event_id'], $rule['condition_id'], $rule['action_id']] as $identifier) {
             if (is_string($identifier)) $modules[] = explode('.', $identifier, 2)[0];
         }
         $modules = array_unique($modules);
         sort($modules, SORT_STRING);
         foreach ($modules as $module) {
-            if ($this->db->fetchValue('SELECT effective_state FROM module_lifecycle WHERE module_id=:module LOCK IN SHARE MODE',
+            if ($this->db->fetchValue('SELECT effective_state FROM module_lifecycle WHERE module_id=:module' . ($lock ? ' LOCK IN SHARE MODE' : ''),
                 [':module' => $module]) !== 'enabled') return false;
         }
         return true;
@@ -250,25 +325,35 @@ final class AutomationOperationQueue
         try {
             $rule = $this->rules->check($actor, (int) $row['rule_id']);
             if (!$rule['valid']) return $this->rules->operationInvalidReason($rule);
-            $event = ORM::fromTable($this->db, 'notification_events', 'e', 'e.event_name', 'e.event_version',
-                'e.source_name', 'e.payload_json', 'n.recipient_user_id')
-                ->joinTable('notifications', 'n', 'n.event_id', 'e.id')
-                ->where('e.id', '=', $row['notification_event_id'])->where('e.idempotency_key', '=', $row['event_key'])
-                ->where('e.event_name', '=', $rule['event'])->where('n.recipient_user_id', '=', $actor)->firstRow();
-            if ($event === null) return 'source_unavailable';
-            $payload = json_decode((string) $event['payload_json'], true);
-            // Только корневые события; потомок любого правила не начинает новую цепочку.
-            if (!is_array($payload)) return 'invalid_event';
-            if (array_key_exists(self::ORIGIN_KEY, $payload)) return 'cycle_blocked';
-            if (isset($rule['scenario']) && ($payload['event_uid'] ?? null) !== $rule['scenario']['calendar_event_uid']) {
-                return 'source_mismatch';
-            }
-            if (!$this->recipients->canDeliver($event, $lockSource)) return 'source_unavailable';
-            return ['rule' => $rule, 'event' => $event];
+            $event = $this->sourceQuery($actor, $rule['event'])
+                ->where('e.id', '=', $row['notification_event_id'])->where('e.idempotency_key', '=', $row['event_key'])->firstRow();
+            $reason = $this->sourceReason($rule, $event, $lockSource);
+            return $reason ?? ['rule' => $rule, 'event' => $event];
         } catch (DomainException $error) {
             if (!in_array($error->getCode(), [401, 403, 404], true)) throw $error;
             return $error->getCode() === 404 ? 'rule_unavailable' : 'access_revoked';
         }
+    }
+
+    private function sourceQuery(int $actor, string $eventName): ORM
+    {
+        return ORM::fromTable($this->db, 'notification_events', 'e', 'e.id', 'e.idempotency_key', 'e.occurred_at',
+            'e.event_name', 'e.event_version', 'e.source_name', 'e.payload_json', 'n.recipient_user_id')
+            ->joinTable('notifications', 'n', 'n.event_id', 'e.id')
+            ->where('e.event_name', '=', $eventName)->where('n.recipient_user_id', '=', $actor);
+    }
+
+    private function sourceReason(array $rule, ?array $event, bool $lockSource = false): ?string
+    {
+        if ($event === null) return 'source_unavailable';
+        $payload = json_decode((string) $event['payload_json'], true);
+        // Только корневые события; потомок любого правила не начинает новую цепочку.
+        if (!is_array($payload)) return 'invalid_event';
+        if (array_key_exists(self::ORIGIN_KEY, $payload)) return 'cycle_blocked';
+        if (isset($rule['scenario']) && ($payload['event_uid'] ?? null) !== $rule['scenario']['calendar_event_uid']) {
+            return 'source_mismatch';
+        }
+        return $this->recipients->canDeliver($event, $lockSource) ? null : 'source_unavailable';
     }
 
     private function process(array $candidate, string $at): string

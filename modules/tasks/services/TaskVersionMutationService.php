@@ -86,9 +86,9 @@ final class TaskVersionMutationService
     }
 
     /** Проверка явной цели при сохранении; та же блокировка используется при выполнении. */
-    public function assertAutomationTarget(int $actor, string $uid, int $version): void
+    public function assertAutomationTarget(int $actor, string $uid, int $version, bool $lock = true): void
     {
-        $target = $this->automationTarget($actor, $uid, $version);
+        $target = $this->automationTarget($actor, $uid, $version, $lock);
         if ($target === null) {
             throw new DomainException('Личная активная задача не найдена или недоступна', 404);
         }
@@ -110,7 +110,7 @@ final class TaskVersionMutationService
         return $result['success'] === true ? null : 'version_conflict';
     }
 
-    private function automationTarget(int $actor, string $uid, int $version): ?array
+    private function automationTarget(int $actor, string $uid, int $version, bool $lock = true): ?array
     {
         if (!$this->db->inTransaction()) {
             throw new RuntimeException('Цель автоматизации требует общую транзакцию');
@@ -119,7 +119,7 @@ final class TaskVersionMutationService
             throw new InvalidArgumentException('Некорректная цель автоматизации');
         }
         (new PermissionService($this->db))->requirePermission($actor, 'tasks.use');
-        $task = $this->lockTask($actor, $uid);
+        $task = $this->lockTask($actor, $uid, $lock);
         if ($task === null || (int) $task['is_deleted'] !== 0 || $task['archived_at'] !== null
             || !in_array($task['status'], ['pending', 'studying', 'in_progress', 'review'], true)) {
             return null;
@@ -267,14 +267,14 @@ final class TaskVersionMutationService
     }
 
     /** @return array<string,mixed>|null */
-    private function lockTask(int $userId, string $taskUid): ?array
+    private function lockTask(int $userId, string $taskUid, bool $lock = true): ?array
     {
         $statement = $this->db->prepare(
             'SELECT id,uid,user_id,title,description,status,priority,due_date,completed_at,
                     archived_at,is_deleted,deleted_at,version,created_at,updated_at
              FROM tasks
              WHERE uid=:uid AND user_id=:user_id
-             LIMIT 1 FOR UPDATE'
+             LIMIT 1' . ($lock ? ' FOR UPDATE' : '')
         );
         $statement->execute([':uid' => $taskUid, ':user_id' => $userId]);
         $row = $statement->fetch(PDO::FETCH_ASSOC);

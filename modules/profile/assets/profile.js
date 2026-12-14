@@ -104,7 +104,7 @@ pageScope.listen(document, 'click', async (event) => {
     finally {body.removeAttribute('aria-busy');}
 });
 
-// Личный журнал читает готовые записи подготовки, не запускает правила.
+// Личный журнал и тестовый прогон только читают данные, не запускают правила.
 pageScope.listen(document, 'click', (event) => {
     const trigger = event.target.closest('[data-automation-journal]');
     if (!trigger || document.getElementById('profile-automation-journal-title')) return;
@@ -116,6 +116,8 @@ pageScope.listen(document, 'click', (event) => {
     const rulesMore = dialog.querySelector('[data-journal-rules-more]');
     const status = dialog.querySelector('[data-journal-status]');
     const operations = dialog.querySelector('[data-journal-operations]');
+    const preview = dialog.querySelector('[data-journal-preview]');
+    const previewStatus = dialog.querySelector('[data-journal-preview-status]');
     const more = dialog.querySelector('[data-journal-more]');
     const life = new AbortController();
     const api = '/api/automation/rules';
@@ -141,11 +143,16 @@ pageScope.listen(document, 'click', (event) => {
         action_rejected: 'Действие отклонено',
         temporary_failure: 'Временный сбой, назначен повтор',
         retry_exhausted: 'Исчерпано допустимое число попыток',
+        event_before_rule: 'Напоминание опубликовано до включения правила',
+        already_processed: 'Операция по этому напоминанию уже завершена или отменена',
+        quota_deferred: 'Свободного места в очереди пока нет',
+        retry_deferred: 'Время следующей попытки ещё не наступило',
     };
     const utc = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short', timeZone: 'UTC' });
     let ruleCursor = null;
     let operationCursor = null;
     let operationRequest = null;
+    let previewRequest = null;
     let rulesLoading = false;
 
     async function read(path, cursor, signal) {
@@ -227,15 +234,47 @@ pageScope.listen(document, 'click', (event) => {
         }
     }
 
+    async function runPreview() {
+        if (!rule.value || previewRequest) return;
+        const request = new AbortController();
+        previewRequest = request;
+        preview.disabled = true;
+        previewStatus.textContent = 'Проверка сценария…';
+        try {
+            const data = await read(api + '/' + encodeURIComponent(rule.value) + '/preview', null, request.signal);
+            if (request.signal.aborted) return;
+            const result = data.preview;
+            if (typeof result?.would_execute !== 'boolean') throw new Error('Не удалось проверить сценарий.');
+            const reason = Object.hasOwn(reasons, result.reason_code) ? reasons[result.reason_code] : 'Причина не определена';
+            const date = result.occurred_at_utc ? new Date(result.occurred_at_utc) : null;
+            const source = result.event_id && date && Number.isFinite(date.getTime())
+                ? ' · напоминание №' + result.event_id + ', ' + utc.format(date) + ' UTC' : '';
+            previewStatus.textContent = (result.would_execute ? 'Проверка пройдена: задача может быть завершена.'
+                : 'Действие не будет выполнено: ' + reason + '.') + source + ' Данные не изменены.';
+        } catch (error) {
+            if (!request.signal.aborted) previewStatus.textContent = error.message;
+        } finally {
+            if (previewRequest === request) {
+                previewRequest = null;
+                preview.disabled = !rule.value;
+            }
+        }
+    }
+
     const dismiss = () => window.wspace.modalMotion.closeDialog(dialog);
-    const abort = () => { life.abort(); operationRequest?.abort(); };
+    const abort = () => { life.abort(); operationRequest?.abort(); previewRequest?.abort(); };
     pageScope.onDispose(abort);
     close.addEventListener('click', dismiss);
     dialog.addEventListener('close', () => { abort(); dialog.remove(); trigger.focus(); });
     rulesMore.addEventListener('click', loadRules);
     more.addEventListener('click', loadOperations);
+    preview.addEventListener('click', runPreview);
     rule.addEventListener('change', () => {
         operationRequest?.abort();
+        previewRequest?.abort();
+        previewRequest = null;
+        preview.disabled = !rule.value;
+        previewStatus.textContent = '';
         operationRequest = null;
         operationCursor = null;
         operations.replaceChildren();
