@@ -63,7 +63,7 @@ final class AutomationRuleService
         return $this->accounts->run([$actor], function () use ($actor, $event, $condition, $action): array {
             $this->requireActive($actor);
             $catalog = $this->catalog($actor);
-            if (!self::allowed($catalog, $event, $condition, $action)) {
+            if (self::unavailableComponent($catalog, $event, $condition, $action) !== null) {
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
             // Тот же замок владельца сериализует создание и отключение правил.
@@ -138,20 +138,27 @@ final class AutomationRuleService
         return $value;
     }
 
-    private static function allowed(array $catalog, string $event, ?string $condition, string $action): bool
+    private static function unavailableComponent(array $catalog, string $event, ?string $condition, string $action): ?string
     {
-        return isset($catalog['events'][$event], $catalog['actions'][$action])
-            && ($condition === null || isset($catalog['conditions'][$condition]));
+        return match (true) {
+            !isset($catalog['events'][$event]) => 'event_unavailable',
+            !isset($catalog['actions'][$action]) => 'action_unavailable',
+            $condition !== null && !isset($catalog['conditions'][$condition]) => 'condition_unavailable',
+            default => null,
+        };
     }
 
     private function view(array $row, array $catalog): array
     {
         $enabled = (int) $row['enabled'] === 1;
+        $reason = $enabled
+            ? self::unavailableComponent($catalog, $row['event_id'], $row['condition_id'], $row['action_id'])
+            : 'disabled';
         return [
             'id' => (int) $row['id'], 'owner_user_id' => (int) $row['owner_user_id'], 'scope' => 'personal',
             'event' => $row['event_id'], 'condition' => $row['condition_id'], 'action' => $row['action_id'],
             'enabled' => $enabled,
-            'valid' => $enabled && self::allowed($catalog, $row['event_id'], $row['condition_id'], $row['action_id']),
+            'valid' => $reason === null, 'invalid_reason' => $reason,
         ];
     }
 }
