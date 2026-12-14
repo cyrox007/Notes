@@ -76,6 +76,7 @@ $other = $ids['other'];
 $rule = $service->create($owner, $definition);
 $id = $rule['id'];
 ruleAssert($rule['owner_user_id'] === $owner && $rule['scope'] === 'personal' && $rule['valid'], 'Owner and scope are server-bound');
+ruleAssert(array_key_exists('invalid_reason', $rule) && $rule['invalid_reason'] === null, 'Доступное правило не имеет причины недоступности');
 ruleAssert($service->check($owner, $id) === $rule, 'Validation must read the stored rule without executing it');
 ruleAssert($service->listing($owner)['rules'] === [$rule] && $service->listing($other)['rules'] === [], 'Lists are owner scoped');
 ruleReject(fn () => $service->check($other, $id), 404);
@@ -89,15 +90,38 @@ ruleReject(fn () => $service->listing($ids['blocked']), 401);
 ruleReject(fn () => $service->create(0, $definition), 401);
 ruleAssert($service->check($owner, $id)['enabled'], 'Rejected operations must not change the original rule');
 
+// Историческая запись после удаления условия из реестра: создать её через API уже нельзя.
+$accounts = new \App\Services\AccountStateTransaction($db);
+$setStoredCondition = static function (string $condition) use ($db, $accounts, $owner, $id): void {
+    $accounts->run([$owner], static function () use ($db, $owner, $id, $condition): void {
+        \Core\ORM::fromTable($db, 'automation_rules', 'rule')
+            ->where('rule.owner_user_id', '=', $owner)->where('rule.id', '=', $id)
+            ->updateMatchingRows(['condition_id' => $condition]);
+    });
+};
+$setStoredCondition('tasks.retired_condition');
+try {
+    $withoutCondition = $service->check($owner, $id);
+    ruleAssert(!$withoutCondition['valid'] && $withoutCondition['invalid_reason'] === 'condition_unavailable',
+        'Событие и действие доступны, но прежнее условие больше не входит в реестр');
+} finally {
+    $setStoredCondition($definition['condition']);
+}
+
 $calendarOnly = new AutomationRuleService($db, ModuleRuntimeLoader::boot($registry, ['calendar']));
-ruleAssert(!$calendarOnly->check($owner, $id)['valid'], 'Unloaded module invalidates the stored rule');
+$withoutTasks = $calendarOnly->check($owner, $id);
+ruleAssert(!$withoutTasks['valid'] && $withoutTasks['invalid_reason'] === 'action_unavailable',
+    'Правило сообщает о недоступном действии, когда модуль Tasks выключен');
 ruleReject(fn () => $calendarOnly->create($owner, $definition), 403);
 $pdo->exec('DELETE FROM user_roles WHERE user_id = ' . $owner);
-ruleAssert(!$service->check($owner, $id)['valid'], 'Current permission revocation invalidates the rule');
+$withoutModules = $service->check($owner, $id);
+ruleAssert(!$withoutModules['valid'] && $withoutModules['invalid_reason'] === 'event_unavailable',
+    'При недоступности нескольких компонентов сообщается о первом');
 ruleAssert($service->listing($owner)['catalog'] === ['events' => [], 'conditions' => [], 'actions' => []],
     'Revocation also removes all descriptors from the owner catalogue');
 $disabled = $service->disable($owner, $id);
-ruleAssert(!$disabled['enabled'] && !$disabled['valid'] && $service->disable($owner, $id) === $disabled,
+ruleAssert(!$disabled['enabled'] && !$disabled['valid'] && $disabled['invalid_reason'] === 'disabled'
+    && $service->disable($owner, $id) === $disabled,
     'Owner can stop a now-invalid rule; repeat is harmless');
 $role->execute([$owner, 'user']);
 ruleAssert(!$service->check($owner, $id)['valid'], 'Returning permissions does not reactivate the rule');
@@ -289,7 +313,8 @@ $admin->assignRoles($other, $peer, [$calendarRole]);
 $permissions = new \App\Services\PermissionService($db);
 ruleAssert($permissions->hasPermission($peer, 'calendar.use') && !$permissions->hasPermission($peer, 'tasks.use'), 'Admin removed only Tasks access, not event access');
 $afterAdmin = $service->check($peer, $bounded['id']);
-ruleAssert($afterAdmin['enabled'] && !$afterAdmin['valid'], 'Existing rule remains enabled but invalid after targeted revocation');
+ruleAssert($afterAdmin['enabled'] && !$afterAdmin['valid'] && $afterAdmin['invalid_reason'] === 'action_unavailable',
+    'Адресный отзыв прав не выключает правило и объясняет недоступность действия');
 $catalogAfter = $service->listing($peer)['catalog'];
 ruleAssert(in_array('calendar.reminder_due', $catalogAfter['events'], true) && $catalogAfter['actions'] === [] && $catalogAfter['conditions'] === [], 'Service preserves event access but hides unavailable actions and conditions');
 $afterQueue = $queue->run(20, $probeAt);
@@ -301,7 +326,8 @@ $ownerRole = \Core\ORM::fromTable($db, 'roles', 'r', 'r.id')
     ->where('r.code', '=', 'superadmin')->firstRow();
 ruleAssert($ownerRole !== null, 'Superadmin role is part of the installed schema');
 $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
-ruleAssert($service->check($peer, $bounded['id'])['valid'], 'Permission restoration makes the existing rule valid again');
+$afterRestore = $service->check($peer, $bounded['id']);
+ruleAssert($afterRestore['valid'] && $afterRestore['invalid_reason'] === null, 'Причина исчезает после возврата права');
 $publisher->publish($probe);
 ruleAssert($queue->run(20, $probeAt)['queued'] === 0, 'Restoring access and replaying the source does not revive the cancelled operation');
 $forEvent->execute([$probe->idempotencyKey]);
