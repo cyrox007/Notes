@@ -44,6 +44,19 @@ final class AutomationRuleController extends Controller
             ['rule' => $service->check($actor, $ruleId)]);
     }
 
+    public function operations(Request $request, int $ruleId): void
+    {
+        $this->handle($request, static function (AutomationRuleService $service, int $actor) use ($request, $ruleId): array {
+            $before = $request->get('before');
+            $cursor = $before === null ? null : (is_string($before) && ctype_digit($before)
+                ? filter_var($before, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false);
+            if ($cursor === false) {
+                throw new InvalidArgumentException('Некорректный курсор журнала');
+            }
+            return $service->operations($actor, $ruleId, $cursor);
+        });
+    }
+
     public function disable(Request $request, int $ruleId): void
     {
         $this->handle($request, static fn (AutomationRuleService $service, int $actor): array =>

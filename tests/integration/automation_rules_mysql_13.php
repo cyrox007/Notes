@@ -183,7 +183,22 @@ ruleAssert($queue->run(20, $clock->modify('+59 seconds'))['ready'] === 0, 'До 
 ruleAssert($queue->run(20, $clock->modify('+60 seconds'))['ready'] === 1, 'Повтор готовит ту же операцию');
 $attempt = $pdo->query('SELECT attempts,state FROM automation_operations WHERE id=' . (int) $operation['id'])->fetch();
 ruleAssert((int) $attempt['attempts'] === 2 && $attempt['state'] === 'ready', 'Идентификатор сохранён после повтора');
+$operationHistory = $service->operations($other, $queueRule['id']);
+ruleAssert(count($operationHistory['operations']) === 2 && $operationHistory['next_before'] === null
+    && $operationHistory['operations'][0] === [
+        'id' => (string) $operation['id'], 'state' => 'ready', 'attempts' => 2, 'retry_at_utc' => null,
+    ], 'Журнал показывает состояние и число попыток без данных события');
+ruleAssert(count($service->operations($other, $queueRule['id'], (int) $operation['id'])['operations']) === 1,
+    'Курсор исключает уже прочитанную операцию');
+try {
+    $service->operations($owner, $queueRule['id']);
+    throw new RuntimeException('Чужой журнал доступен');
+} catch (DomainException $error) {
+    ruleAssert($error->getCode() === 404, 'Чужой журнал не существует для пользователя');
+}
 $service->disable($other, $queueRule['id']);
+ruleAssert(array_column($service->operations($other, $queueRule['id'])['operations'], 'state') === ['cancelled', 'cancelled'],
+    'Отменённые операции остаются в личном журнале');
 ruleAssert((int) $pdo->query("SELECT COUNT(*) FROM automation_operations WHERE state='cancelled'")->fetchColumn() === 2,
     'Отключение отзывает подготовленные операции');
 $service->create($other, $definition);
@@ -335,5 +350,16 @@ ruleAssert($forEvent->fetchAll() === $records, 'The same event still has only it
 $publishReminder(210, $peer);
 ruleAssert($queue->run(20, $probeAt)['ready'] === 1, 'A subsequent new event is prepared after access returns');
 ruleAssert((int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn() === 0, 'No task mutation introduced');
+// Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
+for ($i = 0; $i < 51; ++$i) {
+    $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);
+}
+$page = $service->operations($other, $queueRule['id']);
+ruleAssert(count($page['operations']) === 50 && $page['next_before'] === $page['operations'][49]['id']
+    && $page['operations'][0]['retry_at_utc'] === '2026-12-14T00:00:00Z', 'Граница журнала и UTC повтора');
+$tail = $service->operations($other, $queueRule['id'], (int) $page['next_before']);
+ruleAssert(count($tail['operations']) === 3 && $tail['next_before'] === null
+    && array_intersect(array_column($page['operations'], 'id'), array_column($tail['operations'], 'id')) === [],
+    'Следующая страница не повторяет операции');
 echo "Адресный отзыв Tasks штатным Admin при сохранении доступа Calendar: пройден (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
 echo "Проверки правил и очереди автоматизации пройдены (DBPREFIX=" . (getenv('DBPREFIX') ?: 'пустой') . ")\n";
