@@ -101,9 +101,9 @@ final class AutomationOperationQueue
         foreach ($ready as $candidate) {
             $actor = (int) $candidate['owner_user_id'];
             try {
-                $state = $this->executeReady($actor, (int) $candidate['id'], function (array $context) use ($actor): bool {
+                $state = $this->executeReady($actor, (int) $candidate['id'], function (array $context) use ($actor): ?string {
                     $scenario = $context['rule']['scenario'] ?? null;
-                    if ($scenario === null) return false;
+                    if ($scenario === null) return 'scenario_invalid';
                     $provider = $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class);
                     return $provider->completeAutomationTarget($this->db, $actor, $scenario['task_uid'],
                         $scenario['expected_version'], $context['command_id']);
@@ -127,7 +127,7 @@ final class AutomationOperationQueue
             $attempt = max(1, (int) $row['attempts']);
             $state = $attempt < self::MAX_ATTEMPTS ? 'retry' : 'failed';
             // Следующая подготовка увеличит тот же счётчик; двойного увеличения нет.
-            $this->update((int) $row['id'], ['state' => $state,
+            $this->update((int) $row['id'], ['state' => $state, 'reason_code' => $this->retryReason($state),
                 'next_attempt_at' => $this->retry->nextAttemptAt($attempt, $now)->format('Y-m-d H:i:s')]);
             return $state;
         });
@@ -187,7 +187,8 @@ final class AutomationOperationQueue
      * Внутренний контракт для доверенного обработчика SQL, не маршрут HTTP.
      * Обработчик обязан проверить цель, версию и предметные полномочия в этой же
      * транзакции; запрещены самостоятельный COMMIT, сеть и отложенные цепочки.
-     * Возврат означает успешное завершение; исключение откатывает всё действие.
+     * null/true — успех; false или разрешённый код отказа — отмена без изменений.
+     * Исключение откатывает всё действие.
      */
     public function executeReady(int $actor, int $operationId, callable $action): string
     {
@@ -206,17 +207,21 @@ final class AutomationOperationQueue
             if ($row === null) return 'skipped';
             $rule = ORM::fromTable($this->db, 'automation_rules', 'r', 'r.event_id', 'r.condition_id', 'r.action_id')
                 ->where('r.id', '=', $row['rule_id'])->where('r.owner_user_id', '=', $actor)->firstRowForUpdate();
-            $context = $rule !== null && $this->lockEnabledModules($rule) ? $this->authorizedContext($actor, $row, true) : null;
-            if ($context === null) {
-                $this->update($operationId, ['state' => 'cancelled']);
+            $context = $rule === null ? 'rule_unavailable' : ($this->lockEnabledModules($rule)
+                ? $this->authorizedContext($actor, $row, true) : 'module_unavailable');
+            if (is_string($context)) {
+                $this->update($operationId, ['state' => 'cancelled', 'reason_code' => $context]);
                 return 'cancelled';
             }
             self::$executingId = $operationId;
             self::$executingDb = $this->db;
             try {
                 $applied = $action($context + ['operation_id' => $operationId, 'command_id' => 'automation:' . $operationId]);
-                $state = $applied === false ? 'cancelled' : 'completed';
-                $this->update($operationId, ['state' => $state]);
+                $reason = $applied === false || is_string($applied)
+                    ? (in_array($applied, ['target_unavailable', 'version_conflict', 'scenario_invalid'], true) ? $applied : 'action_rejected')
+                    : null;
+                $state = $reason === null ? 'completed' : 'cancelled';
+                $this->update($operationId, ['state' => $state, 'reason_code' => $reason]);
                 return $state;
             } finally {
                 self::$executingId = null;
@@ -240,26 +245,29 @@ final class AutomationOperationQueue
         return true;
     }
 
-    private function authorizedContext(int $actor, array $row, bool $lockSource = false): ?array
+    private function authorizedContext(int $actor, array $row, bool $lockSource = false): array|string
     {
         try {
             $rule = $this->rules->check($actor, (int) $row['rule_id']);
-            if (!$rule['valid']) return null;
+            if (!$rule['valid']) return $this->rules->operationInvalidReason($rule);
             $event = ORM::fromTable($this->db, 'notification_events', 'e', 'e.event_name', 'e.event_version',
                 'e.source_name', 'e.payload_json', 'n.recipient_user_id')
                 ->joinTable('notifications', 'n', 'n.event_id', 'e.id')
                 ->where('e.id', '=', $row['notification_event_id'])->where('e.idempotency_key', '=', $row['event_key'])
                 ->where('e.event_name', '=', $rule['event'])->where('n.recipient_user_id', '=', $actor)->firstRow();
-            if ($event === null) return null;
+            if ($event === null) return 'source_unavailable';
             $payload = json_decode((string) $event['payload_json'], true);
             // Только корневые события; потомок любого правила не начинает новую цепочку.
-            if (!is_array($payload) || array_key_exists(self::ORIGIN_KEY, $payload)
-                || (isset($rule['scenario']) && ($payload['event_uid'] ?? null) !== $rule['scenario']['calendar_event_uid'])
-                || !$this->recipients->canDeliver($event, $lockSource)) return null;
+            if (!is_array($payload)) return 'invalid_event';
+            if (array_key_exists(self::ORIGIN_KEY, $payload)) return 'cycle_blocked';
+            if (isset($rule['scenario']) && ($payload['event_uid'] ?? null) !== $rule['scenario']['calendar_event_uid']) {
+                return 'source_mismatch';
+            }
+            if (!$this->recipients->canDeliver($event, $lockSource)) return 'source_unavailable';
             return ['rule' => $rule, 'event' => $event];
         } catch (DomainException $error) {
             if (!in_array($error->getCode(), [401, 403, 404], true)) throw $error;
-            return null;
+            return $error->getCode() === 404 ? 'rule_unavailable' : 'access_revoked';
         }
     }
 
@@ -269,8 +277,10 @@ final class AutomationOperationQueue
         return $this->accounts->run([$actor], function () use ($candidate, $actor, $at): string {
             $row = $this->lockDue($candidate, $at);
             if ($row === null) return 'skipped';
-            $state = $this->authorizedContext($actor, $row) !== null ? 'ready' : 'cancelled';
-            $this->update((int) $row['id'], ['state' => $state, 'attempts' => (int) $row['attempts'] + 1]);
+            $context = $this->authorizedContext($actor, $row);
+            $reason = is_string($context) ? $context : null;
+            $state = $reason === null ? 'ready' : 'cancelled';
+            $this->update((int) $row['id'], ['state' => $state, 'reason_code' => $reason, 'attempts' => (int) $row['attempts'] + 1]);
             return $state;
         });
     }
@@ -282,10 +292,15 @@ final class AutomationOperationQueue
             if ($row === null) return 'skipped';
             $attempt = (int) $row['attempts'] + 1;
             $state = $attempt < self::MAX_ATTEMPTS ? 'retry' : 'failed';
-            $this->update((int) $row['id'], ['state' => $state, 'attempts' => $attempt,
+            $this->update((int) $row['id'], ['state' => $state, 'reason_code' => $this->retryReason($state), 'attempts' => $attempt,
                 'next_attempt_at' => $this->retry->nextAttemptAt($attempt, $now)->format('Y-m-d H:i:s')]);
             return $state;
         });
+    }
+
+    private function retryReason(string $state): string
+    {
+        return $state === 'retry' ? 'temporary_failure' : 'retry_exhausted';
     }
 
     private function lockDue(array $candidate, string $at): ?array

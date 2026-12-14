@@ -121,7 +121,26 @@ pageScope.listen(document, 'click', (event) => {
     const api = '/api/automation/rules';
     const states = {
         pending: 'Ожидает подготовки', retry: 'Ожидает повтора',
-        ready: 'Подготовлена', completed: 'Завершена', cancelled: 'Отменена', failed: 'Не удалось подготовить',
+        ready: 'Подготовлена', completed: 'Завершена', cancelled: 'Отменена', failed: 'Не выполнена',
+    };
+    const reasons = {
+        rule_disabled: 'Правило отключено',
+        rule_unavailable: 'Правило больше недоступно',
+        access_revoked: 'Необходимые полномочия отозваны или аккаунт недоступен',
+        module_unavailable: 'Необходимый модуль отключён или недоступен',
+        event_unavailable: 'Событие больше недоступно в реестре',
+        action_unavailable: 'Действие больше недоступно в реестре',
+        condition_unavailable: 'Условие больше недоступно в реестре',
+        scenario_invalid: 'Настройки сценария недействительны',
+        source_unavailable: 'Исходное напоминание недоступно или уже неактуально',
+        source_mismatch: 'Напоминание относится к другому событию',
+        invalid_event: 'Некорректное исходное событие',
+        cycle_blocked: 'Производное событие не может запустить следующее правило',
+        target_unavailable: 'Личная задача недоступна или уже неактивна',
+        version_conflict: 'Версия задачи изменилась после настройки правила',
+        action_rejected: 'Действие отклонено',
+        temporary_failure: 'Временный сбой, назначен повтор',
+        retry_exhausted: 'Исчерпано допустимое число попыток',
     };
     const utc = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short', timeZone: 'UTC' });
     let ruleCursor = null;
@@ -184,7 +203,10 @@ pageScope.listen(document, 'click', (event) => {
                 const next = item.retry_at_utc ? new Date(item.retry_at_utc) : null;
                 const retry = next && Number.isFinite(next.getTime()) ? ' · повтор: ' + utc.format(next) + ' UTC' : '';
                 const label = Object.hasOwn(states, item.state) ? states[item.state] : 'Неизвестное состояние';
-                row.textContent = '№' + item.id + ' · ' + label + ' · попыток: ' + item.attempts + retry;
+                const hasReason = ['retry', 'cancelled', 'failed'].includes(item.state);
+                const reason = hasReason ? ' · причина: ' + (Object.hasOwn(reasons, item.reason_code)
+                    ? reasons[item.reason_code] : 'Причина не сохранена') : '';
+                row.textContent = '№' + item.id + ' · ' + label + ' · попыток: ' + item.attempts + retry + reason;
                 operations.append(row);
             }
             operationCursor = data.next_before;

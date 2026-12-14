@@ -101,6 +101,14 @@ final class ModuleRuntimeLoader
         return $catalog;
     }
 
+    /** Требуемое право активного поставщика, не разрешение на выполнение действия. */
+    public function automationRequiredPermission(string $kind, string $id): ?string
+    {
+        $module = explode('.', $id, 2)[0];
+        if (!isset($this->providers[$module])) return null;
+        return $this->registry->get($module)->automation()[$kind][$id] ?? null;
+    }
+
     public function registerRoutes(Router $router): void
     {
         foreach ($this->runtimeComposition as $moduleId) {

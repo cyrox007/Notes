@@ -360,7 +360,7 @@ ob_start();
                 </select>
                 <p class="profile-public-view__meta" role="status" data-journal-rules-status></p>
                 <button type="button" class="profile-public__file-open" data-journal-rules-more hidden>Ещё правила</button>
-                <p class="profile-public-view__meta">Журнал показывает подготовку, а не выполнение действий.</p>
+                <p class="profile-public-view__meta">Журнал показывает подготовку и выполнение операций, причины отказа и время следующего повтора.</p>
                 <p class="profile-public-view__meta" role="status" data-journal-status></p>
                 <ol aria-label="Операции" data-journal-operations></ol>
                 <button type="button" class="profile-public__file-open" data-journal-more hidden>Более ранние операции</button>

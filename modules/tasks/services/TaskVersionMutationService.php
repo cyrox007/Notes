@@ -98,17 +98,16 @@ final class TaskVersionMutationService
     }
 
     /** Только предметное изменение в уже открытой защищённой транзакции. */
-    public function completeAutomation(int $actor, string $uid, int $version, string $commandId): bool
+    public function completeAutomation(int $actor, string $uid, int $version, string $commandId): ?string
     {
         $target = $this->automationTarget($actor, $uid, $version);
-        if ($target === null || (int) $target['version'] !== $version) {
-            return false;
-        }
+        if ($target === null) return 'target_unavailable';
+        if ((int) $target['version'] !== $version) return 'version_conflict';
         $changes = ['status' => 'completed'];
         $hash = $this->commands->requestHash(['expected_version' => $version, 'changes' => $changes]);
         $result = $this->mutateOwnedAttempt($actor, $uid, $version, $commandId,
             'task.automation.complete', $changes, $hash, false);
-        return $result['success'] === true;
+        return $result['success'] === true ? null : 'version_conflict';
     }
 
     private function automationTarget(int $actor, string $uid, int $version): ?array

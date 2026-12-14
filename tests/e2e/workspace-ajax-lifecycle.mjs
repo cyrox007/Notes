@@ -1978,6 +1978,53 @@ try {
     assert.equal(await journalTrigger.evaluate(el => el === document.activeElement), true);
     assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads],
         'Журнал личных операций не должен заменять страницу');
+    // Проверяем представление причин в существующем диалоге, без изменения реальных правил.
+    const journalRules = '**/api/automation/rules';
+    const journalOperations = '**/api/automation/rules/987/operations';
+    await page.route(journalRules, route => route.fulfill({ json: {
+      status: 'ok', rules: [{ id: 987, enabled: true, event: 'calendar.reminder_due', action: 'tasks.complete_personal' }],
+      next_before: null,
+    } }));
+    await page.route(journalOperations, route => route.fulfill({ json: {
+      status: 'ok', next_before: null, operations: [
+        { id: '1', state: 'cancelled', attempts: 1, retry_at_utc: null, reason_code: 'access_revoked' },
+        { id: '2', state: 'cancelled', attempts: 1, retry_at_utc: null, reason_code: 'version_conflict' },
+        { id: '3', state: 'cancelled', attempts: 1, retry_at_utc: null, reason_code: 'rule_disabled' },
+        { id: '4', state: 'cancelled', attempts: 1, retry_at_utc: null, reason_code: 'target_unavailable' },
+        { id: '5', state: 'failed', attempts: 5, retry_at_utc: null, reason_code: 'retry_exhausted' },
+        { id: '6', state: 'retry', attempts: 2, retry_at_utc: '2026-12-14T12:00:00Z', reason_code: 'temporary_failure' },
+        { id: '7', state: 'cancelled', attempts: 1, retry_at_utc: null, reason_code: null },
+        { id: '8', state: 'failed', attempts: 1, retry_at_utc: null, reason_code: 'private-sql-marker' },
+        { id: '9', state: 'completed', attempts: 1, retry_at_utc: null, reason_code: 'version_conflict' },
+      ],
+    } }));
+    try {
+      await page.locator('[data-automation-journal]').click();
+      const reasonJournal = page.getByRole('dialog', { name: 'Журнал автоматизации' });
+      await reasonJournal.locator('select option[value="987"]').waitFor({ state: 'attached' });
+      await reasonJournal.locator('select').selectOption('987');
+      const operations = reasonJournal.locator('[data-journal-operations] li');
+      await operations.nth(8).waitFor({ state: 'visible', timeout: 5000 });
+      for (const [index, label] of [
+        [0, 'Необходимые полномочия отозваны'], [1, 'Версия задачи изменилась'],
+        [2, 'Правило отключено'], [3, 'Личная задача недоступна'],
+        [4, 'Исчерпано допустимое число попыток'], [5, 'Временный сбой'],
+        [6, 'Причина не сохранена'], [7, 'Причина не сохранена'],
+      ]) {
+        if (!(await operations.nth(index).innerText()).includes(label)) throw new Error('Причина не отображена: ' + label);
+      }
+      const allText = await reasonJournal.innerText();
+      if (allText.includes('private-sql-marker') || (await operations.nth(8).innerText()).includes('причина:')) {
+        throw new Error('Неизвестный код или устаревшая причина успешной операции раскрыты');
+      }
+      await reasonJournal.getByRole('button', { name: 'Закрыть' }).click();
+      await page.locator('dialog.profile-automation-journal').waitFor({ state: 'detached' });
+      assert.deepEqual(await page.evaluate(() => [window.ajaxDocumentMarker, window.ajaxLoads]), [marker, journalLoads]);
+    } finally {
+      await page.unroute(journalRules);
+      await page.unroute(journalOperations);
+    }
+
     await page.locator('.profile__edit_user-info').click();
     const profileName = 'AjaxUpdated' + stamp;
     await page.locator('#user-name').fill(profileName);

@@ -9,6 +9,6 @@ interface PersonalTaskAutomationProvider
 {
     public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version): void;
 
-    /** false — цель или версия больше недоступна, без изменения задачи. */
-    public function completeAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, string $commandId): bool;
+    /** null — успех; target_unavailable или version_conflict — отказ без изменения задачи. */
+    public function completeAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, string $commandId): ?string;
 }

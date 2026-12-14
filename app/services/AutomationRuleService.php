@@ -18,6 +18,12 @@ final class AutomationRuleService
     private const TABLE = 'automation_rules';
     private const PAGE_SIZE = 50;
     private const MAX_ENABLED_PER_OWNER = 100;
+    private const OPERATION_REASONS = [
+        'rule_disabled', 'rule_unavailable', 'access_revoked', 'module_unavailable',
+        'event_unavailable', 'action_unavailable', 'condition_unavailable', 'scenario_invalid',
+        'source_unavailable', 'source_mismatch', 'invalid_event', 'cycle_blocked',
+        'target_unavailable', 'version_conflict', 'action_rejected', 'temporary_failure', 'retry_exhausted',
+    ];
     private readonly PermissionService $permissions;
     private readonly AccountStateTransaction $accounts;
 
@@ -59,7 +65,7 @@ final class AutomationRuleService
         $this->requireActive($actor);
         $this->requiredRule($actor, $ruleId);
         $query = ORM::fromTable($this->db, 'automation_operations', 'o', 'o.id', 'o.state',
-            'o.attempts', 'o.next_attempt_at')
+            'o.attempts', 'o.next_attempt_at', 'o.reason_code')
             ->where('o.rule_id', '=', $ruleId)->orderBy('o.id', 'DESC')->limit(self::PAGE_SIZE + 1);
         if ($before !== null) {
             $query->where('o.id', '<', $before);
@@ -69,6 +75,8 @@ final class AutomationRuleService
             'id' => (string) $row['id'], 'state' => $row['state'], 'attempts' => (int) $row['attempts'],
             'retry_at_utc' => $row['state'] === 'retry'
                 ? str_replace(' ', 'T', $row['next_attempt_at']) . 'Z' : null,
+            'reason_code' => in_array($row['state'], ['retry', 'cancelled', 'failed'], true)
+                ? self::publicOperationReason($row['reason_code']) : null,
         ], array_slice($rows, 0, self::PAGE_SIZE));
         return [
             'operations' => $operations,
@@ -129,11 +137,36 @@ final class AutomationRuleService
                 ORM::fromTable($this->db, 'automation_operations', 'o')->where('o.rule_id', '=', $ruleId)
                     ->whereGroup(static fn (ORM $q) => $q->where('o.state', '=', 'pending')
                         ->whereOR('o.state', '=', 'retry')->whereOR('o.state', '=', 'ready'))
-                    ->updateMatchingRows(['state' => 'cancelled']);
+                    ->updateMatchingRows(['state' => 'cancelled', 'reason_code' => 'rule_disabled']);
                 $row['enabled'] = 0;
             }
             return $this->view($row, $this->catalog($actor));
         });
+    }
+
+    /** Историческая причина операции не пересчитывается при чтении журнала. */
+    public static function publicOperationReason(mixed $value): ?string
+    {
+        return is_string($value) && in_array($value, self::OPERATION_REASONS, true) ? $value : null;
+    }
+
+    /** Отличаем отозванное право активного поставщика от недоступного компонента. */
+    public function operationInvalidReason(array $rule): string
+    {
+        $reason = $rule['invalid_reason'];
+        if ($reason === 'disabled') return 'rule_disabled';
+        $component = match ($reason) {
+            'event_unavailable' => ['events', 'event'],
+            'action_unavailable' => ['actions', 'action'],
+            'condition_unavailable' => ['conditions', 'condition'],
+            default => null,
+        };
+        if ($component !== null
+            && $this->runtime->automationRequiredPermission($component[0], $rule[$component[1]]) !== null) {
+            // invalid_reason уже вычислен каталогом с актуальными правами владельца.
+            return 'access_revoked';
+        }
+        return self::publicOperationReason($reason) ?? 'rule_unavailable';
     }
 
     private function catalog(int $actor): array
