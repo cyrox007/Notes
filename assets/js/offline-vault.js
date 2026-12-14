@@ -1,4 +1,4 @@
-/* Локальный зашифрованный репозиторий К10.2. Не является очередью отправки. */
+/* Локальный зашифрованный репозиторий и очередь К10.2–К10.3. Сетевой отправки нет. */
 (function bootstrapOfflineVault(global) {
     'use strict';
     const wspace = global.wspace = global.wspace || {};
@@ -7,7 +7,7 @@
     const store = 'vault', recordKey = 'head';
     const limit = 10 * 1024 * 1024, lifetime = 60 * 60 * 1000;
     const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true });
-    const hex = (value, length) => typeof value === 'string' && value.length === length && /^[a-f0-9]+$/.test(value);
+    const hex = (value, length) => typeof value === 'string' && value.length === length && !/[^a-f0-9]/.test(value);
     const error = (code, message) => Object.assign(new Error(message), { code });
     let database, key = null, scope = null, generation = null, deadline = 0, monotonic = 0;
     let timer, epoch = 0, channel = null, logoutPending = false;
@@ -139,8 +139,8 @@
     function aad(head) {
         return encoder.encode(JSON.stringify(['notes-offline-v1', base, head.scope, head.generation, head.version]));
     }
-    async function seal(head, entries, secret) {
-        const bytes = encoder.encode(JSON.stringify(entries));
+    async function seal(head, data, secret) {
+        const bytes = encoder.encode(JSON.stringify(data));
         try {
             if (bytes.byteLength + 16 > limit) throw error('quota', 'Достигнут предел локального хранилища');
             const iv = random(12);
@@ -156,9 +156,14 @@
         let bytes;
         try {
             bytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: head.iv, additionalData: aad(head), tagLength: 128 }, secret, head.ciphertext));
-            const entries = JSON.parse(decoder.decode(bytes));
-            if (!Array.isArray(entries) || entries.length > 50) throw error('corrupt', 'Некорректные локальные записи');
-            return entries.map(item => normalize(item.kind, item.uid, item.snapshot));
+            const data = JSON.parse(decoder.decode(bytes));
+            // К10.2 сохранял только массив снимков; миграция при первой записи.
+            const entries = Array.isArray(data) ? data : data?.entries;
+            const commands = Array.isArray(data) ? [] : data?.commands;
+            if (!Array.isArray(entries) || entries.length > 50 || !Array.isArray(commands) || commands.length > 100)
+                throw error('corrupt', 'Некорректные локальные записи или команды');
+            const snapshots = entries.map(item => normalize(item.kind, item.uid, item.snapshot));
+            return { entries: snapshots, commands: normalizeQueue(snapshots, commands) };
         } catch (_) {
             throw error('decrypt', 'Неверная парольная фраза или повреждённое хранилище');
         } finally { bytes?.fill(0); }
@@ -181,6 +186,71 @@
         }
         return { kind, uid, snapshot: Object.fromEntries(fields.map(field => [field, snapshot[field]])) };
     }
+    const sameValue = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+    const versionField = kind => kind === 'tasks' ? 'version' : 'revision';
+    const commandVersionField = kind => kind === 'tasks' ? 'expected_version' : 'revision';
+    const matchesEntity = (command, kind, uid) => command.module === kind && command.uid === uid;
+    function newCommandId() { return 'offline:' + token(); }
+    function normalizeCommand(value) {
+        const kind = value?.module, type = kind === 'tasks' ? 'task' : 'note';
+        const version = commandVersionField(kind);
+        const valid = value && typeof value === 'object' && !Array.isArray(value)
+            && ['tasks', 'notes'].includes(kind) && value.schema_version === 1 && value.entity_type === type
+            && hex(value.uid, 32) && typeof value.command_id === 'string'
+            && value.command_id.length >= 8 && value.command_id.length <= 96
+            && /^[A-Za-z0-9]/.test(value.command_id) && !/[^A-Za-z0-9._:-]/.test(value.command_id)
+            && (kind === 'tasks' ? Number.isSafeInteger(value[version]) && value[version] > 0 : hex(value[version], 64));
+        const keys = ['schema_version', 'module', 'entity_type', 'uid', 'command_id', version, 'changes'];
+        if (!valid || Object.keys(value).length !== keys.length || keys.some(field => !Object.hasOwn(value, field)))
+            throw error('command', 'Недопустимая локальная команда');
+        const changes = value.changes;
+        const fields = kind === 'tasks' ? ['title', 'description', 'priority', 'due_date', 'status'] : ['notename', 'content'];
+        if (!changes || typeof changes !== 'object' || Array.isArray(changes) || !Object.keys(changes).length
+            || Object.keys(changes).some(field => !fields.includes(field))) throw error('command', 'Недопустимые поля команды');
+        const patch = Object.fromEntries(fields.filter(field => Object.hasOwn(changes, field)).map(field => [field, changes[field]]));
+        if (Object.values(patch).some(value => value !== null && typeof value !== 'string'))
+            throw error('command', 'Некорректное значение поля команды');
+        if (kind === 'tasks') {
+            if (Object.hasOwn(patch, 'title')) {
+                if (typeof patch.title !== 'string' || !patch.title.trim() || Array.from(patch.title).length > 255)
+                    throw error('command', 'Некорректное название задачи');
+                patch.title = patch.title.trim();
+            }
+            if (Object.hasOwn(patch, 'description') && patch.description !== null
+                && (typeof patch.description !== 'string' || Array.from(patch.description).length > 10000))
+                throw error('command', 'Некорректное описание задачи');
+            if (Object.hasOwn(patch, 'due_date') && patch.due_date !== null
+                && (typeof patch.due_date !== 'string' || patch.due_date.length !== 19
+                    || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(patch.due_date)))
+                throw error('command', 'Некорректный срок задачи');
+        }
+        return { schema_version: 1, module: kind, entity_type: type, uid: value.uid,
+            command_id: value.command_id, [version]: value[version], changes: patch };
+    }
+    function normalizeQueue(entries, commands) {
+        const ids = new Set(), latest = new Map();
+        const result = commands.map(item => {
+            const command = normalizeCommand(item?.command);
+            const kind = command.module, uid = command.uid, entity = kind + ':' + uid;
+            const base = normalize(kind, uid, item.base).snapshot;
+            const local = normalize(kind, uid, item.local).snapshot;
+            const previous = latest.get(entity);
+            const expected = normalize(kind, uid, { ...(previous?.local ?? base), ...command.changes }).snapshot;
+            if (ids.has(command.command_id) || item.state !== 'pending'
+                || base[versionField(kind)] !== command[commandVersionField(kind)]
+                || (previous && !sameValue(previous.base, base)) || !sameValue(expected, local))
+                throw error('corrupt', 'Некорректная локальная очередь');
+            ids.add(command.command_id);
+            const record = { command, base, local, state: 'pending' };
+            latest.set(entity, record);
+            return record;
+        });
+        for (const { command, local } of latest.values()) {
+            const snapshot = entries.find(item => item.kind === command.module && item.uid === command.uid)?.snapshot;
+            if (!sameValue(snapshot, local)) throw error('corrupt', 'Снимок не соответствует локальной очереди');
+        }
+        return result;
+    }
     async function enable(passphrase) {
         lock();
         const marker = epoch;
@@ -191,7 +261,7 @@
         if (verified.previous?.scope) throw error('exists', 'Разблокируйте существующее хранилище');
         const head = { scope: verified.scope, generation: token(), version: 1, salt: random(16) };
         const secret = await derive(passphrase, head.salt);
-        const encrypted = await seal(head, [], secret);
+        const encrypted = await seal(head, { entries: [], commands: [] }, secret);
         await replaceHead(verified.previous, encrypted, marker);
         checkEpoch(marker);
         arm(verified); key = secret; scope = head.scope; generation = head.generation; notify('unlocked');
@@ -216,11 +286,11 @@
         if (head?.scope !== current.scope || head.generation !== current.generation) {
             lock(); throw error('locked', 'Локальное хранилище изменилось');
         }
-        const entries = await unseal(head, current.key);
+        const data = await unseal(head, current.key);
         checkEpoch(current.epoch); live();
-        const result = action(entries);
-        if (write) {
-            const encrypted = await seal({ ...head, version: head.version + 1 }, entries, current.key);
+        const result = action(data.entries, data.commands);
+        if (typeof write === 'function' ? write(result) : write) {
+            const encrypted = await seal({ ...head, version: head.version + 1 }, data, current.key);
             live();
             await replaceHead(head, encrypted, current.epoch);
         } else if (!sameHead(head, await readHead())) {
@@ -231,7 +301,9 @@
     }
     function put(kind, uid, snapshot) {
         const entry = normalize(kind, uid, snapshot);
-        return withEntries(entries => {
+        return withEntries((entries, commands) => {
+            if (commands.some(item => matchesEntity(item.command, kind, uid)))
+                throw error('pending', 'Есть неподтверждённые локальные команды');
             const index = entries.findIndex(item => item.kind === kind && item.uid === uid);
             if (index >= 0) entries[index] = entry;
             else {
@@ -244,11 +316,45 @@
         return withEntries(entries => entries.find(item => item.kind === kind && item.uid === uid)?.snapshot ?? null, false);
     }
     function remove(kind, uid) {
-        return withEntries(entries => {
+        return withEntries((entries, commands) => {
+            if (commands.some(item => matchesEntity(item.command, kind, uid)))
+                throw error('pending', 'Есть неподтверждённые локальные команды');
             const index = entries.findIndex(item => item.kind === kind && item.uid === uid);
             if (index >= 0) entries.splice(index, 1);
         }, true);
     }
+    async function enqueue(input) {
+        const command = normalizeCommand(input);
+        const kind = command.module, uid = command.uid, marker = live().epoch;
+        for (let attempt = 0; ; attempt++) {
+            checkEpoch(marker);
+            try {
+                const result = await withEntries((entries, commands) => {
+                    const existing = commands.find(item => item.command.command_id === command.command_id);
+                    if (existing) {
+                        if (!sameValue(existing.command, command)) throw error('duplicate', 'command_id уже использован для другой команды');
+                        return { record: existing, created: false };
+                    }
+                    const entry = entries.find(item => item.kind === kind && item.uid === uid);
+                    if (!entry) throw error('record', 'Запись не выбрана для автономного редактирования');
+                    const base = commands.find(item => matchesEntity(item.command, kind, uid))?.base ?? entry.snapshot;
+                    if (base[versionField(kind)] !== command[commandVersionField(kind)])
+                        throw error('version', 'Исходная версия записи изменилась');
+                    if (commands.length >= 100) throw error('quota', 'Достигнут предел числа локальных команд');
+                    const local = normalize(kind, uid, { ...entry.snapshot, ...command.changes }).snapshot;
+                    const record = { command, base, local, state: 'pending' };
+                    commands.push(record);
+                    entry.snapshot = local;
+                    return { record, created: true };
+                }, result => result.created);
+                return result.record;
+            } catch (cause) {
+                // Повторить только конкурентное изменение в той же разблокированной области.
+                if (cause.code !== 'changed' || attempt >= 1) throw cause;
+            }
+        }
+    }
+    function listCommands() { return withEntries((entries, commands) => commands, false); }
     async function clear() { lock(); await purge(await readHead()); }
     async function verifySession() {
         const head = await readHead();
@@ -269,7 +375,7 @@
         return { enabled: Boolean(head?.scope), unlocked };
     }
 
-    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, clear, status, verifySession });
+    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, newCommandId, enqueue, listCommands, clear, status, verifySession });
     if (!supported()) return;
     if (typeof BroadcastChannel === 'function') {
         channel = new BroadcastChannel(name);
