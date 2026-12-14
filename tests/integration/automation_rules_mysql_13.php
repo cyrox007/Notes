@@ -757,11 +757,13 @@ ruleAssert(count($historyPage['history']) === 50 && count($historyTail['history'
         array_column($historyTail['history'], 'id')) === [], 'История имеет устойчивую пагинацию по ID');
 
 // Правило из прежней версии без аудита не получает вымышленную историю.
-\Core\ORM::insertRow($db, 'automation_rules', [
-    'owner_user_id' => $owner, 'event_id' => $definition['event'], 'action_id' => $definition['action'],
-    'enabled' => 0,
-]);
-$legacyHistoryId = (int) $db->lastInsertId();
+$legacyHistoryId = $accounts->run([$owner], static function () use ($db, $owner, $definition): int {
+    \Core\ORM::insertRow($db, 'automation_rules', [
+        'owner_user_id' => $owner, 'event_id' => $definition['event'], 'action_id' => $definition['action'],
+        'enabled' => 0,
+    ]);
+    return (int) $db->lastInsertId();
+});
 ruleAssert($service->history($owner, $legacyHistoryId) === ['history' => [], 'next_before' => null],
     'У старых правил отсутствующая история не реконструируется');
 
