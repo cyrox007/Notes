@@ -102,6 +102,8 @@ function controlUsage(): void
     echo "  php bin/control.php modules disable <module-id> [--json]\n";
     echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--json]\n";
     echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
+    echo "  php bin/control.php search calendar-publish --owner=N --generation=N --yes [--json]\n";
+    echo "  Публикует проверенное поколение завершённого черновика, не переключая рабочий поиск.\n";
 }
 
 $args = array_values(array_slice($argv, 1));
@@ -197,11 +199,14 @@ try {
         exit(0);
     }
 
-    if ($area === 'search' && $action === 'calendar-draft') {
+    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish'], true)) {
         $owner = filter_var(controlOptionValue($args, '--owner'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         $generation = filter_var(controlOptionValue($args, '--generation'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         if ($owner === false || $generation === false) {
             throw new InvalidArgumentException('Укажите положительные --owner и --generation');
+        }
+        if ($action === 'calendar-publish' && !controlHasFlag($args, '--yes')) {
+            throw new RuntimeException('Для публикации поколения Calendar требуется явное подтверждение --yes');
         }
         CliRuntime::admitBackground($root, $json, false);
         $db = DatabaseManager::getInstance();
@@ -228,40 +233,54 @@ try {
         try {
             $checkpoint = new UpdateStepCheckpoint($storage->child('calendar-draft-' . $identity . '.json'), $identity);
             $state = $checkpoint->read();
-            if ($state === ['phase' => 'verify']) {
-                $result = ['state' => $state,
-                    'verification' => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation)];
+            if ($action === 'calendar-publish') {
+                // Контрольная точка подтверждает завершение прохода, но не свежесть данных.
+                // Публикация самостоятельно выполняет новую сверку и проверяет ревизию/ACL.
+                $status = $state === ['phase' => 'verify']
+                    ? $calendar->publishSearchMetadataDraft($db, $owner, $generation)
+                    : 'not_ready';
+                $phase = $state['phase'] ?? 'init';
             } else {
-                if (!$db->beginTransaction()) {
-                    throw new RuntimeException('Не удалось начать транзакцию черновика Calendar');
+                if ($state === ['phase' => 'verify']) {
+                    $result = ['state' => $state,
+                        'verification' => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation)];
+                } else {
+                    if (!$db->beginTransaction()) {
+                        throw new RuntimeException('Не удалось начать транзакцию черновика Calendar');
+                    }
+                    try {
+                        $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state);
+                        $db->endTransaction(true);
+                    } catch (Throwable $e) {
+                        $db->endTransaction(false);
+                        throw $e;
+                    }
                 }
-                try {
-                    $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state);
-                    $db->endTransaction(true);
-                } catch (Throwable $e) {
-                    $db->endTransaction(false);
-                    throw $e;
+                if ($result['state'] !== $state) {
+                    $checkpoint->write($result['state']);
                 }
-            }
-            if ($result['state'] !== $state) {
-                $checkpoint->write($result['state']);
+                $status = $result['verification'] ?? 'continue';
+                $phase = $result['state']['phase'];
             }
         } finally {
             $lock->release();
         }
-        $verification = $result['verification'];
-        $status = $verification ?? 'continue';
         if ($json) {
-            CliRuntime::writeJson(['status' => $status, 'phase' => $result['state']['phase']]);
+            CliRuntime::writeJson(['status' => $status, 'phase' => $phase]);
         } else {
             echo match ($status) {
                 'continue' => 'Черновик: шаг сохранён. Повторите команду с теми же параметрами.',
                 'matched' => 'Черновик совпал с источником на момент сверки. Поиск не переключён.',
                 'different' => 'Черновик не совпал с источником. Поиск не переключён.',
                 'too_large' => 'Размер черновика превышает безопасную границу сверки. Поиск не переключён.',
+                'published' => 'Проверенное поколение опубликовано. Поиск не переключён.',
+                'unchanged' => 'Это поколение уже опубликовано на текущей ревизии. Поиск не переключён.',
+                'not_ready' => 'Черновик не завершён. Повторяйте calendar-draft до сверки.',
+                'stale' => 'Ревизия изменилась во время публикации. Указатель не изменён.',
+                'no_state' => 'Нет состояния индекса владельца. Указатель не изменён.',
             } . PHP_EOL;
         }
-        exit($verification === null || $verification === 'matched' ? 0 : 4);
+        exit(in_array($status, ['continue', 'matched', 'published', 'unchanged'], true) ? 0 : 4);
     }
 
     throw new RuntimeException('Неизвестная область управления; используйте license, modules или search');

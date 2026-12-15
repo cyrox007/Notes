@@ -217,11 +217,11 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 });
                 ui.setup.hidden = true;
                 ui.keys.hidden = false;
-                ui.archiveSave.disabled = false;
-                ui.archiveRestore.disabled = false;
-                ui.archiveFile.disabled = false;
-                status('Устройство подготовлено. Сверьте отпечатки участников перед отправкой.');
+                status('Загружается список устройств участников…');
                 await refreshDevices();
+                if (!state.disposed && state.active) {
+                    status('Устройство подготовлено. Сверьте отпечатки участников перед отправкой.');
+                }
             } catch (error) {
                 // Не оставляем заблокированное устройство при ошибке инициализации.
                 // Отпускаем межвкладочную блокировку только после закрытия машины.

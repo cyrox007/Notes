@@ -1152,6 +1152,79 @@ try {
         && $draft($lifecycleOwner, 8) === [['resource_uid' => $uid, 'title' => $payload['title']]],
         'Переименование не сохранило изоляцию поколений');
 
+
+    // Право Calendar может исчезнуть между обычным снимком и записью индекса.
+    // Два соединения, реальные строки RBAC; настройки роли восстанавливаются точно.
+    $aclPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
+    $aclPdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+    $aclDb = Core\DatabaseManager::forConnection($aclPdo);
+    $aclGrants = $aclDb->fetchAll('SELECT rp.role_id,rp.permission_id,rp.granted_at
+        FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
+        JOIN permissions p ON p.id=rp.permission_id
+        WHERE ur.user_id=:owner AND p.code=:code',
+        [':owner' => $lifecycleOwner, ':code' => 'calendar.use']);
+    checkUpgrade(count($aclGrants) === 1, 'Нужна единственная выдача Calendar тестовому владельцу');
+    $aclGrant = $aclGrants[0];
+    $aclParams = [':role' => $aclGrant['role_id'], ':permission' => $aclGrant['permission_id']];
+    $revokeGrant = static fn () => $aclDb->execute(
+        'DELETE FROM role_permissions WHERE role_id=:role AND permission_id=:permission', $aclParams);
+    $aclEventId = (int) $indexDb->fetchValue('SELECT id FROM calendar_events WHERE uid=:uid', [':uid' => $uid]);
+    $aclState = $readRevision($lifecycleOwner);
+    $aclPermission = new App\Services\PermissionService($indexDb);
+    $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $indexDb->beginTransaction();
+    $revoked = false;
+    try {
+        checkUpgrade($aclPermission->hasPermission($lifecycleOwner, 'calendar.use'), 'Нет исходного права Calendar');
+        $revoked = $revokeGrant() === 1;
+        checkUpgrade($revoked && $aclPermission->hasPermission($lifecycleOwner, 'calendar.use'),
+            'Не воспроизведён прежний снимок после коммита отзыва');
+        foreach ([
+            fn () => $calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $uid, 101),
+            fn () => $calendar->seedSearchMetadataRange($indexDb, $lifecycleOwner, 101, $aclEventId - 1, $aclEventId),
+            fn () => $calendar->reconcileSearchMetadataDraftPage($indexDb, $lifecycleOwner, 101),
+            fn () => $calendar->advanceSearchMetadataDraft($indexDb, $lifecycleOwner, 101, []),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Запись индекса использовала право из устаревшего снимка');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ после параллельного отзыва права');
+            }
+        }
+        checkUpgrade($draft($lifecycleOwner, 101) === [] && $readRevision($lifecycleOwner) === $aclState,
+            'Отказ изменил проекцию или ревизию');
+    } finally {
+        $indexDb->endTransaction(false);
+        if ($revoked) {
+            $aclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+                VALUES (:role,:permission,:granted_at)', $aclParams + [':granted_at' => $aclGrant['granted_at']]);
+        }
+    }
+    checkUpgrade($aclPermission->hasPermission($lifecycleOwner, 'calendar.use')
+        && $readRevision($lifecycleOwner) === $aclState && $draft($lifecycleOwner, 101) === [],
+        'Отзыв или его восстановление изменили сохранённые данные');
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $uid, 101) === 'written',
+            'После восстановления разрешения индексирование не работает');
+        $aclDb->beginTransaction();
+        try {
+            $revokeGrant();
+            checkUpgrade(false, 'Параллельный отзыв обошёл разделяемый замок выдачи');
+        } catch (PDOException $error) {
+            checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался таймаут блокировки выдачи');
+        } finally {
+            $aclDb->endTransaction(false);
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    checkUpgrade($aclPermission->hasPermission($lifecycleOwner, 'calendar.use')
+        && $draft($lifecycleOwner, 101) === [] && $readRevision($lifecycleOwner) === $aclState,
+        'Проверка блокировки оставила изменения');
+    echo "Calendar: актуальные выдачи ACL и блокировка отзыва при индексации подтверждены\n";
+
     $raw->query("CREATE TRIGGER `{$testTrigger}` BEFORE INSERT ON `{$prefix}workspace_search_metadata`
         FOR EACH ROW BEGIN IF NEW.title = 'index rollback probe' THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'index rollback probe'; END IF; END");
@@ -1212,6 +1285,8 @@ try {
             $largeUid = $large($i);
             $title = $i > $largeCount - 100 || $i % 100 === 0 ? $largeTitle : 'Город обычный';
             if ($i < $largeCount - 100 && $i % 1000 === 0) $title .= ' редкий';
+            if ($i <= 51) $title .= ' граница51';
+            if ($i <= 50) $title .= ' граница50';
             Core\ORM::insertRow($indexDb, 'calendar_events', [
                 'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $title,
                 'starts_at_utc' => '2027-01-08 10:00:00',
@@ -1369,11 +1444,15 @@ try {
         checkUpgrade($publisher->publishSearchMetadataDraft($indexDb, $lifecycleOwner, 9) === 'published',
             'Не опубликован большой черновик для проверки поиска');
         $readIndexed = new ReflectionMethod(Modules\Calendar\CalendarCapability::class, 'indexedSearchCandidates');
-        foreach (['Город', 'город', '%_', '%', '_', 'case', 'несуществующий маркер'] as $term) {
+        $wideTerms = ['Город', 'город', '%_', '%', '_', 'case', 'граница51'];
+        foreach ([...$wideTerms, 'граница50', 'редкий', 'несуществующий маркер'] as $term) {
             foreach ([1, 50] as $limit) {
                 $expected = $directSearch->searchCandidateIds($lifecycleOwner, $term, $limit);
                 $actualRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
-                checkUpgrade(is_array($actualRows) && array_column($actualRows, 'uid') === $expected
+                $expectedPath = in_array($term, $wideTerms, true)
+                    ? $actualRows === null
+                    : is_array($actualRows) && array_column($actualRows, 'uid') === $expected;
+                checkUpgrade($expectedPath
                     && $indexedSearch->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
                     && !$indexDb->inTransaction(), 'Индекс и прямой поиск расходятся: ' . $term . '/' . $limit);
             }
@@ -1412,8 +1491,10 @@ try {
             foreach ([1, 50] as $limit) {
                 $reference = $profileSearch($directSearch, $term, $limit);
                 $freshRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
-                checkUpgrade(is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
-                    'Профиль не подтвердил реальный индексный путь');
+                $fallback = in_array($case, ['wide', 'literal'], true);
+                checkUpgrade($fallback ? $freshRows === null
+                    : is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
+                    'Профиль не подтвердил ожидаемый путь поиска');
                 checkUpgrade(count(array_unique(array_column($reference, 'uid'))) === count($reference),
                     'Дубли в контрольной выдаче');
                 $samples = ['direct' => [], 'indexed' => []];
@@ -1437,7 +1518,8 @@ try {
                         $orm[$mode][] = $ormDelta;
                     }
                 }
-                $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30];
+                $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30,
+                    'indexed_path' => $fallback ? 'direct_fallback' : 'bounded_index'];
                 foreach (['direct', 'indexed'] as $mode) {
                     checkUpgrade(min($sql[$mode]) === max($sql[$mode]) && min($orm[$mode]) === max($orm[$mode]),
                         'Нестабильное число SQL/ORM обращений в неизменном наборе');
@@ -1570,6 +1652,110 @@ try {
     checkUpgrade($indexedSearch->searchCandidateIds($lifecycleOther, $new['title'], 50) === []
         && $indexedSearch->resolveSearchResults($lifecycleOther, [$protectedUid]) === [],
         'Поиск вернул отменённое событие');
+
+    // Настоящий bin/control.php и БД в дочернем PHP-процессе. Подменено только
+    // решение лицензии в одноразовом тесте, без изменения ключей или пакета.
+    $cliOwner = $makeOwner('3');
+    $cliStorage = $storage . '/calendar-publish-cli';
+    $cliDraftEnv = getenv($draftEnv);
+    try {
+        checkUpgrade(mkdir($cliStorage, 0700), 'Не удалось создать хранилище тестового CLI');
+        putenv($draftEnv);
+        $cliEvent = $events->createForUser($cliOwner, $payload);
+        $cliUid = $cliEvent['uid'];
+        $bootstrap = <<<'PHPCLI'
+namespace App\Services {
+    final class LicenseModuleEntitlementService {
+        public function isEntitled(\Core\ModuleManifest $manifest): bool {
+            return getenv('CALENDAR_CLI_TEST_LICENSE') === 'allowed';
+        }
+        public function decision(\Core\ModuleManifest $manifest): array {
+            return ['entitled' => $this->isEntitled($manifest), 'feature' => $manifest->licenseFeature(), 'reason' => null];
+        }
+    }
+}
+namespace {
+    array_shift($argv);
+    require $argv[0];
+}
+PHPCLI;
+        $calendarCli = static function (string $action, int $gen, bool $yes = true, bool $licensed = true)
+            use ($root, $cliStorage, $cliOwner, $bootstrap): array {
+            $command = [PHP_BINARY, '-r', $bootstrap, $root . '/bin/control.php', 'search', $action,
+                '--owner=' . $cliOwner, '--generation=' . $gen, '--json'];
+            if ($yes) $command[] = '--yes';
+            $env = array_replace(getenv(), ['PRIVATE_STORAGE_PATH' => $cliStorage,
+                'UPDATE_STATE_PATH' => $cliStorage, 'CALENDAR_CLI_TEST_LICENSE' => $licensed ? 'allowed' : 'denied']);
+            $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root, $env);
+            checkUpgrade(is_resource($process), 'Не удалось запустить CLI публикации Calendar');
+            fclose($pipes[0]);
+            $stdout = stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[2]);
+            $code = proc_close($process);
+            $result = json_decode($stdout, true);
+            checkUpgrade(is_array($result) && is_string($result['status'] ?? null), 'Некорректный JSON CLI Calendar: ' . $stderr);
+            echo 'Calendar CLI ' . $action . ': ' . $code . ' ' . $result['status']
+                . (isset($result['message']) ? ' — ' . $result['message'] : '') . PHP_EOL;
+            return [$code, $result['status']];
+        };
+        $completeDraft = static function (int $gen) use ($calendarCli): void {
+            for ($step = 0; $step < 10; $step++) {
+                $result = $calendarCli('calendar-draft', $gen);
+                if ($result === [0, 'matched']) return;
+                checkUpgrade($result === [0, 'continue'], 'Не удалось продвинуть черновик CLI Calendar');
+            }
+            checkUpgrade(false, 'Черновик CLI не завершился в пределах тестового окна');
+        };
+        $initialCliState = $readRevision($cliOwner);
+        // Исходный r2 специально содержит отключённый Calendar. Не обходить
+        // lifecycle в CLI: сначала проверить отказ, затем временно включить модуль.
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='calendar'");
+        checkUpgrade($calendarCli('calendar-publish', 101) === [1, 'fail']
+            && $readRevision($cliOwner) === $initialCliState, 'CLI допустил публикацию отключённого Calendar');
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='calendar'");
+        checkUpgrade($calendarCli('calendar-publish', 101, false) === [1, 'fail']
+            && $calendarCli('calendar-publish', 101) === [4, 'not_ready']
+            && $readRevision($cliOwner) === $initialCliState,
+            'CLI допустил публикацию без подтверждения или законченного прохода');
+        $completeDraft(101);
+        $beforeCliPublish = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 101, true, false) === [1, 'fail']
+            && $readRevision($cliOwner) === $beforeCliPublish, 'CLI допустил публикацию без лицензии');
+        checkUpgrade($calendarCli('calendar-publish', 101) === [0, 'published']
+            && $calendarCli('calendar-publish', 101) === [0, 'unchanged'], 'Публикация CLI или её повтор не сработали');
+        $cliPublished = $readRevision($cliOwner);
+        checkUpgrade((int) $cliPublished['published_generation'] === 101
+            && (int) $cliPublished['published_revision'] === (int) $beforeCliPublish['revision']
+            && $draft($cliOwner, 101) === [['resource_uid' => $cliUid, 'title' => $payload['title']]],
+            'CLI не сохранил атомарный указатель на проверенную проекцию');
+        $completeDraft(102);
+        $events->updateForUser($cliOwner, $cliUid, array_replace($payload, ['title' => 'Изменено после сверки CLI']));
+        $cliStale = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'different']
+            && $readRevision($cliOwner) === $cliStale, 'CLI доверился старой сверке или изменил указатель при отказе');
+        $completeDraft(103);
+        $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
+        $cliRevoked = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
+            && $readRevision($cliOwner) === $cliRevoked, 'CLI опубликовал после отзыва роли владельца');
+    } finally {
+        putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
+            [':state' => $lifecycleState]);
+        $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
+        if (is_dir($cliStorage)) {
+            $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cliStorage, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST);
+            foreach ($entries as $entry) {
+                if ($entry->isDir() && !$entry->isLink()) rmdir($entry->getPathname());
+                else unlink($entry->getPathname());
+            }
+            rmdir($cliStorage);
+        }
+    }
+    echo "Calendar: CLI публикации, повтор и отказ при устаревшем поколении/ACL подтверждены\n";
 
     // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
     $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
