@@ -1644,6 +1644,100 @@ try {
         && $indexedSearch->resolveSearchResults($lifecycleOther, [$protectedUid]) === [],
         'Поиск вернул отменённое событие');
 
+    // Настоящий bin/control.php и БД в дочернем PHP-процессе. Подменено только
+    // решение лицензии в одноразовом тесте, без изменения ключей или пакета.
+    $cliOwner = $makeOwner('3');
+    $cliStorage = $storage . '/calendar-publish-cli';
+    $cliDraftEnv = getenv($draftEnv);
+    try {
+        checkUpgrade(mkdir($cliStorage, 0700), 'Не удалось создать хранилище тестового CLI');
+        putenv($draftEnv);
+        $cliEvent = $events->createForUser($cliOwner, $payload);
+        $cliUid = $cliEvent['uid'];
+        $bootstrap = <<<'PHPCLI'
+namespace App\Services {
+    final class LicenseModuleEntitlementService {
+        public function isEntitled(\Core\ModuleManifest $manifest): bool {
+            return getenv('CALENDAR_CLI_TEST_LICENSE') === 'allowed';
+        }
+        public function decision(\Core\ModuleManifest $manifest): array {
+            return ['entitled' => $this->isEntitled($manifest), 'feature' => $manifest->licenseFeature(), 'reason' => null];
+        }
+    }
+}
+namespace {
+    array_shift($argv);
+    require $argv[0];
+}
+PHPCLI;
+        $calendarCli = static function (string $action, int $gen, bool $yes = true, bool $licensed = true)
+            use ($root, $cliStorage, $cliOwner, $bootstrap): array {
+            $command = [PHP_BINARY, '-r', $bootstrap, $root . '/bin/control.php', 'search', $action,
+                '--owner=' . $cliOwner, '--generation=' . $gen, '--json'];
+            if ($yes) $command[] = '--yes';
+            $env = array_replace(getenv(), ['PRIVATE_STORAGE_PATH' => $cliStorage,
+                'UPDATE_STATE_PATH' => $cliStorage, 'CALENDAR_CLI_TEST_LICENSE' => $licensed ? 'allowed' : 'denied']);
+            $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root, $env);
+            checkUpgrade(is_resource($process), 'Не удалось запустить CLI публикации Calendar');
+            fclose($pipes[0]);
+            $stdout = stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[2]);
+            $code = proc_close($process);
+            $result = json_decode($stdout, true);
+            checkUpgrade(is_array($result) && is_string($result['status'] ?? null), 'Некорректный JSON CLI Calendar: ' . $stderr);
+            return [$code, $result['status']];
+        };
+        $completeDraft = static function (int $gen) use ($calendarCli): void {
+            for ($step = 0; $step < 10; $step++) {
+                $result = $calendarCli('calendar-draft', $gen);
+                if ($result === [0, 'matched']) return;
+                checkUpgrade($result === [0, 'continue'], 'Не удалось продвинуть черновик CLI Calendar');
+            }
+            checkUpgrade(false, 'Черновик CLI не завершился в пределах тестового окна');
+        };
+        $initialCliState = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 101, false) === [1, 'fail']
+            && $calendarCli('calendar-publish', 101) === [4, 'not_ready']
+            && $readRevision($cliOwner) === $initialCliState,
+            'CLI допустил публикацию без подтверждения или законченного прохода');
+        $completeDraft(101);
+        $beforeCliPublish = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 101, true, false) === [1, 'fail']
+            && $readRevision($cliOwner) === $beforeCliPublish, 'CLI допустил публикацию без лицензии');
+        checkUpgrade($calendarCli('calendar-publish', 101) === [0, 'published']
+            && $calendarCli('calendar-publish', 101) === [0, 'unchanged'], 'Публикация CLI или её повтор не сработали');
+        $cliPublished = $readRevision($cliOwner);
+        checkUpgrade((int) $cliPublished['published_generation'] === 101
+            && (int) $cliPublished['published_revision'] === (int) $beforeCliPublish['revision']
+            && $draft($cliOwner, 101) === [['resource_uid' => $cliUid, 'title' => $payload['title']]],
+            'CLI не сохранил атомарный указатель на проверенную проекцию');
+        $completeDraft(102);
+        $events->updateForUser($cliOwner, $cliUid, array_replace($payload, ['title' => 'Изменено после сверки CLI']));
+        $cliStale = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'different']
+            && $readRevision($cliOwner) === $cliStale, 'CLI доверился старой сверке или изменил указатель при отказе');
+        $completeDraft(103);
+        $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
+        $cliRevoked = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
+            && $readRevision($cliOwner) === $cliRevoked, 'CLI опубликовал после отзыва роли владельца');
+    } finally {
+        putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);
+        $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
+        if (is_dir($cliStorage)) {
+            $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cliStorage, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST);
+            foreach ($entries as $entry) {
+                if ($entry->isDir() && !$entry->isLink()) rmdir($entry->getPathname());
+                else unlink($entry->getPathname());
+            }
+            rmdir($cliStorage);
+        }
+    }
+    echo "Calendar: CLI публикации, повтор и отказ при устаревшем поколении/ACL подтверждены\n";
+
     // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
     $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
     $otherStateBeforePurge = $readRevision($lifecycleOwner);

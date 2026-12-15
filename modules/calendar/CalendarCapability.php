@@ -552,7 +552,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     }
 
     /**
-     * Внутренний примитив публикации. Не подключён к CLI или HTTP.
+     * Примитив явной операторской публикации через CLI; не подключён к HTTP.
      * Ревизия никогда не принимается от вызывающего кода: сверка выполняется заново.
      * @return 'published'|'unchanged'|'stale'|'no_state'|'different'|'too_large'
      */
