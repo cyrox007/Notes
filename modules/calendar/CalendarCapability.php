@@ -482,8 +482,16 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         if ($generation < 1) {
             throw new InvalidArgumentException('Некорректное поколение проекции событий');
         }
-        $this->requireAccess($actor, $db);
+        // В транзакции вызывающего кода обычный SELECT может видеть уже отозванное право.
+        if ($db->inTransaction()) {
+            (new PermissionService($db))->lockGrantsForUser($actor, 'calendar.use');
+        } else {
+            $this->requireAccess($actor, $db);
+        }
         [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, self::SEARCH_VERIFY_LIMIT + 1);
+        if (!$db->inTransaction()) {
+            $this->requireAccess($actor, $db);
+        }
         if (count($active) > self::SEARCH_VERIFY_LIMIT || count($indexed) > self::SEARCH_VERIFY_LIMIT) {
             return 'too_large';
         }
@@ -531,21 +539,19 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
                     throw new \RuntimeException('Некорректная ревизия Calendar');
                 }
             }
+            $result = ['status' => 'matched', 'revision' => $revision];
             $after = '';
             $total = 0;
             do {
                 $limit = min(self::SEARCH_VERIFY_LIMIT, self::SEARCH_VERIFY_SNAPSHOT_LIMIT - $total + 1);
                 [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, $limit, $after);
                 if ($total + max(count($active), count($indexed)) > self::SEARCH_VERIFY_SNAPSHOT_LIMIT) {
-                    return ['status' => 'too_large', 'revision' => null];
+                    $result = ['status' => 'too_large', 'revision' => null];
+                    break;
                 }
-                if ($active !== $indexed) {
-                    return ['status' => 'different', 'revision' => null];
-                }
-                foreach (array_keys($active) as $uid) {
-                    if (!self::isEventUid($uid)) {
-                        return ['status' => 'different', 'revision' => null];
-                    }
+                if ($active !== $indexed || count(array_filter(array_keys($active), self::isEventUid(...))) !== count($active)) {
+                    $result = ['status' => 'different', 'revision' => null];
+                    break;
                 }
                 $count = count($active);
                 $total += $count;
@@ -553,10 +559,12 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
                     $after = array_key_last($active);
                 }
             } while ($count === $limit);
-            return ['status' => 'matched', 'revision' => $revision];
         } finally {
             $db->endTransaction(false);
         }
+        // Снимок согласован по данным, но мог пережить отзыв права. Не выдаём даже статус сверки.
+        $this->requireAccess($actor, $db);
+        return $result;
     }
 
     /**
