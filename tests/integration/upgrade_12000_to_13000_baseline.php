@@ -1285,6 +1285,8 @@ try {
             $largeUid = $large($i);
             $title = $i > $largeCount - 100 || $i % 100 === 0 ? $largeTitle : 'Город обычный';
             if ($i < $largeCount - 100 && $i % 1000 === 0) $title .= ' редкий';
+            if ($i <= 51) $title .= ' граница51';
+            if ($i <= 50) $title .= ' граница50';
             Core\ORM::insertRow($indexDb, 'calendar_events', [
                 'uid' => $largeUid, 'owner_user_id' => $lifecycleOwner, 'title' => $title,
                 'starts_at_utc' => '2027-01-08 10:00:00',
@@ -1442,11 +1444,15 @@ try {
         checkUpgrade($publisher->publishSearchMetadataDraft($indexDb, $lifecycleOwner, 9) === 'published',
             'Не опубликован большой черновик для проверки поиска');
         $readIndexed = new ReflectionMethod(Modules\Calendar\CalendarCapability::class, 'indexedSearchCandidates');
-        foreach (['Город', 'город', '%_', '%', '_', 'case', 'несуществующий маркер'] as $term) {
+        $wideTerms = ['Город', 'город', '%_', '%', '_', 'case', 'граница51'];
+        foreach ([...$wideTerms, 'граница50', 'редкий', 'несуществующий маркер'] as $term) {
             foreach ([1, 50] as $limit) {
                 $expected = $directSearch->searchCandidateIds($lifecycleOwner, $term, $limit);
                 $actualRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
-                checkUpgrade(is_array($actualRows) && array_column($actualRows, 'uid') === $expected
+                $expectedPath = in_array($term, $wideTerms, true)
+                    ? $actualRows === null
+                    : is_array($actualRows) && array_column($actualRows, 'uid') === $expected;
+                checkUpgrade($expectedPath
                     && $indexedSearch->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
                     && !$indexDb->inTransaction(), 'Индекс и прямой поиск расходятся: ' . $term . '/' . $limit);
             }
@@ -1485,8 +1491,10 @@ try {
             foreach ([1, 50] as $limit) {
                 $reference = $profileSearch($directSearch, $term, $limit);
                 $freshRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
-                checkUpgrade(is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
-                    'Профиль не подтвердил реальный индексный путь');
+                $fallback = in_array($case, ['wide', 'literal'], true);
+                checkUpgrade($fallback ? $freshRows === null
+                    : is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
+                    'Профиль не подтвердил ожидаемый путь поиска');
                 checkUpgrade(count(array_unique(array_column($reference, 'uid'))) === count($reference),
                     'Дубли в контрольной выдаче');
                 $samples = ['direct' => [], 'indexed' => []];
@@ -1510,7 +1518,8 @@ try {
                         $orm[$mode][] = $ormDelta;
                     }
                 }
-                $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30];
+                $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30,
+                    'indexed_path' => $fallback ? 'direct_fallback' : 'bounded_index'];
                 foreach (['direct', 'indexed'] as $mode) {
                     checkUpgrade(min($sql[$mode]) === max($sql[$mode]) && min($orm[$mode]) === max($orm[$mode]),
                         'Нестабильное число SQL/ORM обращений в неизменном наборе');
