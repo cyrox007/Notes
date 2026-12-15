@@ -1687,6 +1687,8 @@ PHPCLI;
             $code = proc_close($process);
             $result = json_decode($stdout, true);
             checkUpgrade(is_array($result) && is_string($result['status'] ?? null), 'Некорректный JSON CLI Calendar: ' . $stderr);
+            echo 'Calendar CLI ' . $action . ': ' . $code . ' ' . $result['status']
+                . (isset($result['message']) ? ' — ' . $result['message'] : '') . PHP_EOL;
             return [$code, $result['status']];
         };
         $completeDraft = static function (int $gen) use ($calendarCli): void {
@@ -1698,6 +1700,12 @@ PHPCLI;
             checkUpgrade(false, 'Черновик CLI не завершился в пределах тестового окна');
         };
         $initialCliState = $readRevision($cliOwner);
+        // Исходный r2 специально содержит отключённый Calendar. Не обходить
+        // lifecycle в CLI: сначала проверить отказ, затем временно включить модуль.
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='calendar'");
+        checkUpgrade($calendarCli('calendar-publish', 101) === [1, 'fail']
+            && $readRevision($cliOwner) === $initialCliState, 'CLI допустил публикацию отключённого Calendar');
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='calendar'");
         checkUpgrade($calendarCli('calendar-publish', 101, false) === [1, 'fail']
             && $calendarCli('calendar-publish', 101) === [4, 'not_ready']
             && $readRevision($cliOwner) === $initialCliState,
@@ -1725,6 +1733,8 @@ PHPCLI;
             && $readRevision($cliOwner) === $cliRevoked, 'CLI опубликовал после отзыва роли владельца');
     } finally {
         putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
+            [':state' => $lifecycleState]);
         $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
         if (is_dir($cliStorage)) {
             $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cliStorage, FilesystemIterator::SKIP_DOTS),
