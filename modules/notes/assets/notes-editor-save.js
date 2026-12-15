@@ -200,7 +200,8 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
         form.addEventListener('submit', (event) => {
             event.preventDefault();
             if (saving) return;
-            void saveNote(localSaved || navigator.onLine === false && Boolean(window.wspace?.offlineUI));
+            // Потеря сети сама по себе не включает автономное редактирование.
+            void saveNote(localSaved);
         });
         localButton?.addEventListener('click', () => { void saveNote(true); });
         let stateCheck = 0;

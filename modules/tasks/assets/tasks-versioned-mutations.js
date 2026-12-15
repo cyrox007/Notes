@@ -354,8 +354,8 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
             window.wspace.feedback?.toast?.('Сначала завершите локальное редактирование задачи.', 'info');
             return;
         }
-        if (editForm && (editForm.hasAttribute('data-offline-saved') ||
-            navigator.onLine === false && Boolean(window.wspace?.offlineUI) && editForm.querySelector('[data-offline-save]'))) {
+        // Автономная запись начинается только явной кнопкой локального сохранения.
+        if (editForm && editForm.hasAttribute('data-offline-saved')) {
             void saveLocal(editForm);
             return;
         }
