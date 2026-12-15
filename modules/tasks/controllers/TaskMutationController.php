@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Services\Tasks\TaskVersionMutationService;
+use App\Services\OfflineAccess;
 use App\Services\Tasks\TaskNotificationActionService;
 use App\Services\Notifications\NotificationActionTokenStore;
 use DomainException;
@@ -27,6 +28,24 @@ final class TaskMutationController extends Controller
 {
     private const array STATUSES = ['pending', 'studying', 'in_progress', 'review', 'completed'];
     private const array PRIORITIES = ['low', 'medium', 'high', 'urgent'];
+
+    public function offlineSnapshot(Request $request, string $uid): void
+    {
+        $db = DatabaseManager::getInstance();
+        OfflineAccess::respond(fn (): array => (new OfflineAccess($db))->run($request, 'tasks', $uid,
+            fn (int $actor): array => ['success' => true, 'current' => (new TaskVersionMutationService($db))->offlineSnapshot($actor, $uid)]));
+    }
+
+    public function offlineUpdate(Request $request, string $uid): void
+    {
+        $db = DatabaseManager::getInstance();
+        OfflineAccess::respond(function () use ($db, $request, $uid): array {
+            $command = OfflineAccess::command($request, 'tasks', $uid);
+            return (new OfflineAccess($db))->run($request, 'tasks', $uid,
+                fn (int $actor): array => (new TaskVersionMutationService($db))->mutateOffline(
+                    $actor, $uid, $command['expected_version'], $command['command_id'], $command['changes']));
+        });
+    }
 
     public function update(Request $request, string $uid): void
     {

@@ -162,11 +162,13 @@ if (is_file($controlsPath) && is_readable($controlsPath)) {
     <script data-workspace-runtime nonce="<?= $view->e($cspNonce) ?>">window.wspaceRuntime = <?= $runtimeConfig ?>; window.wspace = window.wspace || {};</script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/page-runtime.js')) ?>"></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/common.js')) ?>" defer></script>
+    <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/offline-vault.js')) ?>" data-offline-base="<?= $view->e($basePath) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/modal-motion.js')) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/theme-mode.js')) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/local-transcription.js')) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/findability.js')) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/feedback.js')) ?>" defer></script>
+    <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/offline-ui.js')) ?>" defer></script>
 <?php if ($view->session('auth')): ?>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/notification-center.js')) ?>" defer></script>
     <script src="<?= $view->e($assetUrl($baseUrl . '/assets/js/pwa-push.js')) ?>" defer></script>
@@ -235,5 +237,28 @@ endif; ?>>
             <?= $view->partial('^shared/footer/index', $partialData) ?>
         </div>
     </div>
+    <dialog id="workspaceOffline" class="workspace-offline" aria-labelledby="workspaceOfflineTitle">
+        <header class="workspace-offline__header">
+            <h2 id="workspaceOfflineTitle">Автономная работа</h2>
+            <button type="button" class="btn-secondary" data-offline-close aria-label="Закрыть">Закрыть</button>
+        </header>
+        <p data-offline-status role="status" aria-live="polite"></p>
+        <p data-offline-message role="status" aria-live="polite"></p>
+        <form method="dialog" data-offline-key-form hidden>
+            <p data-offline-key-hint></p>
+            <label>Локальная парольная фраза
+                <input type="password" name="passphrase" minlength="12" maxlength="1024" autocomplete="off" required>
+            </label>
+            <button type="submit" class="btn-primary" data-offline-key-submit>Разблокировать</button>
+        </form>
+        <div class="workspace-offline__actions" data-offline-actions hidden>
+            <button type="button" class="btn-primary" data-offline-sync>Синхронизировать</button>
+            <button type="button" class="btn-secondary" data-offline-lock>Заблокировать</button>
+            <button type="button" class="btn-secondary" data-offline-rotate>Сменить фразу</button>
+        </div>
+        <button type="button" class="btn-secondary" data-offline-clear hidden>Очистить это устройство</button>
+        <div data-offline-records hidden></div>
+        <section data-offline-editor hidden aria-label="Локальный редактор"></section>
+    </dialog>
 </body>
 </html>

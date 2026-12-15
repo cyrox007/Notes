@@ -24,6 +24,7 @@ $router->addGlobalMiddleware(EnforceTwoFactorPolicy::class);
 
 $router->add('GET', '/', [MainController::class, 'index'], [LoginRequared::class], 'main');
 $router->add('GET', '/search', [MainController::class, 'search'], [LoginRequared::class], 'workspace_search');
+$router->add('GET', '/api/offline/session', [AuthController::class, 'offlineSession'], [ApiLoginRequired::class], 'offline_session');
 
 $router->group('/api/automation/rules')
     ->add('GET', '/', [AutomationRuleController::class, 'index'], [ApiLoginRequired::class], 'automation_rules')

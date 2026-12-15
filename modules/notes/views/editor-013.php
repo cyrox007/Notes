@@ -27,6 +27,7 @@ foreach ($attachmentRows as $attachment) {
 ?>
 <div class="note-editor-013"
      data-note-editor-013
+     data-offline-uid="<?= $view->e($uid) ?>"
      data-upload-url="<?= $view->e($view->route('note_attachment_upload', ['uid' => $uid])) ?>"
      data-share-url="<?= $view->e($view->route('note_share', ['uid' => $uid])) ?>"
      data-unshare-url="<?= $view->e($view->route('note_unshare', ['uid' => $uid])) ?>">
@@ -83,6 +84,8 @@ foreach ($attachmentRows as $attachment) {
                 </section>
                 <div class="note-editor-013__save-row">
                     <div class="note__submit"><button type="submit" class="btn btn-primary">Сохранить текст</button></div>
+                    <button type="button" class="btn btn-secondary" data-offline-select="notes" data-offline-uid="<?= $view->e($uid) ?>">Автономная копия</button>
+                    <button type="button" class="btn btn-secondary" data-offline-save>Сохранить локально</button>
                     <span class="note-editor-013__save-hint">Текст хранится в зашифрованном виде.</span>
                 </div>
             </form>

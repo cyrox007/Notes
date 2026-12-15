@@ -8,6 +8,8 @@ use App\Controllers\NoteAttachmentController;
 use App\Controllers\NoteController;
 use App\Controllers\NoteShareController;
 use App\Middlewares\ApiCredentialRateLimit;
+use App\Middlewares\ApiLoginRequired;
+use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\EnforceNoteAttachmentPolicy;
 use App\Middlewares\EnforceNoteCreatePolicy;
 use App\Middlewares\EnforceNoteSharePolicy;
@@ -50,6 +52,8 @@ final class NotesRuntimeProvider implements ModuleRuntimeProvider
 
     public function registerRoutes(Router $router): void
     {
+        $router->add('GET', '/api/offline/notes/{str:uid}', [NoteController::class, 'offlineSnapshot'], [ApiLoginRequired::class], 'offline_notes_snapshot');
+        $router->add('POST', '/api/offline/notes/{str:uid}', [NoteController::class, 'offlineUpdate'], [ApiLoginRequired::class, CSRFMiddleware::class], 'offline_notes_update');
         $router->group('/api/v1/notes')
             ->add('GET', '/{str:uid}', [NoteController::class, 'readMetadataExternal'], [ApiCredentialRateLimit::class], 'api_v1_note_metadata')
             ->endGroup();

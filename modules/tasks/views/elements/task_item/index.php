@@ -175,8 +175,13 @@ $editorId = 'task-editor-' . $uid;
             </div>
             <div class="form-actions">
                 <button type="submit" class="btn-primary">Сохранить</button>
+                <?php if (empty($taskRow['archived_at'])): ?>
+                    <button type="button" class="btn-secondary" data-offline-select="tasks" data-offline-uid="<?= $view->e($uid) ?>">Автономная копия</button>
+                    <button type="button" class="btn-secondary" data-offline-save>Сохранить локально</button>
+                <?php endif; ?>
                 <button type="button" class="btn-secondary close-task-edit" data-task-id="<?= $view->e($uid) ?>">Отмена</button>
             </div>
+            <span class="workspace-offline__editor-status" data-offline-editor-status role="status" aria-live="polite"></span>
         </form>
     </div>
 </div>

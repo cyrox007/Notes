@@ -401,6 +401,7 @@ class AuthController extends Controller
             throw new RuntimeException('Не удалось обновить идентификатор сессии');
         }
 
+        $request->setSession('offline_session_nonce', bin2hex(random_bytes(32)));
         $request->setSession('auth_session_epoch', (int) $epoch);
         $request->setSession('auth', true);
         $request->setSession('user_id', $userId);
@@ -432,6 +433,21 @@ class AuthController extends Controller
             $data['errors'] = $errors;
         }
         $this->render_template('login_page/two_factor_view', $data);
+    }
+
+    /** Непрозрачная область локального хранилища; не является учётными данными. */
+    public function offlineSession(Request $request): void
+    {
+        header('Cache-Control: no-store');
+        $nonce = $request->session('offline_session_nonce');
+        if (!is_string($nonce) || preg_match('/^[a-f0-9]{64}$/D', $nonce) !== 1) {
+            $nonce = bin2hex(random_bytes(32));
+            $request->setSession('offline_session_nonce', $nonce);
+        }
+        $this->responseJson([
+            'status' => 'ok',
+            'scope' => \Core\SessionSecurity::offlineScope($request),
+        ]);
     }
 
     public function logout(Request $request): void
