@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -289,8 +290,8 @@ try {
             typeof value==='string' && (value.includes('Неотправленная правка после ротации') || value.includes('Отозванная правка')))),false);
         assert.deepEqual(errors,[]);
         console.log('Offline focused E2E OK: '+offlineProfile+'; '+browser.version()+'; restart, lost receipt, concurrent tabs, quota, revoke, rotation, clear.');
-    } else if (process.env.E2E_SEARCH_EXPECTATIONS) {
-        const fixture = JSON.parse(process.env.E2E_SEARCH_EXPECTATIONS);
+    } else if (process.env.E2E_SEARCH_EXPECTATIONS_FILE) {
+        const fixture = JSON.parse(await readFile(process.env.E2E_SEARCH_EXPECTATIONS_FILE,'utf8'));
         const guest = await browser.newPage();
         await guest.goto(base + '/auth/login/');
         await guest.locator('#login').fill(process.env.E2E_TARGET_USER);
@@ -299,11 +300,14 @@ try {
             guest.waitForURL(url => !url.pathname.includes('/auth/login')),
             guest.getByRole('button', {name:'Войти',exact:true}).click(),
         ]);
-        const readSearch = async (viewer, query, module = '') => {
-            const response = await viewer.request.get(base + '/search/?' + new URLSearchParams({q:query,module,sort:'title'}), {maxRedirects:0});
+        const readSearch = async (viewer, query, module = '', pageNo = 1, hasPagination = false) => {
+            const started = performance.now();
+            const response = await viewer.request.get(base + '/search/?' + new URLSearchParams({q:query,module,sort:'title',page:String(pageNo)}), {maxRedirects:0});
             assert.equal(response.status(),200, 'HTTP-поиск: ' + module);
             assert.match(response.headers()['cache-control'] || '', /\bno-store\b/i);
             const html = await response.text();
+            const latency = performance.now() - started;
+            await response.dispose();
             const result = await viewer.evaluate(html => {
                 const root = new DOMParser().parseFromString(html, 'text/html').querySelector('[data-workspace-search]');
                 if (!root) throw new Error('Нет области поиска');
@@ -314,9 +318,9 @@ try {
                 filters:[...root.querySelectorAll('[name="module"] option')].map(option=>option.value).filter(Boolean)};
             }, html);
             assert.equal(result.partial,false,'Частичный отказ поставщика: ' + module);
-            assert.equal(result.pages,false,'Лишняя страница поиска');
+            assert.equal(result.pages,hasPagination,'Неверная пагинация поиска');
             for (const uid of fixture.hidden) assert.ok(!html.includes(uid),'Раскрыт скрытый UID');
-            return {...result,rows:result.rows.map(row=>({...row,href:new URL(row.href,base).href}))};
+            return {...result,latency,rows:result.rows.map(row=>({...row,href:new URL(row.href,base).href}))};
         };
         const asRow = value => ({title:value.title,href:base+value.href});
         for (const [viewer, username, other] of [[page,process.env.E2E_USER,process.env.E2E_TARGET_USER],
@@ -344,6 +348,88 @@ try {
             assert.deepEqual(body.rows,[],'Поиск раскрыл содержимое');
             assert.equal(body.empty,true);
         }
+        // Ограниченный HTTP-профиль: 50 активных записей на поставщика и владельца.
+        // Два независимых сеанса; время HTTP отделено от разбора DOM и SQL-диагностики.
+        const viewers = [[page,process.env.E2E_USER],[guest,process.env.E2E_TARGET_USER]];
+        await Promise.all(viewers.map(([viewer])=>viewer.goto('about:blank')));
+        const sortRows = rows => rows.sort((a,b)=>a.title<b.title?-1:a.title>b.title?1:0);
+        const loadRows = viewers.map(([,username])=>sortRows(fixture.load.users[username].map(asRow)));
+        const query = fixture.load.query;
+        const cases = [
+            {name:'narrow',query:query+' single',rows:loadRows.map(rows=>rows.filter(row=>row.title.startsWith(query+' single ')))},
+            {name:'wide',query,rows:loadRows},
+            {name:'miss',query:query+' absent',rows:[[],[]]},
+        ];
+        for (const rows of loadRows) assert.equal(rows.length,350);
+        for (const rows of cases[0].rows) assert.equal(rows.length,7);
+        const probe = async (scenario, index, pageNo = 1) => {
+            const rows = scenario.rows[index];
+            const result = await readSearch(viewers[index][0],scenario.query,'',pageNo,rows.length>20 || pageNo>1);
+            assert.deepEqual(result.rows,rows.slice((pageNo-1)*20,pageNo*20));
+            assert.equal(result.empty,rows.length===0);
+            assert.equal(new Set(result.rows.map(row=>row.href)).size,result.rows.length);
+            return result.latency;
+        };
+        // Полная сверка ограниченного окна 7 × 50, включая последнюю страницу.
+        for (let index=0;index<viewers.length;index++) {
+            for (let pageNo=1;pageNo<=Math.ceil(loadRows[index].length/20);pageNo++) {
+                await probe(cases[1],index,pageNo);
+            }
+        }
+        const percentile = (samples,p) => [...samples].sort((a,b)=>a-b)[Math.ceil(samples.length*p)-1];
+        const summary = samples => ({
+            samples:samples.length,p50_ms:+percentile(samples,0.5).toFixed(2),
+            p95_ms:+percentile(samples,0.95).toFixed(2),max_ms:+Math.max(...samples).toFixed(2),
+        });
+        const http = [];
+        for (const scenario of cases) {
+            for (const concurrency of [1,2]) {
+                // Два прогрева на режим, затем 30 измерений, поровну на оба сеанса.
+                for (let i=0;i<2;i++) await Promise.all(Array.from({length:concurrency},(_,j)=>probe(scenario,(i+j)%2)));
+                const samples = [];
+                for (let i=0;i<30;i+=concurrency) {
+                    samples.push(...await Promise.all(Array.from({length:concurrency},(_,j)=>probe(scenario,(i+j)%2))));
+                }
+                http.push({case:scenario.name,concurrency,...summary(samples)});
+            }
+        }
+        assert.equal(process.env.CI,'true');
+        assert.equal(process.env.DBHOST,'127.0.0.1');
+        assert.equal(process.env.DBNAME,'ajax_browser_lifecycle');
+        // General Log только для отдельной последовательной SQL-пробы.
+        // Общий SqlProfile исключает наблюдателя и Prepare, не выводит исходные SQL.
+        const sqlControl = (code,...args) => execFileSync('php',['-r',
+            '$pdo = new PDO("mysql:host=127.0.0.1;port=3306;charset=utf8mb4",getenv("DBUSER"),getenv("DBPASS"),[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);'
+            + "$pdo->exec(\"SET time_zone = '+00:00'\");" + code,...args],
+            {encoding:'utf8',timeout:30000}).trim();
+        const originalOutput = sqlControl('if ((int)$pdo->query("SELECT @@global.general_log")->fetchColumn() !== 0) throw new RuntimeException("General Log уже включён"); echo $pdo->query("SELECT @@global.log_output")->fetchColumn();');
+        const sql = {narrow:[],wide:[]};
+        try {
+            sqlControl('$pdo->exec("SET GLOBAL log_output = \'TABLE\'"); $pdo->exec("SET GLOBAL general_log = ON");');
+            for (let i=0;i<3;i++) {
+                for (const scenario of cases.slice(0,2)) {
+                    const since = sqlControl('require "tools/performance/SqlProfile.php"; (new SqlProfile($pdo,getenv("DBNAME")))->waitForQuiet(); echo $pdo->query("SELECT CAST(NOW(6) AS CHAR)")->fetchColumn();');
+                    await probe(scenario,i%2);
+                    const report = JSON.parse(execFileSync('php',['tools/performance/sample-metrics.php','--sql-general-counts','--since='+since],{
+                        encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024,env:{...process.env,
+                            PERF_FIXTURE_CONFIRM:'WORKSPACE_PERFORMANCE_ONLY',PERF_ISOLATED_STAND:'1',PERF_SQL_LOG_DISPOSABLE:'1',
+                            PERF_SQL_DBUSER:process.env.DBUSER,PERF_SQL_DBPASS:process.env.DBPASS},
+                    }));
+                    assert.equal(report.valid,true,'Недостоверный SQL-профиль');
+                    assert.ok(report.executions>0,'Пустой SQL-профиль');
+                    sql[scenario.name].push(report.executions);
+                }
+            }
+        } finally {
+            sqlControl('$pdo->exec("SET GLOBAL general_log = OFF"); $pdo->exec("SET GLOBAL log_output = " . $pdo->quote($argv[1]));',originalOutput);
+        }
+        // Допуск на служебные запросы: рост на 49 кандидатов даже одного
+        // поставщика не должен превращаться в отдельные SQL-вызовы на каждый UID.
+        const narrowMedian = percentile(sql.narrow,0.5), wideMedian = percentile(sql.wide,0.5);
+        console.log('WORKSPACE_SEARCH_PROFILE '+JSON.stringify({schema:1,prefix:process.env.DBPREFIX,
+            sessions:2,rows_per_provider:50,scope:'bounded_ci_http_and_sequential_sql',http,sql,
+            sql_source:'general_log_query_execute',sql_growth_budget:20}));
+        assert.ok(wideMedian<=narrowMedian+20,'Рост SQL-выполнений при увеличении числа кандидатов: '+narrowMedian+' → '+wideMedian);
         await guest.close();
         assert.deepEqual(errors,[]);
         console.log('Общий HTTP-поиск: 7 поставщиков, 2 владельца, фильтры, скрытые записи, отсутствие дублей, ссылки и no-store — OK');

@@ -404,27 +404,35 @@ jobs:
               throw new RuntimeException('Сквозной поиск разрешён только на одноразовой БД CI');
           }
           require_once 'core/PrefixPDO.php';
-          $pdo = new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4',
+          $connect = static fn () => new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4',
               getenv('DBUSER'), getenv('DBPASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+          $pdo = $connect();
           $users = $pdo->query("SELECT username,id FROM users WHERE username IN ('admin-lifecycle-user','admin-target-user')")
               ->fetchAll(PDO::FETCH_KEY_PAIR);
           $states = $pdo->query("SELECT module_id,configured_state FROM module_lifecycle WHERE module_id IN ('auto','boards','workspaces')")
               ->fetchAll(PDO::FETCH_KEY_PAIR);
           if (count($users) !== 2 || count($states) !== 3) throw new RuntimeException('Не готовы пользователи или модули поиска');
           $marker = 'CIsearch' . bin2hex(random_bytes(6));
-          $expected = ['query' => $marker, 'body' => $marker . 'body-only', 'users' => [], 'hidden' => []];
+          $loadMarker = 'CIperf' . bin2hex(random_bytes(6));
+          $expected = ['query' => $marker, 'body' => $marker . 'body-only', 'users' => [], 'hidden' => [],
+              'load' => ['query' => $loadMarker, 'users' => []]];
           $inserted = [];
+          $fixtureFile = null;
           $code = 1;
           try {
               $pdo->beginTransaction();
               $pdo->exec("UPDATE module_lifecycle SET configured_state='enabled' WHERE module_id IN ('auto','boards','workspaces')");
               foreach ($users as $username => $owner) {
                   $expected['users'][$username] = [];
-                  foreach ([false, true] as $hidden) {
+                  $expected['load']['users'][$username] = [];
+                  // -1/0 — прежний функциональный сценарий; 1..50 — отдельный профиль.
+                  foreach (range(-1, 50) as $sample) {
+                      $hidden = $sample < 0;
                       foreach (['auto','boards','calendar','files','notes','tasks','workspaces'] as $module) {
                           $uid = bin2hex(random_bytes(16));
                           if ($module === 'calendar') $uid = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split($uid, 4));
-                          $title = $marker . ' ' . ($hidden ? 'hidden' : 'active') . ' ' . $username . ' ' . $module;
+                          $title = ($sample > 0 ? $loadMarker . ' ' . ($sample === 1 ? 'single' : sprintf('wide%02d', $sample))
+                              : $marker . ' ' . ($hidden ? 'hidden' : 'active')) . ' ' . $username . ' ' . $module;
                           $row = match ($module) {
                               'auto' => ['auto_vehicles', 'owner_user_id', 'title', ['usage_mode'=>'personal','time_zone'=>'UTC','currency_code'=>'RUB','archived'=>(int)$hidden], 'vehicle'],
                               'boards' => ['visual_boards', 'owner_user_id', 'title', ['lifecycle_state'=>$hidden?'archived':'active'], 'board'],
@@ -443,16 +451,27 @@ jobs:
                           if ($hidden) {
                               $expected['hidden'][] = $uid;
                           } else {
-                              $expected['users'][$username][$module] = ['uid'=>$uid, 'title'=>$title . ($module==='files'?'.txt':''),
+                              $item = ['uid'=>$uid, 'title'=>$title . ($module==='files'?'.txt':''),
                                   'href'=>$parameter===null ? '/notes/'.$uid.'/edit' : '/'.$module.'/?'.$parameter.'='.$uid];
+                              if ($sample > 0) $expected['load']['users'][$username][] = $item;
+                              else $expected['users'][$username][$module] = $item;
                           }
                       }
                   }
               }
               $pdo->commit();
-              putenv('E2E_SEARCH_EXPECTATIONS=' . json_encode($expected, JSON_THROW_ON_ERROR));
+              // Большой JSON не должен попадать в переменную среды (лимит execve).
+              $fixtureFile = tempnam(sys_get_temp_dir(), 'workspace-search-');
+              if ($fixtureFile === false || file_put_contents($fixtureFile, json_encode($expected, JSON_THROW_ON_ERROR)) === false) {
+                  throw new RuntimeException('Не удалось сохранить фикстуру профиля поиска');
+              }
+              putenv('E2E_SEARCH_EXPECTATIONS_FILE=' . $fixtureFile);
+              // Наблюдатель SQL проверяет отсутствие открытых соединений приложения.
+              $pdo = null;
               passthru('node tests/e2e/workspace-ajax-lifecycle.mjs', $code);
           } finally {
+              if (is_string($fixtureFile)) unlink($fixtureFile);
+              $pdo ??= $connect();
               if ($pdo->inTransaction()) $pdo->rollBack();
               $pdo->beginTransaction();
               try {
