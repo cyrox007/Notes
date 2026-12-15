@@ -14,6 +14,7 @@ use App\Controllers\TaskDayOrderController;
 use App\Controllers\TaskMutationController;
 use App\Controllers\TaskRelationController;
 use App\Middlewares\ApiCredentialRateLimit;
+use App\Middlewares\ApiLoginRequired;
 use App\Middlewares\CSRFMiddleware;
 use App\Middlewares\EnforceTaskCreatePolicy;
 use App\Middlewares\LoginRequared;
@@ -61,6 +62,8 @@ final class TasksRuntimeProvider implements ModuleRuntimeProvider
 
     public function registerRoutes(Router $router): void
     {
+        $router->add('GET', '/api/offline/tasks/{str:uid}', [TaskMutationController::class, 'offlineSnapshot'], [ApiLoginRequired::class], 'offline_tasks_snapshot');
+        $router->add('POST', '/api/offline/tasks/{str:uid}', [TaskMutationController::class, 'offlineUpdate'], [ApiLoginRequired::class, CSRFMiddleware::class], 'offline_tasks_update');
         $router->add('GET', '/tasks/assignment-queue', [TaskAssigneeQueueController::class, 'index'], [LoginRequared::class, RequireTasksUse::class], 'tasks_assignee_queue');
         $router->add('POST', '/tasks/assignment-queue/timezone', [TaskAssigneeQueueController::class, 'timezone'], [LoginRequared::class, RequireTasksUse::class, CSRFMiddleware::class], 'tasks_assignee_timezone');
         $router->group('/api/v1/task-boards')

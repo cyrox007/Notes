@@ -473,7 +473,9 @@ jobs:
 
       - name: Контракт PWA и отсутствия перехвата приватных запросов
         if: env.E2E_BACKUP_FOCUSED != '1'
-        run: node tests/integration/notification_pwa_push_12.mjs
+        run: |
+          node tests/integration/notification_pwa_push_12.mjs
+          node tests/integration/offline_vault_contract.mjs
 
       - name: Проверить обмен сообщениями в штатных Chrome, Edge, Opera и Яндекс Браузере
         if: env.E2E_BACKUP_FOCUSED != '1'
@@ -601,6 +603,18 @@ jobs:
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
         run: node tests/e2e/notes-lifecycle.mjs
+
+      - name: Сквозной автономный цикл Tasks и Notes (настольный и мобильный размер)
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+        run: |
+          set -euo pipefail
+          for profile in desktop mobile; do
+            E2E_OFFLINE_FOCUSED="$profile" node tests/e2e/workspace-ajax-lifecycle.mjs
+          done
 
       - name: Run all module AJAX lifecycle in Chromium
         if: env.E2E_BACKUP_FOCUSED != '1'

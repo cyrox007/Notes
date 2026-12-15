@@ -422,3 +422,24 @@ body .ui-form details[open]>summary::after{transform:rotate(225deg)}
 body .ui-button.ui-button[aria-pressed=true]{background:var(--ui-primary-soft);color:var(--ui-primary);border-color:var(--ui-primary)}
 @media(prefers-reduced-motion:reduce){body .ui-form details>summary::after{transition:none}}
 .file-spaces-page [id^=filespace-]{scroll-margin-top:90px}
+
+/* Автономные копии: общие токены оболочки, без отдельной темы. */
+.workspace-offline{width:min(720px,calc(100% - 24px));max-height:calc(100dvh - 24px);overflow:auto;padding:20px;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:var(--ui-surface);color:var(--ui-text);box-shadow:var(--ui-shadow);}
+.workspace-offline::backdrop{background:rgba(0,0,0,.48);}
+.workspace-offline__header,.workspace-offline__actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.workspace-offline__header{justify-content:space-between;}
+.workspace-offline__header h2{margin:0;}
+.workspace-offline p{margin:10px 0;overflow-wrap:anywhere;}
+.workspace-offline [hidden],.workspace-offline__badge[hidden]{display:none!important;}
+.workspace-offline label{display:grid;gap:5px;margin:10px 0;}
+.workspace-offline input,.workspace-offline select,.workspace-offline textarea{width:100%;min-width:0;padding:8px;border:1px solid var(--ui-border);border-radius:8px;background:var(--ui-surface-soft);color:var(--ui-text);}
+.workspace-offline textarea{min-height:100px;resize:vertical;}
+.workspace-offline__record{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px solid var(--ui-border);padding:10px 0;}
+.workspace-offline__record strong{overflow-wrap:anywhere;}
+.workspace-offline__record small{display:block;color:var(--ui-muted);}
+.workspace-offline__compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px;}
+.workspace-offline__compare pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;background:var(--ui-surface-soft);padding:8px;border-radius:8px;font:inherit;}
+.workspace-offline__badge{font-size:10px;line-height:1;position:absolute;inset:auto 0 0 auto;background:var(--ui-primary);color:white;border-radius:10px;padding:3px;}
+[data-offline-open]{position:relative;}
+.workspace-offline__editor-status{display:block;color:var(--ui-muted);font-size:.875rem;overflow-wrap:anywhere;}
+@media (max-width:540px){.workspace-offline{padding:12px;}.workspace-offline__actions button{flex:1 1 auto;}}

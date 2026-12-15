@@ -8,6 +8,9 @@ use App\Helpers\CryptMethods;
 use App\Models\UserModel;
 use App\Services\ListQuery;
 use App\Services\PermissionService;
+use App\Services\OfflineAccess;
+use Core\MutationCommandStore;
+use DomainException;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\ORM;
@@ -230,6 +233,96 @@ final class NoteController extends Controller
             : (string) $note['content'];
     }
 
+    private function textUpdateFields(string $name, string $content, string $uid): array
+    {
+        return ['notename' => $name, 'content' => CryptMethods::encrypt($content, $uid),
+            'content_type' => 'text', 'is_encrypted' => 1, 'updated_note' => date('Y-m-d H:i:s')];
+    }
+
+    private function offlineNoteQuery(DatabaseManager $db, int $actor, string $uid): ORM
+    {
+        return ORM::fromTable($db, 'notes', 'n', 'n.id', 'n.uid', 'n.user_id', 'n.notename', 'n.content',
+            'n.content_type', 'n.is_encrypted', 'n.updated_note', 'n.is_profile_public')
+            ->where('n.uid', '=', $uid)->where('n.user_id', '=', $actor)->where('n.is_deleted', '=', 0);
+    }
+
+    private function admittedOfflineNote(DatabaseManager $db, ORM $query, string $uid): array
+    {
+        $note = $query->firstRowForUpdate();
+        if (!$note || $note['uid'] !== $uid || $note['content_type'] !== 'text' || (int) $note['is_profile_public'] !== 0) {
+            throw new DomainException('Запись недоступна для автономного редактирования', 404);
+        }
+        // Родительская строка и связанные записи удерживаются до COMMIT.
+        if ($db->fetchOne('SELECT id FROM note_attachments WHERE note_id=:id AND is_deleted=0 LIMIT 1 FOR UPDATE',
+            [':id' => $note['id']]) !== null || $db->fetchOne('SELECT id FROM shared_notes
+            WHERE note_id=:id AND is_active=1 AND (expires_at IS NULL OR expires_at>CURRENT_TIMESTAMP) LIMIT 1 FOR UPDATE',
+            [':id' => $note['id']]) !== null) {
+            throw new DomainException('Запись недоступна для автономного редактирования', 404);
+        }
+        return $note;
+    }
+
+    private function offlineSnapshotOf(array $note): array
+    {
+        return ['revision' => $this->textRevision($note), 'notename' => (string) $note['notename'],
+            'content' => $this->readText($note)];
+    }
+
+    public function offlineSnapshot(Request $request, string $uid): void
+    {
+        $db = DatabaseManager::getInstance();
+        OfflineAccess::respond(fn (): array => (new OfflineAccess($db))->run($request, 'notes', $uid,
+            fn (int $actor): array => ['success' => true, 'current' => $this->offlineSnapshotOf(
+                $this->admittedOfflineNote($db, $this->offlineNoteQuery($db, $actor, $uid), $uid))]));
+    }
+
+    public function offlineUpdate(Request $request, string $uid): void
+    {
+        $db = DatabaseManager::getInstance();
+        OfflineAccess::respond(function () use ($db, $request, $uid): array {
+            $command = OfflineAccess::command($request, 'notes', $uid);
+            $changes = $command['changes'];
+            if (array_diff(array_keys($changes), ['notename', 'content']) !== []
+                || array_filter($changes, static fn ($value): bool => !is_string($value)) !== []) {
+                throw new InvalidArgumentException('Недопустимые поля заметки');
+            }
+            if (isset($changes['notename'])) $changes['notename'] = $this->noteName($changes['notename']);
+            if (isset($changes['content'])) $this->assertContentLength($changes['content']);
+            return (new OfflineAccess($db))->run($request, 'notes', $uid,
+                fn (int $actor): array => $this->applyOfflineNote($db, $actor, $uid, $command, $changes));
+        });
+    }
+
+    private function applyOfflineNote(DatabaseManager $db, int $actor, string $uid, array $command, array $changes): array
+    {
+        $query = $this->offlineNoteQuery($db, $actor, $uid);
+        $note = $this->admittedOfflineNote($db, $query, $uid);
+        $current = $this->offlineSnapshotOf($note);
+        $store = new MutationCommandStore();
+        // Не сохранять текст или его обычный хеш в платформенной квитанции.
+        $hash = CryptMethods::revisionToken('notes:offline:' . $store->requestHash([
+            'revision' => $command['revision'], 'changes' => $changes]));
+        $receipt = $store->acquire($db, 'user:' . $actor, $command['command_id'], 'notes',
+            'note.offline.update', 'note', $uid, $hash);
+        if (!$receipt['owner']) {
+            $result = $store->storedResponse($receipt['record']);
+        } elseif (!hash_equals($current['revision'], $command['revision'])) {
+            $result = ['success' => false, 'code' => 'version_conflict', 'applied_revision' => null];
+        } else {
+            $name = $changes['notename'] ?? $current['notename'];
+            $content = $changes['content'] ?? $current['content'];
+            $updated = $this->textUpdateFields($name, $content, $uid);
+            if ($query->updateMatchingRows($updated) !== 1) throw new RuntimeException('Не удалось обновить заметку');
+            $current = $this->offlineSnapshotOf(array_replace($note, $updated));
+            $result = ['success' => true, 'code' => 'applied', 'applied_revision' => $current['revision']];
+        }
+        if ($receipt['owner']) {
+            $store->complete($db, (int) $receipt['record']['id'], $receipt['token'],
+                $result['success'] ? MutationCommandStore::STATUS_APPLIED : MutationCommandStore::STATUS_CONFLICT, $result, null);
+        }
+        return $result + ['current' => $current];
+    }
+
     public function update(Request $request, string $uid): void
     {
         $ajax = $this->expectsJsonResponse($request);
@@ -288,13 +381,7 @@ final class NoteController extends Controller
                     return;
                 }
 
-                $updated = [
-                    'notename' => $name,
-                    'content' => CryptMethods::encrypt($content, (string) $note['uid']),
-                    'content_type' => 'text',
-                    'is_encrypted' => 1,
-                    'updated_note' => date('Y-m-d H:i:s'),
-                ];
+                $updated = $this->textUpdateFields($name, $content, (string) $note['uid']);
                 $newRevision = $this->textRevision(array_replace($note, $updated));
                 if ($noteQuery->updateMatchingRows($updated) !== 1) {
                     throw new RuntimeException('Не удалось обновить заметку');

@@ -13,6 +13,7 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
         let dirty = false;
         let awaitingSave = false;
         let unconfirmedSave = false;
+        let local = false, localPending = false, locked = false, localState = 'pending';
 
         const status = document.createElement('div');
         status.className = 'note-draft-status';
@@ -41,10 +42,18 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
 
         function updateDirty() {
             dirty = title.value !== initial.title || content.value !== initial.content;
-            if (awaitingSave) {
+            if (locked) {
+                setStatus('Локальная копия заблокирована. Откройте автономное хранилище или обновите страницу.', false);
+            } else if (awaitingSave) {
                 setStatus('Сохраняем…', dirty || unconfirmedSave);
             } else if (unconfirmedSave) {
                 setStatus('Не удалось подтвердить сохранение. Черновик только в открытом редакторе', true);
+            } else if (local) {
+                const labels = { pending:'Сохранено локально. Ожидает отправки', sending:'Результат отправки не подтверждён',
+                    conflict:'Конфликт. Откройте автономное хранилище', invalid_command:'Правка отклонена. Откройте автономное хранилище',
+                    changed:'Серверная версия отличается. Откройте автономную копию заново', missing:'Локальная копия удалена',
+                    saved:'Локальная копия актуальна' };
+                setStatus(dirty ? 'Есть несохранённые изменения' : labels[localState] || 'Локальная копия актуальна', dirty);
             } else {
                 setStatus(dirty ? 'Есть несохранённые изменения (только в открытом редакторе)' : 'Все изменения сохранены на сервере', dirty);
             }
@@ -63,6 +72,7 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
 
         function markServerSaved(event) {
             initial = savedStateFromEvent(event);
+            local = localPending = false;
             awaitingSave = unconfirmedSave = false;
             updateDirty();
         }
@@ -82,6 +92,18 @@ window.wspace.page.register('modules/notes/assets/notes-draft.js', (pageScope) =
             updateDirty();
         });
         form.addEventListener('notes:server-saved', markServerSaved);
+        form.addEventListener('notes:local-saved', event => {
+            initial = savedStateFromEvent(event);
+            local = true; localPending = Boolean(event.detail?.pending);
+            localState = localPending ? 'pending' : 'saved';
+            awaitingSave = unconfirmedSave = false; updateDirty();
+        });
+        form.addEventListener('notes:local-saving', () => { awaitingSave = true; updateDirty(); });
+        form.addEventListener('notes:local-state', event => { localState = event.detail?.state || 'pending'; updateDirty(); });
+        form.addEventListener('notes:local-locked', () => {
+            locked = true; initial = {title:'',content:''};
+            awaitingSave = unconfirmedSave = false; updateDirty();
+        });
         form.addEventListener('notes:server-save-failed', markServerSaveFailed);
         // Изменение сети меняет подпись, но не отправляет черновик и не скрывает ошибку.
         pageScope.listen(window, 'offline', renderStatus);

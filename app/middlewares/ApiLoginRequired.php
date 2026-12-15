@@ -6,6 +6,7 @@ namespace App\Middlewares;
 
 use App\Models\UserModel;
 use Core\Request;
+use Core\SessionSecurity;
 
 /**
  * JSON-вариант проверки активной пользовательской сессии.
@@ -22,7 +23,7 @@ final class ApiLoginRequired
             return $this->reject();
         }
 
-        $user = UserModel::select('id', 'is_active', 'account_status')
+        $user = UserModel::select('id', 'is_active', 'account_status', 'auth_session_epoch')
             ->where('id', '=', $userId)
             ->first();
 
@@ -30,7 +31,10 @@ final class ApiLoginRequired
             !$user
             || (int) $user->is_active !== 1
             || (string) $user->account_status !== 'active'
+            || !SessionSecurity::matchesAuthSessionEpoch($request->session('auth_session_epoch'), $user->auth_session_epoch ?? null)
         ) {
+            $request->unsetSession('auth_session_epoch');
+            $request->unsetSession('offline_session_nonce');
             $request->unsetSession('auth');
             $request->unsetSession('user_id');
             $request->unsetSession('user_uid');

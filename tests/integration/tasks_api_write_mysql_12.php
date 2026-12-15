@@ -130,18 +130,18 @@ namespace {
         }
         ensure($deletedDenied, 'внешний API изменил удалённую задачу');
 
-        require_once dirname(__DIR__, 2) . '/modules/tasks/controllers/TaskWriteApiController.php';
-        $controller = new \App\Controllers\TaskWriteApiController();
-        $changes = new ReflectionMethod($controller, 'changes');
-        ensure($changes->invoke($controller, ['status' => 'review']) === ['status' => 'review'],
-            'контроллер не принимает разрешённое состояние');
-        $invalidStatusDenied = false;
-        try {
-            $changes->invoke($controller, ['status' => 'hidden']);
-        } catch (InvalidArgumentException) {
-            $invalidStatusDenied = true;
+        // Внешний и автономный API используют один предметный валидатор.
+        ensure(TaskVersionMutationService::normalizeApiChanges(['status' => 'review']) === ['status' => 'review'],
+            'общий валидатор не принимает разрешённое состояние');
+        foreach ([['status' => 'hidden'], ['completed_at' => '2026-12-14 12:00:00'], []] as $invalidChanges) {
+            $deniedChanges = false;
+            try {
+                TaskVersionMutationService::normalizeApiChanges($invalidChanges);
+            } catch (InvalidArgumentException) {
+                $deniedChanges = true;
+            }
+            ensure($deniedChanges, 'общий валидатор принял недопустимые изменения');
         }
-        ensure($invalidStatusDenied, 'контроллер принял недопустимое состояние');
 
         // Старые квитанции создания и изменения не открывают удалённый объект.
         foreach ([

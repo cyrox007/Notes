@@ -100,6 +100,15 @@ final class SessionSecurity
         return $stored === (int) $currentEpoch;
     }
 
+    /** Непрозрачная область автономного хранилища, не полномочия доступа. */
+    public static function offlineScope(Request $request): ?string
+    {
+        $nonce = $request->session('offline_session_nonce');
+        if (!is_string($nonce) || preg_match('/^[a-f0-9]{64}$/D', $nonce) !== 1) return null;
+        return hash('sha256', 'offline-v1:' . $nonce . ':' . (int) $request->session('user_id')
+            . ':' . (int) $request->session('auth_session_epoch', 1));
+    }
+
     /**
      * Re-issue the current session cookie after login/session-id rotation so the
      * authenticated session survives a normal browser restart.

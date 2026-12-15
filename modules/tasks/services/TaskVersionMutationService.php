@@ -90,6 +90,64 @@ final class TaskVersionMutationService
         ));
     }
 
+    /** Минимальный допущенный снимок; вызывается только внутри OfflineAccess. */
+    public function offlineSnapshot(int $actor, string $uid): array
+    {
+        if (!$this->db->inTransaction()) throw new RuntimeException('Автономная запись требует транзакцию');
+        $task = $this->lockTask($actor, $uid, true, true);
+        if ($task === null || $task['uid'] !== $uid || (int) $task['is_deleted'] !== 0
+            || $task['archived_at'] !== null || (int) $task['is_profile_public'] !== 0
+            || !in_array($task['status'], ['pending', 'studying', 'in_progress', 'review', 'completed'], true)) {
+            throw new DomainException('Запись недоступна для автономного редактирования', 404);
+        }
+        return ['version' => (int) $task['version'], 'title' => (string) $task['title'],
+            'description' => $task['description'], 'priority' => (string) $task['priority'],
+            'due_date' => $task['due_date'], 'status' => (string) $task['status']];
+    }
+
+    public function mutateOffline(int $actor, string $uid, int $version, string $commandId, array $changes): array
+    {
+        $this->offlineSnapshot($actor, $uid);
+        $normalized = $this->normalizeChanges(self::normalizeApiChanges($changes));
+        $hash = $this->commands->requestHash(['expected_version' => $version, 'changes' => $normalized]);
+        $result = $this->mutateOwnedAttempt($actor, $uid, $version, $commandId,
+            'task.offline.update', $normalized, $hash, false);
+        return ['success' => $result['success'] === true,
+            'code' => $result['success'] === true ? 'applied' : 'version_conflict',
+            'applied_version' => $result['success'] === true ? $result['version'] : null,
+            'current' => $this->offlineSnapshot($actor, $uid)];
+    }
+
+    /** @param array<string,mixed> $input @return array<string,mixed> */
+    public static function normalizeApiChanges(array $input): array
+    {
+        $allowed = ['title', 'description', 'priority', 'due_date', 'status'];
+        if ($input === [] || array_diff(array_keys($input), $allowed) !== []) {
+            throw new InvalidArgumentException('Недопустимые изменяемые поля');
+        }
+        $changes = [];
+        foreach ($input as $key => $value) {
+            if ($key === 'title' && (!is_string($value) || trim($value) === '' || mb_strlen($value) > 255)) {
+                throw new InvalidArgumentException('Некорректное название');
+            }
+            if ($key === 'description' && ($value !== null && (!is_string($value) || mb_strlen($value) > 10000))) {
+                throw new InvalidArgumentException('Некорректное описание');
+            }
+            if ($key === 'status' && !in_array($value, ['pending', 'studying', 'in_progress', 'review', 'completed'], true)) {
+                throw new InvalidArgumentException('Некорректное состояние задачи');
+            }
+            if ($key === 'priority' && !in_array($value, ['low', 'medium', 'high', 'urgent'], true)) {
+                throw new InvalidArgumentException('Некорректный приоритет');
+            }
+            if ($key === 'due_date' && $value !== null
+                && (!is_string($value) || preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D', $value) !== 1)) {
+                throw new InvalidArgumentException('Некорректный срок');
+            }
+            $changes[$key] = $key === 'title' ? trim($value) : $value;
+        }
+        return $changes;
+    }
+
     /** Источник будущего завершения должен быть личным и доступным. */
     public function assertCompletionSource(int $actor, string $uid): void
     {
@@ -159,7 +217,7 @@ final class TaskVersionMutationService
         try {
             $receipt = $this->commands->acquire(
                 $this->db,
-                ($ownsTransaction ? 'user:' : 'automation:user:') . $userId,
+                ($ownsTransaction || $action === 'task.offline.update' ? 'user:' : 'automation:user:') . $userId,
                 $commandId,
                 'tasks',
                 $action,
@@ -209,7 +267,7 @@ final class TaskVersionMutationService
             $now = date('Y-m-d H:i:s');
             // Внешний API не принимает completed_at от клиента. Время завершения
             // вычисляется внутри той же блокировки строки, что и смена статуса.
-            if (in_array($action, ['task.api.update', 'task.automation.complete'], true) && array_key_exists('status', $normalized)) {
+            if (in_array($action, ['task.api.update', 'task.offline.update', 'task.automation.complete'], true) && array_key_exists('status', $normalized)) {
                 $newStatus = (string) $normalized['status'];
                 $normalized['completed_at'] = $newStatus === 'completed'
                     ? (($task['status'] ?? '') === 'completed' ? $task['completed_at'] : $now)
@@ -309,11 +367,12 @@ final class TaskVersionMutationService
     }
 
     /** @return array<string,mixed>|null */
-    private function lockTask(int $userId, string $taskUid, bool $lock = true): ?array
+    private function lockTask(int $userId, string $taskUid, bool $lock = true, bool $offline = false): ?array
     {
         $statement = $this->db->prepare(
             'SELECT id,uid,user_id,title,description,status,priority,due_date,completed_at,
-                    archived_at,is_deleted,deleted_at,version,created_at,updated_at
+                    archived_at,is_deleted,deleted_at,version,created_at,updated_at'
+             . ($offline ? ',is_profile_public' : '') . '
              FROM tasks
              WHERE uid=:uid AND user_id=:user_id
              LIMIT 1' . ($lock ? ' FOR UPDATE' : '')

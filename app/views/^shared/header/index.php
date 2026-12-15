@@ -32,6 +32,11 @@ $avatarUrl = ($avatar === '' || $avatar === 'default_img')
     <div class="navbar__spacer"></div>
 
     <nav class="navbar__actions" aria-label="Пользовательские действия">
+        <button type="button" class="navbar__icon-button" data-offline-open aria-haspopup="dialog"
+                aria-controls="workspaceOffline" aria-label="Автономная работа" title="Автономная работа">
+            <i class="fa fa-download" aria-hidden="true"></i>
+            <span class="workspace-offline__badge" data-offline-count hidden></span>
+        </button>
         <?php if (!empty($access['admin'])): ?>
             <div
                 class="workspace-notifications"

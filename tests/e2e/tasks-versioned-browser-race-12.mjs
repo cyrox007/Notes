@@ -145,9 +145,21 @@ async function personal() {
     assert.equal(await form.locator('input[name="expected_version"]').inputValue(),'3');
     assert.ok((await page.evaluate(() => window.__alerts)).length > 0);
 
+    // Отсутствие сети не является согласием на автономное хранение.
+    // Подменяем только индикатор сети, чтобы наблюдать обычный HTTP-запрос.
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, 'onLine', {configurable:true, get:()=>false});
+        window.__localSaveCalls = 0;
+        window.wspace.offlineUI = {saveEditor:async()=>{
+            window.__localSaveCalls++;
+            throw new Error('Автономное сохранение не выбрано');
+        }};
+    });
     await form.locator('input[name="title"]').fill('Повтор после ошибки');
     await submit();
-    await until(() => requests.length === 3, 'временная ошибка');
+    await until(() => requests.length === 3, 'временная ошибка обычного сохранения');
+    assert.equal(await page.evaluate(()=>window.__localSaveCalls),0);
+    await page.evaluate(()=>{delete navigator.onLine;delete window.wspace.offlineUI;});
     const repeatedCommand = requests[2].get('command_id');
     await respond(503,{success:false,message:'Сеть недоступна'});
     await page.waitForFunction(() => !document.querySelector('.task-item').hasAttribute('aria-busy'));

@@ -102,7 +102,7 @@ final class ApplicationEntryPoint
         }
 
         $path = self::requestPath();
-        return preg_match('~(?:^|/)module-assets/?$~D', $path) !== 1;
+        return preg_match('~(?:^|/)(?:module-assets|api/offline/session)/?$~D', $path) !== 1;
     }
 
     /**

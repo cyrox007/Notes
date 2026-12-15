@@ -37,6 +37,7 @@ $pageScripts = isset($page_scripts) && is_array($page_scripts)
     <a href="<?= $view->e($base . '/.well-known/workspace-crawl-trap') ?>" hidden aria-hidden="true" tabindex="-1" rel="nofollow">.</a>
     <?php // $content is trusted HTML rendered by an internal native child template. ?>
     <?= $content ?>
+    <script src="<?= $view->e($base . '/assets/js/offline-vault.js') ?>" data-offline-base="<?= $view->e($base) ?>" defer></script>
     <script src="<?= $view->e($base . '/assets/js/reg-script.js') ?>" defer></script>
 <?php foreach ($pageScripts as $pageScript): ?>
     <script src="<?= $view->e($base . '/' . ltrim($pageScript, '/')) ?>" defer></script>
