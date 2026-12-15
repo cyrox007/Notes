@@ -6,6 +6,119 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
     if (!root || root.dataset.versionedMutationsReady === '1') return;
     root.dataset.versionedMutationsReady = '1';
     const pendingTasks = new WeakSet();
+    const localForms = new WeakMap();
+    let localSaving = 0;
+    function localDirty(form) {
+        const baseline = localForms.get(form);
+        if (!baseline || form.hasAttribute('data-offline-locked')) return false;
+        const values = formValues(form);
+        return Object.keys(values).some(key=>key === 'due_date'
+            ? toDateTimeLocal(values[key]) !== toDateTimeLocal(baseline[key])
+            : (values[key] ?? '') !== (baseline[key] ?? ''));
+    }
+    pageScope.listen(window,'beforeunload',event=>{
+        if (!localSaving && !Array.from(root.querySelectorAll('.task-edit-form[data-offline-saved]')).some(localDirty)) return;
+        event.preventDefault(); event.returnValue='';
+    });
+    root.addEventListener('input',event=>{
+        const form=event.target instanceof Element ? event.target.closest('.task-edit-form[data-offline-saved]') : null;
+        if (form && localDirty(form)) form.querySelector('[data-offline-editor-status]').textContent='Есть несохранённые локальные изменения.';
+    });
+    function formValues(form, defaults = false) {
+        const value = name => {
+            const field = form.elements.namedItem(name);
+            if (!field) return '';
+            if (!defaults) return field.value;
+            return field instanceof HTMLSelectElement ? Array.from(field.options).find(option=>option.defaultSelected)?.value ?? field.options[0]?.value ?? '' : field.defaultValue ?? '';
+        };
+        return { title: value('title'), description: value('description') || null,
+            priority: value('priority'), due_date: value('due_date') ? value('due_date').replace('T',' ') + (value('due_date').length === 16 ? ':00' : '') : null,
+            status: value('status') };
+    }
+    function rememberForm(form) {
+        if (form && !form.hasAttribute('data-offline-saved')) localForms.set(form, formValues(form));
+    }
+    root.querySelectorAll('.task-edit-form').forEach(rememberForm);
+    async function saveLocal(form) {
+        const task = taskFor(form), button = form.querySelector('[data-offline-save]');
+        const status = form.querySelector('[data-offline-editor-status]');
+        if (!task || !button || !status || pendingTasks.has(task) || form.hasAttribute('data-offline-locked')) return;
+        if (!form.reportValidity()) return;
+        const baseline = localForms.get(form) || formValues(form, true), values = formValues(form);
+        pendingTasks.add(task); localSaving++; task.setAttribute('aria-busy','true'); button.disabled = true;
+        status.textContent = 'Сохраняем локально…';
+        try {
+            const ui = window.wspace?.offlineUI;
+            if (!ui) throw new Error('Автономное хранилище недоступно');
+            const result = await ui.saveEditor('tasks', task.dataset.taskId, taskVersion(task), baseline, values);
+            if (pageScope.disposed || form.hasAttribute('data-offline-locked')) return;
+            const saved = result.snapshot;
+            localForms.set(form, saved);
+            const title = form.elements.namedItem('title');
+            if (title && title.value === values.title) title.value = saved.title;
+            form.setAttribute('data-offline-saved','');
+            status.textContent = result.pending ? 'Сохранено локально. Ожидает отправки.' : 'Локальная копия актуальна.';
+            saveState(task, 'pending');
+        } catch (error) {
+            status.textContent = error.message || 'Не удалось сохранить локально';
+            saveState(task, 'error');
+        } finally {
+            pendingTasks.delete(task); localSaving--; task.removeAttribute('aria-busy');
+            if (!form.hasAttribute('data-offline-locked')) button.disabled = false;
+            if (form.hasAttribute('data-offline-saved')) void refreshLocalForm(form);
+        }
+    }
+    root.addEventListener('click', event => {
+        const button = event.target instanceof Element ? event.target.closest('[data-offline-save]') : null;
+        const form = button?.closest('.task-edit-form');
+        if (!form || !root.contains(form)) return;
+        event.preventDefault(); void saveLocal(form);
+    });
+    async function refreshLocalForm(form) {
+        const task = taskFor(form), baseline = localForms.get(form);
+        if (!task || !baseline || pendingTasks.has(task) || form.hasAttribute('data-offline-locked')) return;
+        try {
+            const result = await window.wspace.offlineUI.editorState('tasks',task.dataset.taskId,baseline);
+            if (pageScope.disposed || !form.isConnected || form.hasAttribute('data-offline-locked') || pendingTasks.has(task)
+                || localForms.get(form) !== baseline || !form.hasAttribute('data-offline-saved')) return;
+            const labels = {pending:'Сохранено локально. Ожидает отправки.', sending:'Результат отправки не подтверждён.',
+                conflict:'Конфликт. Откройте автономную копию.', invalid_command:'Правка отклонена. Откройте автономную копию.',
+                changed:'Серверная версия отличается. Откройте автономную копию.', missing:'Локальная копия удалена.'};
+            const status = form.querySelector('[data-offline-editor-status]');
+            if (result.state === 'saved') {
+                // Карточка отражает подтверждённый снимок, новые поля формы не теряются.
+                const newer = formValues(form), dirty = localDirty(form);
+                const confirmed = {...baseline,version:result.version};
+                if (!dirty) form.removeAttribute('data-offline-saved');
+                reconcileTask(task,confirmed);
+                if (dirty) {
+                    localForms.set(form,confirmed);
+                    for (const [field,value] of Object.entries(newer)) {
+                        const control = form.elements.namedItem(field);
+                        if (control) control.value = field === 'due_date' ? toDateTimeLocal(value) : value ?? '';
+                    }
+                }
+                status.textContent = 'Подтверждено сервером.' + (dirty ? ' Есть несохранённые локальные изменения.' : '');
+                saveState(task,'saved');
+            } else status.textContent = (localDirty(form) ? 'Есть несохранённые локальные изменения. ' : '') + (labels[result.state] || 'Проверьте автономное хранилище.');
+        } catch (_) { /* Блокировка обрабатывается отдельно. */ }
+    }
+    function refreshLocalForms() { root.querySelectorAll('.task-edit-form[data-offline-saved]').forEach(form=>void refreshLocalForm(form)); }
+    pageScope.listen(window,'focus',refreshLocalForms);
+    pageScope.listen(window,'notes:offline-vault',event => {
+        if (!['locked','cleared','access_revoked','cleanup_required'].includes(event.detail?.state)) {
+            if (['changed','sync_finished'].includes(event.detail?.state)) refreshLocalForms();
+            return;
+        }
+        root.querySelectorAll('.task-edit-form[data-offline-saved]').forEach(form => {
+            if (localDirty(form)) window.wspace.feedback?.toast?.('Хранилище заблокировано. Последние несохранённые изменения открытого редактора отброшены.','error');
+            form.setAttribute('data-offline-locked','');
+            localForms.delete(form);
+            form.querySelectorAll('input:not([type="hidden"]),textarea,select').forEach(field=>{field.value='';field.disabled=true;});
+            form.querySelectorAll('button[type="submit"],[data-offline-save]').forEach(button=>button.disabled=true);
+            form.querySelector('[data-offline-editor-status]').textContent='Локальная копия заблокирована. Откройте хранилище или обновите страницу.';
+        });
+    });
 
     const appPath = (path) => window.wspace?.path ? window.wspace.path(path) : path;
 
@@ -95,6 +208,7 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
         task.querySelectorAll('.task-status-toggle, .task-complete-toggle').forEach((control) => {
             control.disabled = archived;
         });
+        rememberForm(task.querySelector('.task-edit-form'));
     }
 
     function saveState(task, state) {
@@ -163,6 +277,12 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
     async function changeStatus(control, targetStatus, previousStatus) {
         const task = taskFor(control);
         if (!task || pendingTasks.has(task)) return;
+        if (task.querySelector('.task-edit-form[data-offline-saved]')) {
+            if (control.matches('.task-complete-toggle')) control.checked = previousStatus === 'completed';
+            else control.value = previousStatus;
+            window.wspace.feedback?.toast?.('Сначала завершите локальное редактирование задачи.', 'info');
+            return;
+        }
 
         pendingTasks.add(task);
         task.setAttribute('aria-busy', 'true');
@@ -230,6 +350,15 @@ window.wspace.page.register('modules/tasks/assets/tasks-versioned-mutations.js',
         event.stopImmediatePropagation();
         const task = taskFor(form);
         if (!task || pendingTasks.has(task)) return;
+        if (!editForm && task.querySelector('.task-edit-form[data-offline-saved]')) {
+            window.wspace.feedback?.toast?.('Сначала завершите локальное редактирование задачи.', 'info');
+            return;
+        }
+        if (editForm && (editForm.hasAttribute('data-offline-saved') ||
+            navigator.onLine === false && Boolean(window.wspace?.offlineUI) && editForm.querySelector('[data-offline-save]'))) {
+            void saveLocal(editForm);
+            return;
+        }
 
         if (deleteForm && !window.confirm('Вы уверены, что хотите удалить эту задачу?')) return;
 

@@ -1,4 +1,4 @@
-/* Локальный зашифрованный репозиторий, очередь и синхронизация К10.2–К10.5. */
+/* Локальный зашифрованный репозиторий, очередь и синхронизация К10.2–К10.6. */
 (function bootstrapOfflineVault(global) {
     'use strict';
     const wspace = global.wspace = global.wspace || {};
@@ -341,7 +341,8 @@
         const data = await unseal(head, current.key);
         checkEpoch(current.epoch); live();
         const result = action(data.entries, data.commands);
-        if (typeof write === 'function' ? write(result) : write) {
+        const changed = typeof write === 'function' ? write(result) : write;
+        if (changed) {
             const encrypted = await seal({ ...head, version: head.version + 1 }, data, current.key);
             live();
             await replaceHead(head, encrypted, current.epoch);
@@ -349,6 +350,10 @@
             throw error('changed', 'Хранилище изменилось в другой вкладке');
         }
         checkEpoch(current.epoch); live();
+        if (changed) {
+            channel?.postMessage({ generation: current.generation, changed: true });
+            notify('changed');
+        }
         return result;
     }
     function put(kind, uid, snapshot) {
@@ -375,7 +380,7 @@
             if (index >= 0) entries.splice(index, 1);
         }, true);
     }
-    async function enqueue(input) {
+    async function enqueue(input, expectedSnapshot = null) {
         const command = normalizeCommand(input);
         const kind = command.module, uid = command.uid, marker = live().epoch;
         for (let attempt = 0; ; attempt++) {
@@ -389,6 +394,8 @@
                     }
                     const entry = entries.find(item => item.kind === kind && item.uid === uid);
                     if (!entry) throw error('record', 'Запись не выбрана для автономного редактирования');
+                    if (expectedSnapshot && !sameValue(entry.snapshot, normalize(kind, uid, expectedSnapshot).snapshot))
+                        throw error('changed', 'Локальная копия изменилась. Откройте её заново.');
                     const first = commands.find(item => matchesEntity(item.command, kind, uid));
                     if (first && first.state !== 'pending')
                         throw error('pending', 'Сначала необходимо получить результат отправленной команды или разрешить конфликт');
@@ -410,6 +417,9 @@
         }
     }
     function listCommands() { return withEntries((entries, commands) => commands, false); }
+    function inspect() {
+        return withEntries((entries, commands) => ({ entries, commands }), false);
+    }
 
     const groupFor = (commands, kind, uid) => commands.filter(item => matchesEntity(item.command, kind, uid));
     const findEntry = (entries, kind, uid) => entries.find(item => item.kind === kind && item.uid === uid);
@@ -742,11 +752,15 @@
         return { enabled: Boolean(head?.scope), unlocked };
     }
 
-    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, newCommandId, enqueue, listCommands, select, sync, resolveConflict, rotateKey, clear, status, verifySession });
+    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, newCommandId, enqueue, listCommands, inspect, select, sync, resolveConflict, rotateKey, clear, status, verifySession });
     if (!supported()) return;
     if (typeof BroadcastChannel === 'function') {
         channel = new BroadcastChannel(name);
         channel.onmessage = event => {
+            if (event.data?.changed === true) {
+                if (event.data.generation === generation) notify('changed');
+                return;
+            }
             if (hex(event.data?.generation, 32) && ['session','record','clear'].includes(event.data?.cleanup))
                 markCleanup(event.data, event.data.cleanup);
             if (event.data?.all === true || event.data?.generation === generation || !generation) lock();
@@ -776,7 +790,7 @@
             try {
                 const head = await Promise.race([readHead(), new Promise((_, reject) => global.setTimeout(
                     () => reject(error('storage', 'Истекло время очистки')), 3000))]);
-                if (head?.scope && !global.confirm('При выходе локальные копии будут удалены. Продолжить?')) {
+                if (head?.scope && !global.confirm('При выходе локальные копии и неотправленные правки будут удалены. Продолжить?')) {
                     logoutPending = false; return;
                 }
                 await Promise.race([purge(head, true), new Promise((_, reject) => global.setTimeout(

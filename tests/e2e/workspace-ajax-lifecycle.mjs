@@ -1837,6 +1837,38 @@ try {
     await offlineTaskItem.waitFor();
     const offlineTaskUid = await offlineTaskItem.getAttribute('data-task-id');
     assert.match(offlineTaskUid, /^[a-f0-9]{32}$/);
+    // К10.6: выбор личной задачи, локальная запись из штатного редактора и явная синхронизация.
+    const uiVault = page.locator('#workspaceOffline');
+    const uiPass = 'Локальная фраза интерфейса 2026';
+    const waitVaultIdle = () => page.waitForFunction(() => !document.getElementById('workspaceOffline').hasAttribute('aria-busy'));
+    const openVault = () => page.locator('[data-offline-open]').click();
+    const closeVault = async () => { await waitVaultIdle(); await uiVault.locator('[data-offline-close]').click(); await uiVault.waitFor({state:'hidden'}); };
+    const enableFromEditor = async (trigger) => {
+        await trigger.click();
+        await uiVault.waitFor();
+        await uiVault.locator('input[name="passphrase"]').fill(uiPass);
+        await uiVault.locator('[data-offline-key-submit]').click();
+        await uiVault.locator('[data-offline-editor] form').waitFor();
+        await closeVault();
+    };
+    const clearVaultUI = async () => {
+        await waitVaultIdle();
+        page.once('dialog',dialog=>dialog.accept());
+        await uiVault.locator('[data-offline-clear]').click();
+        await page.waitForFunction(()=>document.querySelector('[data-offline-status]')?.textContent.includes('Хранилище выключено.'));
+        await closeVault();
+    };
+    await offlineTaskItem.locator('.edit-task').click();
+    const uiTaskForm = offlineTaskItem.locator('.task-edit-form');
+    await enableFromEditor(uiTaskForm.locator('[data-offline-select]'));
+    await uiTaskForm.locator('textarea[name="description"]').fill('Локальное описание из штатного редактора');
+    await uiTaskForm.locator('[data-offline-save]').click();
+    await page.waitForFunction(()=>[...document.querySelectorAll('[data-offline-editor-status]')].some(node=>node.textContent.includes('Ожидает отправки')));
+    const queuedUiTask=await page.evaluate(()=>wspace.offlineVault.listCommands());
+    assert.equal(queuedUiTask.length,1);assert.equal(queuedUiTask[0].command.changes.description,'Локальное описание из штатного редактора');
+    await openVault();await uiVault.locator('[data-offline-sync]').click();
+    await page.waitForFunction(()=>[...document.querySelectorAll('[data-offline-editor-status]')].some(node=>node.textContent.includes('Подтверждено сервером')));
+    await clearVaultUI();
     await visit('notes');
     await page.locator('.notes__create input[name="notename"]').fill(`AJAX note ${stamp}`);
     await action(() => page.locator('.notes__create button[type="submit"]').click());
@@ -1850,6 +1882,16 @@ try {
     await editor.getByRole('button', { name: 'Сохранить текст', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
+    // Штатный редактор Notes отличает локальное сохранение от серверного.
+    await enableFromEditor(editor.locator('[data-offline-select]'));
+    await editor.locator('textarea[name="content"]').fill('Локальный текст из штатного редактора ' + stamp);
+    await editor.locator('[data-offline-save]').click();
+    await page.waitForFunction(()=>document.querySelector('.note-draft-status')?.textContent.includes('Ожидает отправки'));
+    const queuedUiNote=await page.evaluate(()=>wspace.offlineVault.listCommands());
+    assert.equal(queuedUiNote.length,1);assert.equal(queuedUiNote[0].command.changes.content,'Локальный текст из штатного редактора ' + stamp);
+    await openVault();await uiVault.locator('[data-offline-sync]').click();
+    await page.waitForFunction(()=>document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
+    await clearVaultUI();
     // К10.4: настоящий сервер, сессионная область/CSRF, квитанции Tasks и Notes,
     // атомарное подтверждение и явный конфликт через существующий браузерный профиль.
     const offlineNoteUid = new URL(await editor.getAttribute('action'),base).pathname.match(/\/notes\/([a-f0-9]{32})\/edit\/?$/)?.[1];
@@ -1895,10 +1937,19 @@ try {
         assert.notEqual(noteResult.applied_revision,queued.note.revision);
         assert.equal(noteResult.current.content,'Локальная правка заметки');
         assert.equal(noteResult.current.revision,noteResult.applied_revision);
-        const merged = await page.evaluate(uid=>wspace.offlineVault.resolveConflict('tasks',uid,'merge',
-            {title:'Локальная правка задачи',status:'in_progress'}),offlineTaskUid);
-        assert.equal(merged.state,'pending');assert.equal(merged.record.command.expected_version,externalResult.applied_version);
-        assert.notEqual(merged.record.command.command_id,queued.taskCommand.command_id);
+        // Тот же конфликт разрешается через интерфейс: сравнение трёх версий и явное объединение.
+        await openVault();
+        const conflictRow=uiVault.locator('.workspace-offline__record').filter({hasText:'Локальная правка задачи'});
+        await conflictRow.getByRole('button',{name:'Открыть',exact:true}).click();
+        await uiVault.locator('.workspace-offline__compare').waitFor();
+        assert.equal(await uiVault.locator('.workspace-offline__compare section').count(),3);
+        await uiVault.locator('[data-offline-editor] select[name="priority"]').selectOption('urgent');
+        await uiVault.getByRole('button',{name:'Сохранить объединённую',exact:true}).click();
+        await page.waitForFunction(async()=> (await wspace.offlineVault.listCommands())[0]?.state === 'pending');
+        const merged=(await page.evaluate(()=>wspace.offlineVault.listCommands()))[0];
+        assert.equal(merged.command.expected_version,externalResult.applied_version);
+        assert.notEqual(merged.command.command_id,queued.taskCommand.command_id);
+        await closeVault();
         assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.sync()),[
             {kind:'tasks',uid:offlineTaskUid,state:'applied'},{kind:'notes',uid:offlineNoteUid,state:'refreshed'}]);
         assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.listCommands()),[]);
@@ -1909,7 +1960,31 @@ try {
         assert.equal(replayed.current.title,'Локальная правка задачи');assert.equal(replayed.current.priority,'urgent');
         assert.equal(replayed.current.status,'in_progress');
         assert.deepEqual(await page.evaluate(uid=>wspace.offlineVault.get('tasks',uid),offlineTaskUid),replayed.current);
-        console.log('Offline sync: session, CSRF, version conflict, explicit merge, Tasks/Notes receipts and latest snapshot OK.');
+        // Локальный редактор доступен из оболочки при отсутствии сети, без AJAX-перехода.
+        await openVault();
+        await uiVault.locator('.workspace-offline__record').filter({hasText:'Локальная правка задачи'}).getByRole('button',{name:'Открыть',exact:true}).click();
+        await uiVault.locator('[data-offline-editor] form').waitFor();
+        await context.setOffline(true);
+        try {
+            await uiVault.locator('[data-offline-editor] textarea[name="description"]').fill('Правка при разрыве сети');
+            await uiVault.locator('[data-offline-editor] button[type="submit"]').click();
+            await page.waitForFunction(async()=> (await wspace.offlineVault.listCommands())[0]?.command.changes.description==='Правка при разрыве сети');
+            await waitVaultIdle();
+            await uiVault.locator('[data-offline-lock]').click();
+            await page.waitForFunction(()=>document.querySelector('[data-offline-status]')?.textContent.includes('заблокировано'));
+            assert.equal(await uiVault.locator('[data-offline-editor] textarea').count(),0);
+            assert.equal(await uiVault.locator('.workspace-offline__record').count(),0);
+        } finally { await context.setOffline(false); }
+        await uiVault.locator('input[name="passphrase"]').fill(offlinePass);
+        await uiVault.locator('[data-offline-key-submit]').click();
+        await page.waitForFunction(()=>document.querySelector('[data-offline-status]')?.textContent.includes('Хранилище открыто'));
+        await waitVaultIdle();
+        await uiVault.locator('[data-offline-rotate]').click();
+        await uiVault.locator('input[name="passphrase"]').fill('Новая локальная фраза 2026');
+        await uiVault.locator('[data-offline-key-submit]').click();
+        await page.waitForFunction(()=>document.querySelector('[data-offline-message]')?.textContent.includes('Локальная фраза изменена'));
+        await closeVault();
+        console.log('Offline sync and UI: session, CSRF, explicit merge, local editors, offline save, lock and key rotation OK.');
     } finally { await page.evaluate(()=>wspace.offlineVault.clear()); }
     await visit('calendar');
     await page.locator('[data-calendar-create]').click();

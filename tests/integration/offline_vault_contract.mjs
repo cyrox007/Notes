@@ -208,4 +208,47 @@ try{await a.rotateKey(newPass);}finally{authRelease();}
 same(await checking,false);same(await a.status(),{enabled:false,unlocked:false});
 await fails(()=>a.enable(newPass),'session');
 scope='4'.repeat(64);await a.enable(pass);await a.clear();
+// К10.6: согласованный снимок интерфейса и защита от устаревшей формы.
+scope='5'.repeat(64);await a.enable(pass);await a.select('tasks',uid);await other.unlock(pass);
+const initialUi=await a.inspect(),uiTask=initialUi.entries[0].snapshot;
+same(initialUi.commands,[]);same(uiTask,server.tasks);
+const uiCommand=taskCommand({title:'edited from form'},a.newCommandId(),uiTask.version);
+await a.enqueue(uiCommand,uiTask);
+const nextUi=await other.inspect();
+same(nextUi.entries[0].snapshot.title,'edited from form');
+same(nextUi.commands[0].command.command_id,uiCommand.command_id);
+await fails(()=>other.enqueue(taskCommand({title:'stale form'},other.newCommandId(),uiTask.version),uiTask),'changed');
+same(await other.inspect(),nextUi);
+await a.clear();await fails(()=>other.inspect(),'locked');
+// Адаптер штатных редакторов использует тот же vault, без сети и повторного ядра.
+const uiSource=readFileSync(new URL('../../assets/js/offline-ui.js',import.meta.url),'utf8');
+scope='6'.repeat(64);await a.enable(pass);
+server.tasks={...server.tasks,due_date:'2026-12-20 12:30:45'};
+await a.select('tasks',uid);await a.select('notes',nid);
+const fakeNodes=new Map();
+const fakeNode=selector=>{
+    if(!fakeNodes.has(selector))fakeNodes.set(selector,{hidden:false,open:false,value:'',addEventListener(){},replaceChildren(){},
+        querySelector:fakeNode,elements:{namedItem:fakeNode}});
+    return fakeNodes.get(selector);
+};
+const uiWindow={wspace:{offlineVault:a},wspaceRuntime:{},addEventListener(){}};
+vm.runInNewContext(uiSource,{window:uiWindow,document:{getElementById:fakeNode,querySelector:()=>null,addEventListener(){}},
+    navigator:{onLine:true},Element:class{}});
+const ui=uiWindow.wspace.offlineUI,uiBase=await a.get('tasks',uid);
+const uiSaved=await ui.saveEditor('tasks',uid,uiBase.version,uiBase,{...uiBase,description:'local form edit',due_date:'2026-12-20T12:30'});
+same(uiSaved.pending,true);same(uiSaved.snapshot.due_date,'2026-12-20 12:30:45');
+same((await a.listCommands())[0].command.changes,{description:'local form edit'});
+same((await ui.editorState('tasks',uid,uiSaved.snapshot)).state,'pending');
+await fails(()=>ui.saveEditor('tasks',uid,uiBase.version,uiBase,{...uiBase,title:'stale'}));
+same((await a.listCommands()).length,1);
+uiWindow.wspaceRuntime.licenseReadOnly=true;
+await fails(()=>ui.saveEditor('tasks',uid,uiBase.version,uiSaved.snapshot,{...uiSaved.snapshot,title:'blocked'}));
+uiWindow.wspaceRuntime.licenseReadOnly=false;
+const uiNoteBase=await a.get('notes',nid);
+const uiNoteSaved=await ui.saveEditor('notes',nid,uiNoteBase.revision,uiNoteBase,{...uiNoteBase,content:'local note edit'});
+same(uiNoteSaved.pending,true);same((await a.listCommands()).length,2);
+same((await a.sync()).map(item=>item.state),['applied','applied']);
+same((await ui.editorState('tasks',uid,uiSaved.snapshot)).state,'saved');
+same((await ui.editorState('notes',nid,uiNoteSaved.snapshot)).state,'saved');
+await a.clear();await fails(()=>ui.editorState('notes',nid,uiNoteSaved.snapshot),'locked');
 console.log(n+'/'+n+' проверок: настоящий Web Crypto, модель IndexedDB и HTTP');

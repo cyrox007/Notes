@@ -23,6 +23,9 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
         const submit = form.querySelector('button[type="submit"]');
         let saving = false;
         let current = null;
+        let localSaved = false;
+        let baseline = { notename: nameInput.value, content: contentInput.value };
+        const localButton = form.querySelector('[data-offline-save]');
 
         async function parseJson(response) {
             const data = await response.json().catch(() => ({}));
@@ -39,6 +42,8 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
             if (submit instanceof HTMLButtonElement) submit.disabled = value || current !== null;
             keepDraft.disabled = value;
             keepServer.disabled = value;
+            if (localButton) localButton.disabled = value || current !== null || form.hasAttribute('data-offline-locked');
+            if (form.hasAttribute('data-offline-locked') && submit) submit.disabled = true;
         }
 
         function applyServerState(note, submitted) {
@@ -96,19 +101,39 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
             contentInput.value = saved.content;
             applyServerState(selected, saved);
             hideConflict();
+            baseline = { notename: saved.title, content: saved.content };
             form.dispatchEvent(new CustomEvent('notes:server-saved', { detail: { note: selected, saved } }));
             feedback?.toast?.('В редакторе открыта версия с сервера', 'info');
             nameInput.focus();
         });
 
-        async function saveNote() {
-            if (saving || current !== null) return;
+        async function saveNote(local = false) {
+            if (saving || current !== null || form.hasAttribute('data-offline-locked')) return;
+            if (localSaved && !local) {
+                feedback?.toast?.('Эта правка ведётся локально. Используйте локальное сохранение или синхронизацию.', 'info');
+                return;
+            }
 
             const submitted = submittedState();
             const formData = new FormData(form);
             setBusy(true);
+            if (local) form.dispatchEvent(new CustomEvent('notes:local-saving'));
 
             try {
+                if (local) {
+                    const ui = window.wspace?.offlineUI;
+                    if (!ui) throw new Error('Автономное хранилище недоступно');
+                    const next = { notename: submitted.title, content: submitted.content };
+                    const result = await ui.saveEditor('notes', root.dataset.offlineUid, revision.value, baseline, next);
+                    if (pageScope.disposed || form.hasAttribute('data-offline-locked')) return;
+                    localSaved = true;
+                    baseline = { notename: result.snapshot.notename, content: result.snapshot.content };
+                    if (nameInput.value === submitted.title) nameInput.value = baseline.notename;
+                    if (contentInput.value === submitted.content) contentInput.value = baseline.content;
+                    form.dispatchEvent(new CustomEvent('notes:local-saved', { detail: { saved: {title:baseline.notename,content:baseline.content}, pending: result.pending } }));
+                    feedback?.toast?.(result.pending ? 'Сохранено локально. Ожидает отправки.' : 'Локальная копия актуальна.', 'info');
+                    return;
+                }
                 const response = await pageScope.fetch(form.action, {
                     method: 'POST',
                     credentials: 'same-origin',
@@ -147,6 +172,7 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
                 const hasNewerChanges = nameInput.value !== submitted.title || contentInput.value !== submitted.content;
 
                 applyServerState(note, submitted);
+                baseline = { notename: saved.title, content: saved.content };
                 form.dispatchEvent(new CustomEvent('notes:server-saved', {
                     detail: { note, saved },
                 }));
@@ -167,14 +193,48 @@ window.wspace.page.register('modules/notes/assets/notes-editor-save.js', (pageSc
                 feedback?.toast?.(message, 'error');
             } finally {
                 setBusy(false);
+                if (localSaved) void refreshLocalState();
             }
         }
 
         form.addEventListener('submit', (event) => {
             event.preventDefault();
             if (saving) return;
-            void saveNote();
+            void saveNote(localSaved || navigator.onLine === false && Boolean(window.wspace?.offlineUI));
         });
+        localButton?.addEventListener('click', () => { void saveNote(true); });
+        let stateCheck = 0;
+        async function refreshLocalState() {
+            if (!localSaved || saving || form.hasAttribute('data-offline-locked')) return;
+            const check = ++stateCheck;
+            try {
+                const result = await window.wspace.offlineUI.editorState('notes',root.dataset.offlineUid,baseline);
+                if (pageScope.disposed || check !== stateCheck || !localSaved || saving || form.hasAttribute('data-offline-locked')) return;
+                if (result.state === 'saved') {
+                    revision.value = result.version;
+                    applyServerState({notename:baseline.notename},{title:baseline.notename});
+                    localSaved = false;
+                    form.dispatchEvent(new CustomEvent('notes:server-saved',{detail:{saved:{title:baseline.notename,content:baseline.content}}}));
+                } else form.dispatchEvent(new CustomEvent('notes:local-state',{detail:{state:result.state}}));
+            } catch (_) { /* Событие блокировки очистит локальную форму. */ }
+        }
+        pageScope.listen(window, 'notes:offline-vault', event => {
+            if (!localSaved) return;
+            if (!['locked','cleared','access_revoked','cleanup_required'].includes(event.detail?.state)) {
+                if (['changed','sync_finished'].includes(event.detail?.state)) void refreshLocalState();
+                return;
+            }
+            ++stateCheck;
+            if (nameInput.value !== baseline.notename || contentInput.value !== baseline.content)
+                feedback?.toast?.('Хранилище заблокировано. Последние несохранённые изменения открытого редактора отброшены.', 'error');
+            form.setAttribute('data-offline-locked', '');
+            nameInput.value = contentInput.value = '';
+            baseline = { notename: '', content: '' };
+            nameInput.disabled = contentInput.disabled = true;
+            form.dispatchEvent(new CustomEvent('notes:local-locked'));
+            setBusy(false);
+        });
+        pageScope.listen(window,'focus',()=>void refreshLocalState());
     }
 
     if (document.readyState === 'loading') pageScope.onInit( boot);
