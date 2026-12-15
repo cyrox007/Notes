@@ -2230,8 +2230,14 @@ try {
         try {
             await uiVault.locator('[data-offline-editor] textarea[name="description"]').fill('Правка при разрыве сети');
             await uiVault.locator('[data-offline-editor] button[type="submit"]').click();
-            await waitForOfflineState(page, async()=> (await wspace.offlineVault.listCommands())[0]?.command.changes.description==='Правка при разрыве сети');
+            // Сначала завершение локальной транзакции и подтверждение интерфейса.
+            // Чтение во время смены версии хранилища закономерно возвращает changed.
             await waitVaultIdle();
+            await uiVault.locator('[data-offline-message]').filter({hasText:'Сохранено локально. Ожидает отправки.'}).waitFor();
+            await waitForOfflineState(page, async()=>{
+                try { return (await wspace.offlineVault.listCommands())[0]?.command.changes.description==='Правка при разрыве сети'; }
+                catch (error) { if (error.code === 'changed') return false; throw error; }
+            });
             await uiVault.locator('[data-offline-lock]').click();
             await page.waitForFunction(()=>document.querySelector('[data-offline-status]')?.textContent.includes('заблокировано'));
             assert.equal(await uiVault.locator('[data-offline-editor] textarea').count(),0);
