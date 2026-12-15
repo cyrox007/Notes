@@ -118,6 +118,24 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         return $result;
     }
 
+    /**
+     * Источник непубличного черновика Notes. Только UID и исходный заголовок,
+     * без содержимого, вложений и чужих/удалённых заметок.
+     * Права и исходные строки удерживаются до завершения транзакции вызывающего
+     * кода; обычный SELECT из прежнего снимка для подготовки индекса непригоден.
+     * @return list<array{id:int|string,uid:string,notename:string}>
+     */
+    public function readSearchDraftPage(int $actor, int $after = 0, int $limit = self::MAX_CANDIDATES): array
+    {
+        if ($after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректная страница черновика Notes');
+        }
+        $db = $this->database();
+        (new PermissionService($db))->lockGrantsForUser($actor, 'notes.use');
+        return $this->searchMetadata($actor, 'n.id', 'n.uid', 'n.notename')
+            ->where('n.id', '>', $after)->orderBy('n.id', 'ASC')->limit($limit)->rowsForUpdate();
+    }
+
     private function searchMetadata(int $actor, string ...$columns): ORM
     {
         return ORM::fromTable($this->database(), 'notes', 'n', ...$columns)

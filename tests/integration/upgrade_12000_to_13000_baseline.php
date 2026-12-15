@@ -967,6 +967,18 @@ try {
                 'notename' => 'Проверка ACL заметки', 'content' => 'Закрытый текст',
             ]);
         }
+        $deletedNoteUid = 'acl-search-deleted-note-13';
+        Core\ORM::insertRow($indexDb, 'notes', [
+            'uid' => $deletedNoteUid, 'user_id' => $lifecycleOwner,
+            'notename' => 'Удалённая заметка', 'content' => 'Закрытый текст', 'is_deleted' => 1,
+        ]);
+        $draftPage = $noteSearch->readSearchDraftPage($lifecycleOwner, 0, 1);
+        checkUpgrade(count($draftPage) === 1 && array_keys($draftPage[0]) === ['id', 'uid', 'notename']
+            && $draftPage[0]['uid'] === $noteUid && $draftPage[0]['notename'] === 'Проверка ACL заметки'
+            && $noteSearch->readSearchDraftPage($lifecycleOwner, (int) $draftPage[0]['id']) === [],
+            'Источник индекса Notes раскрыл лишние поля, чужую или удалённую заметку');
+        checkUpgrade(array_column($noteSearch->readSearchDraftPage($lifecycleOther), 'uid') === [$otherNoteUid],
+            'Страница черновика смешала владельцев');
         $candidatesBeforeRevoke = $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
         checkUpgrade($candidatesBeforeRevoke === [$noteUid]
             && $noteSearch->resolveSearchResults($lifecycleOwner, [$noteUid, $otherNoteUid]) === [
@@ -979,6 +991,7 @@ try {
         foreach ([
             fn () => $noteSearch->resolveSearchResults($lifecycleOwner, $candidatesBeforeRevoke),
             fn () => $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+            fn () => $noteSearch->readSearchDraftPage($lifecycleOwner),
         ] as $denied) {
             try {
                 $denied();
@@ -995,6 +1008,63 @@ try {
     }
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'notes.use'),
         'Тест Notes не восстановил права после отката');
+
+    // Источник черновика Notes должен отказать даже при прежнем снимке RBAC.
+    $noteAclPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
+    $noteAclPdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+    $noteAclDb = Core\DatabaseManager::forConnection($noteAclPdo);
+    $noteGrant = $noteAclDb->fetchOne('SELECT rp.role_id,rp.permission_id,rp.granted_at
+        FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
+        JOIN permissions p ON p.id=rp.permission_id WHERE ur.user_id=:owner AND p.code=:code',
+        [':owner' => $lifecycleOwner, ':code' => 'notes.use']);
+    checkUpgrade($noteGrant !== null, 'Нет исходной выдачи Notes');
+    $noteGrantParams = [':role' => $noteGrant['role_id'], ':permission' => $noteGrant['permission_id']];
+    $revokeNoteGrant = static fn () => $noteAclDb->execute(
+        'DELETE FROM role_permissions WHERE role_id=:role AND permission_id=:permission', $noteGrantParams);
+    $notePermissions = new App\Services\PermissionService($indexDb);
+    $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $indexDb->beginTransaction();
+    $noteRevoked = false;
+    try {
+        checkUpgrade($notePermissions->hasPermission($lifecycleOwner, 'notes.use'), 'Нет исходного права Notes');
+        $noteRevoked = $revokeNoteGrant() === 1;
+        checkUpgrade($noteRevoked && $notePermissions->hasPermission($lifecycleOwner, 'notes.use'),
+            'Не воспроизведён прежний снимок Notes');
+        try {
+            $noteSearch->readSearchDraftPage($lifecycleOwner);
+            checkUpgrade(false, 'Индекс Notes использовал право из прежнего снимка');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ источника индекса Notes');
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+        if ($noteRevoked) {
+            $noteAclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+                VALUES (:role,:permission,:granted_at)', $noteGrantParams + [':granted_at' => $noteGrant['granted_at']]);
+        }
+    }
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($noteSearch->readSearchDraftPage($lifecycleOwner) === [], 'Откат оставил тестовые заметки');
+        $noteAclDb->beginTransaction();
+        try {
+            $revokeNoteGrant();
+            checkUpgrade(false, 'Отзыв права Notes обошёл блокировку источника черновика');
+        } catch (PDOException $error) {
+            checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался таймаут блокировки Notes');
+        } finally {
+            $noteAclDb->endTransaction(false);
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    try {
+        $noteSearch->readSearchDraftPage($lifecycleOwner);
+        checkUpgrade(false, 'Источник индекса Notes допустил чтение без транзакции');
+    } catch (LogicException $error) {
+        checkUpgrade(!$indexDb->inTransaction(), 'Отказ источника оставил транзакцию');
+    }
+    echo "Notes: источник черновика, текущая ACL и блокировка отзыва подтверждены\n";
 
     // Tasks: отзыв полномочий после выдачи UID и повторная проверка живого объекта.
     require_once $root . '/modules/tasks/TasksCalendarLinkProvider.php';
