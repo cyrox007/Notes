@@ -50,7 +50,9 @@ self.addEventListener('notificationclick', (event) => {
     event.notification.close();
     const url = destination(event.notification.data?.url);
     event.waitUntil((async () => {
-        const tabs = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        // Один origin может обслуживать несколько установок Notes. Переиспользуем
+        // только вкладки, которыми управляет worker текущей установки.
+        const tabs = await self.clients.matchAll({ type: 'window' });
         for (const tab of tabs) {
             if (new URL(tab.url).origin === self.location.origin) {
                 await tab.navigate(url);
