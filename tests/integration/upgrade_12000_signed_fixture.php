@@ -192,6 +192,7 @@ function stableSnapshot(
         '20261214_automation_execution_guard.sql',
         '20261214_automation_calendar_tasks.sql',
         '20261214_automation_operation_reasons.sql',
+        '20261215_workspace_search_notes_draft.sql',
         ...$real['migrations'],
     ];
     if ($added) $newMigrations[] = '20261130_composition_probe.sql';

@@ -66,6 +66,7 @@ try {
         '20261214_automation_execution_guard.sql',
         '20261214_automation_calendar_tasks.sql',
         '20261214_automation_operation_reasons.sql',
+        '20261215_workspace_search_notes_draft.sql',
         $migration,
     ];
     $actualPending = array_column($positive['pending_migrations'], 'name');
