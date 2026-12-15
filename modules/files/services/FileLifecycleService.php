@@ -5,6 +5,12 @@ declare(strict_types=1);
 namespace App\Services;
 
 use Core\DatabaseManager;
+use Core\ModuleRuntimeLoader;
+use Core\MutationCommandStore;
+use Core\ORM;
+use App\Services\Notifications\DatabaseNotificationStore;
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
@@ -16,6 +22,124 @@ final class FileLifecycleService
     public function __construct(?DatabaseManager $db = null)
     {
         $this->db = $db ?? DatabaseManager::getInstance();
+    }
+
+    /** Запись уже перенесённого файла и события в одной транзакции. */
+    public function registerUploadedFile(array $file, ?string $commandId = null): array
+    {
+        $actor = (int) $file['user_id'];
+        $path = $this->resolveStoredPath((string) $file['path']);
+        if ($path === null || !is_file($path) || filesize($path) !== (int) $file['size']) {
+            throw new \RuntimeException('Загруженный файл отсутствует или записан не полностью');
+        }
+        $commands = new MutationCommandStore();
+        $fingerprint = null;
+        if ($commandId !== null) {
+            $hash = hash_file('sha256', $path);
+            if ($hash === false) throw new \RuntimeException('Не удалось проверить содержимое файла');
+            $payload = $file;
+            unset($payload['uid'], $payload['path']);
+            $fingerprint = $commands->requestHash($payload + ['content_sha256' => $hash]);
+        }
+
+        return (new AccountStateTransaction($this->db))->run([$actor], function () use ($file, $actor, $commandId, $commands, $fingerprint): array {
+            $permissions = new PermissionService($this->db);
+            $permissions->lockGrantsForUser($actor);
+            $permissions->requirePermission($actor, 'files.use');
+            $folder = $file['parent_id'] === null ? null : $this->ownedUploadFolder($actor, (int) $file['parent_id'], true);
+            $receipt = null;
+            if ($commandId !== null) {
+                $receipt = $commands->acquire($this->db, 'user:' . $actor, $commandId, 'files',
+                    'files.upload', 'file', 'new', $fingerprint);
+                if (!$receipt['owner']) {
+                    $stored = $commands->storedResponse($receipt['record']);
+                    $this->assertExistingUpload($actor, (string) $stored['uid'], $folder, true);
+                    return ['id' => (int) $stored['id'], 'uid' => (string) $stored['uid'], 'replayed' => true];
+                }
+            }
+
+            ORM::insertRow($this->db, 'user_files', $file);
+            $id = (int) $this->db->lastInsertId();
+            if ($id < 1) throw new \RuntimeException('Созданному файлу не назначен идентификатор');
+            if ($folder !== null) $this->publishUpload($actor, (string) $folder['uid'], (string) $file['uid']);
+            $result = ['id' => $id, 'uid' => (string) $file['uid'], 'replayed' => false];
+            if ($receipt !== null) {
+                $commands->complete($this->db, (int) $receipt['record']['id'], $receipt['token'],
+                    MutationCommandStore::STATUS_APPLIED, $result, null);
+            }
+            return $result;
+        });
+    }
+
+    public function automationFolders(int $actor, string $query, int $offset): array
+    {
+        (new PermissionService($this->db))->requirePermission($actor,'files.use');
+        $rows = ORM::fromTable($this->db,'user_files','f','f.uid','f.name AS title','f.id','f.parent_id','f.user_id')
+            ->where('f.user_id','=',$actor)->where('f.type','=','folder')->where('f.is_deleted','=',0);
+        if ($query !== '') $rows->whereContainsLiteral('f.name',$query);
+        $ancestors = new FileShareService($this->db);
+        return array_map(static function (array $row) use ($ancestors): ?array {
+            if (preg_match('/^[a-f0-9]{64}$/D',(string)$row['uid']) !== 1) return null;
+            try { $ancestors->assertActiveAncestors($row); }
+            catch (DomainException $error) { if ($error->getCode() === 404) return null; throw $error; }
+            return ['uid'=>$row['uid'],'title'=>$row['title']];
+        },$rows->orderBy('f.id','DESC')->offset($offset)->limit(51)->rows());
+    }
+
+    /** Проверяем личную папку, включая цепочку родителей. */
+    public function automationFolder(int $actor, string $uid, bool $lock = true): array
+    {
+        (new PermissionService($this->db))->requirePermission($actor, 'files.use');
+        return $this->ownedUploadFolder($actor, $uid, $lock);
+    }
+
+    public function assertUploadedSource(int $actor, string $folderUid, string $fileUid, bool $lock = true): void
+    {
+        $folder = $this->automationFolder($actor, $folderUid, $lock);
+        $this->assertExistingUpload($actor, $fileUid, $folder, $lock);
+    }
+
+    private function ownedUploadFolder(int $actor, int|string $identifier, bool $lock): array
+    {
+        $column = is_int($identifier) ? 'id' : 'uid';
+        $folder = $this->db->fetchOne(
+            "SELECT id,uid,parent_id,user_id FROM user_files WHERE $column=:identifier
+                AND user_id=:owner AND type='folder' AND is_deleted=0 LIMIT 1" . ($lock ? ' FOR UPDATE' : ''),
+            [':identifier' => $identifier, ':owner' => $actor]
+        );
+        if ($folder === null) throw new DomainException('Личная папка недоступна', 404);
+        (new FileShareService($this->db))->assertActiveAncestors($folder, $lock);
+        return $folder;
+    }
+
+    private function assertExistingUpload(int $actor, string $uid, ?array $folder, bool $lock): void
+    {
+        $file = $this->db->fetchOne(
+            "SELECT parent_id,path,size FROM user_files WHERE uid=:uid AND user_id=:owner
+                AND type<>'folder' AND is_deleted=0 LIMIT 1" . ($lock ? ' FOR UPDATE' : ''),
+            [':uid' => $uid, ':owner' => $actor]
+        );
+        if ($file === null || (int) ($file['parent_id'] ?? 0) !== (int) ($folder['id'] ?? 0)) {
+            throw new DomainException('Загруженный файл недоступен', 404);
+        }
+        $path = $this->resolveStoredPath((string) $file['path']);
+        if ($path === null || !is_file($path) || filesize($path) !== (int) $file['size']) {
+            throw new DomainException('Загруженный файл недоступен', 404);
+        }
+    }
+
+    private function publishUpload(int $actor, string $folderUid, string $fileUid): void
+    {
+        if (!class_exists(ModuleRuntimeLoader::class) || !ModuleRuntimeLoader::isBooted()) return;
+        $rules = new AutomationRuleService($this->db, ModuleRuntimeLoader::getInstance());
+        if (!$rules->hasFileUploadRule($actor, $folderUid)) return;
+        $event = new NotificationEvent(
+            'files.personal_uploaded', 1, 'files.personal_uploaded:' . $fileUid,
+            'files', 'files.automation', NotificationEvent::IMPORTANCE_LOW,
+            'Файл загружен', 'Зарегистрирована загрузка для правила автоматизации.', [$actor],
+            ['folder_uid' => $folderUid, 'file_uid' => $fileUid]
+        );
+        (new NotificationService(new DatabaseNotificationStore($this->db)))->publish($event);
     }
 
     /**

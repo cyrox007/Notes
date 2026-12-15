@@ -7,6 +7,11 @@ use App\Services\AccountStateTransaction;
 use App\Services\PermissionService;
 use App\Services\LicenseService;
 use Core\DatabaseManager;
+use Core\BoardAutomationSourceProvider;
+use App\Services\AutomationRuleService;
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
+use App\Services\Notifications\DatabaseNotificationStore;
 use Core\MutationCommandStore;
 use Core\ModuleCapabilityRegistry;
 use Core\ModuleRuntimeLoader;
@@ -18,10 +23,46 @@ use InvalidArgumentException;
 use Throwable;
 
 /** Метаданные личных визуальных досок, независимые от Tasks. */
-final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
+final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider, BoardAutomationSourceProvider
 {
     private const PAGE_SIZE = 50;
     public function __construct(private ?DatabaseManager $db = null, private ?ModuleCapabilityRegistry $capabilities = null) {}
+
+    public function automationBoards(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        (new PermissionService($db))->requirePermission($actor,'boards.use');
+        $rows = ORM::fromTable($db,'visual_boards','b','b.uid','b.title')
+            ->where('b.owner_user_id','=',$actor)->where('b.lifecycle_state','=','active');
+        if ($query !== '') $rows->whereContainsLiteral('b.title',$query);
+        return $rows->orderBy('b.uid')->offset($offset)->limit(51)->rows();
+    }
+
+    public function automationCards(DatabaseManager $db, int $actor, string $board, int $offset): array
+    {
+        (new PermissionService($db))->requirePermission($actor,'boards.use');
+        $row = ORM::fromTable($db,'visual_boards','b','b.uid')->where('b.uid','=',$board)
+            ->where('b.owner_user_id','=',$actor)->where('b.lifecycle_state','=','active')->firstRow();
+        if ($row === null) throw new DomainException('Доска недоступна',404);
+        $cards = array_values(array_filter((new BoardObjectService($db))->visible($board,$actor),
+            static fn (array $card): bool => $card['type'] === 'resource' && $card['resource_kind'] === 'task'));
+        return array_map(static fn (array $card): array => ['uid'=>$card['uid'],'task_uid'=>$card['resource_uid'],
+            'color'=>$card['color']],array_slice($cards,$offset,51));
+    }
+
+    /** Источник только на активной доске владельца и с неизменённой связью. */
+    public function assertAutomationCard(DatabaseManager $db, int $actor, string $board, string $object,
+        string $task, ?string $color = null, bool $lock = true, int $minimumVersion = 0): void
+    {
+        (new PermissionService($db))->requirePermission($actor, 'boards.use');
+        $query = ORM::fromTable($db, 'visual_boards', 'b', 'b.version')
+            ->where('b.uid', '=', $board)->where('b.owner_user_id', '=', $actor)
+            ->where('b.lifecycle_state', '=', 'active');
+        $row = $lock ? $query->firstRowForUpdate() : $query->firstRow();
+        if ($row === null || (int)$row['version'] < $minimumVersion) {
+            throw new DomainException('Доска не найдена или недоступна', 404);
+        }
+        (new BoardObjectService($db))->assertTaskCard($board, $object, $task, $color, $lock);
+    }
 
     private function db(): DatabaseManager
     {
@@ -601,6 +642,9 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
                     $updates = $objectBatch ?? ($object === null ? [] : [$object]);
                     $this->requireFiles($actor,$updates);
                     $this->requireResources($actor,$updates);
+                    // Только изменения владельца; импорт и копирование не являются переходом цвета.
+                    $colorChanges = $actor === (int)$row['owner_user_id'] && ModuleRuntimeLoader::isBooted()
+                        ? $objects->taskColorTransitions($uid,$updates) : [];
                     if ($object !== null) $objects->put($uid,$object);
                     elseif ($removeUids !== null) $objects->patch($uid,$objectBatch,$removeUids);
                     elseif ($objectBatch !== null) $objects->putBatch($uid,$objectBatch);
@@ -609,6 +653,7 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
                     $target = $uid;
                     $state = 'active';
                     $version = (int) $row['version'] + 1;
+                    if ($colorChanges !== []) $this->publishTaskColorChanges($actor,$uid,$version,$colorChanges);
                 } elseif ($discussionAction) {
                     $target = $uid;
                     $state = 'active';
@@ -651,6 +696,23 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
             $this->db()->endTransaction();
             return $out;
         } catch (Throwable $e) { $this->db()->endTransaction(false); throw $e; }
+    }
+
+    /** Публикуем только явно настроенный переход, в транзакции изменения доски. */
+    private function publishTaskColorChanges(int $actor, string $board, int $version, array $changes): void
+    {
+        $rules = new AutomationRuleService($this->db(), ModuleRuntimeLoader::getInstance());
+        $notifications = new NotificationService(new DatabaseNotificationStore($this->db()));
+        foreach ($changes as $card) {
+            if (!$rules->hasBoardColorRule($actor,$board,$card['uid'],$card['resource_uid'],$card['color'])) continue;
+            $notifications->publish(new NotificationEvent(
+                'boards.task_card_color_changed', 1, 'boards:task-color:' . $board . ':' . $card['uid'] . ':v' . $version,
+                'boards', 'boards.automation', NotificationEvent::IMPORTANCE_LOW,
+                'Цвет карточки задачи изменён', 'Зарегистрировано изменение для правила автоматизации.', [$actor],
+                ['board_uid'=>$board,'object_uid'=>$card['uid'],'task_uid'=>$card['resource_uid'],
+                    'color'=>$card['color'],'board_version'=>$version]
+            ));
+        }
     }
 
     private function transition(array $row, string $action): array
