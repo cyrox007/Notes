@@ -1184,13 +1184,21 @@ try {
             fn () => $calendar->seedSearchMetadataRange($indexDb, $lifecycleOwner, 101, $aclEventId - 1, $aclEventId),
             fn () => $calendar->reconcileSearchMetadataDraftPage($indexDb, $lifecycleOwner, 101),
             fn () => $calendar->advanceSearchMetadataDraft($indexDb, $lifecycleOwner, 101, []),
+            fn () => $calendar->verifySearchMetadataDraft($indexDb, $lifecycleOwner, 7),
         ] as $denied) {
             try {
                 $denied();
-                checkUpgrade(false, 'Запись индекса использовала право из устаревшего снимка');
+                checkUpgrade(false, 'Операция индекса использовала право из устаревшего снимка');
             } catch (DomainException $error) {
                 checkUpgrade($error->getCode() === 403, 'Неверный отказ после параллельного отзыва права');
             }
+        }
+        try {
+            $calendar->verifySearchMetadataDraftSnapshot($aclDb, $lifecycleOwner, 7);
+            checkUpgrade(false, 'Полная сверка допустила пользователя после отзыва права');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403 && !$aclDb->inTransaction(),
+                'Полная сверка вернула неверный отказ или оставила снимок');
         }
         checkUpgrade($draft($lifecycleOwner, 101) === [] && $readRevision($lifecycleOwner) === $aclState,
             'Отказ изменил проекцию или ревизию');
@@ -1224,6 +1232,7 @@ try {
         && $draft($lifecycleOwner, 101) === [] && $readRevision($lifecycleOwner) === $aclState,
         'Проверка блокировки оставила изменения');
     echo "Calendar: актуальные выдачи ACL и блокировка отзыва при индексации подтверждены\n";
+    echo "Calendar: запрет сверки после отзыва права подтверждён\n";
 
     $raw->query("CREATE TRIGGER `{$testTrigger}` BEFORE INSERT ON `{$prefix}workspace_search_metadata`
         FOR EACH ROW BEGIN IF NEW.title = 'index rollback probe' THEN
