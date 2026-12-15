@@ -172,14 +172,16 @@
             let data = { entries: [], commands: [] };
             if (next.unlocked) data = await vault.inspect();
             if (id !== renderId) return;
+            // Обычное обновление уже заблокированного диалога не стирает ввод фразы.
+            if (state.unlocked && !next.unlocked) erase();
             state = next;
             commandCount = data.commands.length;
-            if (!state.unlocked) erase();
             if (panel.open && state.unlocked) {
                 if (editing && !data.entries.some(item => item.kind === editing.kind && item.uid === editing.uid)) discardEditor(true);
                 renderList(data);
             }
             renderControls(data.commands.length);
+            return true;
         } catch (error) {
             if (id !== renderId) return;
             if (error?.code === 'changed') {
@@ -194,11 +196,17 @@
     async function run(action) {
         if (busy) return;
         busy = true;
+        ++renderId; // Отменяем незавершённое фоновое чтение перед операцией.
         renderControls(commandCount);
         panel.setAttribute('aria-busy', 'true');
         try { await action(); }
         catch (error) { tell(errorText(error)); }
-        finally { busy = false; panel.removeAttribute('aria-busy'); await refresh(); }
+        finally {
+            try { await refresh(); }
+            finally {
+                busy = false; panel.removeAttribute('aria-busy'); renderControls(commandCount);
+            }
+        }
     }
     function fieldControl(kind, field, snapshot) {
         const value = snapshot[field];
@@ -313,12 +321,13 @@
         await openEntry(kind, uid);
     }
     async function open(trigger, requested = null) {
-        if (!panel.open) {
-            returningFocus = trigger; panel.showModal();
-        }
-        target = requested;
-        await refresh();
-        if (state.unlocked && target) await run(selectTarget);
+        await run(async () => {
+            target = requested;
+            if (!panel.open) {
+                returningFocus = trigger; panel.showModal();
+            }
+            if (await refresh()) await selectTarget();
+        });
     }
     function close() {
         if (busy || !discardEditor()) return;
@@ -342,8 +351,7 @@
             if (rotating) { assertWritable(); await vault.rotateKey(phrase); rotating = false; tell('Локальная фраза изменена. Другие вкладки заблокированы.'); }
             else if (state.enabled) { await vault.unlock(phrase); tell('Хранилище разблокировано.'); }
             else { assertWritable(); await vault.enable(phrase); tell('Автономное хранилище включено.'); }
-            await refresh();
-            await selectTarget();
+            if (await refresh()) await selectTarget();
         });
     });
     find('[data-offline-sync]').addEventListener('click', () => void run(async () => {
@@ -364,19 +372,22 @@
         if (!window.confirm('Удалить все локальные копии и неотправленные правки с этого устройства? Данные на сервере останутся.')) return;
         discardEditor(true); await vault.clear(); tell('Локальное хранилище очищено.');
     }));
+    // События во время операции не конкурируют с её явным чтением.
+    // Блокировку и отзыв по-прежнему обрабатываем немедленно.
+    const refreshIdle = () => { if (!busy) void refresh(); };
     window.addEventListener('notes:offline-vault', event => {
         const name = event.detail?.state;
         if (['locked','cleared','access_revoked','cleanup_required'].includes(name)) {
-            ++renderId; erase();
+            ++renderId; erase(); state = {...state, unlocked:false};
             if (name === 'access_revoked') tell('Доступ к записи отозван. Её локальные данные удалены.');
             if (name === 'cleanup_required') tell('Требуется очистка карантина. Другие неотправленные правки также могут быть удалены.');
         } else if (name === 'sync_failed') tell('Синхронизация не подтверждена. Проверьте очередь.');
         else if (name === 'verification_failed') tell('Не удалось проверить сессию.');
-        void refresh();
+        refreshIdle();
     });
-    window.addEventListener('offline', () => void refresh());
-    window.addEventListener('online', () => void refresh());
-    window.addEventListener('focus', () => void refresh());
+    window.addEventListener('offline', refreshIdle);
+    window.addEventListener('online', refreshIdle);
+    window.addEventListener('focus', refreshIdle);
     window.addEventListener('beforeunload', event => {
         if (!dirty && !busy) return;
         event.preventDefault(); event.returnValue = '';

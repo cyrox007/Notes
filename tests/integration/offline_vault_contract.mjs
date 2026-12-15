@@ -251,4 +251,53 @@ same((await a.sync()).map(item=>item.state),['applied','applied']);
 same((await ui.editorState('tasks',uid,uiSaved.snapshot)).state,'saved');
 same((await ui.editorState('notes',nid,uiNoteSaved.snapshot)).state,'saved');
 await a.clear();await fails(()=>ui.editorState('notes',nid,uiNoteSaved.snapshot),'locked');
+// К10.7: повторная проверка состояния не стирает ввод и не прерывает выбор записи.
+class PanelNode {
+    constructor(){
+        this.nodes=new Map();this.children=[];this.handlers=new Map();this.attrs=new Map();
+        this.value='';this.hidden=false;this.open=false;
+        this.elements={namedItem:k=>this.querySelector(k)};
+    }
+    querySelector(k){if(!this.nodes.has(k))this.nodes.set(k,new PanelNode());return this.nodes.get(k);}
+    addEventListener(k,f){this.handlers.set(k,f);}
+    emit(k,e={}){return this.handlers.get(k)?.({preventDefault(){},...e});}
+    replaceChildren(){this.children=[];}
+    append(...nodes){this.children.push(...nodes);}
+    setAttribute(k,v){this.attrs.set(k,v);}
+    removeAttribute(k){this.attrs.delete(k);}
+    hasAttribute(k){return this.attrs.has(k);}
+    closest(){return this;}
+    focus(){}
+    close(){this.open=false;}
+}
+const panelNode=new PanelNode(),panelWindow=new PanelNode(),panelDoc=new PanelNode(),panelTrigger=new PanelNode();
+panelNode.showModal=()=>{panelNode.open=true;panelWindow.emit('focus');};
+panelTrigger.dataset={offlineSelect:'tasks',offlineUid:uid};
+const panelForm=panelNode.querySelector('[data-offline-key-form]'),panelPhrase=panelForm.elements.namedItem('passphrase');
+const panelEditor=panelNode.querySelector('[data-offline-editor]');
+let panelEnabled=false,panelUnlocked=false,panelEntries=[],panelSelected=0,panelReceived=null;
+const panelEvent=state=>panelWindow.emit('notes:offline-vault',{detail:{state}});
+const panelVault={
+    async status(){await Promise.resolve();return {enabled:panelEnabled,unlocked:panelUnlocked};},
+    async inspect(){await Promise.resolve();if(!panelUnlocked)throw Error('locked');return {entries:panelEntries,commands:[]};},
+    async enable(phrase){
+        panelReceived=phrase;if(!phrase)throw Error('empty phrase');
+        panelEvent('locked');await Promise.resolve();panelEnabled=panelUnlocked=true;panelEvent('unlocked');
+    },
+    async select(kind,id){
+        panelSelected++;panelEntries=[{kind,uid:id,snapshot:task}];panelEvent('changed');return task;
+    }
+};
+panelWindow.wspace={offlineVault:panelVault};panelWindow.wspaceRuntime={};
+panelDoc.getElementById=()=>panelNode;panelDoc.querySelector=()=>null;panelDoc.createElement=()=>new PanelNode();
+vm.runInNewContext(uiSource,{window:panelWindow,document:panelDoc,navigator:{onLine:true},Element:PanelNode});
+const settlePanel=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
+await settlePanel();panelDoc.emit('click',{target:panelTrigger});await settlePanel();
+panelPhrase.value=pass;panelWindow.emit('focus');await settlePanel();
+same(panelPhrase.value,pass);
+panelForm.emit('submit');await settlePanel();
+same(panelReceived,pass);same(panelSelected,1);
+same(panelEditor.hidden,false);same(panelEditor.children.length>0,true);
+panelUnlocked=false;panelEvent('locked');await settlePanel();
+same(panelEditor.hidden,true);same(panelEditor.children.length,0);
 console.log(n+'/'+n+' проверок: настоящий Web Crypto, модель IndexedDB и HTTP');

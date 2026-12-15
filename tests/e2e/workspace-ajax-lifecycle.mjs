@@ -2076,9 +2076,22 @@ try {
     const enableFromEditor = async (trigger) => {
         await trigger.click();
         await uiVault.waitFor();
-        await uiVault.locator('input[name="passphrase"]').fill(uiPass);
+        await waitVaultIdle();
+        const phrase = uiVault.locator('input[name="passphrase"]');
+        await phrase.fill(uiPass);
+        // Возврат фокуса не должен сбрасывать ввод в заблокированном диалоге.
+        await page.evaluate(async () => {
+            window.dispatchEvent(new Event('focus'));
+            await wspace.offlineVault.status();
+        });
+        assert.equal(await phrase.inputValue(),uiPass);
         await uiVault.locator('[data-offline-key-submit]').click();
-        await uiVault.locator('[data-offline-editor] form').waitFor();
+        try { await uiVault.locator('[data-offline-editor] form').waitFor(); }
+        catch (error) {
+            throw new Error('Автономная копия не открылась: ' +
+                await uiVault.locator('[data-offline-status]').textContent() + '; ' +
+                await uiVault.locator('[data-offline-message]').textContent(), {cause:error});
+        }
         await closeVault();
     };
     const clearVaultUI = async () => {
