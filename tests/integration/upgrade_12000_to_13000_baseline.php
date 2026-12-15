@@ -1740,8 +1740,22 @@ PHPCLI;
             && (int) $cliPublished['published_revision'] === (int) $beforeCliPublish['revision']
             && $draft($cliOwner, 101) === [['resource_uid' => $cliUid, 'title' => $payload['title']]],
             'CLI не сохранил атомарный указатель на проверенную проекцию');
+        $cancelled = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Отменяемое событие CLI']));
+        $deleted = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Удаляемое событие CLI']));
         $completeDraft(102);
         $events->updateForUser($cliOwner, $cliUid, array_replace($payload, ['title' => 'Изменено после сверки CLI']));
+        $events->cancelForUser($cliOwner, $cancelled['uid']);
+        // Имитируем физическое удаление источника с действующим барьером писателей.
+        $indexDb->beginTransaction();
+        try {
+            $calendar->advanceSearchRevision($indexDb, $cliOwner);
+            Core\ORM::fromTable($indexDb, 'calendar_events', 'e', 'e.uid')
+                ->where('e.owner_user_id', '=', $cliOwner)->where('e.uid', '=', $deleted['uid'])->deleteMatchingRows();
+            $indexDb->endTransaction(true);
+        } catch (Throwable $e) {
+            $indexDb->endTransaction(false);
+            throw $e;
+        }
         $cliStale = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'different']
             && $readRevision($cliOwner) === $cliStale, 'CLI доверился старой сверке или изменил указатель при отказе');
@@ -1756,6 +1770,10 @@ PHPCLI;
         $extra = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Новое событие после сверки']));
         $beforeRestart = $readRevision($cliOwner);
         $oldDraft = $draft($cliOwner, 102);
+        $oldDraftTitles = array_column($oldDraft, 'title', 'resource_uid');
+        checkUpgrade(count($oldDraftTitles) === 3
+            && isset($oldDraftTitles[$cancelled['uid']], $oldDraftTitles[$deleted['uid']])
+            && !isset($oldDraftTitles[$extra['uid']]), 'Не подготовлены устаревшие строки для повторного прохода');
         checkUpgrade($calendarCli('calendar-draft', 102) === [4, 'different']
             && $calendarCli('calendar-draft', 102, true, false, true) === [1, 'fail']
             && $calendarCli('calendar-draft', 102, true, true, true) === [0, 'continue']
@@ -1769,9 +1787,17 @@ PHPCLI;
         checkUpgrade(count($rebuilt) === 2
             && ($rebuilt[$cliUid] ?? null) === 'Изменено после сверки CLI'
             && ($rebuilt[$extra['uid']] ?? null) === 'Новое событие после сверки'
+            && !isset($rebuilt[$cancelled['uid']]) && !isset($rebuilt[$deleted['uid']])
             && $draft($cliOwner, 101) === $oldPublishedRows
             && $calendarCli('calendar-publish', 102) === [0, 'published'],
-            'Повторный проход не восстановил актуальный черновик');
+            'Повторный проход не восстановил актуальный черновик после создания, изменения, отмены и удаления');
+        $rebuiltState = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 102) === [0, 'unchanged']
+            && $readRevision($cliOwner) === $rebuiltState
+            && array_column($draft($cliOwner, 102), 'title', 'resource_uid') === $rebuilt
+            && $draft($cliOwner, 101) === $oldPublishedRows,
+            'Повтор публикации восстановленного поколения изменил состояние или строки');
+        echo "Calendar: CLI повторное перестроение после создания, изменения, отмены и удаления подтверждено\n";
         $completeDraft(103);
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
