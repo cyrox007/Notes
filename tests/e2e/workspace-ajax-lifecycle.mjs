@@ -2281,6 +2281,67 @@ try {
     await editor.getByRole('button', { name: 'Сохранить текст', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
+    if (process.env.E2E_NOTE_REVISION_PROBE === '1') {
+        assert.equal(process.env.CI, 'true');
+        assert.equal(process.env.DBHOST, '127.0.0.1');
+        assert.equal(process.env.DBNAME, 'ajax_browser_lifecycle');
+        const noteUrl = new URL(await editor.getAttribute('action'), base).href;
+        const noteUid = new URL(noteUrl).pathname.match(/\/notes\/([a-f0-9]{32})\/edit\/?$/)?.[1];
+        assert.match(noteUid, /^[a-f0-9]{32}$/);
+        const sql = (code, ...args) => execFileSync('php', ['-r',
+            '$p = getenv("DBPREFIX"); if (!preg_match("/^[a-zA-Z0-9_]*$/D", $p)) throw new RuntimeException("DBPREFIX");'
+            + '$db = new PDO("mysql:host=127.0.0.1;dbname=" . getenv("DBNAME") . ";charset=utf8mb4", getenv("DBUSER"), getenv("DBPASS"), [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);'
+            + code, ...args], {encoding:'utf8',timeout:30000}).trim();
+        const snapshot = () => JSON.parse(sql(
+            '$q=$db->prepare("SELECT n.user_id,n.notename,n.content,n.updated_note,n.content_type,n.is_encrypted,s.revision,s.published_generation,s.published_revision,c.revision AS calendar_revision FROM `{$p}notes` n LEFT JOIN `{$p}workspace_search_generation_state` s ON s.owner_user_id=n.user_id AND s.module_id=\'notes\' LEFT JOIN `{$p}workspace_search_generation_state` c ON c.owner_user_id=n.user_id AND c.module_id=\'calendar\' WHERE n.uid=?");'
+            + '$q->execute([$argv[1]]); $r=$q->fetch(PDO::FETCH_ASSOC); if (!$r) throw new RuntimeException("Notes fixture missing"); $r["note_digest"]=hash("sha256",serialize(array_intersect_key($r,array_flip(["notename","content","updated_note","content_type","is_encrypted"])))); unset($r["content"]); echo json_encode($r,JSON_THROW_ON_ERROR);', noteUid));
+        const revisionInput = editor.locator('input[name="revision"]');
+        const save = async (name, body) => {
+            const previous = await revisionInput.inputValue();
+            await editor.locator('input[name="notename"]').fill(name);
+            await editor.locator('textarea[name="content"]').fill(body);
+            await editor.getByRole('button', {name:'Сохранить текст',exact:true}).click();
+            await page.waitForFunction(old => document.querySelector('form.note__edit input[name="revision"]')?.value !== old
+                && document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере', previous);
+        };
+        const original = snapshot();
+        const body = 'Проверка изменения текста ' + stamp;
+        await save(original.notename, body);
+        const bodyOnly = snapshot();
+        assert.equal(bodyOnly.revision, original.revision, 'Текст не входит в поисковую проекцию');
+        assert.notEqual(bodyOnly.note_digest, original.note_digest);
+        const oldForm = await editor.evaluate(form=>Object.fromEntries(new FormData(form)));
+        const renamed = 'Search revision ' + stamp;
+        await save(renamed, body);
+        const committed = snapshot();
+        assert.equal(committed.notename, renamed);
+        assert.equal(Number(committed.revision), Number(original.revision ?? 0) + 1);
+        assert.equal(committed.published_generation, null);
+        assert.equal(committed.published_revision, null);
+        assert.equal(committed.calendar_revision, original.calendar_revision);
+        const headers = {Accept:'application/json','X-Requested-With':'XMLHttpRequest','X-CSRF-Token':await page.evaluate(()=>wspace.security.getCSRFToken())};
+        const conflict = await page.request.post(noteUrl,{headers,form:{...oldForm,notename:'Устаревшая версия'}});
+        assert.equal(conflict.status(),409);
+        assert.equal((await conflict.json()).code,'version_conflict');
+        assert.deepEqual(snapshot(),committed);
+        const trigger = 'note_revision_rollback_' + stamp;
+        const owner = Number(committed.user_id);
+        assert.ok(Number.isSafeInteger(owner) && owner > 0);
+        sql('$db->exec("CREATE TRIGGER `".$argv[1]."` BEFORE UPDATE ON `{$p}workspace_search_generation_state` FOR EACH ROW BEGIN IF NEW.owner_user_id=".(int)$argv[2]." AND NEW.module_id=\'notes\' THEN SIGNAL SQLSTATE \'45000\' SET MESSAGE_TEXT=\'note revision rollback probe\'; END IF; END");',trigger,String(owner));
+        try {
+            const form = await editor.evaluate(form=>Object.fromEntries(new FormData(form)));
+            const failure = await page.request.post(noteUrl,{headers,form:{...form,notename:'Не должно сохраниться',content:'Не должно сохраниться'}});
+            assert.equal(failure.status(),500);
+            assert.equal((await failure.json()).success,false);
+            assert.deepEqual(snapshot(),committed,'Откат должен восстановить источник и ревизию');
+        } finally {
+            sql('$db->exec("DROP TRIGGER `".$argv[1]."`");',trigger);
+        }
+        const search = await page.request.get(base+'/search/?'+new URLSearchParams({q:renamed,module:'notes'}));
+        assert.equal(search.status(),200);
+        assert.ok((await search.text()).includes(renamed),'Штатный поиск не увидел новый заголовок');
+        console.log('Notes: штатное сохранение, ревизия, конфликт и откат подтверждены');
+    }
     // Штатный редактор Notes отличает локальное сохранение от серверного.
     await enableFromEditor(editor.locator('[data-offline-select]'));
     await editor.locator('textarea[name="content"]').fill('Локальный текст из штатного редактора ' + stamp);

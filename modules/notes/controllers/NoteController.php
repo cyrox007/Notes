@@ -18,6 +18,7 @@ use Core\Request;
 use Core\Router;
 use Core\ScopedApiRead;
 use Core\ScopedApiTokenProvider;
+use Core\WorkspaceSearchDraftStorage;
 use InvalidArgumentException;
 use Modules\Notes\NotesCalendarLinkProvider;
 use RuntimeException;
@@ -344,6 +345,8 @@ final class NoteController extends Controller
             }
 
             try {
+                // Барьер владельца должен предшествовать блокировке исходной заметки.
+                WorkspaceSearchDraftStorage::lockState($db, (int) $user->id, 'notes');
                 $note = $noteQuery->firstRowForUpdate();
                 if ($note === null) {
                     $db->endTransaction(false);
@@ -385,6 +388,9 @@ final class NoteController extends Controller
                 $newRevision = $this->textRevision(array_replace($note, $updated));
                 if ($noteQuery->updateMatchingRows($updated) !== 1) {
                     throw new RuntimeException('Не удалось обновить заметку');
+                }
+                if ($name !== (string) $note['notename']) {
+                    WorkspaceSearchDraftStorage::advanceRevision($db, (int) $user->id, 'notes');
                 }
                 $db->endTransaction();
             } finally {
