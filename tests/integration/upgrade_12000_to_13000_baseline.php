@@ -1688,11 +1688,12 @@ namespace {
     require $argv[0];
 }
 PHPCLI;
-        $calendarCli = static function (string $action, int $gen, bool $yes = true, bool $licensed = true)
+        $calendarCli = static function (string $action, int $gen, bool $yes = true, bool $licensed = true, bool $restart = false)
             use ($root, $cliStorage, $cliOwner, $bootstrap): array {
             $command = [PHP_BINARY, '-r', $bootstrap, $root . '/bin/control.php', 'search', $action,
                 '--owner=' . $cliOwner, '--generation=' . $gen, '--json'];
             if ($yes) $command[] = '--yes';
+            if ($restart) $command[] = '--restart';
             $env = array_replace(getenv(), ['PRIVATE_STORAGE_PATH' => $cliStorage,
                 'UPDATE_STATE_PATH' => $cliStorage, 'CALENDAR_CLI_TEST_LICENSE' => $licensed ? 'allowed' : 'denied']);
             $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root, $env);
@@ -1744,10 +1745,38 @@ PHPCLI;
         $cliStale = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'different']
             && $readRevision($cliOwner) === $cliStale, 'CLI доверился старой сверке или изменил указатель при отказе');
+        // Повторная сверка не исправляет устаревший черновик. Явный перезапуск
+        // заново фиксирует диапазон и использует существующие seed/sweep.
+        $oldPublishedRows = $draft($cliOwner, 101);
+        checkUpgrade($calendarCli('calendar-draft', 101, true, true, true) === [1, 'fail']
+            && $calendarCli('calendar-publish', 102, true, true, true) === [1, 'fail']
+            && $readRevision($cliOwner) === $cliStale
+            && $draft($cliOwner, 101) === $oldPublishedRows,
+            'Перезапуск изменил опубликованное поколение или допущен при публикации');
+        $extra = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Новое событие после сверки']));
+        $beforeRestart = $readRevision($cliOwner);
+        $oldDraft = $draft($cliOwner, 102);
+        checkUpgrade($calendarCli('calendar-draft', 102) === [4, 'different']
+            && $calendarCli('calendar-draft', 102, true, false, true) === [1, 'fail']
+            && $calendarCli('calendar-draft', 102, true, true, true) === [0, 'continue']
+            && $readRevision($cliOwner) === $beforeRestart
+            && $draft($cliOwner, 102) === $oldDraft,
+            'Явный перезапуск не должен сразу менять строки или указатель');
+        checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'not_ready'],
+            'Перезапуск не сбросил контрольную точку сверки');
+        $completeDraft(102);
+        $rebuilt = array_column($draft($cliOwner, 102), 'title', 'resource_uid');
+        checkUpgrade(count($rebuilt) === 2
+            && ($rebuilt[$cliUid] ?? null) === 'Изменено после сверки CLI'
+            && ($rebuilt[$extra['uid']] ?? null) === 'Новое событие после сверки'
+            && $draft($cliOwner, 101) === $oldPublishedRows
+            && $calendarCli('calendar-publish', 102) === [0, 'published'],
+            'Повторный проход не восстановил актуальный черновик');
         $completeDraft(103);
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
+            && $calendarCli('calendar-draft', 103, true, true, true) === [1, 'fail']
             && $readRevision($cliOwner) === $cliRevoked, 'CLI опубликовал после отзыва роли владельца');
     } finally {
         putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);

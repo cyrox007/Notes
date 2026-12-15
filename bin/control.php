@@ -100,7 +100,7 @@ function controlUsage(): void
     echo "  php bin/control.php modules install <module-id> [--json]\n";
     echo "  php bin/control.php modules enable <module-id> [--json]\n";
     echo "  php bin/control.php modules disable <module-id> [--json]\n";
-    echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--json]\n";
+    echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
     echo "  php bin/control.php search calendar-publish --owner=N --generation=N --yes [--json]\n";
     echo "  Публикует проверенное поколение завершённого черновика, не переключая рабочий поиск.\n";
@@ -205,6 +205,10 @@ try {
         if ($owner === false || $generation === false) {
             throw new InvalidArgumentException('Укажите положительные --owner и --generation');
         }
+        $restart = controlHasFlag($args, '--restart');
+        if ($restart && $action !== 'calendar-draft') {
+            throw new InvalidArgumentException('--restart допустим только для calendar-draft');
+        }
         if ($action === 'calendar-publish' && !controlHasFlag($args, '--yes')) {
             throw new RuntimeException('Для публикации поколения Calendar требуется явное подтверждение --yes');
         }
@@ -241,7 +245,7 @@ try {
                     : 'not_ready';
                 $phase = $state['phase'] ?? 'init';
             } else {
-                if ($state === ['phase' => 'verify']) {
+                if (!$restart && $state === ['phase' => 'verify']) {
                     $result = ['state' => $state,
                         'verification' => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation)];
                 } else {
@@ -249,7 +253,8 @@ try {
                         throw new RuntimeException('Не удалось начать транзакцию черновика Calendar');
                     }
                     try {
-                        $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state);
+                        $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation,
+                            $restart ? [] : $state, restart: $restart);
                         $db->endTransaction(true);
                     } catch (Throwable $e) {
                         $db->endTransaction(false);
@@ -271,7 +276,7 @@ try {
             echo match ($status) {
                 'continue' => 'Черновик: шаг сохранён. Повторите команду с теми же параметрами.',
                 'matched' => 'Черновик совпал с источником на момент сверки. Поиск не переключён.',
-                'different' => 'Черновик не совпал с источником. Поиск не переключён.',
+                'different' => 'Черновик не совпал с источником. Поиск не переключён. Для неопубликованного поколения можно повторить calendar-draft с --restart.',
                 'too_large' => 'Размер черновика превышает безопасную границу сверки. Поиск не переключён.',
                 'published' => 'Проверенное поколение опубликовано. Поиск не переключён.',
                 'unchanged' => 'Это поколение уже опубликовано на текущей ревизии. Поиск не переключён.',

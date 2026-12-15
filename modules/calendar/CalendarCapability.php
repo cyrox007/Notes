@@ -412,17 +412,22 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      * Один шаг восстановления непубличного черновика. Пустое состояние только
      * фиксирует верхнюю границу, не пишет проекцию. После падения вызывающий
      * код повторяет шаг со старым курсором, пока новый не сохранён после коммита.
+     * Явный перезапуск снимает требование пустого черновика: новый проход
+     * обновляет строки и убирает устаревшие, не удаляя поколение целиком.
      * Результат сверки действителен только в момент чтения.
      * @param array<string,mixed> $state
      * @return array{state:array<string,mixed>,verification:?string}
      */
-    public function advanceSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation, array $state): array
+    public function advanceSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation, array $state, bool $restart = false): array
     {
         if ($generation < 1) {
             throw new InvalidArgumentException('Некорректное поколение проекции событий');
         }
         if (!$db->inTransaction()) {
             throw new \LogicException('An active transaction is required');
+        }
+        if ($restart && $state !== []) {
+            throw new InvalidArgumentException('Перезапуск Calendar требует начального состояния');
         }
         // Даже чтение курсора не должно использовать прежнее разрешение.
         $this->lockSearchState($db, $actor, requireIndexAccess: true);
@@ -434,7 +439,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
                 ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
                 ->where('i.generation', '=', $generation)->firstRow();
-            if ($draft !== null) {
+            if ($draft !== null && !$restart) {
                 throw new \RuntimeException('Для начала нужна новая пустая проекция Calendar');
             }
             $last = $source()->orderBy('e.id', 'DESC')->firstRow();
