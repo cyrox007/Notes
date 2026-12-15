@@ -124,7 +124,17 @@ checkPdfWithPoppler($printed, [
     'ОБОРОТНАЯ СТОРОНА',
     'Подпись', 'Передал', 'Получил',
     'Подтвердить положение аппаратов',
+    'Продление не зарегистрировано.',
 ], 2);
+$withExtension = $read;
+$withExtension['lifecycle']['extensions'] = [[
+    'new_finish' => '2026-12-17 18:00:00',
+    'issuer_name' => 'Проверка продления наряда',
+]];
+checkPdfWithPoppler($renderer->renderForm($withExtension), [
+    'Наряд продлён по', 'Проверка продления наряда', 'Подпись на бумаге',
+], 2);
+
 checkPdfWithPoppler($renderer->render($read), [
     'Подготовка рабочего места',
     'Соседние ячейки', 'под напряжением',
