@@ -24,6 +24,7 @@ final class DatabaseOwnership
     private const AUTOMATION_SCENARIO_MIGRATION = '20261214_automation_calendar_tasks.sql';
     private const AUTOMATION_REASONS_MIGRATION = '20261214_automation_operation_reasons.sql';
     private const SEARCH_STATE_MIGRATION = '20261208_workspace_search_generation_state.sql';
+    private const SEARCH_NOTES_MIGRATION = '20261215_workspace_search_notes_draft.sql';
 
     /** @var list<string> */
     private const CORE_TABLES = [
@@ -95,6 +96,7 @@ final class DatabaseOwnership
         self::AUTOMATION_EXECUTION_MIGRATION,
         self::AUTOMATION_SCENARIO_MIGRATION,
         self::AUTOMATION_REASONS_MIGRATION,
+        self::SEARCH_NOTES_MIGRATION,
     ];
 
     /**
@@ -233,6 +235,8 @@ final class DatabaseOwnership
                 ? ['database/migrations/' . self::AUTOMATION_SCENARIO_MIGRATION] : []),
             ...(in_array('database/migrations/' . self::AUTOMATION_REASONS_MIGRATION, $this->packageCoreMigrations, true)
                 ? ['database/migrations/' . self::AUTOMATION_REASONS_MIGRATION] : []),
+            ...(in_array('database/migrations/' . self::SEARCH_NOTES_MIGRATION, $this->packageCoreMigrations, true)
+                ? ['database/migrations/' . self::SEARCH_NOTES_MIGRATION] : []),
         ], 'schema', static fn (ModuleManifest $m): array => $m->databaseSchemas());
     }
 

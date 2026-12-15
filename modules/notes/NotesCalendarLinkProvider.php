@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Modules\Notes;
 
+require_once dirname(__DIR__, 2) . '/core/WorkspaceSearchDraftStorage.php';
+
 use App\Services\PermissionService;
 use Core\DatabaseManager;
 use Core\ORM;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use Core\WorkspaceSearchProvider;
+use Core\WorkspaceSearchDraftStorage;
 use DomainException;
 use InvalidArgumentException;
 
@@ -134,6 +137,39 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         (new PermissionService($db))->lockGrantsForUser($actor, 'notes.use');
         return $this->searchMetadata($actor, 'n.id', 'n.uid', 'n.notename')
             ->where('n.id', '>', $after)->orderBy('n.id', 'ASC')->limit($limit)->rowsForUpdate();
+    }
+
+    /**
+     * Один шаг наполнения непубличного поколения. Курсор сохраняется только
+     * после коммита вызывающей стороны; повтор страницы безопасен.
+     * Обратный проход удаления и публикация в эту операцию не входят.
+     * @return array{written:int,unchanged:int,next:?int}
+     */
+    public function saveSearchDraftPage(int $actor, int $generation, int $after = 0, int $limit = self::MAX_CANDIDATES): array
+    {
+        if ($generation < 1 || $after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+            throw new InvalidArgumentException('Некорректная страница сохранения черновика Notes');
+        }
+        $db = $this->database();
+        WorkspaceSearchDraftStorage::lockDraftGeneration($db, $actor, 'notes', $generation);
+        $rows = $this->readSearchDraftPage($actor, $after, $limit);
+        foreach ($rows as $row) {
+            if (preg_match('/^[\x21-\x7e]{1,64}$/D', $row['uid']) !== 1) {
+                throw new InvalidArgumentException('Некорректный UID источника Notes');
+            }
+        }
+        $result = ['written' => 0, 'unchanged' => 0, 'next' => null];
+        foreach ($rows as $row) {
+            $result[WorkspaceSearchDraftStorage::writeMetadata($db, $actor, 'notes', $generation,
+                $row['uid'], $row['notename'])]++;
+        }
+        if ($result['written'] > 0) {
+            WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'notes');
+        }
+        if (count($rows) === $limit) {
+            $result['next'] = (int) $rows[array_key_last($rows)]['id'];
+        }
+        return $result;
     }
 
     private function searchMetadata(int $actor, string ...$columns): ORM

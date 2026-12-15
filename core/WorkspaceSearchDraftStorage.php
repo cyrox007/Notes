@@ -1,0 +1,143 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Core;
+
+use App\Services\PermissionService;
+use DomainException;
+use InvalidArgumentException;
+
+/** Внутреннее хранилище производных метаданных. Не является поисковым API. */
+final class WorkspaceSearchDraftStorage
+{
+    private static function moduleLabel(string $module): string
+    {
+        return match ($module) {
+            'calendar' => 'Calendar',
+            'notes' => 'Notes',
+            default => throw new InvalidArgumentException('Неподдерживаемая поисковая проекция'),
+        };
+    }
+
+    /** Барьер владельца и ревизии до любых блокировок источника. */
+    public static function lockRevision(DatabaseManager $db, int $actor, string $module, bool $requireIndexAccess = false): int
+    {
+        $state = self::lockState($db, $actor, $module, $requireIndexAccess);
+        if ($state === null) {
+            ORM::insertRow($db, 'workspace_search_generation_state', [
+                'owner_user_id' => $actor, 'module_id' => $module,
+            ]);
+            return 0;
+        }
+        $revision = filter_var($state['revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($revision === false) {
+            throw new \RuntimeException('Некорректная ревизия ' . self::moduleLabel($module));
+        }
+        return $revision;
+    }
+
+    /** Блокировка без создания состояния; публикация не создаёт строку задним числом. */
+    public static function lockState(DatabaseManager $db, int $actor, string $module, bool $requireIndexAccess = false): ?array
+    {
+        self::moduleLabel($module);
+        if ($requireIndexAccess && $actor <= 0) {
+            throw new DomainException('Требуется авторизация', 401);
+        }
+        $owner = ORM::fromTable($db, 'users', 'u', 'u.id', 'u.is_active', 'u.account_status', 'u.anonymized_at')
+            ->where('u.id', '=', $actor)->firstRowForUpdate();
+        if ($owner === null) {
+            if ($requireIndexAccess) {
+                throw new DomainException('Недостаточно прав для операции', 403);
+            }
+            throw new DomainException('Владелец ' . self::moduleLabel($module) . ' не найден', 404);
+        }
+        // Текущее блокирующее чтение, а не ACL из ранее открытого снимка.
+        if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
+            || $owner['anonymized_at'] !== null) {
+            throw new DomainException('Владелец ' . self::moduleLabel($module) . ' неактивен', 403);
+        }
+        if ($requireIndexAccess) {
+            (new PermissionService($db))->lockGrantsForUser($actor, $module . '.use');
+        }
+        return self::revisionRow($db, $actor, $module)->firstRowForUpdate();
+    }
+
+    /** Увеличение ревизии в той же транзакции, что и изменение источника/проекции. */
+    public static function advanceRevision(DatabaseManager $db, int $actor, string $module): void
+    {
+        $revision = self::lockRevision($db, $actor, $module);
+        if ($revision === PHP_INT_MAX) {
+            throw new \RuntimeException('Исчерпана ревизия ' . self::moduleLabel($module));
+        }
+        if (self::revisionRow($db, $actor, $module)->updateMatchingRows(['revision' => $revision + 1]) !== 1) {
+            throw new \RuntimeException('Не удалось изменить ревизию ' . self::moduleLabel($module));
+        }
+    }
+
+    public static function revisionRow(DatabaseManager $db, int $actor, string $module): ORM
+    {
+        self::moduleLabel($module);
+        return ORM::fromTable($db, 'workspace_search_generation_state', 's', 's.revision', 's.published_generation', 's.published_revision')
+            ->where('s.owner_user_id', '=', $actor)->where('s.module_id', '=', $module);
+    }
+
+    /**
+     * Проверка указателя только после общего барьера писателей, текущим чтением.
+     * Даже устаревшее опубликованное поколение защищено от изменения.
+     * Штатный CRUD вправе пропустить такой черновик, но не изменять его.
+     */
+    public static function lockDraftGeneration(DatabaseManager $db, int $actor, string $module, int $generation, bool $skipPublished = false): bool
+    {
+        if ($generation < 1) {
+            throw new InvalidArgumentException('Некорректное поколение проекции');
+        }
+        self::lockRevision($db, $actor, $module, requireIndexAccess: true);
+        $state = self::revisionRow($db, $actor, $module)->firstRowForUpdate();
+        if ((string) ($state['published_generation'] ?? '') !== (string) $generation) {
+            return true;
+        }
+        if ($skipPublished) {
+            return false;
+        }
+        throw new DomainException('Опубликованное поколение ' . self::moduleLabel($module) . ' нельзя изменять как черновик', 409);
+    }
+
+    public static function fingerprint(string $uid, string $title): string
+    {
+        return hash('sha256', $uid . ':' . $title, true);
+    }
+
+    /**
+     * Внутренний писатель: вызывается только после lockDraftGeneration и
+     * блокирующего чтения разрешённого источника в той же транзакции.
+     * NULL означает отсутствующую запись; произвольные поля не принимаются.
+     * @return 'written'|'removed'|'unchanged'
+     */
+    public static function writeMetadata(DatabaseManager $db, int $actor, string $module, int $generation, string $uid, ?string $title): string
+    {
+        self::moduleLabel($module);
+        $projection = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.title', 'i.source_fingerprint')
+            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', $module)
+            ->where('i.generation', '=', $generation)->where('i.resource_uid', '=', $uid);
+        $current = $projection->firstRowForUpdate();
+        if ($title === null) {
+            if ($current === null) return 'unchanged';
+            $projection->deleteMatchingRows();
+            return 'removed';
+        }
+        $fingerprint = self::fingerprint($uid, $title);
+        if ($current !== null && $current['title'] === $title
+            && hash_equals($current['source_fingerprint'], $fingerprint)) {
+            return 'unchanged';
+        }
+
+        if ($current !== null) $projection->deleteMatchingRows();
+        ORM::insertRow($db, 'workspace_search_metadata', [
+            'owner_user_id' => $actor, 'module_id' => $module, 'generation' => $generation,
+            'resource_uid' => $uid, 'title' => $title, 'source_fingerprint' => $fingerprint,
+        ]);
+        return 'written';
+    }
+
+}

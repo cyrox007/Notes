@@ -266,6 +266,7 @@ $newMigrations = [
     '20261214_automation_execution_guard.sql',
     '20261214_automation_calendar_tasks.sql',
     '20261214_automation_operation_reasons.sql',
+    '20261215_workspace_search_notes_draft.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -299,6 +300,7 @@ $automationOperationsSchema = 'database/migrations/20261213_automation_operation
 $automationExecutionSchema = 'database/migrations/20261214_automation_execution_guard.sql';
 $automationScenarioSchema = 'database/migrations/20261214_automation_calendar_tasks.sql';
 $automationReasonsSchema = 'database/migrations/20261214_automation_operation_reasons.sql';
+$searchNotesSchema = 'database/migrations/20261215_workspace_search_notes_draft.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchStateSchema, $targetSchemas, true)
@@ -307,7 +309,8 @@ checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($automationExecutionSchema, $targetSchemas, true)
     && in_array($automationScenarioSchema, $targetSchemas, true)
     && in_array($automationReasonsSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($searchNotesSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
@@ -985,6 +988,63 @@ try {
                 $noteUid => ['uid' => $noteUid, 'title' => 'Проверка ACL заметки',
                     'href' => '/notes/' . $noteUid . '/edit'],
             ], 'Notes не ограничил исходную выдачу владельцем и метаданными');
+        // Писатель использует только закрытую транзакционную страницу источника.
+        $noteProjection = static fn (int $owner, int $gen): array => Core\ORM::fromTable(
+            $indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title', 'i.source_fingerprint')
+            ->where('i.owner_user_id', '=', $owner)->where('i.module_id', '=', 'notes')
+            ->where('i.generation', '=', $gen)->orderBy('i.resource_uid', 'ASC')->rows();
+        $noteState = static fn (int $owner): ?array => Core\WorkspaceSearchDraftStorage::revisionRow(
+            $indexDb, $owner, 'notes')->firstRow();
+        $calendar->advanceSearchRevision($indexDb, $lifecycleOwner);
+        $calendarBeforeNotes = Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow();
+        $pageSaved = $noteSearch->saveSearchDraftPage($lifecycleOwner, 21, 0, 1);
+        $savedNoteState = $noteState($lifecycleOwner);
+        checkUpgrade($pageSaved === ['written' => 1, 'unchanged' => 0, 'next' => (int) $draftPage[0]['id']]
+            && $noteSearch->saveSearchDraftPage($lifecycleOwner, 21, 0, 1)
+                === ['written' => 0, 'unchanged' => 1, 'next' => $pageSaved['next']]
+            && $noteSearch->saveSearchDraftPage($lifecycleOwner, 21, $pageSaved['next'], 1)
+                === ['written' => 0, 'unchanged' => 0, 'next' => null]
+            && $noteState($lifecycleOwner) === $savedNoteState
+            && (int) $savedNoteState['revision'] === 1 && $savedNoteState['published_generation'] === null
+            && $savedNoteState['published_revision'] === null, 'Повтор страницы изменил ревизию или указатель Notes');
+        $ownRows = $noteProjection($lifecycleOwner, 21);
+        checkUpgrade($ownRows === [['resource_uid' => $noteUid, 'title' => 'Проверка ACL заметки',
+            'source_fingerprint' => hash('sha256', $noteUid . ':Проверка ACL заметки', true)]],
+            'Черновик Notes раскрыл чужие/удалённые данные или сохранил неверный отпечаток');
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOther, 21)['written'] === 1
+            && array_column($noteProjection($lifecycleOther, 21), 'resource_uid') === [$otherNoteUid]
+            && $noteProjection($lifecycleOwner, 21) === $ownRows, 'Смешались черновики владельцев');
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOwner, 22)['written'] === 1,
+            'Не создано отдельное поколение Notes');
+        $longTitle = str_repeat('Я', 255);
+        Core\ORM::fromTable($indexDb, 'notes', 'n')->where('n.user_id', '=', $lifecycleOwner)
+            ->where('n.uid', '=', $noteUid)->updateMatchingRows(['notename' => $longTitle]);
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOwner, 21)['written'] === 1
+            && $noteProjection($lifecycleOwner, 21) === [['resource_uid' => $noteUid, 'title' => $longTitle,
+                'source_fingerprint' => hash('sha256', $noteUid . ':' . $longTitle, true)]]
+            && $noteProjection($lifecycleOwner, 22) === $ownRows
+            && (int) $noteState($lifecycleOwner)['revision'] === 3
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeNotes,
+            'Изменение Notes усекло заголовок, затронуло другое поколение или Calendar');
+        try {
+            Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')
+                ->updateMatchingRows(['published_generation' => 21, 'published_revision' => 3]);
+            checkUpgrade(false, 'Схема допустила публикацию Notes');
+        } catch (PDOException) {
+            // До завершения всех писателей публикация запрещена самой схемой.
+        }
+        foreach (['workspace_search_generation_state', 'workspace_search_metadata'] as $table) {
+            try {
+                Core\ORM::insertRow($indexDb, $table, ['owner_user_id' => $lifecycleOwner, 'module_id' => 'messenger']
+                    + ($table === 'workspace_search_metadata' ? ['generation' => 21, 'resource_uid' => $noteUid,
+                        'title' => 'Запрещено', 'source_fingerprint' => hash('sha256', $noteUid, true)] : []));
+                checkUpgrade(false, 'Схема допустила посторонний модуль');
+            } catch (PDOException) {
+                // Допуск ограничен Calendar и Notes.
+            }
+        }
+        checkUpgrade($noteState($lifecycleOwner)['published_generation'] === null
+            && $noteState($lifecycleOwner)['published_revision'] === null, 'Отказ публикации изменил указатель');
         checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
             ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
             'Не выполнен отзыв ролей тестового владельца');
@@ -992,6 +1052,7 @@ try {
             fn () => $noteSearch->resolveSearchResults($lifecycleOwner, $candidatesBeforeRevoke),
             fn () => $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
             fn () => $noteSearch->readSearchDraftPage($lifecycleOwner),
+            fn () => $noteSearch->saveSearchDraftPage($lifecycleOwner, 23),
         ] as $denied) {
             try {
                 $denied();
@@ -1008,6 +1069,19 @@ try {
     }
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'notes.use'),
         'Тест Notes не восстановил права после отката');
+
+    checkUpgrade($noteState($lifecycleOwner) === null && $noteState($lifecycleOther) === null
+        && $noteProjection($lifecycleOwner, 21) === [] && $noteProjection($lifecycleOwner, 22) === []
+        && $noteProjection($lifecycleOther, 21) === []
+        && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === null,
+        'Откат оставил проекцию или ревизию Notes/Calendar');
+    try {
+        $noteSearch->saveSearchDraftPage($lifecycleOwner, 21);
+        checkUpgrade(false, 'Писатель Notes допустил запись без транзакции');
+    } catch (LogicException $error) {
+        checkUpgrade(!$indexDb->inTransaction(), 'Отказ писателя оставил транзакцию');
+    }
+    echo "Notes: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
 
     // Источник черновика Notes должен отказать даже при прежнем снимке RBAC.
     $noteAclPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
@@ -1031,8 +1105,8 @@ try {
         checkUpgrade($noteRevoked && $notePermissions->hasPermission($lifecycleOwner, 'notes.use'),
             'Не воспроизведён прежний снимок Notes');
         try {
-            $noteSearch->readSearchDraftPage($lifecycleOwner);
-            checkUpgrade(false, 'Индекс Notes использовал право из прежнего снимка');
+            $noteSearch->saveSearchDraftPage($lifecycleOwner, 23);
+            checkUpgrade(false, 'Писатель Notes использовал право из прежнего снимка');
         } catch (DomainException $error) {
             checkUpgrade($error->getCode() === 403, 'Неверный отказ источника индекса Notes');
         }
