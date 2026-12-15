@@ -96,6 +96,15 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         return array_values($this->resolveCalendarLinkTargets($userId, array_column($rows,'uid')));
     }
 
+    public function automationEvents(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        $this->requireAccess($actor, $db);
+        $rows = ORM::fromTable($db,'calendar_events','e','e.uid','e.title')
+            ->where('e.owner_user_id','=',$actor)->where('e.status','=','active');
+        if ($query !== '') $rows->whereContainsLiteral('e.title',$query);
+        return $rows->orderBy('e.id','DESC')->offset($offset)->limit(51)->rows();
+    }
+
     public function assertAutomationSource(DatabaseManager $db, int $actor, string $uid): void
     {
         $this->requireAccess($actor, $db);

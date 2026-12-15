@@ -8,6 +8,11 @@ use App\Services\RolePolicyService;
 use App\Services\TaskBoardService;
 use Core\DatabaseManager;
 use Core\MutationCommandStore;
+use Core\ModuleRuntimeLoader;
+use App\Services\AutomationRuleService;
+use App\Services\Notifications\NotificationEvent;
+use App\Services\Notifications\NotificationService;
+use App\Services\Notifications\DatabaseNotificationStore;
 use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
@@ -136,6 +141,7 @@ final class TaskBoardVersionMutationService
             $touch->execute([':id' => (int) $task['board_id']]);
 
             $current = $this->lockedTask($actorId, $uid);
+            $this->publishCompletion($task, $current);
             $result = [
                 'success' => true,
                 'task_uid' => $uid,
@@ -154,6 +160,28 @@ final class TaskBoardVersionMutationService
             }
             throw $error;
         }
+    }
+
+    /** Публикуем переход в общей транзакции только при наличии правила владельца. */
+    private function publishCompletion(array $before, array $after): void
+    {
+        if ($before['status'] === 'completed' || $after['status'] !== 'completed'
+            || (int) $after['is_deleted'] !== 0 || $after['archived_at'] !== null
+            || $after['completed_at'] === null) return;
+        if (!class_exists(ModuleRuntimeLoader::class) || !ModuleRuntimeLoader::isBooted()) return;
+        $owner = (int) $after['owner_user_id'];
+        $uid = (string) $after['uid'];
+        $rules = new AutomationRuleService($this->db, ModuleRuntimeLoader::getInstance());
+        if (!$rules->hasTaskCompletionRule($owner, $uid, true)) return;
+
+        $version = (int) $after['version'];
+        $event = new NotificationEvent(
+            'tasks.board_completed', 1, 'tasks.board_completed:' . $uid . ':v' . $version,
+            'tasks', 'tasks.automation', NotificationEvent::IMPORTANCE_LOW,
+            'Общая задача завершена', 'Зарегистрировано завершение для правила автоматизации.', [$owner],
+            ['task_uid' => $uid, 'task_version' => $version, 'completed_at' => (string) $after['completed_at']]
+        );
+        (new NotificationService(new DatabaseNotificationStore($this->db)))->publish($event);
     }
 
     /** @return array<string,mixed> */

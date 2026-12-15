@@ -15,6 +15,9 @@
     "workspace.files.resource-links",
     "workspace.files.board-links"
   ],
+  "automation": {
+    "events": [{"name": "personal_uploaded", "permission": "files.use"}]
+  },
   "package": {
     "bundled": true,
     "default_enabled": true

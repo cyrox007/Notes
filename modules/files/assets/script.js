@@ -234,6 +234,9 @@ pageScope.onInit( function () {
         const formData = new FormData();
         formData.append('file', file);
         formData.append('parent_id', String(currentFolderId));
+        const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+            byte => byte.toString(16).padStart(2, '0')).join('');
+        formData.append('upload_id', uploadId);
 
         if (uploadFileName) uploadFileName.textContent = file.name;
         showModal(modalUploadProgress);

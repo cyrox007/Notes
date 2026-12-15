@@ -18,6 +18,17 @@ final class AutomationRuleController extends Controller
     public function index(Request $request): void
     {
         $this->handle($request, static function (AutomationRuleService $service, int $actor) use ($request): array {
+            $kind = $request->get('choices');
+            if ($kind !== null) {
+                $query = $request->get('q') ?? '';
+                $offset = $request->get('offset') ?? '0';
+                $parent = $request->get('parent');
+                if (!is_string($kind) || !is_string($query) || !is_string($offset)
+                    || !ctype_digit($offset) || strlen($offset)>6 || ($parent !== null && !is_string($parent))) {
+                    throw new InvalidArgumentException('Некорректный запрос подбора');
+                }
+                return $service->choices($actor,$kind,trim($query),(int)$offset,$parent);
+            }
             $before = $request->get('before');
             if ($before !== null && (!is_string($before) || !ctype_digit($before)
                 || strlen($before) > 10 || (int) $before < 1 || (int) $before > 4294967295)) {

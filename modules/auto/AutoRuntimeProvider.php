@@ -12,16 +12,37 @@ use Core\DatabaseManager;
 use Core\ModuleRuntimeProvider;
 use Core\Router;
 use Core\WorkspaceSearchProvider;
+use Core\AutoAutomationSourceProvider;
+use Modules\Auto\Services\MaintenanceReminderService;
+use App\Services\Notifications\NotificationService;
+use App\Services\Notifications\DatabaseNotificationStore;
 use Modules\Auto\Controllers\VehicleController;
 use Modules\Auto\Services\VehicleService;
 
-final class AutoRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSearchProvider
+final class AutoRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSearchProvider, AutoAutomationSourceProvider
 {
     public function moduleId(): string { return 'auto'; }
     public function boot(): void {}
     public function capabilities(): array
     {
         return ['workspace.auto' => $this, self::CAPABILITY_PREFIX . 'auto' => $this];
+    }
+
+    public function automationVehicles(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        return (new VehicleService($db))->automationVehicles($actor,$query,$offset);
+    }
+
+    public function assertMaintenanceVehicle(DatabaseManager $db, int $actor, string $vehicleUid): void
+    {
+        (new VehicleService($db))->automationVehicle($actor, $vehicleUid);
+    }
+
+    public function assertMaintenanceSource(DatabaseManager $db, int $actor, string $vehicleUid,
+        string $maintenanceUid, string $occurredAt, bool $lock = true): void
+    {
+        (new MaintenanceReminderService($db, new NotificationService(new DatabaseNotificationStore($db))))
+            ->assertPublishedSource($actor, $vehicleUid, $maintenanceUid, $occurredAt, $lock);
     }
 
     public function searchCandidateIds(int $actor, string $query, int $limit): array

@@ -891,6 +891,490 @@ ruleAssert($nextRows->fetchAll() === $nextTasks, 'Цепочка не созда
 $service->disable($peer, $derivedRule['id']);
 $service->disable($peer, $derivedCalendarRule['id']);
 
+// Общая задача: владелец настраивает уведомление другому участнику.
+$boardUid = str_repeat('1', 32);
+$boardTaskUid = str_repeat('2', 32);
+$removedTaskUid = str_repeat('3', 32);
+$revokedTaskUid = str_repeat('4', 32);
+$pdo->prepare("INSERT INTO task_boards (uid,owner_user_id,name,audience) VALUES (?,?,'Автоматизация','members')")
+    ->execute([$boardUid, $other]);
+$boardId = (int) $pdo->lastInsertId();
+$memberInsert = $pdo->prepare("INSERT INTO task_board_members (board_id,user_id,role) VALUES (?,?,'member')");
+$memberInsert->execute([$boardId, $peer]);
+$boardItemInsert = $pdo->prepare("INSERT INTO task_board_items (uid,board_id,creator_user_id,title,status)
+    VALUES (?,?,?,'Закрытый заголовок общей задачи','pending')");
+foreach ([$boardTaskUid, $removedTaskUid, $revokedTaskUid] as $boardItemUid) {
+    $boardItemInsert->execute([$boardItemUid, $boardId, $other]);
+}
+$boardDefinition = ['event' => 'tasks.board_completed', 'action' => 'tasks.notify_board_member', 'scenario' => [
+    'source_task_uid' => $boardTaskUid, 'recipient_user_id' => $peer,
+]];
+$bad = $boardDefinition;
+$bad['scenario']['recipient_user_id'] = $owner;
+ruleReject(fn () => $service->create($other, $bad), 404);
+$bad['scenario']['recipient_user_id'] = $other;
+ruleReject(fn () => $service->create($peer, $bad), 404);
+$bad = $boardDefinition;
+$bad['scenario']['recipient_user_id'] = (string) $peer;
+ruleReject(fn () => $service->create($other, $bad), 422);
+$boardRule = $service->create($other, $boardDefinition);
+ruleAssert($boardRule['scenario'] === $boardDefinition['scenario'], 'Выбранный адресат сохранён');
+ruleAssert($preview($other, $boardRule['id'])['reason_code'] === 'source_unavailable', 'До завершения источник отсутствует');
+$boardMutator = new \App\Services\Tasks\TaskBoardVersionMutationService($db);
+$boardEvents = $pdo->prepare("SELECT id,idempotency_key FROM notification_events
+    WHERE event_name='tasks.board_completed' AND idempotency_key LIKE ? ORDER BY id");
+$readBoardEvents = static function (string $uid) use ($boardEvents): array {
+    $boardEvents->execute(['tasks.board_completed:' . $uid . ':v%']);
+    return $boardEvents->fetchAll();
+};
+$notices = $pdo->prepare("SELECT n.id,n.recipient_user_id,n.title,n.body,n.target_path,e.payload_json
+    FROM notifications n JOIN notification_events e ON e.id=n.event_id
+    WHERE e.event_name='tasks.board_completion_notice' ORDER BY n.id");
+$readBoardNotices = static function () use ($notices): array {
+    $notices->execute();
+    return $notices->fetchAll();
+};
+$conflict = $boardMutator->mutate($peer, $boardTaskUid, 2, 'board-auto-conflict', 'task.board.update', ['status' => 'completed']);
+ruleAssert(!$conflict['success'] && $readBoardEvents($boardTaskUid) === [], 'Конфликт не публикует завершение');
+$boardMutator->mutate($peer, $boardTaskUid, 1, 'board-auto-finish', 'task.board.update', ['status' => 'completed']);
+$boardCompletion = $readBoardEvents($boardTaskUid);
+ruleAssert(count($boardCompletion) === 1 && $boardCompletion[0]['idempotency_key'] === 'tasks.board_completed:' . $boardTaskUid . ':v2',
+    'Фактическое завершение участником публикует событие владельцу');
+$boardMutator->mutate($peer, $boardTaskUid, 1, 'board-auto-finish', 'task.board.update', ['status' => 'completed']);
+$boardMutator->mutate($peer, $boardTaskUid, 2, 'board-auto-save', 'task.board.update', ['status' => 'completed']);
+ruleAssert($readBoardEvents($boardTaskUid) === $boardCompletion, 'Повтор сохранения не публикует новое событие');
+ruleAssert($preview($other, $boardRule['id'])['would_execute'], 'Прогноз проверяет доступ адресата');
+$queue->run(20, $createAt);
+ruleAssert($readBoardNotices() === [], 'Подготовка не создаёт уведомление адресату');
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
+    BEGIN IF NEW.state='completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='board notice rollback'; END IF; END");
+try {
+    ruleAssert($queue->runConfigured(20, $createAt)['retry'] === 1 && $readBoardNotices() === [],
+        'Отказ фиксации откатывает уведомление');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+$boardAt = $createAt->modify('+60 seconds');
+$queue->run(20, $boardAt);
+ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 1, 'После повтора уведомление доставлено внутри приложения');
+$boardNotices = $readBoardNotices();
+ruleAssert(count($boardNotices) === 1 && (int) $boardNotices[0]['recipient_user_id'] === $peer
+    && !str_contains($boardNotices[0]['body'], 'Закрытый заголовок')
+    && $boardNotices[0]['target_path'] === '/tasks/boards?board=' . $boardUid . '&task=' . $boardTaskUid,
+    'Только выбранный участник получает нейтральное сообщение и защищённую ссылку');
+ruleAssert(isset(json_decode($boardNotices[0]['payload_json'], true)[\App\Services\AutomationOperationQueue::ORIGIN_KEY]),
+    'Уведомление помечено производным событием');
+$queue->run(20, $boardAt);
+ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 0 && $readBoardNotices() === $boardNotices,
+    'Повтор прохода не дублирует уведомление');
+$service->disable($other, $boardRule['id']);
+
+$boardDefinition['scenario']['source_task_uid'] = $removedTaskUid;
+$removedRule = $service->create($other, $boardDefinition);
+$boardMutator->mutate($peer, $removedTaskUid, 1, 'board-auto-remove', 'task.board.update', ['status' => 'completed']);
+$queue->run(20, $boardAt);
+$pdo->prepare('DELETE FROM task_board_members WHERE board_id=? AND user_id=?')->execute([$boardId, $peer]);
+ruleAssert($preview($other, $removedRule['id'])['reason_code'] === 'target_unavailable', 'Удаление участника учитывается прогнозом');
+ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readBoardNotices() === $boardNotices,
+    'Удалённый участник не получает уведомление');
+$service->disable($other, $removedRule['id']);
+$memberInsert->execute([$boardId, $peer]);
+
+$boardDefinition['scenario']['source_task_uid'] = $revokedTaskUid;
+$revokedBoardRule = $service->create($other, $boardDefinition);
+$boardMutator->mutate($other, $revokedTaskUid, 1, 'board-auto-revoke', 'task.board.update', ['status' => 'completed']);
+$queue->run(20, $boardAt);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+try {
+    ruleAssert($preview($other, $revokedBoardRule['id'])['reason_code'] === 'target_unavailable', 'Отзыв права адресата учитывается прогнозом');
+    ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readBoardNotices() === $boardNotices,
+        'Отзыв права адресата до исполнения отменяет доставку');
+} finally {
+    $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+}
+$service->disable($other, $revokedBoardRule['id']);
+
+// Files: проверяем реальное содержимое и транзакционную регистрацию личной загрузки.
+$pdo->prepare("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+    VALUES ('files','1.3.0',REPEAT('a',64),'enabled','enabled') ON DUPLICATE KEY UPDATE effective_state='enabled'")->execute();
+$runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks', 'files']);
+$service = new AutomationRuleService($db, $runtime);
+$queue = new \App\Services\AutomationOperationQueue($db, $runtime);
+$files = new \App\Services\FileLifecycleService($db);
+$folderUid = str_repeat('5', 64);
+$otherFolderUid = str_repeat('6', 64);
+$foreignFolderUid = str_repeat('7', 64);
+$folderInsert = $pdo->prepare("INSERT INTO user_files (uid,user_id,name,type) VALUES (?,?,'Автоматизация','folder')");
+$folderInsert->execute([$folderUid, $peer]);
+$folderId = (int) $pdo->lastInsertId();
+$folderInsert->execute([$otherFolderUid, $peer]);
+$otherFolderId = (int) $pdo->lastInsertId();
+$folderInsert->execute([$foreignFolderUid, $other]);
+$fileDefinition = ['event' => 'files.personal_uploaded', 'action' => 'tasks.create_personal', 'scenario' => [
+    'source_folder_uid' => $folderUid, 'task_template' => ['title' => 'Проверить новый документ'],
+]];
+$bad = $fileDefinition;
+$bad['scenario']['source_folder_uid'] = $foreignFolderUid;
+ruleReject(fn () => $service->create($peer, $bad), 404);
+$bad = $fileDefinition;
+$bad['scenario']['source_folder_uid'] = 'root';
+ruleReject(fn () => $service->create($peer, $bad), 422);
+$fileRule = $service->create($peer, $fileDefinition);
+ruleAssert($fileRule['scenario']['source_folder_uid'] === $folderUid, 'Правило хранит UID выбранной папки');
+
+$privateRoot = sys_get_temp_dir() . '/notes-automation-files-' . bin2hex(random_bytes(6));
+mkdir($privateRoot, 0700);
+$previousRoot = getenv('PRIVATE_STORAGE_PATH');
+putenv('PRIVATE_STORAGE_PATH=' . $privateRoot);
+$makeUpload = static function (string $uid, ?int $parent, string $contents = 'document') use ($privateRoot, $peer): array {
+    $path = $privateRoot . '/' . bin2hex(random_bytes(8)) . '.txt';
+    file_put_contents($path, $contents);
+    return ['uid' => $uid, 'user_id' => $peer, 'parent_id' => $parent, 'name' => 'Документ',
+        'type' => 'document', 'mime_type' => 'text/plain', 'size' => strlen($contents), 'path' => $path, 'extension' => 'txt'];
+};
+$readUploads = static fn (): array => $pdo->query("SELECT id,idempotency_key,payload_json FROM notification_events
+    WHERE event_name='files.personal_uploaded' ORDER BY id")->fetchAll();
+$readFileTasks = static fn (): array => $pdo->query("SELECT user_id,status,version FROM tasks
+    WHERE title='Проверить новый документ' ORDER BY id")->fetchAll();
+try {
+    $files->registerUploadedFile($makeUpload(str_repeat('8', 64), $otherFolderId));
+    $files->registerUploadedFile($makeUpload(str_repeat('9', 64), null));
+    ruleAssert($readUploads() === [], 'Другая папка и корень не публикуют событие правила');
+    $fileUid = str_repeat('a', 64);
+    $file = $makeUpload($fileUid, $folderId);
+    $fileCommand = 'file-upload:' . str_repeat('a', 32);
+    $invalid = $file;
+    $invalid['size']++;
+    try {
+        $files->registerUploadedFile($invalid, $fileCommand);
+        throw new RuntimeException('Неполная загрузка должна быть отклонена');
+    } catch (RuntimeException $error) {
+        ruleAssert(str_contains($error->getMessage(), 'не полностью'), 'Неполная загрузка отклонена до транзакции');
+    }
+    ruleAssert($readUploads() === [], 'Неполная загрузка не публикует событие');
+    $pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE INSERT ON `{$eventTable}` FOR EACH ROW
+        BEGIN IF NEW.event_name='files.personal_uploaded' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='file upload rollback'; END IF; END");
+    try {
+        try {
+            $files->registerUploadedFile($file, $fileCommand);
+            throw new RuntimeException('Запись файла без события не должна фиксироваться');
+        } catch (PDOException $error) {
+            ruleAssert($error->getCode() === '45000', 'Отказ вызван публикацией файла');
+        }
+        $fileExists = $pdo->prepare('SELECT COUNT(*) FROM user_files WHERE uid=?');
+        $fileExists->execute([$fileUid]);
+        ruleAssert((int) $fileExists->fetchColumn() === 0 && $readUploads() === [], 'Событие, файл и квитанция откатились');
+    } finally {
+        $pdo->exec("DROP TRIGGER `{$trigger}`");
+    }
+    $registered = $files->registerUploadedFile($file, $fileCommand);
+    $uploads = $readUploads();
+    ruleAssert(!$registered['replayed'] && count($uploads) === 1 && $uploads[0]['idempotency_key'] === 'files.personal_uploaded:' . $fileUid,
+        'Успешная загрузка публикует одно событие по UID файла');
+    $repeated = $files->registerUploadedFile($makeUpload(str_repeat('b', 64), $folderId), $fileCommand);
+    ruleAssert($repeated['replayed'] && $repeated['id'] === $registered['id'] && $repeated['uid'] === $fileUid && $readUploads() === $uploads,
+        'Повтор команды возвращает исходный файл без нового события');
+    ruleReject(fn () => $files->registerUploadedFile($makeUpload(str_repeat('c', 64), $folderId, 'different'), $fileCommand), 422);
+    ruleAssert($service->preview($peer, $fileRule['id'])['would_execute'], 'Прогноз проверяет загруженный файл и выбранную папку');
+    $queue->run(20, $boardAt);
+    ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 1, 'Загрузка запускает создание задачи');
+    $fileTasks = $readFileTasks();
+    ruleAssert(count($fileTasks) === 1 && (int) $fileTasks[0]['user_id'] === $peer
+        && $fileTasks[0]['status'] === 'pending', 'Создана личная задача по шаблону');
+    $queue->run(20, $boardAt);
+    ruleAssert($queue->runConfigured(20, $boardAt)['completed'] === 0 && $readFileTasks() === $fileTasks, 'Повтор прохода не дублирует задачу');
+
+    $deletedUid = str_repeat('d', 64);
+    $files->registerUploadedFile($makeUpload($deletedUid, $folderId), 'file-upload:' . str_repeat('d', 32));
+    $queue->run(20, $boardAt);
+    $pdo->prepare('UPDATE user_files SET is_deleted=1 WHERE uid=?')->execute([$deletedUid]);
+    ruleAssert($service->preview($peer, $fileRule['id'])['reason_code'] === 'source_unavailable', 'Удаление файла отменяет прогноз');
+    ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readFileTasks() === $fileTasks, 'Удалённый файл не создаёт задачу');
+
+    $files->registerUploadedFile($makeUpload(str_repeat('e', 64), $folderId), 'file-upload:' . str_repeat('e', 32));
+    $queue->run(20, $boardAt);
+    $admin->assignRoles($other, $peer, [$calendarRole]);
+    try {
+        ruleAssert($service->preview($peer, $fileRule['id'])['reason_code'] === 'access_revoked', 'Отзыв прав отменяет прогноз');
+        ruleAssert($queue->runConfigured(20, $boardAt)['cancelled'] === 1 && $readFileTasks() === $fileTasks,
+            'Отзыв полномочий после подготовки не создаёт задачу');
+    } finally {
+        $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+    }
+    $service->disable($peer, $fileRule['id']);
+} finally {
+    foreach (glob($privateRoot . '/*') ?: [] as $path) unlink($path);
+    rmdir($privateRoot);
+    putenv($previousRoot === false ? 'PRIVATE_STORAGE_PATH' : 'PRIVATE_STORAGE_PATH=' . $previousRoot);
+}
+
+// Auto: штатное напоминание о ТО запускает личную задачу без второго планировщика.
+$pdo->exec("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+    VALUES ('auto','1.3.0',REPEAT('a',64),'enabled','enabled') ON DUPLICATE KEY UPDATE effective_state='enabled'");
+$runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks', 'files', 'auto']);
+$service = new AutomationRuleService($db, $runtime);
+$queue = new \App\Services\AutomationOperationQueue($db, $runtime);
+$vehicles = new \Modules\Auto\Services\VehicleService($db);
+$maintenance = new \Modules\Auto\Services\MaintenanceJournalService($db);
+$reminders = new \Modules\Auto\Services\MaintenanceReminderService($db, $publisher);
+$vehicleUid = str_repeat('a', 32);
+$anotherVehicle = str_repeat('b', 32);
+$foreignVehicle = str_repeat('c', 32);
+$fleetVehicle = str_repeat('d', 32);
+foreach ([[$vehicleUid, $peer, 'personal'], [$anotherVehicle, $peer, 'personal'],
+    [$foreignVehicle, $other, 'personal'], [$fleetVehicle, $peer, 'fleet']] as [$uid, $actor, $mode]) {
+    $vehicles->command($actor, $uid, ['action' => 'create', 'command_id' => 'auto-rule-create:' . $uid,
+        'expected_version' => 0, 'title' => 'Машина для автоматизации', 'usage_mode' => $mode,
+        'time_zone' => 'Europe/Moscow', 'currency_code' => 'RUB']);
+}
+$autoDefinition = ['event' => 'auto.maintenance_due', 'action' => 'tasks.create_personal', 'scenario' => [
+    'source_vehicle_uid' => $vehicleUid, 'task_template' => ['title' => 'Провести ТО автомобиля'],
+]];
+foreach ([$foreignVehicle, $fleetVehicle] as $uid) {
+    $bad = $autoDefinition;
+    $bad['scenario']['source_vehicle_uid'] = $uid;
+    ruleReject(fn () => $service->create($peer, $bad), 404);
+}
+$bad = $autoDefinition;
+$bad['scenario']['source_vehicle_uid'] = 'all';
+ruleReject(fn () => $service->create($peer, $bad), 422);
+$autoRule = $service->create($peer, $autoDefinition);
+ruleAssert($autoRule['scenario']['source_vehicle_uid'] === $vehicleUid, 'Правило хранит UID личной машины');
+$addMaintenance = static function (string $uid, string $vehicle, string $at, string $km,
+    ?string $date = null, string $dueKm = '') use ($maintenance, $peer): void {
+    $maintenance->record($peer, $vehicle, ['uid' => $uid, 'command_id' => 'auto-rule-maint:' . $uid,
+        'kind' => 'service', 'title' => 'Проверка', 'at' => $at, 'odometer_km' => $km,
+        'due_on' => $date, 'due_odometer_km' => $dueKm]);
+};
+$dateEntry = str_repeat('1', 32);
+$distanceEntry = str_repeat('2', 32);
+$addMaintenance($dateEntry, $vehicleUid, '2026-12-01T09:00', '1000', '2026-12-20');
+$addMaintenance($distanceEntry, $vehicleUid, '2026-12-01T10:00', '1000', '2026-12-21', '1100');
+$readAutoEvents = static fn (): array => $pdo->query("SELECT id,idempotency_key,payload_json FROM notification_events
+    WHERE event_name='auto.maintenance_due' ORDER BY id")->fetchAll();
+$readAutoTasks = static fn (): array => $pdo->query("SELECT user_id,status,version FROM tasks
+    WHERE title='Провести ТО автомобиля' ORDER BY id")->fetchAll();
+$autoAt = new DateTimeImmutable('2026-12-19T21:00:00Z');
+ruleAssert($reminders->run(20, $autoAt->modify('-1 minute')) === 0 && $readAutoEvents() === [],
+    'До местного срока и порога пробега нет события');
+ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'source_unavailable', 'До публикации прогноз не создаёт задачу');
+ruleAssert($reminders->run(20, $autoAt) === 1 && $reminders->run(20, $autoAt) === 0, 'Местная дата публикует напоминание один раз');
+$autoEvents = $readAutoEvents();
+ruleAssert(count($autoEvents) === 1 && $autoEvents[0]['idempotency_key'] === 'auto:maintenance:' . $dateEntry
+    && json_decode($autoEvents[0]['payload_json'], true) === ['vehicle_uid' => $vehicleUid, 'maintenance_uid' => $dateEntry],
+    'Штатное событие содержит только идентификаторы источника');
+$beforeAutoPreview = $previewSnapshot();
+ruleAssert($service->preview($peer, $autoRule['id'])['would_execute'] && $previewSnapshot() === $beforeAutoPreview,
+    'Прогноз проверяет срок без записи');
+// Обе ветви предметной проверки используют одинаковые фильтры, но прогноз не блокирует строки.
+$autoSentAt = $autoAt->format('Y-m-d H:i:s');
+$reminders->assertPublishedSource($peer, $vehicleUid, $dateEntry, $autoSentAt, false);
+ruleReject(fn () => $reminders->assertPublishedSource($peer, $vehicleUid, $distanceEntry, $autoSentAt, false), 404);
+(new \App\Services\AccountStateTransaction($db))->run([$peer], static function () use (
+    $reminders, $peer, $vehicleUid, $dateEntry, $distanceEntry, $autoSentAt
+): void {
+    $reminders->assertPublishedSource($peer, $vehicleUid, $dateEntry, $autoSentAt);
+    ruleReject(fn () => $reminders->assertPublishedSource($peer, $vehicleUid, $distanceEntry, $autoSentAt), 404);
+});
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 1, 'Дата запускает одно действие');
+$autoTasks = $readAutoTasks();
+ruleAssert(count($autoTasks) === 1 && (int) $autoTasks[0]['user_id'] === $peer
+    && $autoTasks[0]['status'] === 'pending', 'Создана личная задача на ТО');
+
+$addMaintenance(str_repeat('3', 32), $vehicleUid, '2026-12-02T09:00', '1100');
+$autoAt = $autoAt->modify('+1 minute');
+ruleAssert($reminders->run(20, $autoAt) === 1 && $reminders->run(20, $autoAt) === 0,
+    'Достижение пробега до календарного срока публикует одно событие');
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 1 && count($readAutoTasks()) === 2, 'Порог пробега создаёт вторую задачу');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 0, 'Наступление даты уже отправленного ТО не дублирует событие');
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 0 && count($readAutoTasks()) === 2, 'Повтор очереди не дублирует задачу');
+
+$addMaintenance(str_repeat('4', 32), $anotherVehicle, '2026-12-01T09:00', '1000', '2026-12-22');
+$addMaintenance(str_repeat('5', 32), $fleetVehicle, '2026-12-01T09:00', '1000', '2026-12-22');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 2, 'Штатные напоминания другой машины и автопарка сохранены');
+$queue->run(20, $autoAt);
+ruleAssert($queue->runConfigured(20, $autoAt)['completed'] === 0 && count($readAutoTasks()) === 2,
+    'Правило не создаёт задачи для другой машины или автопарка');
+
+$addMaintenance(str_repeat('6', 32), $vehicleUid, '2026-12-03T09:00', '1100', null, '1150');
+$sampleUid = str_repeat('7', 32);
+$addMaintenance($sampleUid, $vehicleUid, '2026-12-04T09:00', '1200');
+ruleAssert($reminders->run(20, $autoAt) === 1, 'Новый порог наступил');
+$queue->run(20, $autoAt);
+$vehicles->changeOdometer($peer, $vehicleUid, ['action' => 'correct_maintenance', 'expected_version' => 1,
+    'command_id' => 'auto-rule-correct', 'reason' => 'Исправление показания', 'entry_uid' => $sampleUid, 'odometer_km' => '1140']);
+ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'source_unavailable', 'Исправление пробега отменяет прогноз');
+ruleAssert($queue->runConfigured(20, $autoAt)['cancelled'] === 1 && count($readAutoTasks()) === 2,
+    'Исправленный до исполнения пробег не создаёт ложную задачу');
+
+$addMaintenance(str_repeat('8', 32), $vehicleUid, '2026-12-05T09:00', '1140', '2026-12-23');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 1, 'Подготовлено очередное напоминание');
+$queue->run(20, $autoAt);
+$admin->assignRoles($other, $peer, [$calendarRole]);
+try {
+    ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'access_revoked', 'Отзыв права учитывается прогнозом');
+    ruleAssert($queue->runConfigured(20, $autoAt)['cancelled'] === 1 && count($readAutoTasks()) === 2, 'Отзыв прав отменяет создание');
+} finally {
+    $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
+}
+$addMaintenance(str_repeat('9', 32), $vehicleUid, '2026-12-06T09:00', '1140', '2026-12-24');
+$autoAt = $autoAt->modify('+1 day');
+ruleAssert($reminders->run(20, $autoAt) === 1, 'Ещё один срок подготовлен');
+$queue->run(20, $autoAt);
+$vehicles->command($peer, $vehicleUid, ['action' => 'archive', 'expected_version' => 2, 'command_id' => 'auto-rule-archive']);
+ruleAssert($service->preview($peer, $autoRule['id'])['reason_code'] === 'source_unavailable', 'Архивирование исключает источник');
+ruleAssert($queue->runConfigured(20, $autoAt)['cancelled'] === 1 && count($readAutoTasks()) === 2, 'Архивная машина не создаёт задачу');
+ruleReject(fn () => $service->create($peer, $autoDefinition), 404);
+$service->disable($peer, $autoRule['id']);
+
+// Boards: переход выбранной карточки в настроенный цвет завершает связанную личную задачу.
+$pdo->exec("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+    VALUES ('boards','1.3.0',REPEAT('a',64),'enabled','enabled') ON DUPLICATE KEY UPDATE effective_state='enabled'");
+$runtime = ModuleRuntimeLoader::boot($registry, ['calendar', 'tasks', 'files', 'auto', 'boards']);
+$service = new AutomationRuleService($db, $runtime);
+$queue = new \App\Services\AutomationOperationQueue($db, $runtime);
+$visualLinks = new \Core\ModuleCapabilityRegistry();
+$visualLinks->register('tasks', 'workspace.tasks.calendar-links', new \Modules\Tasks\TasksCalendarLinkProvider($db));
+$visual = new \Modules\Boards\Services\BoardMetadataService($db, $visualLinks);
+$visualUid = str_repeat('ac', 16);
+$cardUid = str_repeat('bc', 16);
+$visualTask = str_repeat('cd', 16);
+$visualOtherTask = str_repeat('de', 16);
+$makeTask->execute([$visualTask, $peer]);
+$makeTask->execute([$visualOtherTask, $peer]);
+$visual->change($peer, $visualUid, 'create', 'visual-auto-create', title:'Автоматизация');
+$card = ['uid'=>$cardUid,'type'=>'resource','color'=>'yellow','x'=>0,'y'=>0,'width'=>240,'height'=>76,
+    'resource_kind'=>'task','resource_uid'=>$visualTask];
+$visual->change($peer, $visualUid, 'object_save', 'visual-auto-card', 1, object:$card);
+$visualDefinition = ['event'=>'boards.task_card_color_changed','action'=>'tasks.complete_personal','scenario'=>[
+    'source_board_uid'=>$visualUid,'source_object_uid'=>$cardUid,'task_uid'=>$visualTask,'color'=>'green','expected_version'=>1,
+]];
+$bad = $visualDefinition;
+$bad['scenario']['task_uid'] = $visualOtherTask;
+ruleReject(fn () => $service->create($peer,$bad), 404);
+$bad = $visualDefinition;
+$bad['scenario']['color'] = 'done';
+ruleReject(fn () => $service->create($peer,$bad), 422);
+ruleReject(fn () => $service->create($other,$visualDefinition), 404);
+$visualRule = $service->create($peer,$visualDefinition);
+ruleAssert($visualRule['scenario'] === $visualDefinition['scenario'], 'Сохранена конкретная связь и цвет');
+$readVisualEvents = static fn (): array => $pdo->query("SELECT id,idempotency_key,payload_json FROM notification_events
+    WHERE event_name='boards.task_card_color_changed' ORDER BY id")->fetchAll();
+$readVisualTask = $pdo->prepare('SELECT status,version FROM tasks WHERE uid=?');
+$visualTaskState = static function (string $uid) use ($readVisualTask): array {
+    $readVisualTask->execute([$uid]);
+    return $readVisualTask->fetch();
+};
+$card['x'] = 10;
+$visual->change($peer,$visualUid,'object_save','visual-auto-move',2,object:$card);
+ruleAssert($readVisualEvents() === [], 'Перемещение без изменения цвета не публикует событие');
+$card['color'] = 'blue';
+$visual->change($peer,$visualUid,'object_save','visual-auto-blue',3,object:$card);
+ruleAssert($readVisualEvents() === [], 'Ненастроенный цвет не публикует событие');
+$card['color'] = 'green';
+$conflict = $visual->change($peer,$visualUid,'object_save','visual-auto-conflict',3,object:$card);
+ruleAssert(!$conflict['success'] && $readVisualEvents() === [], 'Конфликт версии не публикует событие');
+$pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE INSERT ON `{$eventTable}` FOR EACH ROW
+    BEGIN IF NEW.event_name='boards.task_card_color_changed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='board color rollback'; END IF; END");
+try {
+    try {
+        $visual->change($peer,$visualUid,'object_save','visual-auto-green',4,object:$card);
+        throw new RuntimeException('Изменение без события не должно фиксироваться');
+    } catch (PDOException $error) {
+        ruleAssert($error->getCode() === '45000', 'Отказ вызван публикацией события');
+    }
+    ruleAssert($readVisualEvents() === [] && (int)$pdo->query("SELECT version FROM visual_boards WHERE uid='$visualUid'")->fetchColumn() === 4,
+        'Версия доски и событие откатились вместе');
+} finally {
+    $pdo->exec("DROP TRIGGER `{$trigger}`");
+}
+$visual->change($peer,$visualUid,'object_save','visual-auto-green',4,object:$card);
+$visualEvents = $readVisualEvents();
+ruleAssert(count($visualEvents) === 1 && $visualEvents[0]['idempotency_key'] === 'boards:task-color:' . $visualUid . ':' . $cardUid . ':v5',
+    'Событие фактической смены цвета имеет ключ доски, карточки и версии');
+$visual->change($peer,$visualUid,'object_save','visual-auto-green',4,object:$card);
+$visual->change($peer,$visualUid,'object_save','visual-auto-save',5,object:$card);
+ruleAssert($readVisualEvents() === $visualEvents, 'Повтор команды и сохранение цвета не публикуют событие');
+ruleAssert($service->preview($peer,$visualRule['id'])['would_execute'], 'Прогноз проверяет доску, карточку и задачу');
+$queue->run(20,$autoAt);
+ruleAssert($visualTaskState($visualTask)['status'] === 'pending', 'Подготовка не изменяет задачу');
+ruleAssert($queue->runConfigured(20,$autoAt)['completed'] === 1
+    && $visualTaskState($visualTask)['status'] === 'completed'
+    && (int)$visualTaskState($visualTask)['version'] === 2, 'Связанная задача завершена штатной командой');
+ruleAssert($visualTaskState($visualOtherTask)['status'] === 'pending', 'Посторонняя задача не изменена');
+$queue->run(20,$autoAt);
+ruleAssert($queue->runConfigured(20,$autoAt)['completed'] === 0 && $readVisualEvents() === $visualEvents, 'Повтор не создаёт действие или цепочку');
+$service->disable($peer,$visualRule['id']);
+
+// После смены связи или отзыва права подготовленная операция не исполняется.
+$card['resource_uid'] = $visualOtherTask;
+$card['color'] = 'yellow';
+$visual->change($peer,$visualUid,'object_save','visual-auto-relink',6,object:$card);
+$visualDefinition['scenario']['task_uid'] = $visualOtherTask;
+$visualRule = $service->create($peer,$visualDefinition);
+$card['color'] = 'green';
+$visual->change($peer,$visualUid,'object_save','visual-auto-green2',7,object:$card);
+$queue->run(20,$autoAt);
+$card['color'] = 'blue';
+$visual->change($peer,$visualUid,'object_save','visual-auto-blue2',8,object:$card);
+ruleAssert($service->preview($peer,$visualRule['id'])['reason_code'] === 'source_unavailable', 'Текущий цвет уже не соответствует правилу');
+ruleAssert($queue->runConfigured(20,$autoAt)['cancelled'] === 1 && $visualTaskState($visualOtherTask)['status'] === 'pending',
+    'Устаревший источник не завершает задачу');
+$card['color'] = 'green';
+$visual->change($peer,$visualUid,'object_save','visual-auto-green3',9,object:$card);
+$queue->run(20,$autoAt);
+$admin->assignRoles($other,$peer,[$calendarRole]);
+try {
+    ruleAssert($service->preview($peer,$visualRule['id'])['reason_code'] === 'access_revoked', 'Отзыв права учитывается прогнозом');
+    ruleAssert($queue->runConfigured(20,$autoAt)['cancelled'] === 1 && $visualTaskState($visualOtherTask)['status'] === 'pending',
+        'Отзыв полномочий отменяет действие');
+} finally {
+    $admin->assignRoles($other,$peer,[(int)$ownerRole['id']]);
+}
+$service->disable($peer,$visualRule['id']);
+
+// Конструктор: все списки читаются через те же границы модулей, что и настройка.
+$choiceIds = static fn (array $page): array => array_column($page['items'],'id');
+$beforeChoices = $previewSnapshot();
+$eventChoices = $choiceIds($service->choices($peer,'events','',0));
+ruleAssert(in_array($createEvent->payload['event_uid'],$eventChoices,true)
+    && !in_array($foreignEvent->payload['event_uid'],$eventChoices,true), 'Только свои календарные события');
+$taskChoices = $choiceIds($service->choices($peer,'tasks','',0));
+ruleAssert(in_array($visualOtherTask,$taskChoices,true) && !in_array($foreignUid,$taskChoices,true),'Только личные задачи');
+ruleAssert(in_array($boardTaskUid,$choiceIds($service->choices($other,'shared_tasks','',0)),true)
+    && !in_array($boardTaskUid,$choiceIds($service->choices($peer,'shared_tasks','',0)),true),'Только задачи досок владельца');
+ruleAssert($choiceIds($service->choices($other,'recipients','',0,$boardTaskUid)) === [(string)$peer], 'Только явный доступный участник');
+ruleReject(fn () => $service->choices($peer,'recipients','',0,$boardTaskUid),404);
+$folderChoices = $choiceIds($service->choices($peer,'folders','',0));
+ruleAssert(in_array($folderUid,$folderChoices,true) && !in_array($foreignFolderUid,$folderChoices,true),'Только действующие личные папки');
+$vehicleChoices = $choiceIds($service->choices($peer,'vehicles','',0));
+ruleAssert(in_array($anotherVehicle,$vehicleChoices,true) && !in_array($foreignVehicle,$vehicleChoices,true)
+    && !in_array($vehicleUid,$vehicleChoices,true) && !in_array($fleetVehicle,$vehicleChoices,true),'Только активные личные машины');
+ruleAssert(in_array($visualUid,$choiceIds($service->choices($peer,'boards','',0)),true),'Собственная визуальная доска');
+$cards = $service->choices($peer,'cards','',0,$visualUid)['items'];
+ruleAssert(count($cards) === 1 && $cards[0]['id'] === $cardUid && $cards[0]['task_uid'] === $visualOtherTask
+    && $cards[0]['version'] === 1,'Карточка содержит UID и актуальную версию доступной задачи');
+ruleReject(fn () => $service->choices($other,'cards','',0,$visualUid),404);
+ruleReject(fn () => $service->choices($peer,'tasks','',1),422);
+ruleReject(fn () => $service->choices($peer,'unknown','',0),422);
+ruleAssert($service->choices($peer,'tasks','нет такого названия',0) === ['items'=>[],'next_offset'=>null],'Пустой поиск');
+ruleAssert($previewSnapshot() === $beforeChoices,'Подбор не создаёт операции и не меняет задачи');
+$admin->assignRoles($other,$peer,[$calendarRole]);
+try {
+    ruleReject(fn () => $service->choices($peer,'tasks','',0),403);
+    ruleReject(fn () => $service->choices($peer,'folders','',0),403);
+    ruleReject(fn () => $service->choices($peer,'vehicles','',0),403);
+    ruleReject(fn () => $service->choices($peer,'boards','',0),403);
+} finally {
+    $admin->assignRoles($other,$peer,[(int)$ownerRole['id']]);
+}
+
 // Для граничной страницы используем отключённое правило с двумя отменёнными операциями.
 for ($i = 0; $i < 51; ++$i) {
     $insert->execute([$queueRule['id'], 'history-fixture-' . $i, 'retry']);

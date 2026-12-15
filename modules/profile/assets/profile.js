@@ -111,7 +111,7 @@ pageScope.listen(document, 'click', (event) => {
     const template = document.getElementById('profile-automation-journal');
     const dialog = template.content.firstElementChild.cloneNode(true);
     const close = dialog.querySelector('[data-journal-close]');
-    const rule = dialog.querySelector('select');
+    const rule = dialog.querySelector('#profile-automation-rule');
     const rulesStatus = dialog.querySelector('[data-journal-rules-status]');
     const rulesMore = dialog.querySelector('[data-journal-rules-more]');
     const check = dialog.querySelector('[data-journal-check]');
@@ -163,6 +163,229 @@ pageScope.listen(document, 'click', (event) => {
     let historyRequest = null;
     let historyCursor = null;
     let rulesLoading = false;
+    const eventSelect = dialog.querySelector('[data-builder-event]');
+    const actionSelect = dialog.querySelector('[data-builder-action]');
+    const builder = dialog.querySelector('[data-builder-form]');
+    const fields = dialog.querySelector('[data-builder-fields]');
+    const builderStatus = dialog.querySelector('[data-builder-status]');
+    const description = dialog.querySelector('[data-builder-description]');
+    const save = dialog.querySelector('[data-builder-save]');
+    const disable = dialog.querySelector('[data-journal-disable]');
+    const summary = dialog.querySelector('[data-journal-summary]');
+    const mutationStatus = dialog.querySelector('[data-journal-mutation-status]');
+    const entries = new Map();
+    const scenarios = [
+        ['calendar.reminder_due','tasks.complete_personal','Напоминание календаря','Завершить личную задачу','events','calendar_event_uid'],
+        ['calendar.reminder_due','tasks.create_personal','Напоминание календаря','Создать личную задачу','events','calendar_event_uid'],
+        ['tasks.personal_completed','tasks.create_personal','Завершение личной задачи','Создать следующую задачу','tasks','source_task_uid'],
+        ['tasks.board_completed','tasks.notify_board_member','Завершение общей задачи','Уведомить участника','shared_tasks','source_task_uid'],
+        ['files.personal_uploaded','tasks.create_personal','Загрузка файла','Создать личную задачу','folders','source_folder_uid'],
+        ['auto.maintenance_due','tasks.create_personal','Наступление срока ТО','Создать личную задачу','vehicles','source_vehicle_uid'],
+        ['boards.task_card_color_changed','tasks.complete_personal','Изменение цвета карточки','Завершить связанную задачу','boards','source_board_uid'],
+    ];
+    const sourceLabels = {events:'Событие календаря',tasks:'Личная задача',shared_tasks:'Общая задача',
+        folders:'Личная папка',vehicles:'Личный автомобиль',boards:'Визуальная доска',cards:'Карточка задачи',recipients:'Получатель'};
+    const colors = {yellow:'Жёлтый',blue:'Синий',green:'Зелёный',pink:'Розовый',white:'Белый',ink:'Тёмный'};
+    let available = [], generation = 0, writing = false, values = {}, fieldRequests = [];
+    function scenarioName(item) {
+        const match = scenarios.find(s => s[0] === item.event && s[1] === item.action);
+        return match ? match[2] + ' → ' + match[3] : item.event + ' → ' + item.action;
+    }
+    function remember(item) {
+        entries.set(String(item.id), item);
+        const label = '№' + item.id + ' · ' + scenarioName(item) + (item.enabled ? '' : ' · отключено');
+        const option = Array.from(rule.options).find(o => o.value === String(item.id));
+        if (option) option.textContent = label;
+        else rule.add(new Option(label,item.id));
+        rule.disabled = false;
+    }
+    function resetFields() {
+        generation++;
+        fieldRequests.forEach(r => r.abort());
+        fieldRequests = [];
+        fields.replaceChildren();
+        values = {};
+        save.disabled = true;
+        description.textContent = '';
+        builderStatus.textContent = '';
+    }
+    function updateCatalog(catalog) {
+        available = scenarios.filter(s => catalog?.events?.includes(s[0]) && catalog?.actions?.includes(s[1]));
+        const current = eventSelect.value;
+        eventSelect.replaceChildren(new Option('Выберите событие',''));
+        for (const [id,label] of new Map(available.map(s => [s[0],s[2]]))) eventSelect.add(new Option(label,id));
+        eventSelect.disabled = available.length === 0;
+        if (!available.length) builderStatus.textContent = 'Нет доступных сценариев. Проверьте подключённые модули и права.';
+        if (available.some(s => s[0] === current)) eventSelect.value = current;
+        if (current && !selectedScenario()) updateActions();
+    }
+    function updateActions() {
+        resetFields();
+        actionSelect.replaceChildren(new Option('Выберите действие',''));
+        for (const s of available.filter(s => s[0] === eventSelect.value)) actionSelect.add(new Option(s[3],s[1]));
+        actionSelect.disabled = actionSelect.options.length === 1;
+    }
+    function selectedScenario() {
+        return available.find(s => s[0] === eventSelect.value && s[1] === actionSelect.value);
+    }
+    function field(tag,label,key,container=fields) {
+        const wrap=document.createElement('label');
+        const control=document.createElement(tag);
+        control.name=key;
+        wrap.append(document.createTextNode(label),control);
+        container.append(wrap);
+        return control;
+    }
+    function picker(kind,key,container,onChange,parent=null,filter=()=>true) {
+        const section=document.createElement('div');
+        section.className='profile-automation-picker';
+        container.append(section);
+        const search=kind==='cards'?null:field('input','Поиск: '+sourceLabels[kind],key+'_search',section);
+        if(search){search.type='search';search.maxLength=100;}
+        const select=field('select',sourceLabels[kind],key,section);
+        select.required=true;select.disabled=true;
+        const button=document.createElement('button');
+        button.type='button';button.textContent='Найти';
+        const next=document.createElement('button');
+        next.type='button';next.textContent='Ещё';next.hidden=true;
+        const message=document.createElement('p');
+        message.className='profile-public-view__meta';message.setAttribute('role','status');
+        if(search)section.append(button);
+        section.append(next,message);
+        const ownGeneration=generation;
+        let items=new Map(),offset=0,request=null,queryText='';
+        const change=()=>{
+            values[key]=items.get(select.value)||null;
+            onChange?.();
+            validateBuilder();
+        };
+        async function load(append=false) {
+            request?.abort();
+            const r=new AbortController();request=r;fieldRequests.push(r);
+            select.disabled=true;button.disabled=true;next.disabled=true;
+            message.textContent='Загрузка…';
+            if(!append){offset=0;queryText=search?.value.trim()||'';items=new Map();next.hidden=true;select.replaceChildren(new Option('Выберите ресурс',''));change();}
+            try {
+                const params=new URLSearchParams({choices:kind,q:queryText,offset:String(offset)});
+                if(parent!==null)params.set('parent',parent);
+                const data=await read(api+'?'+params,null,r.signal);
+                if(r.signal.aborted||ownGeneration!==generation||!section.isConnected)return;
+                for(const item of data.items.filter(filter)){
+                    items.set(item.id,item);
+                    const taskStatuses={pending:'Ожидает',studying:'Изучается',in_progress:'В работе',review:'На проверке',completed:'Завершена',cancelled:'Отменена'};
+                    const extra=[item.board_name,taskStatuses[item.status],colors[item.color]].filter(Boolean).join(' · ');
+                    select.add(new Option(item.title+(extra?' · '+extra:''),item.id));
+                }
+                offset=data.next_offset;
+                next.hidden=offset===null;
+                message.textContent=items.size?'':'Нет подходящих ресурсов. Измените поиск или откройте следующую страницу.';
+            }catch(error){
+                if(!r.signal.aborted&&section.isConnected)message.textContent=error.message;
+            }finally{
+                fieldRequests=fieldRequests.filter(item=>item!==r);
+                if(request===r&&section.isConnected){select.disabled=items.size===0;button.disabled=false;next.disabled=false;validateBuilder();}
+            }
+        }
+        select.addEventListener('change',change);
+        button.addEventListener('click',()=>void load());
+        next.addEventListener('click',()=>void load(true));
+        search?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();void load();}});
+        void load();
+    }
+    function renderBuilder() {
+        resetFields();
+        const s=selectedScenario();
+        if(!s)return;
+        description.textContent='Правило применяется к новым событиям после создания. Прогноз доступен в журнале.';
+        const dependent=document.createElement('div');
+        const sourceChanged=()=>{
+            dependent.replaceChildren();
+            delete values.recipient;
+            delete values.card;
+            if(s[4]==='shared_tasks'&&values.source)picker('recipients','recipient',dependent,null,values.source.id);
+            if(s[4]==='boards'&&values.source)picker('cards','card',dependent,null,values.source.id);
+        };
+        picker(s[4],'source',fields,sourceChanged);
+        fields.append(dependent);
+        if(s[0]==='calendar.reminder_due'&&s[1]==='tasks.complete_personal')
+            picker('tasks','target',fields,null,null,item=>['pending','studying','in_progress','review'].includes(item.status));
+        if(s[1]==='tasks.create_personal'){
+            const title=field('input','Название новой задачи','title');title.required=true;title.maxLength=255;
+            const detail=field('textarea','Описание (необязательно)','description');detail.maxLength=10000;
+            const priority=field('select','Приоритет','priority');
+            for(const [id,label] of [['low','Низкий'],['medium','Обычный'],['high','Высокий'],['urgent','Срочный']])priority.add(new Option(label,id));
+            priority.value='medium';
+        }
+        if(s[4]==='boards'){
+            const color=field('select','Цвет для завершения','color');
+            for(const [id,label] of Object.entries(colors))color.add(new Option(label,id));
+            color.value='green';
+        }
+        validateBuilder();
+    }
+    function payload() {
+        const s=selectedScenario(),source=values.source;
+        if(!s||!source)return null;
+        const scenario={[s[5]]:source.id};
+        if(s[1]==='tasks.create_personal'){
+            const title=builder.elements.namedItem('title')?.value.trim();
+            if(!title)return null;
+            scenario.task_template={title,description:builder.elements.namedItem('description').value,priority:builder.elements.namedItem('priority').value};
+        }else if(s[4]==='shared_tasks'){
+            if(!values.recipient)return null;
+            scenario.recipient_user_id=Number(values.recipient.id);
+        }else if(s[4]==='boards'){
+            if(!values.card)return null;
+            Object.assign(scenario,{source_object_uid:values.card.id,task_uid:values.card.task_uid,
+                color:builder.elements.namedItem('color').value,expected_version:values.card.version});
+        }else{
+            if(!values.target)return null;
+            Object.assign(scenario,{task_uid:values.target.id,expected_version:values.target.version});
+        }
+        return {event:s[0],action:s[1],scenario};
+    }
+    function validateBuilder(){save.disabled=writing||!payload()||!builder.checkValidity();}
+    async function write(path,input) {
+        const csrf=document.querySelector('form[name="changeProfile"] input[name="csrf_token"]')?.value;
+        const response=await pageScope.fetch(path,{method:'POST',cache:'no-store',
+            headers:{Accept:'application/json','Content-Type':'application/json','X-CSRF-Token':csrf||''},
+            body:JSON.stringify(input),signal:life.signal});
+        const data=await response.json().catch(()=>null);
+        if(!response.ok||data?.status!=='ok')throw new Error(data?.message||'Не удалось сохранить правило. Повторите попытку.');
+        return data.rule;
+    }
+    function showSelected(){
+        const item=entries.get(rule.value);
+        disable.disabled=writing||!item?.enabled;
+        const params=item?.scenario;
+        summary.textContent=item ? scenarioName(item)+(item.enabled?' · включено':' · отключено')
+            +(params?.task_template?.title?' · '+params.task_template.title:'')
+            +(params?.color?' · цвет: '+(colors[params.color]||'—'):'')
+            +(params?.expected_version?' · версия задачи: '+params.expected_version:'') : '';
+    }
+    eventSelect.addEventListener('change',updateActions);
+    actionSelect.addEventListener('change',renderBuilder);
+    builder.addEventListener('input',validateBuilder);
+    builder.addEventListener('submit',async e=>{
+        e.preventDefault();
+        const input=payload();if(writing||!input||!builder.reportValidity())return;
+        writing=true;validateBuilder();showSelected();builderStatus.textContent='Сохранение…';
+        try{
+            const item=await write(api,input);if(life.signal.aborted)return;
+            remember(item);rule.value=String(item.id);rule.dispatchEvent(new Event('change'));
+            eventSelect.value='';updateActions();builderStatus.textContent='Правило создано.';
+        }catch(error){if(!life.signal.aborted)builderStatus.textContent=error.message;}
+        finally{writing=false;validateBuilder();showSelected();}
+    });
+    disable.addEventListener('click',async ()=>{
+        const id=rule.value;if(writing||!entries.get(id)?.enabled)return;
+        writing=true;showSelected();validateBuilder();mutationStatus.textContent='Отключение…';
+        try{
+            const item=await write(api+'/'+encodeURIComponent(id)+'/disable',{});if(life.signal.aborted)return;
+            remember(item);if(rule.value===id){rule.dispatchEvent(new Event('change'));mutationStatus.textContent='Правило отключено.';}
+        }catch(error){if(!life.signal.aborted)mutationStatus.textContent=error.message;}
+        finally{writing=false;showSelected();validateBuilder();}
+    });
 
     async function read(path, cursor, signal) {
         const query = cursor === null ? '' : '?before=' + encodeURIComponent(cursor);
@@ -184,10 +407,8 @@ pageScope.listen(document, 'click', (event) => {
         rulesStatus.textContent = 'Загрузка правил…';
         try {
             const data = await read(api, ruleCursor, life.signal);
-            for (const item of data.rules) {
-                const label = '№' + item.id + ' · ' + item.event + ' → ' + item.action;
-                rule.add(new Option(label + (item.enabled ? '' : ' · отключено'), item.id));
-            }
+            updateCatalog(data.catalog);
+            for (const item of data.rules) remember(item);
             ruleCursor = data.next_before;
             rule.disabled = rule.options.length === 1;
             rulesStatus.textContent = rule.disabled ? 'У вас пока нет личных правил.' : '';
@@ -257,6 +478,7 @@ pageScope.listen(document, 'click', (event) => {
             if (String(result?.id) !== selected || typeof result.valid !== 'boolean') {
                 throw new Error('Не удалось проверить правило. Попробуйте ещё раз.');
             }
+            remember(result);showSelected();
             checkStatus.textContent = result.valid ? 'Компоненты правила доступны. Действие не запускалось.'
                 : (result.invalid_reason === 'disabled' ? 'Правило отключено.'
                     : Object.hasOwn(reasons, result.invalid_reason) ? reasons[result.invalid_reason] + '.' : 'Правило недоступно.');
@@ -324,8 +546,12 @@ pageScope.listen(document, 'click', (event) => {
             const reason = Object.hasOwn(reasons, result.reason_code) ? reasons[result.reason_code] : 'Причина не определена';
             const date = result.occurred_at_utc ? new Date(result.occurred_at_utc) : null;
             const source = result.event_id && date && Number.isFinite(date.getTime())
-                ? ' · напоминание №' + result.event_id + ', ' + utc.format(date) + ' UTC' : '';
-            previewStatus.textContent = (result.would_execute ? 'Проверка пройдена: задача может быть завершена.'
+                ? ' · ' + (entries.get(rule.value)?.event === 'calendar.reminder_due' ? 'напоминание' : 'событие') + ' №' + result.event_id + ', ' + utc.format(date) + ' UTC' : '';
+            const action = entries.get(rule.value)?.action;
+            const success = action === 'tasks.create_personal' ? 'Проверка пройдена: задача может быть создана.'
+                : action === 'tasks.notify_board_member' ? 'Проверка пройдена: уведомление может быть отправлено.'
+                : 'Проверка пройдена: задача может быть завершена.';
+            previewStatus.textContent = (result.would_execute ? success
                 : 'Действие не будет выполнено: ' + reason + '.') + source + ' Данные не изменены.';
         } catch (error) {
             if (!request.signal.aborted) previewStatus.textContent = error.message;
@@ -338,7 +564,7 @@ pageScope.listen(document, 'click', (event) => {
     }
 
     const dismiss = () => window.wspace.modalMotion.closeDialog(dialog);
-    const abort = () => { life.abort(); operationRequest?.abort(); previewRequest?.abort(); historyRequest?.abort(); checkRequest?.abort(); };
+    const abort = () => { life.abort(); fieldRequests.forEach(r=>r.abort()); operationRequest?.abort(); previewRequest?.abort(); historyRequest?.abort(); checkRequest?.abort(); };
     pageScope.onDispose(abort);
     close.addEventListener('click', dismiss);
     dialog.addEventListener('close', () => { abort(); dialog.remove(); trigger.focus(); });
@@ -348,6 +574,7 @@ pageScope.listen(document, 'click', (event) => {
     preview.addEventListener('click', runPreview);
     historyMore.addEventListener('click', loadHistory);
     rule.addEventListener('change', () => {
+        showSelected();mutationStatus.textContent='';
         checkRequest?.abort();
         checkRequest = null;
         check.disabled = !rule.value;

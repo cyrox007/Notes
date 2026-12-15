@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Modules\Tasks;
 
 require_once dirname(__DIR__, 2) . '/core/PersonalTaskAutomationProvider.php';
+require_once dirname(__DIR__, 2) . '/core/SharedTaskAutomationProvider.php';
 
 use App\Services\PermissionService;
 use App\Services\RolePolicyService;
@@ -13,12 +14,14 @@ use Core\AccountDeactivationGuard;
 use Core\ProfileContentProvider;
 use Core\WorkspaceTaskCreator;
 use Core\PersonalTaskAutomationProvider;
+use Core\SharedTaskAutomationProvider;
+use App\Services\TaskBoardService;
 use App\Services\Tasks\TaskVersionMutationService;
 use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
 
-final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCreator, AccountDeactivationGuard, PersonalTaskAutomationProvider
+final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCreator, AccountDeactivationGuard, PersonalTaskAutomationProvider, SharedTaskAutomationProvider
 {
     public function __construct(private ?DatabaseManager $database = null)
     {
@@ -262,6 +265,36 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
     public function createAutomationTask(DatabaseManager $db, int $actor, array $template, string $commandId): ?string
     {
         return (new TaskApiCreateService($db))->createForAutomation($actor, $commandId, $template);
+    }
+
+    public function assertBoardNotificationTarget(DatabaseManager $db, int $actor, string $uid, int $recipient, bool $lock = true): void
+    {
+        (new TaskBoardService($db))->automationNotificationTarget($actor, $uid, $recipient, $lock);
+    }
+
+    public function notifyBoardMember(DatabaseManager $db, int $actor, string $uid, int $recipient, string $commandId): ?string
+    {
+        return (new TaskBoardService($db))->notifyAutomationMember($actor, $uid, $recipient, $commandId);
+    }
+
+    public function automationTasks(DatabaseManager $db, int $actor, string $query, int $offset, ?string $uid = null): array
+    {
+        (new PermissionService($db))->requirePermission($actor,'tasks.use');
+        $rows = \Core\ORM::fromTable($db,'tasks','t','t.uid','t.title','t.version','t.status')
+            ->where('t.user_id','=',$actor)->where('t.is_deleted','=',0)->where('t.archived_at','IS',null);
+        if ($uid !== null) $rows->where('t.uid','=',$uid);
+        if ($query !== '') $rows->whereContainsLiteral('t.title',$query);
+        return $rows->orderBy('t.id','DESC')->offset($offset)->limit(51)->rows();
+    }
+
+    public function automationSharedTasks(DatabaseManager $db, int $actor, string $query, int $offset): array
+    {
+        return (new TaskBoardService($db))->automationSharedTasks($actor,$query,$offset);
+    }
+
+    public function automationRecipients(DatabaseManager $db, int $actor, string $task, string $query, int $offset): array
+    {
+        return (new TaskBoardService($db))->automationRecipients($actor,$task,$query,$offset);
     }
 
     private function db(): DatabaseManager

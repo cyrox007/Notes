@@ -9,6 +9,10 @@ use Core\ModuleRuntimeLoader;
 use Core\ORM;
 use Core\UserActionLog;
 use Core\PersonalTaskAutomationProvider;
+use Core\SharedTaskAutomationProvider;
+use Core\FileAutomationSourceProvider;
+use Core\AutoAutomationSourceProvider;
+use Core\BoardAutomationSourceProvider;
 use Core\CalendarAutomationSourceProvider;
 use DomainException;
 use InvalidArgumentException;
@@ -53,6 +57,63 @@ final class AutomationRuleService
             'rules' => $rules,
             'next_before' => $hasMore ? $rules[array_key_last($rules)]['id'] : null,
         ];
+    }
+
+    /** Подбор ресурсов только через активные предметные поставщики и в снимке без записи. */
+    public function choices(int $actor, string $kind, string $query, int $offset, ?string $parent = null): array
+    {
+        $map = [
+            'events'=>['calendar','calendar.reminder_due','events',CalendarAutomationSourceProvider::class,'automationEvents'],
+            'tasks'=>['tasks','tasks.complete_personal','actions',PersonalTaskAutomationProvider::class,'automationTasks'],
+            'shared_tasks'=>['tasks','tasks.notify_board_member','actions',SharedTaskAutomationProvider::class,'automationSharedTasks'],
+            'recipients'=>['tasks','tasks.notify_board_member','actions',SharedTaskAutomationProvider::class,'automationRecipients'],
+            'folders'=>['files','files.personal_uploaded','events',FileAutomationSourceProvider::class,'automationFolders'],
+            'vehicles'=>['auto','auto.maintenance_due','events',AutoAutomationSourceProvider::class,'automationVehicles'],
+            'boards'=>['boards','boards.task_card_color_changed','events',BoardAutomationSourceProvider::class,'automationBoards'],
+            'cards'=>['boards','boards.task_card_color_changed','events',BoardAutomationSourceProvider::class,'automationCards'],
+        ];
+        if (!isset($map[$kind]) || $offset < 0 || $offset > 100000 || $offset % 50 !== 0
+            || !mb_check_encoding($query,'UTF-8') || mb_strlen($query)>100 || preg_match('/[\x00-\x1f\x7f]/',$query)
+            || (in_array($kind,['recipients','cards'],true) !== ($parent !== null))
+            || ($parent !== null && preg_match('/^[a-f0-9]{32}$/D',$parent) !== 1)) {
+            throw new InvalidArgumentException('Некорректные параметры подбора');
+        }
+        [$module,$component,$group,$interface,$method] = $map[$kind];
+        $this->db->beginReadSnapshot();
+        try {
+            $this->requireActive($actor);
+            $catalog = $this->catalog($actor);
+            if (!isset($catalog[$group][$component])
+                && !($kind === 'tasks' && isset($catalog['events']['tasks.personal_completed']))) {
+                throw new DomainException('Компонент правила недоступен',403);
+            }
+            $provider = $this->runtime->capabilities()->require('workspace.'.$module,$interface);
+            $rows = match ($kind) {
+                'recipients' => $provider->$method($this->db,$actor,$parent,$query,$offset),
+                'cards' => $provider->$method($this->db,$actor,$parent,$offset),
+                default => $provider->$method($this->db,$actor,$query,$offset),
+            };
+            $more = count($rows)>50;
+            $items = [];
+            foreach (array_slice($rows,0,50) as $row) {
+                if ($row === null) continue;
+                if ($kind === 'cards') {
+                    if (!isset($catalog['actions']['tasks.complete_personal'])) continue;
+                    $tasks = $this->runtime->capabilities()->require('workspace.tasks',PersonalTaskAutomationProvider::class);
+                    $task = $tasks->automationTasks($this->db,$actor,'',0,$row['task_uid'])[0] ?? null;
+                    if ($task === null || !in_array($task['status'],['pending','studying','in_progress','review'],true)) continue;
+                    $row += ['title'=>$task['title'],'version'=>$task['version']];
+                }
+                $item = ['id'=>(string)($row['uid'] ?? $row['id']),'title'=>(string)$row['title']];
+                foreach (['version','status','task_uid','color','board_name'] as $field) {
+                    if (isset($row[$field])) $item[$field] = $field === 'version' ? (int)$row[$field] : (string)$row[$field];
+                }
+                $items[] = $item;
+            }
+            return ['items'=>$items,'next_offset'=>$more && $offset<100000 ? $offset+50 : null];
+        } finally {
+            $this->db->endTransaction(false);
+        }
     }
 
     public function check(int $actor, int $ruleId): array
@@ -138,8 +199,8 @@ final class AutomationRuleService
 
         $scenario = array_key_exists('scenario', $input) ? self::parseScenario($input['scenario'], $event, $condition, $action) : null;
 
-        if (($action === 'tasks.create_personal' || $event === 'tasks.personal_completed') && $scenario === null) {
-            throw new InvalidArgumentException('Для создания задачи требуется явный шаблон');
+        if (self::requiresScenario($event, $action) && $scenario === null) {
+            throw new InvalidArgumentException('Требуется явно настроенный сценарий');
         }
 
         return $this->accounts->run([$actor], function () use ($actor, $event, $condition, $action, $scenario): array {
@@ -149,7 +210,20 @@ final class AutomationRuleService
                 throw new DomainException('Один из компонентов правила недоступен', 403);
             }
             if ($scenario !== null) {
-                if ($event === 'tasks.personal_completed') {
+                if ($event === 'boards.task_card_color_changed') {
+                    $this->runtime->capabilities()->require('workspace.boards', BoardAutomationSourceProvider::class)
+                        ->assertAutomationCard($this->db, $actor, $scenario['source_board_uid'],
+                            $scenario['source_object_uid'], $scenario['task_uid']);
+                } elseif ($event === 'auto.maintenance_due') {
+                    $this->runtime->capabilities()->require('workspace.auto', AutoAutomationSourceProvider::class)
+                        ->assertMaintenanceVehicle($this->db, $actor, $scenario['source_vehicle_uid']);
+                } elseif ($event === 'files.personal_uploaded') {
+                    $this->runtime->capabilities()->require('workspace.files', FileAutomationSourceProvider::class)
+                        ->assertUploadFolder($this->db, $actor, $scenario['source_folder_uid']);
+                } elseif ($event === 'tasks.board_completed') {
+                    $this->runtime->capabilities()->require('workspace.tasks', SharedTaskAutomationProvider::class)
+                        ->assertBoardNotificationTarget($this->db, $actor, $scenario['source_task_uid'], $scenario['recipient_user_id']);
+                } elseif ($event === 'tasks.personal_completed') {
                     $this->runtime->capabilities()->require('workspace.tasks', PersonalTaskAutomationProvider::class)
                         ->assertCompletionSource($this->db, $actor, $scenario['source_task_uid']);
                 } else {
@@ -225,12 +299,28 @@ final class AutomationRuleService
         return self::publicOperationReason($reason) ?? 'rule_unavailable';
     }
 
-    /** Публикуем завершение только для явно настроенного личного источника. */
-    public function hasTaskCompletionRule(int $actor, string $uid): bool
+    /** Публикуем завершение только для явно настроенного источника. */
+    public function hasTaskCompletionRule(int $actor, string $uid, bool $shared = false): bool
+    {
+        return $this->hasSourceRule($actor, $shared ? 'tasks.board_completed' : 'tasks.personal_completed',
+            $shared ? 'tasks.notify_board_member' : 'tasks.create_personal', 'source_task_uid', $uid);
+    }
+
+    public function hasFileUploadRule(int $actor, string $uid): bool
+    {
+        return $this->hasSourceRule($actor, 'files.personal_uploaded', 'tasks.create_personal', 'source_folder_uid', $uid);
+    }
+
+    public function hasBoardColorRule(int $actor, string $board, string $object, string $task, string $color): bool
+    {
+        return $this->hasSourceRule($actor, 'boards.task_card_color_changed', 'tasks.complete_personal',
+            'source_object_uid', $object, ['source_board_uid' => $board, 'task_uid' => $task, 'color' => $color]);
+    }
+
+    private function hasSourceRule(int $actor, string $event, string $action, string $key, string $uid, array $extra = []): bool
     {
         $rows = $this->owned($actor)->where('rule.enabled', '=', 1)
-            ->where('rule.event_id', '=', 'tasks.personal_completed')
-            ->where('rule.action_id', '=', 'tasks.create_personal')->rows();
+            ->where('rule.event_id', '=', $event)->where('rule.action_id', '=', $action)->rows();
         foreach ($rows as $row) {
             try {
                 $scenario = self::parseScenario(json_decode((string) $row['scenario_json'], true),
@@ -238,7 +328,8 @@ final class AutomationRuleService
             } catch (InvalidArgumentException) {
                 continue;
             }
-            if ($scenario['source_task_uid'] === $uid) return true;
+            if (($scenario[$key] ?? null) === $uid
+                && array_diff_assoc($extra, array_intersect_key($scenario, $extra)) === []) return true;
         }
         return false;
     }
@@ -271,13 +362,49 @@ final class AutomationRuleService
             ?? throw new DomainException('Правило не найдено', 404);
     }
 
+    private static function requiresScenario(string $event, string $action): bool
+    {
+        return in_array($event, ['tasks.personal_completed', 'tasks.board_completed', 'files.personal_uploaded', 'auto.maintenance_due', 'boards.task_card_color_changed'], true)
+            || in_array($action, ['tasks.create_personal', 'tasks.notify_board_member'], true);
+    }
+
     /** Только явно разрешённые сценарии, без произвольных параметров и условий. */
     private static function parseScenario(mixed $value, string $event, ?string $condition, string $action): array
     {
-        if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed'], true)
+        if ($event === 'boards.task_card_color_changed' && $action === 'tasks.complete_personal' && $condition === null) {
+            $keys = ['source_board_uid', 'source_object_uid', 'task_uid', 'color', 'expected_version'];
+            if (!is_array($value) || count($value) !== count($keys) || array_diff(array_keys($value), $keys) !== []) {
+                throw new InvalidArgumentException('Требуются доска, карточка, связанная задача, цвет и версия задачи');
+            }
+            foreach (['source_board_uid', 'source_object_uid', 'task_uid'] as $key) {
+                if (!is_string($value[$key] ?? null) || preg_match('/^[a-f0-9]{32}$/D', $value[$key]) !== 1) {
+                    throw new InvalidArgumentException('Некорректный UID источника или задачи');
+                }
+            }
+            if (!is_string($value['color'] ?? null) || !in_array($value['color'], ['yellow','blue','green','pink','white','ink'], true)
+                || !is_int($value['expected_version'] ?? null) || $value['expected_version'] < 1) {
+                throw new InvalidArgumentException('Некорректный цвет карточки или версия задачи');
+            }
+            return array_replace(array_fill_keys($keys, null), $value);
+        }
+        if ($event === 'tasks.board_completed' && $action === 'tasks.notify_board_member' && $condition === null) {
+            if (!is_array($value) || count($value) !== 2
+                || array_diff(array_keys($value), ['source_task_uid', 'recipient_user_id']) !== []
+                || !is_string($value['source_task_uid'] ?? null)
+                || preg_match('/^[a-f0-9]{32}$/D', $value['source_task_uid']) !== 1
+                || !is_int($value['recipient_user_id'] ?? null) || $value['recipient_user_id'] < 1) {
+                throw new InvalidArgumentException('Требуются UID общей задачи и ID участника');
+            }
+            return ['source_task_uid' => $value['source_task_uid'], 'recipient_user_id' => $value['recipient_user_id']];
+        }
+        if (in_array($event, ['calendar.reminder_due', 'tasks.personal_completed', 'files.personal_uploaded', 'auto.maintenance_due'], true)
             && $action === 'tasks.create_personal' && $condition === null) {
-            $sourceKey = $event === 'tasks.personal_completed' ? 'source_task_uid' : 'calendar_event_uid';
-            $pattern = $event === 'tasks.personal_completed' ? '/^[a-f0-9]{32}$/D' : '/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D';
+            [$sourceKey, $pattern] = match ($event) {
+                'tasks.personal_completed' => ['source_task_uid', '/^[a-f0-9]{32}$/D'],
+                'files.personal_uploaded' => ['source_folder_uid', '/^[a-f0-9]{64}$/D'],
+                'auto.maintenance_due' => ['source_vehicle_uid', '/^[a-f0-9]{32}$/D'],
+                default => ['calendar_event_uid', '/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D'],
+            };
             if (!is_array($value) || count($value) !== 2
                 || array_diff(array_keys($value), [$sourceKey, 'task_template']) !== []
                 || !is_string($value[$sourceKey] ?? null)
@@ -337,8 +464,7 @@ final class AutomationRuleService
             ? self::unavailableComponent($catalog, $row['event_id'], $row['condition_id'], $row['action_id'])
             : 'disabled';
         $scenario = null;
-        if ($row['scenario_json'] === null
-            && ($row['action_id'] === 'tasks.create_personal' || $row['event_id'] === 'tasks.personal_completed')) {
+        if ($row['scenario_json'] === null && self::requiresScenario($row['event_id'], $row['action_id'])) {
             $reason ??= 'scenario_invalid';
         }
         if ($row['scenario_json'] !== null) {
