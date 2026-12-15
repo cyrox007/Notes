@@ -1,4 +1,4 @@
-/* Локальный зашифрованный репозиторий, очередь и синхронизация К10.2–К10.4. */
+/* Локальный зашифрованный репозиторий, очередь и синхронизация К10.2–К10.5. */
 (function bootstrapOfflineVault(global) {
     'use strict';
     const wspace = global.wspace = global.wspace || {};
@@ -11,6 +11,7 @@
     const error = (code, message) => Object.assign(new Error(message), { code });
     let database, key = null, scope = null, generation = null, deadline = 0, monotonic = 0;
     let timer, epoch = 0, channel = null, logoutPending = false;
+    const requests = new Set(), cleanup = new Map();
     const supported = () => global.isSecureContext && global.crypto?.subtle && global.indexedDB;
     const random = length => global.crypto.getRandomValues(new Uint8Array(length));
     const token = () => Array.from(random(16), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -20,13 +21,15 @@
     }
     function lock() {
         epoch++;
+        for (const request of requests) request.abort();
+        requests.clear();
         key = scope = generation = null;
         deadline = monotonic = 0;
         global.clearTimeout(timer);
         notify('locked');
     }
     function live() {
-        if (!key || Date.now() >= deadline || performance.now() >= monotonic) {
+        if (!key || cleanupReason(generation) || Date.now() >= deadline || performance.now() >= monotonic) {
             if (key) lock();
             throw error('locked', 'Локальное хранилище заблокировано');
         }
@@ -63,7 +66,10 @@
             const object = tx.objectStore(store);
             let result, failure;
             tx.oncomplete = () => resolve(result);
-            tx.onabort = tx.onerror = () => reject(failure || tx.error || error('storage', 'Ошибка локального хранения'));
+            tx.onabort = tx.onerror = () => {
+                const cause = failure || tx.error || error('storage', 'Ошибка локального хранения');
+                reject(cause.name === 'QuotaExceededError' ? error('quota', 'Достигнут предел локального хранилища') : cause);
+            };
             const req = object.get(recordKey);
             req.onsuccess = () => {
                 try { result = action(req.result ?? null, object); }
@@ -85,8 +91,26 @@
         });
     }
     const signalKey = 'notes-offline-lock:' + base;
-    function broadcast(previous) {
-        channel?.postMessage({ generation: previous?.generation ?? null });
+    const cleanupKey = value => signalKey + ':cleanup:' + value;
+    function cleanupReason(value) {
+        if (!value) return null;
+        try { return cleanup.get(value) || localStorage.getItem(cleanupKey(value)); }
+        catch (_) { return cleanup.get(value) || null; }
+    }
+    function markCleanup(previous, reason) {
+        if (!previous?.generation) return;
+        reason = cleanupReason(previous.generation) === 'session' ? 'session' : reason;
+        cleanup.set(previous.generation, reason);
+        // Только случайное поколение и тип очистки, без UID/содержимого.
+        try { localStorage.setItem(cleanupKey(previous.generation), reason); } catch (_) { /* Проверка допуска при открытии обязательна. */ }
+    }
+    function forgetCleanup(previous) {
+        if (!previous?.generation) return;
+        cleanup.delete(previous.generation);
+        try { localStorage.removeItem(cleanupKey(previous.generation)); } catch (_) { /* Поколение уже заменено. */ }
+    }
+    function broadcast(previous, all = false) {
+        channel?.postMessage({ generation: previous?.generation ?? null, cleanup: cleanupReason(previous?.generation), all });
         // Сигнал для браузеров без BroadcastChannel, без данных аккаунта.
         try { localStorage.setItem(signalKey, token()); localStorage.removeItem(signalKey); } catch (_) { /* Хранилище отключено. */ }
     }
@@ -94,13 +118,36 @@
         lock();
         const next = { generation: token(), version: 0, blockedScope: block ? (previous?.scope || previous?.blockedScope || null) : null };
         // Отзыв побеждает параллельную запись той же области, но не удаляет новую область.
-        await transaction(await open(), 'readwrite', (current, object) => {
-            if (!(sameHead(previous, current) || (previous?.scope && current?.scope === previous.scope
-                && current.generation === previous.generation))) throw error('changed', 'Хранилище изменилось в другой вкладке');
-            object.put(next, recordKey);
-        });
-        broadcast(previous);
+        let target = previous;
+        broadcast(previous, block);
+        try {
+            await transaction(await open(), 'readwrite', (current, object) => {
+                // Отзыв сеанса действует и после конкурентной ротации ключа той же области.
+                if (!(sameHead(previous, current) || (previous?.scope && current?.scope === previous.scope
+                    && (block || current.generation === previous.generation))))
+                    throw error('changed', 'Хранилище изменилось в другой вкладке');
+                target = current;
+                object.put(next, recordKey);
+            });
+        } catch (cause) {
+            markCleanup(target, block ? 'session' : 'clear');
+            broadcast(target, block);
+            notify('cleanup_required');
+            throw cause;
+        }
+        forgetCleanup(previous);
+        forgetCleanup(target);
+        broadcast(target, block);
         notify('cleared');
+    }
+    async function recoverCleanup(head) {
+        const reason = cleanupReason(head?.generation);
+        if (!head?.scope || !reason) return false;
+        // Не можем доказать, какие старые данные допустимы после сорванной очистки.
+        // Восстановление уничтожает карантин целиком; событие не раскрывает данные.
+        notify('cleanup_required');
+        await purge(head, reason === 'session');
+        return true;
     }
     async function session(previous) {
         const controller = new AbortController();
@@ -236,14 +283,14 @@
             const local = normalize(kind, uid, item.local).snapshot;
             const previous = latest.get(entity);
             const expected = normalize(kind, uid, { ...(previous?.local ?? base), ...command.changes }).snapshot;
-            if (ids.has(command.command_id) || !['pending','sending','conflict'].includes(item.state)
+            if (ids.has(command.command_id) || !['pending','sending','conflict','invalid_command'].includes(item.state)
                 || (previous && item.state !== 'pending')
                 || base[versionField(kind)] !== command[commandVersionField(kind)]
                 || (previous && !sameValue(previous.base, base)) || !sameValue(expected, local))
                 throw error('corrupt', 'Некорректная локальная очередь');
             ids.add(command.command_id);
             const record = { command, base, local, state: item.state };
-            if (item.state === 'conflict') record.current = normalize(kind, uid, item.current).snapshot;
+            if (item.state === 'conflict' || (item.state === 'invalid_command' && item.current)) record.current = normalize(kind, uid, item.current).snapshot;
             latest.set(entity, record);
             return record;
         });
@@ -257,6 +304,7 @@
         lock();
         const marker = epoch;
         const initial = await readHead();
+        if (await recoverCleanup(initial)) throw error('cleanup_required', 'Карантин локального хранилища очищен');
         checkEpoch(marker);
         const verified = await session(initial);
         checkEpoch(marker);
@@ -272,13 +320,15 @@
         lock();
         const marker = epoch, head = await readHead();
         if (!head?.scope) throw error('empty', 'Локальное хранилище не включено');
+        if (await recoverCleanup(head)) throw error('cleanup_required', 'Карантин локального хранилища очищен');
         checkEpoch(marker);
         const verified = await session(head);
         checkEpoch(marker);
         const secret = await derive(passphrase, head.salt);
-        await unseal(head, secret);
-        if (!sameHead(head, await readHead())) throw error('changed', 'Хранилище изменилось в другой вкладке');
+        const data = await unseal(head, secret);
+        await checkSelected(marker, head, data, secret);
         checkEpoch(marker);
+        if (cleanupReason(head.generation)) throw error('cleanup_required', 'Требуется очистка локального хранилища');
         arm(verified); key = secret; scope = head.scope; generation = head.generation; notify('unlocked');
     }
     async function withEntries(action, write) {
@@ -393,10 +443,10 @@
             return action(marker);
         });
     }
-    async function offlineRequest(marker, kind, uid, command = null) {
+    async function offlineRequest(marker, kind, uid, command = null, opening = null) {
         if (!['tasks', 'notes'].includes(kind) || !hex(uid, 32)) throw error('record', 'Недопустимая локальная запись');
         checkEpoch(marker);
-        const active = live();
+        const active = opening || live();
         const headers = { Accept: 'application/json', 'X-Offline-Scope': active.scope };
         const options = { method: command ? 'POST' : 'GET', cache: 'no-store', credentials: 'same-origin',
             redirect: 'error', headers };
@@ -410,23 +460,36 @@
         const controller = new AbortController();
         const timeout = global.setTimeout(() => controller.abort(), 10000);
         let response, body;
+        requests.add(controller);
         try {
             response = await global.fetch(base + '/api/offline/' + kind + '/' + uid, { ...options, signal: controller.signal });
-            if (response.status !== 401 && response.status !== 429 && response.status < 500) body = await response.json();
+            if (response.status !== 401 && response.status !== 429 && response.status < 500) {
+                try { body = await response.json(); }
+                catch (cause) { if (![403,404].includes(response.status)) throw cause; }
+            }
         } catch (_) {
+            checkEpoch(marker);
             throw error('network', 'Не удалось получить подтверждённый ответ сервера');
-        } finally { global.clearTimeout(timeout); }
-        checkEpoch(marker); live();
+        } finally { requests.delete(controller); global.clearTimeout(timeout); }
+        checkEpoch(marker);
+        if (!opening) live();
         if (response.status === 401) {
-            try { await verifySession(); } finally { lock(); }
+            const head = await readHead();
+            if (head?.scope === active.scope) await purge(head, true);
+            else lock();
             throw error('session', 'Сессия автономного хранилища изменилась');
         }
         if ([403, 404].includes(response.status) && body?.code === 'offline_unavailable')
             throw error('denied', 'Запись недоступна для автономного редактирования');
+        if ([403, 404].includes(response.status)) {
+            // Отсутствие маршрута/непонятный отказ не подтверждает удаление объекта.
+            lock(); broadcast(active);
+            throw error('route_unavailable', 'Не удалось проверить доступ к автономной записи');
+        }
         if (response.status === 429) throw error('rate_limited', 'Сервер ограничил частоту запросов');
         if (response.status >= 500) throw error('network', 'Сервер временно недоступен');
-        if (response.status === 422) throw error('invalid_command', 'Сервер отклонил параметры команды');
-        if (response.status === 403) throw error('csrf', 'Не удалось подтвердить защитный токен');
+        if (response.status === 422 && command && body?.code === 'invalid_command')
+            throw error('invalid_command', 'Сервер отклонил параметры команды');
         const conflict = response.status === 409 && command && body?.success === false && body.code === 'version_conflict';
         const applied = response.ok && body?.success === true && (!command || body.code === 'applied');
         if ((!conflict && !applied) || body?.scope !== active.scope) throw error('network', 'Некорректный ответ синхронизации');
@@ -440,6 +503,59 @@
         }
         return { current, conflict: Boolean(conflict) };
     }
+    async function checkSelected(marker, head, data, secret) {
+        let removed = false;
+        try {
+            // До публикации ключа после перезапуска проверяем допуск каждой записи.
+            for (const {kind, uid} of [...data.entries]) {
+                try { await offlineRequest(marker, kind, uid, null, head); }
+                catch (cause) {
+                    if (cause.code !== 'denied') throw cause;
+                    removed = true;
+                    data.entries.splice(data.entries.findIndex(item => item.kind === kind && item.uid === uid), 1);
+                    removeGroup(data.commands, kind, uid);
+                }
+            }
+            if (removed) {
+                broadcast(head);
+                const encrypted = await seal({ ...head, version: head.version + 1 }, data, secret);
+                await replaceHead(head, encrypted, marker);
+                broadcast(head);
+                notify('access_revoked');
+                return encrypted;
+            } else if (!sameHead(head, await readHead())) {
+                throw error('changed', 'Хранилище изменилось в другой вкладке');
+            }
+            return head;
+        } catch (cause) {
+            if (removed) {
+                markCleanup(head, 'record');
+                broadcast(head);
+                notify('cleanup_required');
+            }
+            lock();
+            throw cause;
+        }
+    }
+    async function rotateKey(passphrase) {
+        return sender(async marker => {
+            const active = live(), head = await readHead();
+            if (head?.generation !== active.generation || head.scope !== active.scope)
+                throw error('changed', 'Хранилище изменилось в другой вкладке');
+            const data = await unseal(head, active.key);
+            const current = await checkSelected(marker, head, data, active.key);
+            checkEpoch(marker); live();
+            // CAS только по проверенному снимку, не захватываем непроверенные параллельные изменения.
+            const next = { scope: active.scope, generation: token(), version: 1, salt: random(16) };
+            const secret = await derive(passphrase, next.salt);
+            const encrypted = await seal(next, data, secret);
+            await replaceHead(current, encrypted, marker);
+            checkEpoch(marker); live();
+            key = secret; generation = next.generation;
+            broadcast(current);
+            notify('key_rotated');
+        });
+    }
     async function sendWithRetry(marker, kind, uid, command) {
         try { return await offlineRequest(marker, kind, uid, command); }
         catch (cause) {
@@ -451,6 +567,7 @@
     }
     async function dropDenied(marker, kind, uid) {
         const previous = live();
+        broadcast(previous);
         try {
             await retryWrite(marker, (entries, commands) => {
                 removeGroup(commands, kind, uid);
@@ -458,7 +575,9 @@
                 if (index >= 0) entries.splice(index, 1);
             });
         } catch (cause) {
+            markCleanup(previous, 'record');
             lock(); broadcast(previous);
+            notify('cleanup_required');
             throw cause;
         }
         broadcast(previous);
@@ -490,7 +609,7 @@
             if (!entry) return { state: 'missing', write: false };
             const group = groupFor(commands, kind, uid), first = group[0];
             if (!first) return { state: 'refresh', snapshot: entry.snapshot, write: false };
-            if (first.state === 'conflict') return { state: 'conflict', id: first.command.command_id, write: false };
+            if (['conflict','invalid_command'].includes(first.state)) return { state: first.state, id: first.command.command_id, write: false };
             const write = first.state === 'pending';
             first.state = 'sending';
             return { state: 'sending', command: aggregate(group), write };
@@ -512,10 +631,10 @@
                     entry.snapshot = result.current;
                     return 'refreshed';
                 }
-                if (prepared.state === 'conflict') {
-                    if (first?.state !== 'conflict' || first.command.command_id !== prepared.id) return 'pending';
+                if (['conflict','invalid_command'].includes(prepared.state)) {
+                    if (first?.state !== prepared.state || first.command.command_id !== prepared.id) return 'pending';
                     first.current = result.current;
-                    return 'conflict';
+                    return prepared.state;
                 }
                 if (first?.state !== 'sending' || !sameValue(aggregate(group), prepared.command))
                     throw error('changed', 'Локальная отправка изменилась');
@@ -530,6 +649,15 @@
                 return 'applied';
             });
         } catch (cause) {
+            if (cause.code === 'invalid_command' && prepared.state === 'sending') {
+                return retryWrite(marker, (entries, commands) => {
+                    const group = groupFor(commands, kind, uid), first = group[0];
+                    if (first?.state !== 'sending' || !sameValue(aggregate(group), prepared.command))
+                        throw error('changed', 'Локальная отправка изменилась');
+                    first.state = 'invalid_command';
+                    return 'invalid_command';
+                });
+            }
             if (cause.code !== 'denied') throw cause;
             await dropDenied(marker, kind, uid);
             return 'unavailable';
@@ -542,7 +670,7 @@
             for (const {kind, uid} of selected) {
                 try { results.push({kind, uid, state: await syncOne(marker, kind, uid)}); }
                 catch (cause) {
-                    if (['locked','session'].includes(cause.code)) throw cause;
+                    if (['locked','session','route_unavailable','cleanup_required'].includes(cause.code)) throw cause;
                     results.push({kind, uid, state: cause.code || 'network'});
                     if (['network','rate_limited','csrf','quota','storage'].includes(cause.code) || !cause.code) break;
                 }
@@ -556,7 +684,7 @@
         return sender(async marker => {
             const seen = await retryWrite(marker, (entries, commands) => {
                 const first = groupFor(commands, kind, uid)[0];
-                if (first?.state !== 'conflict') throw error('conflict', 'Локальный конфликт не найден');
+                if (!['conflict','invalid_command'].includes(first?.state)) throw error('conflict', 'Локальный конфликт или отклонённая команда не найдены');
                 return first;
             }, false);
             let fresh;
@@ -567,7 +695,7 @@
             }
             const result = await retryWrite(marker, (entries, commands) => {
                 const group = groupFor(commands, kind, uid), first = group[0], entry = findEntry(entries, kind, uid);
-                if (!entry || first?.state !== 'conflict' || first.command.command_id !== seen.command.command_id
+                if (!entry || first?.state !== seen.state || first.command.command_id !== seen.command.command_id
                     || !sameValue(first.current, seen.current)) throw error('changed', 'Конфликт изменился');
                 if (!sameValue(fresh, seen.current)) {
                     first.current = fresh;
@@ -597,6 +725,7 @@
     async function verifySession() {
         const head = await readHead();
         if (!head?.scope) { if (key) lock(); return false; }
+        if (await recoverCleanup(head)) return false;
         try { await session(head); return true; }
         catch (cause) {
             lock();
@@ -613,12 +742,14 @@
         return { enabled: Boolean(head?.scope), unlocked };
     }
 
-    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, newCommandId, enqueue, listCommands, select, sync, resolveConflict, clear, status, verifySession });
+    wspace.offlineVault = Object.freeze({ enable, unlock, lock, put, get, remove, newCommandId, enqueue, listCommands, select, sync, resolveConflict, rotateKey, clear, status, verifySession });
     if (!supported()) return;
     if (typeof BroadcastChannel === 'function') {
         channel = new BroadcastChannel(name);
         channel.onmessage = event => {
-            if (event.data?.generation === generation || !generation) lock();
+            if (hex(event.data?.generation, 32) && ['session','record','clear'].includes(event.data?.cleanup))
+                markCleanup(event.data, event.data.cleanup);
+            if (event.data?.all === true || event.data?.generation === generation || !generation) lock();
         };
     }
     global.addEventListener('storage', event => { if (event.key === signalKey) lock(); });

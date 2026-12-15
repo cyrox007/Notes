@@ -2254,6 +2254,11 @@ try {
         for(let i=0;i<48;i++)await wspace.offlineVault.put('tasks',i.toString(16).padStart(32,'0'),task);
     },{task:vaultTask});
     assert.equal(await page.evaluate(async task=>{try{await wspace.offlineVault.put('tasks','f'.repeat(32),task);return false;}catch(e){return e.code==='quota';}},vaultTask),true);
+    // Синтетические снимки К10.2: после перезапуска требуется свежий предметный допуск.
+    const vaultSnapshotRoute = '**/api/offline/{tasks,notes}/*';
+    await context.route(vaultSnapshotRoute,route=>route.fulfill({json:{success:true,
+        scope:route.request().headers()['x-offline-scope'],
+        current:route.request().url().includes('/tasks/')?vaultTask:vaultNote}}));
     await page.reload();
     await page.waitForFunction(()=>!!window.wspace?.offlineVault);
     assert.deepEqual(await page.evaluate(()=>wspace.offlineVault.status()),{enabled:true,unlocked:false});
@@ -2284,7 +2289,7 @@ try {
         assert.deepEqual(await vaultTab.evaluate(uid=>wspace.offlineVault.get('notes',uid),vaultNoteUid),vaultNote);
         await page.evaluate(()=>wspace.offlineVault.clear());
         await vaultTab.waitForFunction(async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
-    } finally {await vaultTab.close();}
+    } finally {await vaultTab.close();await context.unroute(vaultSnapshotRoute);}
     await page.bringToFront();
     // Имитируем подтверждённую смену области без изменения серверного аккаунта.
     await page.route(vaultScopeRoute,route=>route.fulfill({json:{status:'ok',scope:'e'.repeat(64)}}));

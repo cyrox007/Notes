@@ -17,7 +17,8 @@ const db={createObjectStore(){},close(){},transaction(){
 const idb={open(){const req={result:db};setImmediate(()=>req.onsuccess());return req;}};
 const channels=new Set();
 class Channel{constructor(){channels.add(this);}postMessage(data){for(const c of channels)if(c!==this)c.onmessage?.({data});}}
-let clockOffset=0, transport=null, lockHeld=false;
+let clockOffset=0, transport=null, lockHeld=false, sessionOverride=null;
+const localFlags=new Map(), events=[];
 const locks={async request(_name,options,callback){
     assert.equal(options.ifAvailable,true);assert.equal(options.mode,'exclusive');
     if(lockHeld)return callback(null);
@@ -26,8 +27,9 @@ const locks={async request(_name,options,callback){
 function tab(withLocks=true){
     class LocalDate extends Date {static now(){return Date.now()+clockOffset;}}
     const handlers=new Map(), listeners=new Map();
-    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{onLine:false,locks:withLocks?locks:undefined},wspace:{security:{getCSRFToken:()=> 'test-csrf'}},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>ms===250?setTimeout(fn,0):setTimeout(fn,ms).unref(),clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(){},localStorage:{setItem(){},removeItem(){}},fetch:async(url,options)=>{assert.equal(options.cache,'no-store');if(!network)throw Error('offline');
-        if(url!=='/app/api/offline/session'){assert.ok(transport);return transport(url,options);}
+    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{onLine:false,locks:withLocks?locks:undefined},wspace:{security:{getCSRFToken:()=> 'test-csrf'}},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>ms===250?setTimeout(fn,0):setTimeout(fn,ms).unref(),clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(event){events.push(event.detail.state);},localStorage:{getItem:k=>localFlags.get(k)??null,setItem:(k,v)=>localFlags.set(k,v),removeItem:k=>localFlags.delete(k)},fetch:async(url,options)=>{assert.equal(options.cache,'no-store');if(!network)throw Error('offline');
+        if(url!=='/app/api/offline/session'){if(transport)return transport(url,options);return {status:200,ok:true,json:async()=>({success:true,scope,current:url.includes('/tasks/')?task:note})};}
+        if(sessionOverride){const override=sessionOverride;sessionOverride=null;return override();}
         return{status:http,ok:http===200,json:async()=>({status:http===200?'ok':'error',scope})};}};
     context.window=context;vm.runInNewContext(source,context);return context.wspace.offlineVault;
 }
@@ -95,16 +97,18 @@ http=401;same(await c.verifySession(),false);same('ciphertext' in head,false);aw
 scope='1'.repeat(64);await a.enable(pass);
 const clone=value=>JSON.parse(JSON.stringify(value));
 const server={tasks:clone(task),notes:clone(note)}, receipts=new Map(), posts=[];
-const denied=new Set();let failResponse=false,failAck=false,stall=null,applied=0;
+const denied=new Set();let failResponse=false,failAck=false,stall=null,applied=0, rejectCommand=false, routeMissing=false;
 const response=(status,body)=>({status,ok:status>=200&&status<300,json:async()=>clone(body)});
 transport=async(url,options)=>{
     const parts=url.split('/'),kind=parts.at(-2),id=parts.at(-1);
     assert.equal(options.headers['X-Offline-Scope'],scope);assert.equal(options.redirect,'error');
+    if(routeMissing)return {status:404,ok:false,json:async()=>{throw Error('HTML');}};
     if(denied.has(kind)||id!==(kind==='tasks'?uid:nid))return response(404,{success:false,code:'offline_unavailable'});
     const version=kind==='tasks'?'version':'revision', field=kind==='tasks'?'expected_version':'revision', appliedField=kind==='tasks'?'applied_version':'applied_revision';
     if(options.method==='GET')return response(200,{success:true,scope,current:server[kind]});
     assert.equal(options.headers['X-CSRF-Token'],'test-csrf');
     const command=JSON.parse(options.body);posts.push(command);
+    if(rejectCommand)return response(422,{success:false,code:'invalid_command'});
     if(stall){const wait=stall;stall=null;wait.enter();await wait.release;}
     let receipt=receipts.get(command.command_id);
     if(receipt){assert.deepEqual(command,receipt.command);}
@@ -166,4 +170,42 @@ const revoked={...noteCommand({content:'secret local'}),revision:server.notes.re
 same(await a.sync(),[{kind:'tasks',uid,state:'refreshed'},{kind:'notes',uid:nid,state:'unavailable'}]);
 same(await a.get('notes',nid),null);same(await a.listCommands(),[]);same(await a.get('tasks',uid),server.tasks);same((await other.status()).unlocked,false);
 await a.clear();same(await a.status(),{enabled:false,unlocked:false});
+// К10.5: карантин, повторный допуск, исправление 422 и атомарная смена ключа.
+denied.clear();await a.enable(pass);await a.select('tasks',uid);await a.select('notes',nid);
+const rejected=taskCommand({title:'rejected'},a.newCommandId(),server.tasks.version);await a.enqueue(rejected);
+rejectCommand=true;same((await a.sync())[0].state,'invalid_command');
+same((await a.listCommands())[0].state,'invalid_command');const postsAfterReject=posts.length;
+rejectCommand=false;same((await a.sync())[0].state,'invalid_command');same(posts.length,postsAfterReject);
+const correction=await a.resolveConflict('tasks',uid,'merge',{title:'corrected'});same(correction.state,'pending');
+same(correction.record.command.command_id===rejected.command_id,false);same((await a.sync())[0].state,'applied');
+const rotating=taskCommand({description:'keep through rotation'},a.newCommandId(),server.tasks.version);
+await a.enqueue(rotating);const queueBefore=await a.listCommands();const snapshotBefore=await a.get('tasks',uid);
+await other.unlock(pass);const oldGeneration=head.generation,oldSalt=Array.from(head.salt),newPass='another test phrase 2026';
+failPut=true;await fails(()=>a.rotateKey(newPass),'quota');failPut=false;
+same(head.generation,oldGeneration);same(await a.listCommands(),queueBefore);same(await other.get('tasks',uid),snapshotBefore);
+await a.rotateKey(newPass);same(head.generation===oldGeneration,false);same(JSON.stringify(Array.from(head.salt))===JSON.stringify(oldSalt),false);
+same(await a.listCommands(),queueBefore);same(await a.get('tasks',uid),snapshotBefore);same((await other.status()).unlocked,false);
+await fails(()=>other.unlock(pass),'decrypt');await other.unlock(newPass);same(await other.listCommands(),queueBefore);
+routeMissing=true;await fails(()=>a.sync(),'route_unavailable');same((await a.status()).unlocked,false);
+await fails(()=>other.unlock(newPass),'route_unavailable');same((await other.status()).unlocked,false);
+routeMissing=false;await a.unlock(newPass);
+const frozenQueue=queueBefore.map((item,index)=>index===0?{...item,state:'sending'}:item);
+same(await a.listCommands(),frozenQueue);
+denied.add('notes');a.lock();await a.unlock(newPass);same(await a.get('notes',nid),null);same(await a.listCommands(),frozenQueue);
+denied.clear();await a.select('notes',nid);await other.unlock(newPass);
+denied.add('notes');failPut=true;await fails(()=>a.select('notes',nid),'quota');failPut=false;
+same((await a.status()).unlocked,false);same((await other.status()).unlocked,false);
+denied.clear();await fails(()=>other.unlock(newPass),'cleanup_required');same((await other.status()).enabled,false);same(events.includes('cleanup_required'),true);
+scope='2'.repeat(64);await a.enable(pass);await a.select('tasks',uid);http=401;failPut=true;
+await fails(()=>a.verifySession(),'quota');failPut=false;http=200;
+await fails(()=>a.unlock(pass),'cleanup_required');same((await a.status()).enabled,false);await fails(()=>a.enable(pass),'session');
+// Поздний 401 прежнего поколения должен отозвать и уже сменённый ключ той же сессии.
+scope='3'.repeat(64);await a.enable(pass);await a.select('tasks',uid);await other.unlock(pass);
+let authEnter,authRelease;const authEntered=new Promise(resolve=>authEnter=resolve),authReleased=new Promise(resolve=>authRelease=resolve);
+sessionOverride=async()=>{authEnter();await authReleased;return response(401,{code:'authentication_required'});};
+const checking=other.verifySession();await authEntered;
+try{await a.rotateKey(newPass);}finally{authRelease();}
+same(await checking,false);same(await a.status(),{enabled:false,unlocked:false});
+await fails(()=>a.enable(newPass),'session');
+scope='4'.repeat(64);await a.enable(pass);await a.clear();
 console.log(n+'/'+n+' проверок: настоящий Web Crypto, модель IndexedDB и HTTP');
