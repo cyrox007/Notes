@@ -172,6 +172,30 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         return $result;
     }
 
+    /**
+     * Сверка сохранённых UID, включая исчезнувшие из исходной таблицы заметки.
+     * Соседние поколения, чужие записи и текущая поисковая выдача не меняются.
+     * @return array{written:int,removed:int,unchanged:int,next:?string}
+     */
+    public function reconcileSearchMetadataDraftPage(int $actor, int $generation, ?string $after = null): array
+    {
+        $db = $this->database();
+        return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'notes', $generation,
+            fn (string $uid): string => WorkspaceSearchDraftStorage::writeMetadata(
+                $db, $actor, 'notes', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
+    }
+
+    private function searchDraftTitle(int $actor, string $uid): ?string
+    {
+        if (preg_match('/^[\x21-\x7e]{1,64}$/D', $uid) !== 1) {
+            return null;
+        }
+        $row = $this->searchMetadata($actor, 'n.uid', 'n.notename')
+            ->where('n.uid', '=', $uid)->firstRowForUpdate();
+        // Исходная таблица сравнивает UID без учёта регистра, индекс — побайтно.
+        return $row !== null && $row['uid'] === $uid ? $row['notename'] : null;
+    }
+
     private function searchMetadata(int $actor, string ...$columns): ORM
     {
         return ORM::fromTable($this->database(), 'notes', 'n', ...$columns)

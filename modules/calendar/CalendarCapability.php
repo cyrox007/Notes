@@ -338,33 +338,8 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         int $generation,
         ?string $after = null
     ): array {
-        if ($generation < 1 || ($after !== null && (strlen($after) > 128 || !mb_check_encoding($after, 'ASCII')))) {
-            throw new InvalidArgumentException('Некорректный курсор сверки проекции событий');
-        }
-        if (!$db->inTransaction()) {
-            throw new \LogicException('An active transaction is required');
-        }
-        $this->lockDraftGeneration($db, $actor, $generation);
-        $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
-            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-            ->where('i.generation', '=', $generation);
-        if ($after !== null) {
-            $draft->where('i.resource_uid', '>', $after);
-        }
-        $uids = array_column(
-            $draft->orderBy('i.resource_uid', 'ASC')->limit(self::SEARCH_SEED_WINDOW + 1)->rows(),
-            'resource_uid'
-        );
-        $uidsToCheck = array_slice($uids, 0, self::SEARCH_SEED_WINDOW);
-        $result = ['written' => 0, 'removed' => 0, 'unchanged' => 0,
-            'next' => count($uids) > self::SEARCH_SEED_WINDOW ? $uidsToCheck[self::SEARCH_SEED_WINDOW - 1] : null];
-        foreach ($uidsToCheck as $uid) {
-            $result[$this->writeSearchMetadata($db, $actor, $uid, $generation)]++;
-        }
-        if ($result['written'] + $result['removed'] > 0) {
-            $this->advanceSearchRevision($db, $actor);
-        }
-        return $result;
+        return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'calendar', $generation,
+            fn (string $uid): string => $this->writeSearchMetadata($db, $actor, $uid, $generation), $after);
     }
 
     /**

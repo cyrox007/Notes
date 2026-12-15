@@ -103,6 +103,51 @@ final class WorkspaceSearchDraftStorage
         throw new DomainException('Опубликованное поколение ' . self::moduleLabel($module) . ' нельзя изменять как черновик', 409);
     }
 
+    /**
+     * Ограниченный обратный проход по уже сохранённым UID.
+     * Поставщик читает живой источник под блокировкой и обновляет одну строку.
+     * Курсор вычисляется до удаления и сохраняется только после коммита.
+     * @param callable(string):('written'|'removed'|'unchanged') $refresh
+     * @return array{written:int,removed:int,unchanged:int,next:?string}
+     */
+    public static function reconcilePage(
+        DatabaseManager $db,
+        int $actor,
+        string $module,
+        int $generation,
+        callable $refresh,
+        ?string $after = null
+    ): array {
+        if ($generation < 1 || ($after !== null && (strlen($after) > 128 || !mb_check_encoding($after, 'ASCII')))) {
+            throw new InvalidArgumentException('Некорректный курсор сверки поисковой проекции');
+        }
+        if (!$db->inTransaction()) {
+            throw new \LogicException('An active transaction is required');
+        }
+        self::lockDraftGeneration($db, $actor, $module, $generation);
+        $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
+            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', $module)
+            ->where('i.generation', '=', $generation);
+        if ($after !== null) {
+            $draft->where('i.resource_uid', '>', $after);
+        }
+        $window = 50;
+        $uids = array_column(
+            $draft->orderBy('i.resource_uid', 'ASC')->limit($window + 1)->rowsForUpdate(),
+            'resource_uid'
+        );
+        $uidsToCheck = array_slice($uids, 0, $window);
+        $result = ['written' => 0, 'removed' => 0, 'unchanged' => 0,
+            'next' => count($uids) > $window ? $uidsToCheck[$window - 1] : null];
+        foreach ($uidsToCheck as $uid) {
+            $result[$refresh($uid)]++;
+        }
+        if ($result['written'] + $result['removed'] > 0) {
+            self::advanceRevision($db, $actor, $module);
+        }
+        return $result;
+    }
+
     public static function fingerprint(string $uid, string $title): string
     {
         return hash('sha256', $uid . ':' . $title, true);

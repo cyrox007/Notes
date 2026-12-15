@@ -1045,6 +1045,60 @@ try {
         }
         checkUpgrade($noteState($lifecycleOwner)['published_generation'] === null
             && $noteState($lifecycleOwner)['published_revision'] === null, 'Отказ публикации изменил указатель');
+        // Обратный проход: 57 строк, включая исчезнувший источник, удалённую
+        // заметку, чужой UID и неканонический регистр. Курсор первой страницы удаляется.
+        $physicalNoteUid = 'acl-search-physical-note-13';
+        Core\ORM::insertRow($indexDb, 'notes', ['uid' => $physicalNoteUid, 'user_id' => $lifecycleOwner,
+            'notename' => 'Исчезающая заметка', 'content' => 'Закрытый текст']);
+        $noteSource = static fn (string $uid): Core\ORM => Core\ORM::fromTable($indexDb, 'notes', 'n')
+            ->where('n.user_id', '=', $lifecycleOwner)->where('n.uid', '=', $uid);
+        $noteSource($deletedNoteUid)->updateMatchingRows(['is_deleted' => 0]);
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOwner, 24)['written'] === 3,
+            'Не подготовлены три исходные строки обратного прохода Notes');
+        $noteSource($deletedNoteUid)->updateMatchingRows(['is_deleted' => 1]);
+        $noteSource($physicalNoteUid)->deleteMatchingRows();
+        $newTitle = 'Актуальный заголовок после сверки';
+        $noteSource($noteUid)->updateMatchingRows(['notename' => $newTitle]);
+        $orphanNote = static fn (int $i): string => sprintf('z-note-orphan-%03d', $i);
+        $staleUids = [$otherNoteUid, strtoupper($noteUid)];
+        for ($i = 1; $i <= 52; $i++) {
+            $staleUids[] = $orphanNote($i);
+        }
+        foreach ($staleUids as $uid) {
+            Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
+                'owner_user_id' => $lifecycleOwner, 'module_id' => 'notes', 'generation' => 24,
+                'resource_uid' => $uid, 'title' => 'Устаревший заголовок',
+                'source_fingerprint' => str_repeat('0', 32),
+            ]);
+        }
+        $otherBeforeSweep = $noteProjection($lifecycleOther, 21);
+        $ownBeforeSweep = $noteProjection($lifecycleOwner, 21);
+        $revisionBeforeSweep = (int) $noteState($lifecycleOwner)['revision'];
+        $sweepPage = $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24);
+        checkUpgrade($sweepPage === ['written' => 1, 'removed' => 49, 'unchanged' => 0, 'next' => $orphanNote(45)]
+            && count($noteProjection($lifecycleOwner, 24)) === 8,
+            'Сверка Notes не ограничила страницу или потеряла курсор удалённого UID');
+        checkUpgrade($noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24, $sweepPage['next'])
+                === ['written' => 0, 'removed' => 7, 'unchanged' => 0, 'next' => null]
+            && $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24)
+                === ['written' => 0, 'removed' => 0, 'unchanged' => 1, 'next' => null]
+            && $noteProjection($lifecycleOwner, 24) === [['resource_uid' => $noteUid, 'title' => $newTitle,
+                'source_fingerprint' => hash('sha256', $noteUid . ':' . $newTitle, true)]]
+            && (int) $noteState($lifecycleOwner)['revision'] === $revisionBeforeSweep + 2
+            && $noteState($lifecycleOwner)['published_generation'] === null
+            && $noteProjection($lifecycleOwner, 21) === $ownBeforeSweep
+            && $noteProjection($lifecycleOwner, 22) === $ownRows
+            && $noteProjection($lifecycleOther, 21) === $otherBeforeSweep
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeNotes,
+            'Обратный проход Notes пропустил хвост, нарушил изоляцию или изменил ревизию при повторе');
+        foreach ([str_repeat('a', 129), 'не ASCII'] as $badCursor) {
+            try {
+                $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24, $badCursor);
+                checkUpgrade(false, 'Сверка Notes приняла недопустимый курсор');
+            } catch (InvalidArgumentException) {
+                // Курсор ограничен шириной и кодировкой ключа проекции.
+            }
+        }
         checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
             ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
             'Не выполнен отзыв ролей тестового владельца');
@@ -1053,6 +1107,7 @@ try {
             fn () => $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
             fn () => $noteSearch->readSearchDraftPage($lifecycleOwner),
             fn () => $noteSearch->saveSearchDraftPage($lifecycleOwner, 23),
+            fn () => $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24),
         ] as $denied) {
             try {
                 $denied();
@@ -1072,7 +1127,7 @@ try {
 
     checkUpgrade($noteState($lifecycleOwner) === null && $noteState($lifecycleOther) === null
         && $noteProjection($lifecycleOwner, 21) === [] && $noteProjection($lifecycleOwner, 22) === []
-        && $noteProjection($lifecycleOther, 21) === []
+        && $noteProjection($lifecycleOther, 21) === [] && $noteProjection($lifecycleOwner, 24) === []
         && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === null,
         'Откат оставил проекцию или ревизию Notes/Calendar');
     try {
@@ -1081,7 +1136,14 @@ try {
     } catch (LogicException $error) {
         checkUpgrade(!$indexDb->inTransaction(), 'Отказ писателя оставил транзакцию');
     }
+    try {
+        $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24);
+        checkUpgrade(false, 'Сверка Notes допустила запись без транзакции');
+    } catch (LogicException $error) {
+        checkUpgrade(!$indexDb->inTransaction(), 'Отказ сверки оставил транзакцию');
+    }
     echo "Notes: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
+    echo "Notes: обратный проход, удаление, курсор и повтор подтверждены\n";
 
     // Источник черновика Notes должен отказать даже при прежнем снимке RBAC.
     $noteAclPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
@@ -1104,11 +1166,16 @@ try {
         $noteRevoked = $revokeNoteGrant() === 1;
         checkUpgrade($noteRevoked && $notePermissions->hasPermission($lifecycleOwner, 'notes.use'),
             'Не воспроизведён прежний снимок Notes');
-        try {
-            $noteSearch->saveSearchDraftPage($lifecycleOwner, 23);
-            checkUpgrade(false, 'Писатель Notes использовал право из прежнего снимка');
-        } catch (DomainException $error) {
-            checkUpgrade($error->getCode() === 403, 'Неверный отказ источника индекса Notes');
+        foreach ([
+            fn () => $noteSearch->saveSearchDraftPage($lifecycleOwner, 23),
+            fn () => $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24),
+        ] as $operation) {
+            try {
+                $operation();
+                checkUpgrade(false, 'Писатель Notes использовал право из прежнего снимка');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ источника индекса Notes');
+            }
         }
     } finally {
         $indexDb->endTransaction(false);
