@@ -336,18 +336,31 @@ final class ModuleLifecycleStore
 
     private function insert(ModuleManifest $manifest, string $configured, string $effective): void
     {
-        $this->db->execute(
-            'INSERT INTO module_lifecycle '
-            . '(module_id,installed_version,manifest_hash,configured_state,effective_state,last_error) '
-            . 'VALUES (:module_id,:installed_version,:manifest_hash,:configured_state,:effective_state,NULL)',
-            [
-                ':module_id' => $manifest->id(),
-                ':installed_version' => $manifest->version(),
-                ':manifest_hash' => $manifest->integrityHash(),
-                ':configured_state' => $configured,
-                ':effective_state' => $effective,
-            ]
-        );
+        try {
+            $this->db->execute(
+                'INSERT INTO module_lifecycle '
+                . '(module_id,installed_version,manifest_hash,configured_state,effective_state,last_error) '
+                . 'VALUES (:module_id,:installed_version,:manifest_hash,:configured_state,:effective_state,NULL)',
+                [
+                    ':module_id' => $manifest->id(),
+                    ':installed_version' => $manifest->version(),
+                    ':manifest_hash' => $manifest->integrityHash(),
+                    ':configured_state' => $configured,
+                    ':effective_state' => $effective,
+                ]
+            );
+        } catch (\PDOException $error) {
+            // Другой HTTP-запрос мог зарегистрировать тот же модуль после SELECT.
+            // Не перезаписываем его настройки и не подавляем иные ошибки БД.
+            if ((string) ($error->errorInfo[0] ?? $error->getCode()) !== '23000'
+                || (int) ($error->errorInfo[1] ?? 0) !== 1062
+                || $this->db->fetchValue(
+                    'SELECT module_id FROM module_lifecycle WHERE module_id = :module_id',
+                    [':module_id' => $manifest->id()]
+                ) !== $manifest->id()) {
+                throw $error;
+            }
+        }
     }
 
     private function assertConfiguredState(string $state): void
