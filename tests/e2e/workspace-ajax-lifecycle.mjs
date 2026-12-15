@@ -2188,8 +2188,13 @@ try {
         assert.equal(await uiVault.locator('.workspace-offline__compare section').count(),3);
         await uiVault.locator('[data-offline-editor] select[name="priority"]').selectOption('urgent');
         await uiVault.getByRole('button',{name:'Сохранить объединённую',exact:true}).click();
-        await page.waitForFunction(async()=> (await wspace.offlineVault.listCommands())[0]?.state === 'pending');
-        const merged=(await page.evaluate(()=>wspace.offlineVault.listCommands()))[0];
+        // Дожидаемся завершения операции интерфейса, а не промежуточного чтения очереди.
+        await waitVaultIdle();
+        await uiVault.locator('[data-offline-message]').filter({hasText:'Решение сохранено локально. Ожидает отправки.'}).waitFor();
+        const mergedCommands=await page.evaluate(()=>wspace.offlineVault.listCommands());
+        assert.equal(mergedCommands.length,1);
+        const merged=mergedCommands[0];
+        assert.equal(merged.state,'pending');
         assert.equal(merged.command.expected_version,externalResult.applied_version);
         assert.notEqual(merged.command.command_id,queued.taskCommand.command_id);
         await closeVault();
