@@ -50,6 +50,16 @@ try {
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
+    // waitForFunction проверяет сам Promise на истинность, а не его результат.
+    // Для асинхронных проверок IndexedDB явно ожидаем значение каждого чтения.
+    async function waitForOfflineState(browserPage, predicate, arg) {
+        const deadline = Date.now() + 30000;
+        do {
+            if (await browserPage.evaluate(predicate, arg)) return;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        } while (Date.now() < deadline);
+        throw new Error('Не дождались состояния автономного хранилища: ' + predicate.toString());
+    }
     if (offlineProfile) {
         assert.ok(['desktop','mobile'].includes(offlineProfile));
         const phrase = 'Сквозная автономная фраза 2026', rotatedPhrase = 'Новая сквозная фраза 2026';
@@ -82,13 +92,15 @@ try {
         },{phrase,taskUid,noteUid});
         const panel = page.locator('#workspaceOffline');
         const openRecord = async (browserPage,title) => {
+            await idle(browserPage);
             const dialog=browserPage.locator('#workspaceOffline');
             await dialog.locator('.workspace-offline__record').filter({hasText:title})
                 .getByRole('button',{name:'Открыть',exact:true}).click();
             await dialog.locator('[data-offline-editor] form').waitFor();
+            await idle(browserPage);
         };
         const idle = browserPage => browserPage.waitForFunction(()=>!document.getElementById('workspaceOffline').hasAttribute('aria-busy'));
-        const queueCount = (browserPage,count) => browserPage.waitForFunction(async count=>{
+        const queueCount = (browserPage,count) => waitForOfflineState(browserPage, async count=>{
             try{return (await wspace.offlineVault.listCommands()).length===count;}
             catch(error){if(['locked','changed'].includes(error.code))return false;throw error;}
         },count);
@@ -208,7 +220,7 @@ try {
         assert.match(await dialog.locator('.workspace-offline__compare').textContent(),/Серверная версия конфликта/);
         await dialog.locator('[data-offline-editor] textarea[name="content"]').fill('Объединённая версия конфликта');
         await dialog.getByRole('button',{name:'Сохранить объединённую',exact:true}).click();
-        await resumed.waitForFunction(async()=>{
+        await waitForOfflineState(resumed, async()=>{
             try{return (await wspace.offlineVault.listCommands())[0]?.state==='pending';}
             catch(error){if(['locked','changed'].includes(error.code))return false;throw error;}
         });
@@ -247,7 +259,7 @@ try {
         assert.deepEqual(denialSync,[{kind:'tasks',uid:taskUid,state:'unavailable'},{kind:'notes',uid:noteUid,state:'applied'}]);
         assert.equal(await resumed.evaluate(uid=>wspace.offlineVault.get('tasks',uid),taskUid),null);
         assert.equal((await resumed.request.get(taskUrl,{headers})).status(),404);
-        await peer.waitForFunction(async()=>!(await wspace.offlineVault.status()).unlocked);
+        await waitForOfflineState(peer, async()=>!(await wspace.offlineVault.status()).unlocked);
         // Новый ключ сохраняет действительно неотправленную правку.
         const beforeRotation=await resumed.evaluate(async uid=>{
             const v=wspace.offlineVault,note=await v.get('notes',uid);
@@ -257,7 +269,7 @@ try {
         },noteUid);
         await peer.evaluate(phrase=>wspace.offlineVault.unlock(phrase),phrase);
         await resumed.evaluate(phrase=>wspace.offlineVault.rotateKey(phrase),rotatedPhrase);
-        await peer.waitForFunction(async()=>!(await wspace.offlineVault.status()).unlocked);
+        await waitForOfflineState(peer, async()=>!(await wspace.offlineVault.status()).unlocked);
         assert.deepEqual(await resumed.evaluate(()=>wspace.offlineVault.inspect()),beforeRotation);
         assert.equal(await peer.evaluate(async phrase=>{try{await wspace.offlineVault.unlock(phrase);return false;}catch(error){return error.code==='decrypt';}},phrase),true);
         await peer.evaluate(phrase=>wspace.offlineVault.unlock(phrase),rotatedPhrase);
@@ -267,8 +279,8 @@ try {
         await dialog.locator('[data-offline-clear]').waitFor();
         resumed.once('dialog',confirm=>confirm.accept());
         await dialog.locator('[data-offline-clear]').click();
-        await resumed.waitForFunction(async()=>!(await wspace.offlineVault.status()).enabled);
-        await peer.waitForFunction(async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
+        await waitForOfflineState(resumed, async()=>!(await wspace.offlineVault.status()).enabled);
+        await waitForOfflineState(peer, async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
         await idle(resumed);
         assert.equal(await dialog.locator('.workspace-offline__record').count(),0);
         const finalNote=(await (await resumed.request.get(noteUrl,{headers})).json()).current;
@@ -2185,6 +2197,7 @@ try {
         const conflictRow=uiVault.locator('.workspace-offline__record').filter({hasText:'Локальная правка задачи'});
         await conflictRow.getByRole('button',{name:'Открыть',exact:true}).click();
         await uiVault.locator('.workspace-offline__compare').waitFor();
+        await waitVaultIdle();
         assert.equal(await uiVault.locator('.workspace-offline__compare section').count(),3);
         await uiVault.locator('[data-offline-editor] select[name="priority"]').selectOption('urgent');
         await uiVault.getByRole('button',{name:'Сохранить объединённую',exact:true}).click();
@@ -2212,17 +2225,20 @@ try {
         await openVault();
         await uiVault.locator('.workspace-offline__record').filter({hasText:'Локальная правка задачи'}).getByRole('button',{name:'Открыть',exact:true}).click();
         await uiVault.locator('[data-offline-editor] form').waitFor();
+        await waitVaultIdle();
         await context.setOffline(true);
         try {
             await uiVault.locator('[data-offline-editor] textarea[name="description"]').fill('Правка при разрыве сети');
             await uiVault.locator('[data-offline-editor] button[type="submit"]').click();
-            await page.waitForFunction(async()=> (await wspace.offlineVault.listCommands())[0]?.command.changes.description==='Правка при разрыве сети');
+            await waitForOfflineState(page, async()=> (await wspace.offlineVault.listCommands())[0]?.command.changes.description==='Правка при разрыве сети');
             await waitVaultIdle();
             await uiVault.locator('[data-offline-lock]').click();
             await page.waitForFunction(()=>document.querySelector('[data-offline-status]')?.textContent.includes('заблокировано'));
             assert.equal(await uiVault.locator('[data-offline-editor] textarea').count(),0);
             assert.equal(await uiVault.locator('.workspace-offline__record').count(),0);
         } finally { await context.setOffline(false); }
+        await waitVaultIdle();
+        await page.waitForFunction(()=>!document.querySelector('[data-offline-key-submit]').disabled);
         await uiVault.locator('input[name="passphrase"]').fill(offlinePass);
         await uiVault.locator('[data-offline-key-submit]').click();
         await page.waitForFunction(()=>document.querySelector('[data-offline-status]')?.textContent.includes('Хранилище открыто'));
@@ -2611,7 +2627,7 @@ try {
         await vaultTab.evaluate(pass=>wspace.offlineVault.unlock(pass),vaultPass);
         assert.deepEqual(await vaultTab.evaluate(uid=>wspace.offlineVault.get('notes',uid),vaultNoteUid),vaultNote);
         await page.evaluate(()=>wspace.offlineVault.clear());
-        await vaultTab.waitForFunction(async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
+        await waitForOfflineState(vaultTab, async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
     } finally {await vaultTab.close();await context.unroute(vaultSnapshotRoute);}
     await page.bringToFront();
     // Имитируем подтверждённую смену области без изменения серверного аккаунта.
@@ -2643,7 +2659,7 @@ try {
         page.locator('.navbar__logout-form button[type="submit"]').click(),
     ]);
     await page.locator('#login').waitFor();
-    await page.waitForFunction(async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
+    await waitForOfflineState(page, async()=>{const state=await wspace.offlineVault.status();return !state.enabled&&!state.unlocked;});
     assert.deepEqual(await page.evaluate(path => [
         localStorage.getItem('workspace.note.draft:' + path),
         sessionStorage.getItem('wspace:messenger-dialogs:v1:legacy'),
