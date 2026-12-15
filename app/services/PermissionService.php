@@ -24,19 +24,50 @@ final class PermissionService
     /**
      * Удерживает текущие назначения и выдачи прав до конца изменяющей транзакции.
      * Вызывать после блокировки аккаунта, до первого обычного чтения RBAC.
+     * Если передано обязательное право, проверить его текущими блокирующими
+     * чтениями, независимо от ранее открытого снимка вызывающей транзакции.
      */
-    public function lockGrantsForUser(int $userId): void
+    public function lockGrantsForUser(int $userId, ?string $requiredPermission = null): void
     {
         if (!$this->db->inTransaction()) {
             throw new \LogicException('Блокировка полномочий требует активную транзакцию');
         }
-        $roles = $this->db->fetchAll('SELECT r.id FROM user_roles ur JOIN roles r ON r.id=ur.role_id
+        if ($requiredPermission !== null) {
+            if ($userId <= 0) {
+                throw new DomainException('Требуется авторизация', 401);
+            }
+            $requiredPermission = $this->normalizePermissionCode($requiredPermission);
+            if ($this->db->fetchValue(
+                "SELECT id FROM users WHERE id=:user AND is_active=1 AND account_status='active' LOCK IN SHARE MODE",
+                [':user' => $userId]
+            ) === null) {
+                throw new DomainException('Недостаточно прав для операции', 403);
+            }
+        }
+        $columns = $requiredPermission === null ? 'r.id' : "r.id,(r.code = 'superadmin') AS is_superadmin";
+        $roles = $this->db->fetchAll('SELECT ' . $columns . ' FROM user_roles ur JOIN roles r ON r.id=ur.role_id
             WHERE ur.user_id=:user ORDER BY r.id LOCK IN SHARE MODE', [':user' => $userId]);
+        $granted = [];
+        $superadmin = false;
         foreach ($roles as $role) {
             // updateRole удаляет прежние выдачи даже для системных ролей:
             // разделяемый замок этих строк не позволяет отозвать их до COMMIT.
-            $this->db->fetchAll('SELECT permission_id FROM role_permissions WHERE role_id=:role
+            $permissions = $this->db->fetchAll('SELECT permission_id FROM role_permissions WHERE role_id=:role
                 ORDER BY permission_id LOCK IN SHARE MODE', [':role' => $role['id']]);
+            if ($requiredPermission === null) continue;
+            $superadmin = $superadmin || (int) $role['is_superadmin'] === 1;
+            foreach ($permissions as $permission) {
+                $granted[(string) $permission['permission_id']] = true;
+            }
+        }
+        if ($requiredPermission === null) return;
+
+        // Только текущие блокирующие чтения: обычный SELECT в REPEATABLE READ
+        // может вернуть право из снимка, сделанного до его отзыва.
+        $permissionId = $this->db->fetchValue('SELECT id FROM permissions WHERE code=:code LOCK IN SHARE MODE',
+            [':code' => $requiredPermission]);
+        if ($permissionId === null || (!$superadmin && !isset($granted[(string) $permissionId]))) {
+            throw new DomainException('Недостаточно прав для операции', 403);
         }
     }
 

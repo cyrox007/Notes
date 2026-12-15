@@ -1152,6 +1152,79 @@ try {
         && $draft($lifecycleOwner, 8) === [['resource_uid' => $uid, 'title' => $payload['title']]],
         'Переименование не сохранило изоляцию поколений');
 
+
+    // Право Calendar может исчезнуть между обычным снимком и записью индекса.
+    // Два соединения, реальные строки RBAC; настройки роли восстанавливаются точно.
+    $aclPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
+    $aclPdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+    $aclDb = Core\DatabaseManager::forConnection($aclPdo);
+    $aclGrants = $aclDb->fetchAll('SELECT rp.role_id,rp.permission_id,rp.granted_at
+        FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
+        JOIN permissions p ON p.id=rp.permission_id
+        WHERE ur.user_id=:owner AND p.code=:code',
+        [':owner' => $lifecycleOwner, ':code' => 'calendar.use']);
+    checkUpgrade(count($aclGrants) === 1, 'Нужна единственная выдача Calendar тестовому владельцу');
+    $aclGrant = $aclGrants[0];
+    $aclParams = [':role' => $aclGrant['role_id'], ':permission' => $aclGrant['permission_id']];
+    $revokeGrant = static fn () => $aclDb->execute(
+        'DELETE FROM role_permissions WHERE role_id=:role AND permission_id=:permission', $aclParams);
+    $aclEventId = (int) $indexDb->fetchValue('SELECT id FROM calendar_events WHERE uid=:uid', [':uid' => $uid]);
+    $aclState = $readRevision($lifecycleOwner);
+    $aclPermission = new App\Services\PermissionService($indexDb);
+    $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $indexDb->beginTransaction();
+    $revoked = false;
+    try {
+        checkUpgrade($aclPermission->hasPermission($lifecycleOwner, 'calendar.use'), 'Нет исходного права Calendar');
+        $revoked = $revokeGrant() === 1;
+        checkUpgrade($revoked && $aclPermission->hasPermission($lifecycleOwner, 'calendar.use'),
+            'Не воспроизведён прежний снимок после коммита отзыва');
+        foreach ([
+            fn () => $calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $uid, 101),
+            fn () => $calendar->seedSearchMetadataRange($indexDb, $lifecycleOwner, 101, $aclEventId - 1, $aclEventId),
+            fn () => $calendar->reconcileSearchMetadataDraftPage($indexDb, $lifecycleOwner, 101),
+            fn () => $calendar->advanceSearchMetadataDraft($indexDb, $lifecycleOwner, 101, []),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Запись индекса использовала право из устаревшего снимка');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ после параллельного отзыва права');
+            }
+        }
+        checkUpgrade($draft($lifecycleOwner, 101) === [] && $readRevision($lifecycleOwner) === $aclState,
+            'Отказ изменил проекцию или ревизию');
+    } finally {
+        $indexDb->endTransaction(false);
+        if ($revoked) {
+            $aclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+                VALUES (:role,:permission,:granted_at)', $aclParams + [':granted_at' => $aclGrant['granted_at']]);
+        }
+    }
+    checkUpgrade($aclPermission->hasPermission($lifecycleOwner, 'calendar.use')
+        && $readRevision($lifecycleOwner) === $aclState && $draft($lifecycleOwner, 101) === [],
+        'Отзыв или его восстановление изменили сохранённые данные');
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($calendar->refreshSearchMetadata($indexDb, $lifecycleOwner, $uid, 101) === 'written',
+            'После восстановления разрешения индексирование не работает');
+        $aclDb->beginTransaction();
+        try {
+            $revokeGrant();
+            checkUpgrade(false, 'Параллельный отзыв обошёл разделяемый замок выдачи');
+        } catch (PDOException $error) {
+            checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался таймаут блокировки выдачи');
+        } finally {
+            $aclDb->endTransaction(false);
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    checkUpgrade($aclPermission->hasPermission($lifecycleOwner, 'calendar.use')
+        && $draft($lifecycleOwner, 101) === [] && $readRevision($lifecycleOwner) === $aclState,
+        'Проверка блокировки оставила изменения');
+    echo "Calendar: актуальные выдачи ACL и блокировка отзыва при индексации подтверждены\n";
+
     $raw->query("CREATE TRIGGER `{$testTrigger}` BEFORE INSERT ON `{$prefix}workspace_search_metadata`
         FOR EACH ROW BEGIN IF NEW.title = 'index rollback probe' THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'index rollback probe'; END IF; END");
