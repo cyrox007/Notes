@@ -173,15 +173,23 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
                     || (string) $state['revision'] !== (string) $state['published_revision']) {
                     return null;
                 }
-                // Порядок и LIMIT определяются живыми событиями, а не порядком UID индекса.
-                // Обе стороны ограничены владельцем; заголовок повторно проверяется в источнике.
-                $rows = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'e.uid')
-                    ->joinTable('calendar_events', 'e', 'i.resource_uid', 'e.uid')
+                // Для широкого запроса не соединяем и не сортируем весь индекс.
+                // Проба до 51 UID отличает полный малый набор от неполного большого.
+                $candidates = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
                     ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
                     ->where('i.generation', '=', $state['published_generation'])
+                    ->whereContainsLiteral('i.title', $query)->limit(self::MAX_CANDIDATES + 1)->rows();
+                $uids = array_column($candidates, 'resource_uid');
+                if (count($uids) > self::MAX_CANDIDATES
+                    || count(array_filter($uids, self::isEventUid(...))) !== count($candidates)) {
+                    return null;
+                }
+                $rows = $uids === [] ? [] : ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
                     ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')
-                    ->whereContainsLiteral('i.title', $query)->whereContainsLiteral('e.title', $query)
-                    ->orderBy('e.id', 'DESC')->limit($limit)->rows();
+                    ->whereContainsLiteral('e.title', $query)
+                    ->whereGroup(static function (ORM $matches) use ($uids): void {
+                        foreach ($uids as $uid) $matches->whereOR('e.uid', '=', $uid);
+                    })->orderBy('e.id', 'DESC')->limit($limit)->rows();
             } finally {
                 $db->endTransaction(false);
             }
@@ -225,9 +233,9 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      * создание строки без гонки INSERT. Вызывающий код уже проверил право операции.
      * До этого вызова нельзя захватывать строки событий или проекции.
      */
-    public function lockSearchRevision(DatabaseManager $db, int $actor): int
+    public function lockSearchRevision(DatabaseManager $db, int $actor, bool $requireIndexAccess = false): int
     {
-        $state = $this->lockSearchState($db, $actor);
+        $state = $this->lockSearchState($db, $actor, $requireIndexAccess);
         if ($state === null) {
             ORM::insertRow($db, 'workspace_search_generation_state', [
                 'owner_user_id' => $actor, 'module_id' => 'calendar',
@@ -242,17 +250,26 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     }
 
     /** Блокировка без создания состояния; публикация не создаёт строку задним числом. */
-    private function lockSearchState(DatabaseManager $db, int $actor): ?array
+    private function lockSearchState(DatabaseManager $db, int $actor, bool $requireIndexAccess = false): ?array
     {
+        if ($requireIndexAccess && $actor <= 0) {
+            throw new DomainException('Требуется авторизация', 401);
+        }
         $owner = ORM::fromTable($db, 'users', 'u', 'u.id', 'u.is_active', 'u.account_status', 'u.anonymized_at')
             ->where('u.id', '=', $actor)->firstRowForUpdate();
         if ($owner === null) {
+            if ($requireIndexAccess) {
+                throw new DomainException('Недостаточно прав для операции', 403);
+            }
             throw new DomainException('Владелец Calendar не найден', 404);
         }
         // Текущее блокирующее чтение, а не ACL из ранее открытого снимка.
         if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
             || $owner['anonymized_at'] !== null) {
             throw new DomainException('Владелец Calendar неактивен', 403);
+        }
+        if ($requireIndexAccess) {
+            (new PermissionService($db))->lockGrantsForUser($actor, 'calendar.use');
         }
         return $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
     }
@@ -282,7 +299,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     private function lockDraftGeneration(DatabaseManager $db, int $actor, int $generation, bool $skipPublished = false): bool
     {
-        $this->lockSearchRevision($db, $actor);
+        $this->lockSearchRevision($db, $actor, requireIndexAccess: true);
         $state = $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
         if ((string) ($state['published_generation'] ?? '') !== (string) $generation) {
             return true;
@@ -304,7 +321,6 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         if (!self::isEventUid($uid) || $generation < 1) {
             throw new InvalidArgumentException('Некорректный ключ проекции события');
         }
-        $this->requireAccess($actor, $db);
         if (!$this->lockDraftGeneration($db, $actor, $generation, $skipPublished)) {
             return 'unchanged';
         }
@@ -334,7 +350,6 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         if (!$db->inTransaction()) {
             throw new \LogicException('An active transaction is required');
         }
-        $this->requireAccess($actor, $db);
         $this->lockDraftGeneration($db, $actor, $generation);
         $rows = ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
             ->where('e.owner_user_id', '=', $actor)->where('e.id', '>', $after)
@@ -370,7 +385,6 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         if (!$db->inTransaction()) {
             throw new \LogicException('An active transaction is required');
         }
-        $this->requireAccess($actor, $db);
         $this->lockDraftGeneration($db, $actor, $generation);
         $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
             ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
@@ -410,7 +424,8 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         if (!$db->inTransaction()) {
             throw new \LogicException('An active transaction is required');
         }
-        $this->requireAccess($actor, $db);
+        // Даже чтение курсора не должно использовать прежнее разрешение.
+        $this->lockSearchState($db, $actor, requireIndexAccess: true);
         $source = static fn (): ORM => ORM::fromTable($db, 'calendar_events', 'e', 'e.id')
             ->where('e.owner_user_id', '=', $actor);
 
@@ -545,7 +560,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     }
 
     /**
-     * Внутренний примитив публикации. Не подключён к CLI или HTTP.
+     * Примитив явной операторской публикации через CLI; не подключён к HTTP.
      * Ревизия никогда не принимается от вызывающего кода: сверка выполняется заново.
      * @return 'published'|'unchanged'|'stale'|'no_state'|'different'|'too_large'
      */
@@ -563,7 +578,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             throw new \RuntimeException('Не удалось начать публикацию Calendar');
         }
         try {
-            $state = $this->lockSearchState($db, $actor);
+            $state = $this->lockSearchState($db, $actor, requireIndexAccess: true);
             if ($state === null || (string) $state['revision'] !== (string) $verified['revision']) {
                 return 'stale';
             }
@@ -573,7 +588,6 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
                 throw new DomainException('Calendar не включён', 403);
             }
             $this->requireSearchPublicationEntitlement();
-            $this->requireAccess($actor, $db);
             if ((string) $state['published_generation'] === (string) $generation
                 && (string) $state['published_revision'] === (string) $verified['revision']) {
                 return 'unchanged';

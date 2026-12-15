@@ -124,3 +124,18 @@ test('старые E2EE-ключи экспортируются и импорт�
     assert.equal(logic.includes('uploadRoomKeyArchive('),false,
         'Архив с секретами не должен отправляться на сервер Notes');
 });
+
+test('архив недоступен, пока открытое E2EE-устройство загружает список участников',()=>{
+    const busy = logic.split('const setBusy = (busy) => {')[1].split('function togglePanel(')[0];
+    const initialization = logic.split('async function initialize() {')[1]
+        .split('async function confirmPairing(')[0];
+    assert.ok(busy.includes('!busy && Boolean(state.machine) && !state.disposed'));
+    for (const control of ['archiveSave', 'archiveRestore', 'archiveFile']) {
+        assert.ok(busy.includes('ui.'+control+'.disabled = !archiveAvailable'));
+        assert.equal(initialization.includes('ui.'+control+'.disabled'),false);
+    }
+    const refresh = initialization.indexOf('await refreshDevices();');
+    const ready = initialization.indexOf("status('Устройство подготовлено.");
+    const enable = initialization.indexOf('setBusy(false);');
+    assert.ok(refresh >= 0 && ready > refresh && enable > ready);
+});

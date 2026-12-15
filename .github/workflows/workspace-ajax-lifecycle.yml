@@ -352,6 +352,8 @@ jobs:
       - &license
         name: Activate ephemeral CI license
         shell: bash
+        env:
+          E2E_ENABLE_WORKSPACE_SEARCH: '1'
         run: |
           set -euo pipefail
           php tests/support/ci_license_fixture.php
@@ -380,6 +382,94 @@ jobs:
             cat /tmp/workspace-ajax-browser-http.log >&2
             exit 1
           fi
+
+      - name: Сквозной HTTP-поиск по семи поставщикам
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          DBHOST: 127.0.0.1
+          DBUSER: root
+          DBPASS: root
+          DBNAME: ajax_browser_lifecycle
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/workspace-ajax-lifecycle.mjs
+          php <<'PHP'
+          <?php
+          declare(strict_types=1);
+          if (getenv('CI') !== 'true' || getenv('DBNAME') !== 'ajax_browser_lifecycle'
+              || getenv('DBHOST') !== '127.0.0.1' || !in_array(getenv('DBPREFIX'), ['', 'test_'], true)) {
+              throw new RuntimeException('Сквозной поиск разрешён только на одноразовой БД CI');
+          }
+          require_once 'core/PrefixPDO.php';
+          $pdo = new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4',
+              getenv('DBUSER'), getenv('DBPASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+          $users = $pdo->query("SELECT username,id FROM users WHERE username IN ('admin-lifecycle-user','admin-target-user')")
+              ->fetchAll(PDO::FETCH_KEY_PAIR);
+          $states = $pdo->query("SELECT module_id,configured_state FROM module_lifecycle WHERE module_id IN ('auto','boards','workspaces')")
+              ->fetchAll(PDO::FETCH_KEY_PAIR);
+          if (count($users) !== 2 || count($states) !== 3) throw new RuntimeException('Не готовы пользователи или модули поиска');
+          $marker = 'CIsearch' . bin2hex(random_bytes(6));
+          $expected = ['query' => $marker, 'body' => $marker . 'body-only', 'users' => [], 'hidden' => []];
+          $inserted = [];
+          $code = 1;
+          try {
+              $pdo->beginTransaction();
+              $pdo->exec("UPDATE module_lifecycle SET configured_state='enabled' WHERE module_id IN ('auto','boards','workspaces')");
+              foreach ($users as $username => $owner) {
+                  $expected['users'][$username] = [];
+                  foreach ([false, true] as $hidden) {
+                      foreach (['auto','boards','calendar','files','notes','tasks','workspaces'] as $module) {
+                          $uid = bin2hex(random_bytes(16));
+                          if ($module === 'calendar') $uid = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split($uid, 4));
+                          $title = $marker . ' ' . ($hidden ? 'hidden' : 'active') . ' ' . $username . ' ' . $module;
+                          $row = match ($module) {
+                              'auto' => ['auto_vehicles', 'owner_user_id', 'title', ['usage_mode'=>'personal','time_zone'=>'UTC','currency_code'=>'RUB','archived'=>(int)$hidden], 'vehicle'],
+                              'boards' => ['visual_boards', 'owner_user_id', 'title', ['lifecycle_state'=>$hidden?'archived':'active'], 'board'],
+                              'calendar' => ['calendar_events', 'owner_user_id', 'title', ['starts_at_utc'=>'2027-01-08 10:00:00','description'=>$expected['body'],'status'=>$hidden?'cancelled':'active'], 'event'],
+                              'files' => ['user_files', 'user_id', 'name', ['type'=>'file','extension'=>'txt','is_deleted'=>(int)$hidden], 'file'],
+                              'notes' => ['notes', 'user_id', 'notename', ['content'=>$expected['body'],'is_encrypted'=>0,'is_deleted'=>(int)$hidden], null],
+                              'tasks' => ['tasks', 'user_id', 'title', ['description'=>$expected['body'],'is_deleted'=>(int)$hidden], 'task'],
+                              'workspaces' => ['project_workspaces', 'owner_user_id', 'name', ['lifecycle_state'=>$hidden?'archived':'active'], 'workspace'],
+                          };
+                          [$table,$ownerColumn,$titleColumn,$extra,$parameter] = $row;
+                          $values = ['uid'=>$uid,$ownerColumn=>$owner,$titleColumn=>$title] + $extra;
+                          $columns = implode(',', array_keys($values));
+                          $pdo->prepare('INSERT INTO ' . $table . ' (' . $columns . ') VALUES ('
+                              . implode(',', array_fill(0, count($values), '?')) . ')')->execute(array_values($values));
+                          $inserted[] = [$table,$uid];
+                          if ($hidden) {
+                              $expected['hidden'][] = $uid;
+                          } else {
+                              $expected['users'][$username][$module] = ['uid'=>$uid, 'title'=>$title . ($module==='files'?'.txt':''),
+                                  'href'=>$parameter===null ? '/notes/'.$uid.'/edit' : '/'.$module.'/?'.$parameter.'='.$uid];
+                          }
+                      }
+                  }
+              }
+              $pdo->commit();
+              putenv('E2E_SEARCH_EXPECTATIONS=' . json_encode($expected, JSON_THROW_ON_ERROR));
+              passthru('node tests/e2e/workspace-ajax-lifecycle.mjs', $code);
+          } finally {
+              if ($pdo->inTransaction()) $pdo->rollBack();
+              $pdo->beginTransaction();
+              try {
+                  foreach (array_reverse($inserted) as [$table,$uid]) {
+                      $pdo->prepare('DELETE FROM ' . $table . ' WHERE uid=?')->execute([$uid]);
+                  }
+                  foreach ($states as $module => $state) {
+                      $pdo->prepare('UPDATE module_lifecycle SET configured_state=? WHERE module_id=?')->execute([$state,$module]);
+                  }
+                  $pdo->commit();
+              } catch (Throwable $e) {
+                  $pdo->rollBack();
+                  throw $e;
+              }
+          }
+          exit($code);
+          PHP
 
       - name: Контракт PWA и отсутствия перехвата приватных запросов
         if: env.E2E_BACKUP_FOCUSED != '1'

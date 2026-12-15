@@ -289,6 +289,64 @@ try {
             typeof value==='string' && (value.includes('Неотправленная правка после ротации') || value.includes('Отозванная правка')))),false);
         assert.deepEqual(errors,[]);
         console.log('Offline focused E2E OK: '+offlineProfile+'; '+browser.version()+'; restart, lost receipt, concurrent tabs, quota, revoke, rotation, clear.');
+    } else if (process.env.E2E_SEARCH_EXPECTATIONS) {
+        const fixture = JSON.parse(process.env.E2E_SEARCH_EXPECTATIONS);
+        const guest = await browser.newPage();
+        await guest.goto(base + '/auth/login/');
+        await guest.locator('#login').fill(process.env.E2E_TARGET_USER);
+        await guest.locator('#password').fill(process.env.E2E_PASSWORD);
+        await Promise.all([
+            guest.waitForURL(url => !url.pathname.includes('/auth/login')),
+            guest.getByRole('button', {name:'Войти',exact:true}).click(),
+        ]);
+        const readSearch = async (viewer, query, module = '') => {
+            const response = await viewer.request.get(base + '/search/?' + new URLSearchParams({q:query,module,sort:'title'}), {maxRedirects:0});
+            assert.equal(response.status(),200, 'HTTP-поиск: ' + module);
+            assert.match(response.headers()['cache-control'] || '', /\bno-store\b/i);
+            const html = await response.text();
+            const result = await viewer.evaluate(html => {
+                const root = new DOMParser().parseFromString(html, 'text/html').querySelector('[data-workspace-search]');
+                if (!root) throw new Error('Нет области поиска');
+                return {rows:[...root.querySelectorAll('[data-search-result]')].map(a=>({
+                    title:a.querySelector('strong').textContent.trim(),href:a.getAttribute('href'),
+                })),empty:!!root.querySelector('[data-search-empty]'),
+                partial:!!root.querySelector('p[role="status"]'),pages:!!root.querySelector('.list-pagination'),
+                filters:[...root.querySelectorAll('[name="module"] option')].map(option=>option.value).filter(Boolean)};
+            }, html);
+            assert.equal(result.partial,false,'Частичный отказ поставщика: ' + module);
+            assert.equal(result.pages,false,'Лишняя страница поиска');
+            for (const uid of fixture.hidden) assert.ok(!html.includes(uid),'Раскрыт скрытый UID');
+            return {...result,rows:result.rows.map(row=>({...row,href:new URL(row.href,base).href}))};
+        };
+        const asRow = value => ({title:value.title,href:base+value.href});
+        for (const [viewer, username, other] of [[page,process.env.E2E_USER,process.env.E2E_TARGET_USER],
+            [guest,process.env.E2E_TARGET_USER,process.env.E2E_USER]]) {
+            const own = fixture.users[username];
+            const foreign = fixture.users[other];
+            const result = await readSearch(viewer,fixture.query);
+            assert.deepEqual(result.filters.sort(),Object.keys(own).sort());
+            assert.deepEqual(result.rows,Object.values(own).map(asRow).sort((a,b)=>a.title<b.title?-1:a.title>b.title?1:0));
+            assert.equal(new Set(result.rows.map(row=>row.href)).size,7);
+            for (const [module, item] of Object.entries(own)) {
+                assert.deepEqual((await readSearch(viewer,fixture.query,module)).rows,[asRow(item)]);
+                const denied = await readSearch(viewer,foreign[module].title,module);
+                assert.deepEqual(denied.rows,[]);
+                assert.equal(denied.empty,true);
+                const destination = await viewer.request.get(base+item.href);
+                assert.equal(destination.status(),200,'Переход из поиска: ' + module);
+                const url = new URL(destination.url());
+                const expected = new URL(base+item.href);
+                assert.equal(url.origin,expected.origin);
+                assert.equal(url.pathname.replace(/\/$/,''),expected.pathname.replace(/\/$/,''));
+                assert.equal(url.search,expected.search);
+            }
+            const body = await readSearch(viewer,fixture.body);
+            assert.deepEqual(body.rows,[],'Поиск раскрыл содержимое');
+            assert.equal(body.empty,true);
+        }
+        await guest.close();
+        assert.deepEqual(errors,[]);
+        console.log('Общий HTTP-поиск: 7 поставщиков, 2 владельца, фильтры, скрытые записи, отсутствие дублей, ссылки и no-store — OK');
     } else if (process.env.E2E_ADMIN_NOTIFICATION_REVIEW === '1') {
         await page.setViewportSize({width:390,height:844});
         await action(() => page.evaluate(url => window.wspace.navigation.visit(url), base + '/admin/notifications'));
