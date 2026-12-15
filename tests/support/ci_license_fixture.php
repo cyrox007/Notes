@@ -120,6 +120,9 @@ function workspaceEnsureCiLicense(): void
                     'workspace.admin',
                 ],
             ];
+            if (getenv('E2E_ENABLE_WORKSPACE_SEARCH') === '1') {
+                array_push($payload['features'], 'workspace.auto', 'workspace.boards', 'workspace.workspaces');
+            }
             // Только явный тестовый стенд включает новый модуль.
             if (getenv('E2E_ENABLE_DEFECTS') === '1') {
                 $payload['features'][] = 'workspace.defects';
