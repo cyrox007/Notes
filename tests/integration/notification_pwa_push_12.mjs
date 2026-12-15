@@ -81,3 +81,47 @@ assert(pushUI.includes("request('/subscribe'") && pushUI.includes("request('/uns
 assert(pushUI.includes("'/api/notifications/push'"), 'браузерная регистрация должна использовать защищённый API Notes');
 assert(!pushUI.includes('localStorage.setItem'), 'приватные Push-ключи не сохраняются в браузерном хранилище');
 console.log('Проверен PWA Push: безопасный переход, закрытый браузер, установка и явная привязка');
+
+// Две обычные локальные установки используют разные worker-регистрации на одном origin.
+// Моделируем выдачу клиентов так же, как браузер: без includeUncontrolled
+// другой контроллер не отдаёт свою вкладку этому worker.
+for (const [ownScope, ownPath, otherPath] of [
+    ['/', '/tasks', '/workspace/tasks'],
+    ['/workspace/', '/workspace/tasks', '/tasks'],
+]) {
+    const ownOrigin = 'https://notes.example.test';
+    const target = ownOrigin + ownScope + 'tasks';
+    for (const ownOpen of [true, false]) {
+        const actions = [];
+        const listeners = new Map();
+        const makeTab = (name, path) => ({
+            url: ownOrigin + path,
+            async navigate(url) { actions.push([name, 'navigate', url]); return this; },
+            async focus() { actions.push([name, 'focus']); return this; },
+        });
+        const own = makeTab('own', ownPath);
+        const other = makeTab('other', otherPath);
+        const globals = {
+            location: { origin: ownOrigin },
+            registration: { scope: ownOrigin + ownScope },
+            clients: {
+                async matchAll({ type, includeUncontrolled }) {
+                    assert.equal(type, 'window');
+                    return includeUncontrolled ? [other, ...(ownOpen ? [own] : [])] : (ownOpen ? [own] : []);
+                },
+                async openWindow(url) { actions.push(['open', url]); },
+            },
+            addEventListener(name, listener) { listeners.set(name, listener); },
+        };
+        vm.runInNewContext(source, { self: globals, URL, Promise });
+        let result;
+        listeners.get('notificationclick')({
+            notification: { data: { url: target }, close() {} },
+            waitUntil(promise) { result = promise; },
+        });
+        await result;
+        assert.deepEqual(actions, ownOpen ? [['own', 'navigate', target], ['own', 'focus']]
+            : [['open', target]], 'Клик из ' + ownScope + ' не должен заменять вкладку другой установки');
+    }
+}
+console.log('PWA: root and /workspace/ reuse only their own controlled windows, otherwise open a new window (4/4)');
