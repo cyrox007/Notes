@@ -184,26 +184,16 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         if ($generation < 1 || $after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES || ($through !== null && $through < $after)) {
             throw new InvalidArgumentException('Некорректная страница сохранения черновика Notes');
         }
-        $db = $this->database();
-        WorkspaceSearchDraftStorage::lockDraftGeneration($db, $actor, 'notes', $generation);
-        $rows = $this->readSearchDraftPage($actor, $after, $limit, $through);
-        foreach ($rows as $row) {
-            if (preg_match('/^[\x21-\x7e]{1,64}$/D', $row['uid']) !== 1) {
-                throw new InvalidArgumentException('Некорректный UID источника Notes');
-            }
-        }
-        $result = ['written' => 0, 'unchanged' => 0, 'next' => null];
-        foreach ($rows as $row) {
-            $result[WorkspaceSearchDraftStorage::writeMetadata($db, $actor, 'notes', $generation,
-                $row['uid'], $row['notename'])]++;
-        }
-        if ($result['written'] > 0) {
-            WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'notes');
-        }
-        if (count($rows) === $limit) {
-            $result['next'] = (int) $rows[array_key_last($rows)]['id'];
-        }
-        return $result;
+        return WorkspaceSearchDraftStorage::savePage($this->database(), $actor, 'notes', $generation, $limit,
+            function () use ($actor, $after, $limit, $through): array {
+                $rows = $this->readSearchDraftPage($actor, $after, $limit, $through);
+                foreach ($rows as $row) {
+                    if (preg_match('/^[\x21-\x7e]{1,64}$/D', $row['uid']) !== 1) {
+                        throw new InvalidArgumentException('Некорректный UID источника Notes');
+                    }
+                }
+                return $rows;
+            }, 'notename');
     }
 
     /**

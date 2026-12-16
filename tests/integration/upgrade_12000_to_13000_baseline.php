@@ -351,6 +351,7 @@ $newMigrations = [
     '20261214_automation_operation_reasons.sql',
     '20261215_workspace_search_notes_draft.sql',
     '20261216_workspace_search_notes_publication.sql',
+    '20261216_workspace_search_tasks_draft.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -386,6 +387,7 @@ $automationScenarioSchema = 'database/migrations/20261214_automation_calendar_ta
 $automationReasonsSchema = 'database/migrations/20261214_automation_operation_reasons.sql';
 $searchNotesSchema = 'database/migrations/20261215_workspace_search_notes_draft.sql';
 $searchNotesPublicationSchema = 'database/migrations/20261216_workspace_search_notes_publication.sql';
+$searchTasksSchema = 'database/migrations/20261216_workspace_search_tasks_draft.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchStateSchema, $targetSchemas, true)
@@ -396,7 +398,8 @@ checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($automationReasonsSchema, $targetSchemas, true)
     && in_array($searchNotesSchema, $targetSchemas, true)
     && in_array($searchNotesPublicationSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema, $searchNotesPublicationSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($searchTasksSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema, $searchNotesPublicationSchema, $searchTasksSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
@@ -1132,7 +1135,7 @@ try {
                         'title' => 'Запрещено', 'source_fingerprint' => hash('sha256', $noteUid, true)] : []));
                 checkUpgrade(false, 'Схема допустила посторонний модуль');
             } catch (PDOException) {
-                // Допуск ограничен Calendar и Notes.
+                // Допуск ограничен Calendar, Notes и Tasks.
             }
         }
         checkUpgrade($noteState($lifecycleOwner)['published_generation'] === null
@@ -1617,6 +1620,61 @@ try {
                 // Проверяем границы до чтения БД.
             }
         }
+        $taskProjection = static fn (int $owner, int $gen): array => Core\ORM::fromTable(
+            $indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title', 'i.source_fingerprint')
+            ->where('i.owner_user_id', '=', $owner)->where('i.module_id', '=', 'tasks')
+            ->where('i.generation', '=', $gen)->orderBy('i.resource_uid', 'ASC')->rows();
+        $taskState = static fn (int $owner): ?array => Core\WorkspaceSearchDraftStorage::revisionRow(
+            $indexDb, $owner, 'tasks')->firstRow();
+        $calendar->advanceSearchRevision($indexDb, $lifecycleOwner);
+        Core\WorkspaceSearchDraftStorage::lockRevision($indexDb, $lifecycleOwner, 'notes');
+        $otherStates = static fn (): array => array_map(
+            fn (string $module): ?array => Core\WorkspaceSearchDraftStorage::revisionRow(
+                $indexDb, $lifecycleOwner, $module)->firstRow(), ['calendar', 'notes']);
+        $beforeTaskWrite = $otherStates();
+        $saved = $taskSearch->saveSearchDraftPage($lifecycleOwner, 31, 0, 1, $taskAfter);
+        $savedTaskState = $taskState($lifecycleOwner);
+        checkUpgrade($saved === ['written' => 1, 'unchanged' => 0, 'next' => $taskAfter]
+            && $taskSearch->saveSearchDraftPage($lifecycleOwner, 31, 0, 1, $taskAfter)
+                === ['written' => 0, 'unchanged' => 1, 'next' => $taskAfter]
+            && $taskState($lifecycleOwner) === $savedTaskState
+            && (int) $savedTaskState['revision'] === 1,
+            'Повтор сохранения Tasks изменил ревизию или курсор');
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOwner, 31, $taskAfter, 50)
+            === ['written' => 1, 'unchanged' => 0, 'next' => null],
+            'Следующая страница Tasks не сохранена');
+        $ownTasks = $taskProjection($lifecycleOwner, 31);
+        checkUpgrade($ownTasks === [
+            ['resource_uid' => $taskUid, 'title' => 'Проверка ACL задачи',
+                'source_fingerprint' => hash('sha256', $taskUid . ':Проверка ACL задачи', true)],
+            ['resource_uid' => $nextTaskUid, 'title' => 'Следующая задача',
+                'source_fingerprint' => hash('sha256', $nextTaskUid . ':Следующая задача', true)],
+        ], 'Черновик Tasks содержит лишние строки или неверный отпечаток');
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOther, 31)['written'] === 1
+            && array_column($taskProjection($lifecycleOther, 31), 'resource_uid') === [$otherTaskUid]
+            && $taskSearch->saveSearchDraftPage($lifecycleOwner, 32)['written'] === 2
+            && $taskProjection($lifecycleOwner, 31) === $ownTasks,
+            'Черновик Tasks смешал владельцев или поколения');
+        $longTaskTitle = str_repeat('Я', 255);
+        Core\ORM::fromTable($indexDb, 'tasks', 't')->where('t.user_id', '=', $lifecycleOwner)
+            ->where('t.uid', '=', $nextTaskUid)->updateMatchingRows(['title' => $longTaskTitle]);
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOwner, 31)
+            === ['written' => 1, 'unchanged' => 1, 'next' => null]
+            && $taskProjection($lifecycleOwner, 31)[1] === ['resource_uid' => $nextTaskUid,
+                'title' => $longTaskTitle, 'source_fingerprint' => hash('sha256', $nextTaskUid . ':' . $longTaskTitle, true)]
+            && $taskProjection($lifecycleOwner, 32) === $ownTasks
+            && (int) $taskState($lifecycleOwner)['revision'] === 4 && $otherStates() === $beforeTaskWrite,
+            'Сохранение Tasks усекло заголовок или затронуло чужое состояние');
+        try {
+            Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
+                ->updateMatchingRows(['published_generation' => 31, 'published_revision' => 4]);
+            checkUpgrade(false, 'Схема допустила публикацию Tasks');
+        } catch (PDOException) {
+            // До отдельного этапа публикация Tasks запрещена даже на уровне БД.
+        }
+        checkUpgrade($taskState($lifecycleOwner)['published_generation'] === null
+            && $taskState($lifecycleOwner)['published_revision'] === null,
+            'Отказ публикации изменил указатель Tasks');
         $taskCandidates = $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
         checkUpgrade($taskCandidates === [$taskUid]
             && $taskSearch->resolveSearchResults($lifecycleOwner, [$taskUid, $otherTaskUid]) === [
@@ -1630,6 +1688,7 @@ try {
             fn () => $taskSearch->resolveSearchResults($lifecycleOwner, $taskCandidates),
             fn () => $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
             fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
+            fn () => $taskSearch->saveSearchDraftPage($lifecycleOwner, 31),
         ] as $denied) {
             try {
                 $denied();
@@ -1680,7 +1739,10 @@ try {
     }
     $indexDb->beginTransaction();
     try {
-        checkUpgrade($taskSearch->readSearchDraftPage($lifecycleOwner) === [], 'Откат оставил тестовые задачи');
+        checkUpgrade($taskSearch->readSearchDraftPage($lifecycleOwner) === []
+            && $taskState($lifecycleOwner) === null && $taskState($lifecycleOther) === null
+            && $taskProjection($lifecycleOwner, 31) === [] && $taskProjection($lifecycleOther, 31) === []
+            && $taskProjection($lifecycleOwner, 32) === [], 'Откат оставил тестовые задачи или черновик');
         $noteAclDb->beginTransaction();
         try {
             $revokeTaskGrant();
@@ -1700,6 +1762,7 @@ try {
         checkUpgrade(!$indexDb->inTransaction(), 'Отказ источника Tasks оставил транзакцию');
     }
     echo "Tasks: источник черновика, текущая ACL и блокировка отзыва подтверждены\n";
+    echo "Tasks: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
 
     // Files: недоступный предок должен скрыть даже сохранившуюся активную запись файла.
     require_once $root . '/modules/files/services/FileShareService.php';

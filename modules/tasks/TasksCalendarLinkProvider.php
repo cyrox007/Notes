@@ -10,6 +10,7 @@ use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use Core\WorkspaceSearchProvider;
+use Core\WorkspaceSearchDraftStorage;
 use DomainException;
 use InvalidArgumentException;
 
@@ -140,6 +141,20 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             }
         }
         return $rows;
+    }
+
+    /**
+     * Один транзакционный шаг наполнения непубличного поколения Tasks.
+     * Курсор сохраняется только после коммита вызывающей стороны.
+     * @return array{written:int,unchanged:int,next:?int}
+     */
+    public function saveSearchDraftPage(int $actor, int $generation, int $after = 0, int $limit = self::MAX_CANDIDATES, ?int $through = null): array
+    {
+        if ($generation < 1 || $after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES || ($through !== null && $through < $after)) {
+            throw new InvalidArgumentException('Некорректная страница сохранения черновика Tasks');
+        }
+        return WorkspaceSearchDraftStorage::savePage($this->database(), $actor, 'tasks', $generation, $limit,
+            fn () => $this->readSearchDraftPage($actor, $after, $limit, $through), 'title');
     }
 
     private function searchMetadata(int $actor, string ...$columns): ORM
