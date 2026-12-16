@@ -117,6 +117,31 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         return $result;
     }
 
+    /**
+     * Источник непубличного черновика Tasks: только метаданные личных задач.
+     * Текущие права и строки удерживаются до конца транзакции вызывающего кода.
+     * @return list<array{id:int|string,uid:string,title:string}>
+     */
+    public function readSearchDraftPage(int $actor, int $after = 0, int $limit = self::MAX_CANDIDATES, ?int $through = null): array
+    {
+        if ($after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES || ($through !== null && $through < $after)) {
+            throw new InvalidArgumentException('Некорректная страница черновика Tasks');
+        }
+        $db = $this->database();
+        (new PermissionService($db))->lockGrantsForUser($actor, 'tasks.use');
+        $query = $this->searchMetadata($actor, 't.id', 't.uid', 't.title')->where('t.id', '>', $after);
+        if ($through !== null) {
+            $query->where('t.id', '<=', $through);
+        }
+        $rows = $query->orderBy('t.id', 'ASC')->limit($limit)->rowsForUpdate();
+        foreach ($rows as $row) {
+            if (!self::isFocusedUid($row['uid'])) {
+                throw new InvalidArgumentException('Некорректный UID источника Tasks');
+            }
+        }
+        return $rows;
+    }
+
     private function searchMetadata(int $actor, string ...$columns): ORM
     {
         return ORM::fromTable($this->database(), 'tasks', 't', ...$columns)

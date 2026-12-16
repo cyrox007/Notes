@@ -1584,6 +1584,39 @@ try {
                 'title' => 'Проверка ACL задачи', 'description' => 'Закрытое описание',
             ]);
         }
+        $nextTaskUid = '00000000000040008000000000001353';
+        $archivedTaskUid = '00000000000040008000000000001354';
+        $deletedTaskUid = '00000000000040008000000000001355';
+        foreach ([
+            ['uid' => $nextTaskUid, 'title' => 'Следующая задача'],
+            ['uid' => $archivedTaskUid, 'title' => 'Проверка ACL архив', 'archived_at' => '2026-01-01 00:00:00'],
+            ['uid' => $deletedTaskUid, 'title' => 'Проверка ACL удаление', 'is_deleted' => 1],
+        ] as $taskData) {
+            Core\ORM::insertRow($indexDb, 'tasks', $taskData + [
+                'user_id' => $lifecycleOwner, 'description' => 'Закрытое описание',
+            ]);
+        }
+        $taskPage = $taskSearch->readSearchDraftPage($lifecycleOwner, 0, 1);
+        checkUpgrade(count($taskPage) === 1 && array_keys($taskPage[0]) === ['id', 'uid', 'title']
+            && $taskPage[0]['uid'] === $taskUid && $taskPage[0]['title'] === 'Проверка ACL задачи',
+            'Источник Tasks раскрыл лишние поля или нарушил порядок');
+        $taskAfter = (int) $taskPage[0]['id'];
+        $taskNext = $taskSearch->readSearchDraftPage($lifecycleOwner, $taskAfter, 1);
+        checkUpgrade(count($taskNext) === 1 && $taskNext[0]['uid'] === $nextTaskUid
+            && $taskSearch->readSearchDraftPage($lifecycleOwner, (int) $taskNext[0]['id']) === []
+            && $taskSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $taskAfter) === $taskPage
+            && $taskSearch->readSearchDraftPage($lifecycleOwner, $taskAfter, 50, $taskAfter) === [],
+            'Источник Tasks нарушил курсор, верхнюю границу или исключение архива/удаления');
+        checkUpgrade(array_column($taskSearch->readSearchDraftPage($lifecycleOther), 'uid') === [$otherTaskUid],
+            'Черновик Tasks смешал владельцев');
+        foreach ([[-1, 1, null], [0, 0, null], [0, 51, null], [2, 1, 1]] as $invalidPage) {
+            try {
+                $taskSearch->readSearchDraftPage($lifecycleOwner, ...$invalidPage);
+                checkUpgrade(false, 'Источник Tasks принял неверную границу');
+            } catch (InvalidArgumentException) {
+                // Проверяем границы до чтения БД.
+            }
+        }
         $taskCandidates = $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
         checkUpgrade($taskCandidates === [$taskUid]
             && $taskSearch->resolveSearchResults($lifecycleOwner, [$taskUid, $otherTaskUid]) === [
@@ -1596,6 +1629,7 @@ try {
         foreach ([
             fn () => $taskSearch->resolveSearchResults($lifecycleOwner, $taskCandidates),
             fn () => $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+            fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
         ] as $denied) {
             try {
                 $denied();
@@ -1612,6 +1646,60 @@ try {
     }
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'tasks.use'),
         'Тест Tasks не восстановил права после отката');
+
+    // Повторно используем отдельное соединение с коротким таймаутом блокировки.
+    $taskGrant = $noteAclDb->fetchOne('SELECT rp.role_id,rp.permission_id,rp.granted_at
+        FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
+        JOIN permissions p ON p.id=rp.permission_id WHERE ur.user_id=:owner AND p.code=:code',
+        [':owner' => $lifecycleOwner, ':code' => 'tasks.use']);
+    checkUpgrade($taskGrant !== null, 'Нет исходной выдачи Tasks');
+    $taskGrantParams = [':role' => $taskGrant['role_id'], ':permission' => $taskGrant['permission_id']];
+    $revokeTaskGrant = static fn () => $noteAclDb->execute(
+        'DELETE FROM role_permissions WHERE role_id=:role AND permission_id=:permission', $taskGrantParams);
+    $taskPermissions = new App\Services\PermissionService($indexDb);
+    $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $indexDb->beginTransaction();
+    $taskRevoked = false;
+    try {
+        checkUpgrade($taskPermissions->hasPermission($lifecycleOwner, 'tasks.use'), 'Нет исходного права Tasks');
+        $taskRevoked = $revokeTaskGrant() === 1;
+        checkUpgrade($taskRevoked && $taskPermissions->hasPermission($lifecycleOwner, 'tasks.use'),
+            'Не воспроизведён прежний снимок Tasks');
+        try {
+            $taskSearch->readSearchDraftPage($lifecycleOwner);
+            checkUpgrade(false, 'Источник Tasks использовал право из прежнего снимка');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ источника Tasks');
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+        if ($taskRevoked) {
+            $noteAclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+                VALUES (:role,:permission,:granted_at)', $taskGrantParams + [':granted_at' => $taskGrant['granted_at']]);
+        }
+    }
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($taskSearch->readSearchDraftPage($lifecycleOwner) === [], 'Откат оставил тестовые задачи');
+        $noteAclDb->beginTransaction();
+        try {
+            $revokeTaskGrant();
+            checkUpgrade(false, 'Отзыв права Tasks обошёл блокировку источника');
+        } catch (PDOException $error) {
+            checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался таймаут блокировки Tasks');
+        } finally {
+            $noteAclDb->endTransaction(false);
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    try {
+        $taskSearch->readSearchDraftPage($lifecycleOwner);
+        checkUpgrade(false, 'Источник Tasks допустил чтение без транзакции');
+    } catch (LogicException $error) {
+        checkUpgrade(!$indexDb->inTransaction(), 'Отказ источника Tasks оставил транзакцию');
+    }
+    echo "Tasks: источник черновика, текущая ACL и блокировка отзыва подтверждены\n";
 
     // Files: недоступный предок должен скрыть даже сохранившуюся активную запись файла.
     require_once $root . '/modules/files/services/FileShareService.php';
