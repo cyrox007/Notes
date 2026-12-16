@@ -443,45 +443,38 @@ final class NoteController extends Controller
     {
         $user = $this->currentUser($request);
         $db = DatabaseManager::getInstance();
-        $note = $db->fetchOne(
-            'SELECT id FROM notes
-             WHERE uid = :uid AND user_id = :user_id AND is_deleted = 0
-             LIMIT 1',
-            [':uid' => $uid, ':user_id' => (int) $user->id]
-        );
-        if (!$note) {
-            Router::getInstance()->redirect('notes', 'name');
-            return;
-        }
-
-        $noteId = (int) $note['id'];
         $userId = (int) $user->id;
-        $db->beginTransaction();
+        if (!$db->beginTransaction()) {
+            throw new RuntimeException('Не удалось начать удаление заметки');
+        }
         try {
-            $db->execute(
-                'UPDATE note_attachments SET is_deleted = 1, deleted_at = CURRENT_TIMESTAMP
-                 WHERE note_id = :note_id AND is_deleted = 0',
-                [':note_id' => $noteId]
-            );
-            $db->execute(
-                'UPDATE shared_notes SET is_active = 0
-                 WHERE note_id = :note_id AND owner_id = :owner_id AND is_active = 1',
-                [':note_id' => $noteId, ':owner_id' => $userId]
-            );
-            $db->execute(
-                'UPDATE notes
-                 SET is_deleted = 1, deleted_at = :deleted_at
-                 WHERE id = :id AND user_id = :user_id AND is_deleted = 0',
-                [
-                    ':deleted_at' => date('Y-m-d H:i:s'),
-                    ':id' => $noteId,
-                    ':user_id' => $userId,
-                ]
-            );
-            $db->endTransaction(true);
-        } catch (\Throwable $e) {
+            WorkspaceSearchDraftStorage::lockState($db, $userId, 'notes');
+            $query = ORM::fromTable($db, 'notes', 'n', 'n.id')
+                ->where('n.uid', '=', $uid)->where('n.user_id', '=', $userId)
+                ->where('n.is_deleted', '=', 0);
+            $note = $query->firstRowForUpdate();
+            if ($note !== null) {
+                $noteId = (int) $note['id'];
+                $db->execute(
+                    'UPDATE note_attachments SET is_deleted = 1, deleted_at = CURRENT_TIMESTAMP
+                     WHERE note_id = :note_id AND is_deleted = 0',
+                    [':note_id' => $noteId]
+                );
+                $db->execute(
+                    'UPDATE shared_notes SET is_active = 0
+                     WHERE note_id = :note_id AND owner_id = :owner_id AND is_active = 1',
+                    [':note_id' => $noteId, ':owner_id' => $userId]
+                );
+                if ($query->updateMatchingRows([
+                    'is_deleted' => 1, 'deleted_at' => date('Y-m-d H:i:s'),
+                ]) !== 1) {
+                    throw new RuntimeException('Не удалось удалить заметку');
+                }
+                WorkspaceSearchDraftStorage::advanceRevision($db, $userId, 'notes');
+            }
+            $db->endTransaction();
+        } finally {
             $db->endTransaction(false);
-            throw $e;
         }
 
         Router::getInstance()->redirect('notes', 'name');

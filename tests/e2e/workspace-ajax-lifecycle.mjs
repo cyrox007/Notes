@@ -2416,6 +2416,62 @@ try {
         assert.equal(workspaceSearch.status(),200);
         assert.ok((await workspaceSearch.text()).includes(workspaceTitle));
         console.log('Notes: межмодульное создание, ревизия и откат подтверждены');
+        const deleteUid = workspaceSaved[0].uid;
+        const deleteNote = uid => page.request.post(base+'/notes/'+uid+'/delete',{
+            headers,form:{csrf_token:noteCreationForm.form.csrf_token},maxRedirects:0});
+        const attachment = await page.request.post(base+'/notes/upload/'+deleteUid,{
+            headers,multipart:{csrf_token:noteCreationForm.form.csrf_token,
+                attachment:{name:'delete-probe.txt',mimeType:'text/plain',buffer:Buffer.from('Приватное вложение для проверки удаления')}}});
+        assert.equal(attachment.status(),200);
+        assert.equal((await attachment.json()).success,true);
+        const shared = await page.request.post(base+'/notes/share/'+deleteUid,{
+            headers,form:{csrf_token:noteCreationForm.form.csrf_token,access_type:'view',expires_in:'0'}});
+        assert.equal(shared.status(),200);
+        assert.equal((await shared.json()).success,true);
+        const deletionSnapshot = () => JSON.parse(sql(
+            '$q=$db->prepare("SELECT n.is_deleted,n.deleted_at,a.is_deleted AS attachment_deleted,a.deleted_at AS attachment_deleted_at,s.is_active AS share_active FROM `{$p}notes` n JOIN `{$p}note_attachments` a ON a.note_id=n.id JOIN `{$p}shared_notes` s ON s.note_id=n.id WHERE n.uid=?");'
+            + '$q->execute([$argv[1]]); echo json_encode($q->fetchAll(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',deleteUid));
+        const active = deletionSnapshot();
+        assert.equal(active.length,1);
+        assert.equal(Number(active[0].is_deleted),0);
+        assert.equal(Number(active[0].attachment_deleted),0);
+        assert.equal(Number(active[0].share_active),1);
+        const beforeDelete = snapshot();
+        await withRevisionFailure(async () => {
+            assert.equal((await deleteNote(deleteUid)).status(),500);
+            assert.deepEqual(deletionSnapshot(),active,'Откат заметки, вложения и ссылки');
+            assert.deepEqual(snapshot(),beforeDelete,'Откат ревизии удаления');
+        });
+        assert.equal((await deleteNote(deleteUid)).status(),302);
+        const deleted = deletionSnapshot();
+        assert.equal(deleted.length,1);
+        assert.equal(Number(deleted[0].is_deleted),1);
+        assert.ok(deleted[0].deleted_at);
+        assert.equal(Number(deleted[0].attachment_deleted),1);
+        assert.ok(deleted[0].attachment_deleted_at);
+        assert.equal(Number(deleted[0].share_active),0);
+        const afterDelete = snapshot();
+        assert.equal(Number(afterDelete.revision),Number(beforeDelete.revision)+1);
+        assert.deepEqual({...afterDelete,revision:beforeDelete.revision},beforeDelete);
+        assert.equal((await deleteNote(deleteUid)).status(),302);
+        assert.deepEqual(deletionSnapshot(),deleted);
+        assert.deepEqual(snapshot(),afterDelete);
+        const foreignUid = sql('$uid=bin2hex(random_bytes(16)); $q=$db->prepare("INSERT INTO `{$p}notes` (uid,user_id,notename,content,is_encrypted) SELECT ?,id,?,NULL,0 FROM `{$p}users` WHERE username=? AND id<>?"); $q->execute([$uid,"Foreign deletion probe",getenv("E2E_TARGET_USER"),(int)$argv[1]]); if ($q->rowCount()!==1) throw new RuntimeException("Нет второго пользователя"); echo $uid;',String(owner));
+        try {
+            const foreignSnapshot = () => JSON.parse(sql('$q=$db->prepare("SELECT user_id,is_deleted,deleted_at FROM `{$p}notes` WHERE uid=?"); $q->execute([$argv[1]]); echo json_encode($q->fetch(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',foreignUid));
+            const foreign = foreignSnapshot();
+            assert.notEqual(Number(foreign.user_id),owner);
+            assert.equal(Number(foreign.is_deleted),0);
+            assert.equal((await deleteNote(foreignUid)).status(),302);
+            assert.deepEqual(foreignSnapshot(),foreign);
+            assert.deepEqual(snapshot(),afterDelete);
+        } finally {
+            sql('$q=$db->prepare("DELETE FROM `{$p}notes` WHERE uid=? AND user_id<>?"); $q->execute([$argv[1],(int)$argv[2]]);',foreignUid,String(owner));
+        }
+        const deletedSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:workspaceTitle,module:'notes'}));
+        assert.equal(deletedSearch.status(),200);
+        assert.ok(!(await deletedSearch.text()).includes('/notes/'+deleteUid+'/edit'));
+        console.log('Notes: мягкое удаление, ревизия, повтор, чужой UID и откат подтверждены');
     }
     // Штатный редактор Notes отличает локальное сохранение от серверного.
     await enableFromEditor(editor.locator('[data-offline-select]'));
