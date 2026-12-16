@@ -2169,7 +2169,14 @@ PHPCLI;
         echo "Calendar: CLI повторное перестроение после создания, изменения, отмены и удаления подтверждено\n";
         $completeDraft(103);
         // Тот же оператор, поколение и хранилище, но отдельные Notes и Calendar.
-        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='notes'");
+        if ($notesLifecycle === null) {
+            $manifest = Core\ModuleManifest::fromFile($root . '/modules/notes/module.json', 'notes');
+            $indexDb->execute("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+                VALUES ('notes',:version,:hash,'enabled','enabled')",
+                [':version' => $manifest->version(), ':hash' => $manifest->integrityHash()]);
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='notes'");
+        }
         $notesGen = 102;
         $firstNote = 'notes-cli-first-13';
         $removedNote = 'notes-cli-removed-13';
@@ -2256,8 +2263,12 @@ PHPCLI;
         putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);
         $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
             [':state' => $lifecycleState]);
-        $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='notes'",
-            [':state' => $notesLifecycle]);
+        if ($notesLifecycle === null) {
+            $indexDb->execute("DELETE FROM module_lifecycle WHERE module_id='notes'");
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='notes'",
+                [':state' => $notesLifecycle]);
+        }
         $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
         if (is_dir($cliStorage)) {
             $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cliStorage, FilesystemIterator::SKIP_DOTS),
@@ -2271,7 +2282,31 @@ PHPCLI;
     }
     echo "Calendar: CLI публикации, повтор и отказ при устаревшем поколении/ACL подтверждены\n";
 
-    // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
+    // Реальное обезличивание, а не DELETE users: исходные данные остаются.
+    $indexDb->beginTransaction();
+    try {
+        foreach ([$lifecycleOwner => 'notes-purge-independent-13', $lifecycleOther => 'notes-purge-target-13'] as $owner => $uid) {
+            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $owner,
+                'notename' => 'Проверка обезличивания', 'content' => 'Закрытый текст']);
+            foreach ([7, 8] as $generation) {
+                checkUpgrade($noteSearch->saveSearchDraftPage($owner, $generation)['written'] === 1,
+                    'Не подготовлена проекция Notes для обезличивания');
+            }
+        }
+        $indexDb->endTransaction(true);
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    $notesPurgeSnapshot = static fn (int $owner): array => [
+        $noteState($owner), $noteProjection($owner, 7), $noteProjection($owner, 8),
+        Core\ORM::fromTable($indexDb, 'notes', 'n', 'n.uid', 'n.notename', 'n.content', 'n.is_deleted')
+            ->where('n.user_id', '=', $owner)->orderBy('n.id', 'ASC')->rows(),
+    ];
+    $notesOtherBeforePurge = $notesPurgeSnapshot($lifecycleOwner);
+    $notesTargetBeforePurge = $notesPurgeSnapshot($lifecycleOther);
+    checkUpgrade($notesTargetBeforePurge[0] !== null && count($notesTargetBeforePurge[1]) === 1
+        && count($notesTargetBeforePurge[2]) === 1 && count($notesTargetBeforePurge[3]) === 1,
+        'Не подготовлены данные Notes для обезличивания');
     $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
     $otherStateBeforePurge = $readRevision($lifecycleOwner);
     $purgeRows = $draft($lifecycleOther, 7);
@@ -2287,13 +2322,17 @@ PHPCLI;
         $retention = new App\Services\RetentionService($indexDb, $root);
         $raw->query('CREATE TRIGGER ' . chr(96) . $purgeTrigger . chr(96)
             . ' BEFORE DELETE ON ' . chr(96) . $prefix . 'workspace_search_metadata' . chr(96)
-            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='search purge rollback probe'");
+            . " FOR EACH ROW BEGIN IF OLD.module_id='notes' AND OLD.owner_user_id=" . (int) $lifecycleOther
+            . " THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='search purge rollback probe'; END IF; END");
         $purgeTriggerCreated = true;
         $failedPurge = $retention->purgeScheduledAccounts(1);
         checkUpgrade($failedPurge['accounts_failed'] === 1 && $failedPurge['accounts_purged'] === 0
             && $indexDb->fetchValue('SELECT anonymized_at FROM users WHERE id=:id', [':id' => $lifecycleOther]) === null
             && $readRevision($lifecycleOther) === $purgeState && $draft($lifecycleOther, 7) === $purgeRows,
             'Сбой удаления производных данных не откатил обезличивание и состояние индекса');
+        checkUpgrade($notesPurgeSnapshot($lifecycleOther) === $notesTargetBeforePurge
+            && $notesPurgeSnapshot($lifecycleOwner) === $notesOtherBeforePurge,
+            'Сбой удаления производных данных нарушил откат Notes');
         $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
         $purgeTriggerCreated = false;
         $purged = $retention->purgeScheduledAccounts(1);
@@ -2306,6 +2345,10 @@ PHPCLI;
         checkUpgrade($readRevision($lifecycleOwner) === $otherStateBeforePurge
             && $draft($lifecycleOwner, 9) === $otherRowsBeforePurge,
             'Обезличивание затронуло другого владельца');
+        $notesAfterPurge = [null, [], [], $notesTargetBeforePurge[3]];
+        checkUpgrade($notesPurgeSnapshot($lifecycleOther) === $notesAfterPurge
+            && $notesPurgeSnapshot($lifecycleOwner) === $notesOtherBeforePurge,
+            'Обезличивание не очистило только производные данные Notes');
         checkUpgrade($retention->purgeScheduledAccounts(1)['accounts_purged'] === 0,
             'Повтор обезличивания неидемпотентен');
         $indexDb->beginTransaction();
@@ -2318,6 +2361,34 @@ PHPCLI;
             $indexDb->endTransaction(false);
         }
         checkUpgrade($readRevision($lifecycleOther) === null, 'Отказ оставил новое состояние');
+        $indexDb->beginTransaction();
+        try {
+            foreach ([
+                fn () => Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOther, 'notes'),
+                fn () => $noteSearch->saveSearchDraftPage($lifecycleOther, 7),
+                fn () => $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOther, 8),
+                fn () => $noteSearch->advanceSearchMetadataDraft($lifecycleOther, 9, []),
+            ] as $denied) {
+                try {
+                    $denied();
+                    checkUpgrade(false, 'Писатель Notes восстановил данные обезличенного владельца');
+                } catch (DomainException $error) {
+                    checkUpgrade($error->getCode() === 403, 'Неверный отказ писателя Notes');
+                }
+            }
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        try {
+            $noteSearch->verifySearchMetadataDraftSnapshotWithRevision($lifecycleOther, 7);
+            checkUpgrade(false, 'Сверка Notes допущена после обезличивания');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403 && !$indexDb->inTransaction(), 'Неверный отказ сверки Notes');
+        }
+        checkUpgrade($notesPurgeSnapshot($lifecycleOther) === $notesAfterPurge
+            && $notesPurgeSnapshot($lifecycleOwner) === $notesOtherBeforePurge,
+            'Повтор или отказ восстановил поисковое состояние Notes');
+        echo "Notes: обезличивание, откат, изоляция и запрет восстановления подтверждены\n";
     } finally {
         if ($purgeTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
         putenv($previousPrivatePath === false ? 'PRIVATE_STORAGE_PATH' : 'PRIVATE_STORAGE_PATH=' . $previousPrivatePath);
