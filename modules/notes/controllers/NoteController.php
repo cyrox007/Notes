@@ -129,23 +129,32 @@ final class NoteController extends Controller
         }
 
         $now = date('Y-m-d H:i:s');
-        DatabaseManager::getInstance()->execute(
-            'INSERT INTO notes (
-                uid,user_id,notename,content,content_type,is_encrypted,
-                created_note,updated_note,is_deleted,deleted_at
-             ) VALUES (
-                :uid,:user_id,:notename,:content,"text",1,
-                :created_note,:updated_note,0,NULL
-             )',
-            [
-                ':uid' => $uid,
-                ':user_id' => (int) $user->id,
-                ':notename' => $name,
-                ':content' => $encrypted,
-                ':created_note' => $now,
-                ':updated_note' => $now,
-            ]
-        );
+        $db = DatabaseManager::getInstance();
+        $actor = (int) $user->id;
+        if (!$db->beginTransaction()) {
+            throw new RuntimeException('Не удалось начать создание заметки');
+        }
+        try {
+            WorkspaceSearchDraftStorage::lockState($db, $actor, 'notes');
+            if (ORM::insertRow($db, 'notes', [
+                'uid' => $uid,
+                'user_id' => $actor,
+                'notename' => $name,
+                'content' => $encrypted,
+                'content_type' => 'text',
+                'is_encrypted' => 1,
+                'created_note' => $now,
+                'updated_note' => $now,
+                'is_deleted' => 0,
+                'deleted_at' => null,
+            ]) !== 1) {
+                throw new RuntimeException('Не удалось создать заметку');
+            }
+            WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'notes');
+            $db->endTransaction();
+        } finally {
+            $db->endTransaction(false);
+        }
 
         Router::getInstance()->redirect('edit_page', 'name', ['uid' => $uid]);
     }

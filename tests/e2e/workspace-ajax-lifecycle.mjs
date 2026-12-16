@@ -2269,6 +2269,8 @@ try {
     await page.waitForFunction(()=>[...document.querySelectorAll('[data-offline-editor-status]')].some(node=>node.textContent.includes('Подтверждено сервером')));
     await clearVaultUI();
     await visit('notes');
+    const noteCreationForm = process.env.E2E_NOTE_REVISION_PROBE === '1'
+        ? await page.locator('form.notes__create').evaluate(form=>({url:form.action,form:Object.fromEntries(new FormData(form))})) : null;
     await page.locator('.notes__create input[name="notename"]').fill(`AJAX note ${stamp}`);
     await action(() => page.locator('.notes__create button[type="submit"]').click());
     const editor = page.locator('form.note__edit');
@@ -2348,6 +2350,37 @@ try {
         assert.equal(search.status(),200);
         assert.ok((await search.text()).includes(renamed),'Штатный поиск не увидел новый заголовок');
         console.log('Notes: штатное сохранение, ревизия, конфликт и откат подтверждены');
+        const creationTitle = 'Search create revision ' + stamp;
+        const creationBody = 'Закрытый текст новой заметки ' + stamp;
+        const createdRows = () => JSON.parse(sql(
+            '$q=$db->prepare("SELECT uid,content_type,is_encrypted,is_deleted,deleted_at,(content <> ?) AS encrypted FROM `{$p}notes` WHERE user_id=? AND notename=?");'
+            + '$q->execute([$argv[1],(int)$argv[2],$argv[3]]); echo json_encode($q->fetchAll(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',creationBody,String(owner),creationTitle));
+        const create = () => page.request.post(noteCreationForm.url,{form:{...noteCreationForm.form,notename:creationTitle,content:creationBody},maxRedirects:0});
+        assert.deepEqual(createdRows(),[]);
+        await withRevisionFailure(async () => {
+            const failure = await create();
+            assert.equal(failure.status(),500);
+            assert.deepEqual(createdRows(),[],'Неудачное создание не должно оставлять заметку');
+            assert.deepEqual(snapshot(),committed,'Неудачное создание не должно менять ревизию');
+        });
+        const created = await create();
+        assert.equal(created.status(),302);
+        const rows = createdRows();
+        assert.equal(rows.length,1);
+        assert.match(rows[0].uid,/^[a-f0-9]{32}$/);
+        assert.ok((created.headers().location || '').includes('/notes/'+rows[0].uid+'/edit'));
+        assert.equal(rows[0].content_type,'text');
+        assert.equal(Number(rows[0].is_encrypted),1);
+        assert.equal(Number(rows[0].encrypted),1);
+        assert.equal(Number(rows[0].is_deleted),0);
+        assert.equal(rows[0].deleted_at,null);
+        const afterCreate = snapshot();
+        assert.equal(Number(afterCreate.revision),Number(committed.revision)+1);
+        assert.deepEqual({...afterCreate,revision:committed.revision},committed);
+        const createdSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:creationTitle,module:'notes'}));
+        assert.equal(createdSearch.status(),200);
+        assert.ok((await createdSearch.text()).includes(creationTitle));
+        console.log('Notes: создание, ревизия, шифрование и откат подтверждены');
     }
     // Штатный редактор Notes отличает локальное сохранение от серверного.
     await enableFromEditor(editor.locator('[data-offline-select]'));
