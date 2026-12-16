@@ -8,6 +8,7 @@ use Core\DatabaseManager;
 use App\Services\RolePolicyService;
 use App\Services\PermissionService;
 use Core\MutationCommandStore;
+use Core\WorkspaceSearchDraftStorage;
 use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
@@ -91,6 +92,8 @@ final class TaskApiCreateService
         }
         if ($ownsTransaction) $this->db->beginTransaction();
         try {
+            // Барьер владельца берётся до квитанции и блокировки исходной задачи.
+            WorkspaceSearchDraftStorage::lockState($this->db, $owner, 'tasks');
             $receipt = $this->commands->acquire(
                 $this->db, ($ownsTransaction ? 'user:' : 'automation:user:') . $owner, $commandId, 'tasks',
                 $ownsTransaction ? 'task.api.create' : 'task.automation.create', 'task', 'new', $fingerprint
@@ -125,6 +128,7 @@ final class TaskApiCreateService
                     ':created' => $now, ':updated' => $now,
                 ]
             );
+            WorkspaceSearchDraftStorage::advanceRevision($this->db, $owner, 'tasks');
             $answer = ['success' => true, 'task_uid' => $uid, 'version' => 1, 'replayed' => false];
             $this->commands->complete(
                 $this->db, (int) $receipt['record']['id'], $receipt['token'],

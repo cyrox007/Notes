@@ -71,15 +71,17 @@ namespace {
         ensure(is_string($ddl), 'нет платформенного журнала');
         $db->execute(substr($ddl, strpos($ddl, 'CREATE TABLE')));
         $creator = new TaskApiCreateService($db);
+        $searchRevision = static fn (): int => (int) $db->fetchValue(
+            "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=11 AND module_id='tasks'");
         $created = $creator->create(11, 'task-create-command-001', ['title' => 'Новая задача', 'priority' => 'high']);
+        ensure($searchRevision() === 1, 'создание не повысило поисковую ревизию');
         $repeat = $creator->create(11, 'task-create-command-001', ['priority' => 'high', 'title' => 'Новая задача']);
+        ensure($searchRevision() === 1, 'повтор создания повысил поисковую ревизию');
         ensure(($created['success'] ?? false) && ($repeat['replayed'] ?? false), 'повтор создания не идемпотентен');
         ensure($created['task_uid'] === $repeat['task_uid'], 'повтор выдал второй UID');
         ensure((int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === 1, 'создалась вторая задача');
 
         $mutator = new TaskVersionMutationService($db);
-        $searchRevision = static fn (): int => (int) $db->fetchValue(
-            "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=11 AND module_id='tasks'");
         $initialSearchRevision = $searchRevision();
         $updated = $mutator->mutateOwned(11, $created['task_uid'], 1, 'task-update-command-001',
             'task.api.update', ['title' => 'Исправлено']);
@@ -192,6 +194,36 @@ namespace {
             $collision = true;
         }
         ensure($collision, 'один command_id принят для другого содержимого');
+        ensure($searchRevision() === $initialSearchRevision + 1, 'отклонённое создание изменило ревизию');
+
+        $beforeCreate = $searchRevision();
+        $beforeTaskCount = (int) $db->fetchValue('SELECT COUNT(*) FROM tasks');
+        $db->execute("CREATE TRIGGER reject_search_create_receipt BEFORE UPDATE ON mutation_commands FOR EACH ROW
+            BEGIN IF NEW.command_id='search-create-rollback-001' THEN SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT='search create rollback fixture'; END IF; END");
+        try {
+            $failed = false;
+            try {
+                $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
+            } catch (PDOException $error) {
+                $failed = str_contains($error->getMessage(), 'search create rollback fixture');
+            }
+            ensure($failed && !$db->inTransaction()
+                && $searchRevision() === $beforeCreate
+                && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $beforeTaskCount
+                && $db->fetchValue('SELECT id FROM mutation_commands WHERE command_id=:command',
+                    [':command' => 'search-create-rollback-001']) === null,
+                'отказ квитанции не откатил создание и поисковую ревизию');
+        } finally {
+            $db->execute('DROP TRIGGER IF EXISTS reject_search_create_receipt');
+        }
+        $retryCreate = $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
+        ensure(($retryCreate['success'] ?? false) && $searchRevision() === $beforeCreate + 1
+            && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $beforeTaskCount + 1,
+            'повтор после отката не создал ровно одну задачу и ревизию');
+        $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
+        ensure($searchRevision() === $beforeCreate + 1, 'повтор успешного создания повысил ревизию');
+        echo "Tasks: создание через API, поисковая ревизия, повтор и откат подтверждены\n";
 
         // Версионный путь изменения личной задачи: только изменение видимого заголовка.
         $searchTask = $creator->create(11, 'search-source-create-001', ['title' => 'Исходный заголовок']);
