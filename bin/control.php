@@ -105,6 +105,7 @@ function controlUsage(): void
     echo "  php bin/control.php search notes-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
     echo "  php bin/control.php search calendar-publish --owner=N --generation=N --yes [--json]\n";
+    echo "  php bin/control.php search notes-publish --owner=N --generation=N --yes [--json]\n";
     echo "  Публикует проверенное поколение завершённого черновика, не переключая рабочий поиск.\n";
 }
 
@@ -201,8 +202,8 @@ try {
         exit(0);
     }
 
-    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft'], true)) {
-        $module = $action === 'notes-draft' ? 'notes' : 'calendar';
+    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish'], true)) {
+        $module = str_starts_with($action, 'notes-') ? 'notes' : 'calendar';
         $label = $module === 'notes' ? 'Notes' : 'Calendar';
         $draftAction = $module . '-draft';
         $owner = filter_var(controlOptionValue($args, '--owner'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
@@ -214,8 +215,8 @@ try {
         if ($restart && $action !== $draftAction) {
             throw new InvalidArgumentException('--restart допустим только для команды перестроения');
         }
-        if ($action === 'calendar-publish' && !controlHasFlag($args, '--yes')) {
-            throw new RuntimeException('Для публикации поколения Calendar требуется явное подтверждение --yes');
+        if ($action !== $draftAction && !controlHasFlag($args, '--yes')) {
+            throw new RuntimeException('Для публикации поколения ' . $label . ' требуется явное подтверждение --yes');
         }
         CliRuntime::admitBackground($root, $json, false);
         $db = DatabaseManager::getInstance();
@@ -234,6 +235,7 @@ try {
             }
             $advance = fn (array $state, bool $restart): array => $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state, $restart);
             $verify = fn (): string => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation);
+            $publish = fn (): string => $calendar->publishSearchMetadataDraft($db, $owner, $generation);
         } else {
             $notes = $provider->capabilities()['workspace.search.notes'] ?? null;
             if (!$notes instanceof NotesCalendarLinkProvider) {
@@ -241,6 +243,7 @@ try {
             }
             $advance = fn (array $state, bool $restart): array => $notes->advanceSearchMetadataDraft($owner, $generation, $state, $restart);
             $verify = fn (): string => $notes->verifySearchMetadataDraftSnapshotWithRevision($owner, $generation)['status'];
+            $publish = fn (): string => $notes->publishSearchMetadataDraft($owner, $generation);
         }
         $connection = Config::$db_connection;
         $identity = hash('sha256', json_encode([
@@ -253,11 +256,11 @@ try {
         try {
             $checkpoint = new UpdateStepCheckpoint($storage->child($draftAction . '-' . $identity . '.json'), $identity);
             $state = $checkpoint->read();
-            if ($action === 'calendar-publish') {
+            if ($action !== $draftAction) {
                 // Контрольная точка подтверждает завершение прохода, но не свежесть данных.
                 // Публикация самостоятельно выполняет новую сверку и проверяет ревизию/ACL.
                 $status = $state === ['phase' => 'verify']
-                    ? $calendar->publishSearchMetadataDraft($db, $owner, $generation)
+                    ? $publish()
                     : 'not_ready';
                 $phase = $state['phase'] ?? 'init';
             } else {
@@ -295,7 +298,7 @@ try {
                 'too_large' => 'Размер черновика превышает безопасную границу сверки. Поиск не переключён.',
                 'published' => 'Проверенное поколение опубликовано. Поиск не переключён.',
                 'unchanged' => 'Это поколение уже опубликовано на текущей ревизии. Поиск не переключён.',
-                'not_ready' => 'Черновик не завершён. Повторяйте calendar-draft до сверки.',
+                'not_ready' => 'Черновик не завершён. Повторяйте ' . $draftAction . ' до сверки.',
                 'stale' => 'Ревизия изменилась во время публикации. Указатель не изменён.',
                 'no_state' => 'Нет состояния индекса владельца. Указатель не изменён.',
             } . PHP_EOL;

@@ -267,6 +267,7 @@ $newMigrations = [
     '20261214_automation_calendar_tasks.sql',
     '20261214_automation_operation_reasons.sql',
     '20261215_workspace_search_notes_draft.sql',
+    '20261216_workspace_search_notes_publication.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -301,6 +302,7 @@ $automationExecutionSchema = 'database/migrations/20261214_automation_execution_
 $automationScenarioSchema = 'database/migrations/20261214_automation_calendar_tasks.sql';
 $automationReasonsSchema = 'database/migrations/20261214_automation_operation_reasons.sql';
 $searchNotesSchema = 'database/migrations/20261215_workspace_search_notes_draft.sql';
+$searchNotesPublicationSchema = 'database/migrations/20261216_workspace_search_notes_publication.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchStateSchema, $targetSchemas, true)
@@ -310,7 +312,8 @@ checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($automationScenarioSchema, $targetSchemas, true)
     && in_array($automationReasonsSchema, $targetSchemas, true)
     && in_array($searchNotesSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($searchNotesPublicationSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema, $searchNotesPublicationSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
@@ -1026,12 +1029,18 @@ try {
             && (int) $noteState($lifecycleOwner)['revision'] === 3
             && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeNotes,
             'Изменение Notes усекло заголовок, затронуло другое поколение или Calendar');
-        try {
-            Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')
-                ->updateMatchingRows(['published_generation' => 21, 'published_revision' => 3]);
-            checkUpgrade(false, 'Схема допустила публикацию Notes');
-        } catch (PDOException) {
-            // До завершения всех писателей публикация запрещена самой схемой.
+        foreach ([
+            ['published_generation' => 21, 'published_revision' => null],
+            ['published_generation' => null, 'published_revision' => 3],
+            ['published_generation' => 0, 'published_revision' => 3],
+            ['published_generation' => 21, 'published_revision' => 4],
+        ] as $invalid) {
+            try {
+                Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')->updateMatchingRows($invalid);
+                checkUpgrade(false, 'Схема допустила некорректный указатель Notes');
+            } catch (PDOException) {
+                // Общий CHECK сохраняет атомарность и не допускает будущую ревизию.
+            }
         }
         foreach (['workspace_search_generation_state', 'workspace_search_metadata'] as $table) {
             try {
@@ -2207,8 +2216,11 @@ PHPCLI;
             checkUpgrade(false, 'Черновик CLI Notes не завершился в тестовом окне');
         };
         checkUpgrade($notesCli(false, false) === [1, 'fail']
-            && $calendarCli('notes-publish', $notesGen) === [1, 'fail']
-            && $noteState($cliOwner) === $noteBefore, 'CLI Notes обошёл лицензию или разрешил публикацию');
+            && $calendarCli('notes-publish', $notesGen, false) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen, true, false) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen, true, true, true) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen) === [4, 'not_ready']
+            && $noteState($cliOwner) === $noteBefore, 'CLI Notes обошёл лицензию, подтверждение или готовность');
         checkUpgrade($notesCli() === [0, 'continue'], 'CLI Notes не инициализировал черновик');
         $checkpoints = glob($cliStorage . '/notes-draft-*.json');
         checkUpgrade(is_array($checkpoints) && count($checkpoints) === 1, 'Нет отдельной контрольной точки Notes');
@@ -2241,7 +2253,8 @@ PHPCLI;
             $indexDb->endTransaction(false);
         }
         $changed = $noteState($cliOwner);
-        checkUpgrade($notesCli() === [4, 'different'] && $notesCli(true) === [0, 'continue']
+        checkUpgrade($calendarCli('notes-publish', $notesGen) === [4, 'different']
+            && $noteState($cliOwner) === $changed && $notesCli() === [4, 'different'] && $notesCli(true) === [0, 'continue']
             && $noteProjection($cliOwner, $notesGen) === $verifiedRows && $noteState($cliOwner) === $changed,
             'Сверка пропустила изменение источника или перезапуск изменил строки');
         $completeNotes();
@@ -2255,12 +2268,95 @@ PHPCLI;
         checkUpgrade($readRevision($cliOwner) === $calendarBefore && $draft($cliOwner, $notesGen) === $calendarRows,
             'Перестроение Notes затронуло Calendar');
         echo "Notes: CLI перестроение, потеря курсора, повтор и перезапуск подтверждены\n";
+        // Повторно проверяем снимок и барьер публикации на настоящей БД.
+        $notePublisher = new Modules\Notes\NotesCalendarLinkProvider($indexDb, $entitlements);
+        $entitlements->allowed = true;
+        $entitlements->before = static function () use ($revisionDb, $cliOwner): void {
+            $revisionDb->beginTransaction();
+            try {
+                Core\WorkspaceSearchDraftStorage::advanceRevision($revisionDb, $cliOwner, 'notes');
+                $revisionDb->endTransaction(true);
+            } finally {
+                $revisionDb->endTransaction(false);
+            }
+        };
+        checkUpgrade($notePublisher->publishSearchMetadataDraft($cliOwner, $notesGen) === 'stale'
+            && $noteState($cliOwner)['published_generation'] === null && !$indexDb->inTransaction(),
+            'Публикация Notes приняла изменившуюся ревизию');
+        $notesState = $noteState($cliOwner);
+        $entitlements->before = static function () use ($revisionDb, $cliOwner): void {
+            $revisionDb->execute("UPDATE users SET is_active=0, account_status='inactive' WHERE id=:id", [':id' => $cliOwner]);
+        };
+        try {
+            $notePublisher->publishSearchMetadataDraft($cliOwner, $notesGen);
+            checkUpgrade(false, 'Публикация Notes обошла деактивацию после снимка');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ публикации Notes');
+        } finally {
+            $indexDb->execute("UPDATE users SET is_active=1, account_status='active' WHERE id=:id", [':id' => $cliOwner]);
+        }
+        $raw->query('CREATE TRIGGER ' . chr(96) . $publicationTrigger . chr(96)
+            . ' BEFORE UPDATE ON ' . chr(96) . $prefix . 'workspace_search_generation_state' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes publication rollback probe'");
+        try {
+            try {
+                $notePublisher->publishSearchMetadataDraft($cliOwner, $notesGen);
+                checkUpgrade(false, 'Не получен отказ БД при публикации Notes');
+            } catch (PDOException $error) {
+                checkUpgrade((string) $error->getCode() === '45000', 'Не подтверждён контролируемый отказ Notes');
+            }
+            checkUpgrade($noteState($cliOwner) === $notesState && !$indexDb->inTransaction(),
+                'Отказ публикации Notes изменил состояние');
+        } finally {
+            $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
+        }
+        $liveBefore = $noteSearch->searchCandidateIds($cliOwner, 'Изменена', 50);
+        $rowsBeforePublish = $noteProjection($cliOwner, $notesGen);
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='notes'");
+        try {
+            checkUpgrade($calendarCli('notes-publish', $notesGen) === [1, 'fail']
+                && $noteState($cliOwner) === $notesState, 'CLI опубликовал отключённый Notes');
+        } finally {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='notes'");
+        }
+        checkUpgrade($calendarCli('notes-publish', $notesGen, true, false) === [1, 'fail']
+            && $noteState($cliOwner) === $notesState, 'CLI опубликовал Notes без лицензии');
+        checkUpgrade($calendarCli('notes-publish', $notesGen) === [0, 'published']
+            && $calendarCli('notes-publish', $notesGen) === [0, 'unchanged'], 'Публикация Notes или повтор не сработали');
+        $notesPublished = $noteState($cliOwner);
+        checkUpgrade((int) $notesPublished['published_generation'] === $notesGen
+            && (int) $notesPublished['published_revision'] === (int) $notesState['revision']
+            && $notesPublished['revision'] === $notesState['revision']
+            && $noteProjection($cliOwner, $notesGen) === $rowsBeforePublish
+            && $readRevision($cliOwner) === $calendarBefore && $draft($cliOwner, $notesGen) === $calendarRows
+            && $liveBefore === [$firstNote] && $noteSearch->searchCandidateIds($cliOwner, 'Изменена', 50) === $liveBefore,
+            'Публикация Notes изменила ревизию, строки, Calendar или штатный поиск');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'notes', true);
+            $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'После публикации', ':uid' => $firstNote]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $notesState = $noteState($cliOwner);
+        checkUpgrade((int) $notesState['revision'] === (int) $notesPublished['revision'] + 1
+            && $notesState['published_revision'] === $notesPublished['published_revision']
+            && $calendarCli('notes-publish', $notesGen) === [4, 'different']
+            && $notesCli(true) === [1, 'fail'] && $noteState($cliOwner) === $notesState
+            && $noteProjection($cliOwner, $notesGen) === $rowsBeforePublish
+            && $noteSearch->searchCandidateIds($cliOwner, 'После публикации', 50) === [$firstNote]
+            && $noteSearch->searchCandidateIds($cliOwner, 'Изменена', 50) === [],
+            'Устаревшее опубликованное поколение Notes изменено или повлияло на прямой поиск');
+        echo "Notes: операторская публикация, повтор, откат и устаревание подтверждены\n";
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
             && $calendarCli('calendar-draft', 103, true, true, true) === [1, 'fail']
             && $readRevision($cliOwner) === $cliRevoked, 'CLI опубликовал после отзыва роли владельца');
-        checkUpgrade($notesCli() === [1, 'fail'] && $notesCli(true) === [1, 'fail']
+        checkUpgrade($calendarCli('notes-publish', $notesGen) === [1, 'fail']
+            && $notesCli() === [1, 'fail'] && $notesCli(true) === [1, 'fail']
             && $noteState($cliOwner) === $notesState, 'CLI Notes продолжил работу после отзыва права');
     } finally {
         putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);

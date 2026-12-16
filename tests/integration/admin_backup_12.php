@@ -60,16 +60,19 @@ $db->query("CREATE TABLE {$calendarState} (owner_user_id INT NOT NULL, module_id
     PRIMARY KEY(owner_user_id,module_id)) ENGINE=InnoDB");
 $db->query("INSERT INTO {$calendarSource} VALUES(1,'Исходное событие')");
 $db->query("INSERT INTO {$calendarProjection} VALUES(1,'Исходное событие')");
-$db->query("INSERT INTO {$calendarState} VALUES(1,'calendar',5,7,5),(2,'calendar',3,NULL,NULL)");
+$db->query("INSERT INTO {$calendarState} VALUES(1,'calendar',5,7,5),(2,'calendar',3,NULL,NULL),(1,'notes',8,9,7)");
 $assertCalendarRestore = static function (string $title, int $revision) use ($db, $calendarSource, $calendarProjection, $calendarState): void {
     $rows = $db->query("SELECT owner_user_id,revision,published_generation,published_revision FROM {$calendarState}
-        ORDER BY owner_user_id")->fetch_all(MYSQLI_ASSOC);
-    if (count($rows) !== 2 || (int) $rows[0]['revision'] !== $revision || (int) $rows[1]['revision'] !== 3
+        WHERE module_id='calendar' ORDER BY owner_user_id")->fetch_all(MYSQLI_ASSOC);
+    $notes = $db->query("SELECT revision,published_generation,published_revision FROM {$calendarState}
+        WHERE owner_user_id=1 AND module_id='notes'")->fetch_assoc();
+    if (!$notes || (int) $notes['revision'] !== 8 || $notes['published_generation'] !== null || $notes['published_revision'] !== null
+        || count($rows) !== 2 || (int) $rows[0]['revision'] !== $revision || (int) $rows[1]['revision'] !== 3
         || $rows[0]['published_generation'] !== null || $rows[0]['published_revision'] !== null
         || $rows[1]['published_generation'] !== null || $rows[1]['published_revision'] !== null
         || $db->query("SELECT title FROM {$calendarSource} WHERE id=1")->fetch_row()[0] !== $title
         || $db->query("SELECT title FROM {$calendarProjection} WHERE id=1")->fetch_row()[0] !== 'Исходное событие') {
-        throw new RuntimeException('Восстановление сохранило разрешение на индекс или изменило исходные/производные данные Calendar');
+        throw new RuntimeException('Восстановление сохранило указатель Calendar/Notes или изменило исходные/производные данные');
     }
 };
 
@@ -125,7 +128,7 @@ try {
 
     $db->query("UPDATE {$quoted} SET value_text='изменённое состояние' WHERE id=1");
     $db->query("UPDATE {$calendarSource} SET title='Изменённое событие' WHERE id=1");
-    $db->query("UPDATE {$calendarState} SET revision=6 WHERE owner_user_id=1");
+    $db->query("UPDATE {$calendarState} SET revision=6 WHERE owner_user_id=1 AND module_id='calendar'");
     file_put_contents($private . '/user-data/document.txt', 'Изменённое вложение');
     file_put_contents($private . '/user-data/extra.txt', 'Лишний файл');
     file_put_contents($legacyDirectory . '/avatar.jpg', 'изменённый старый аватар');

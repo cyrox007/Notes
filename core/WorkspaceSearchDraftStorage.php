@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Core;
 
+use App\Services\LicenseModuleEntitlementService;
 use App\Services\PermissionService;
 use DomainException;
 use InvalidArgumentException;
@@ -54,6 +55,57 @@ final class WorkspaceSearchDraftStorage
         // Снимок мог пережить отзыв права: не выдаём даже статус сверки.
         $permissions->requirePermission($actor, $module . '.use');
         return ['status' => $status, 'revision' => $status === 'matched' ? $revision : null];
+    }
+
+    /** Публикация повторно сверяет источник; ревизия извне не принимается. */
+    public static function publishDraft(DatabaseManager $db, int $actor, string $module, int $generation,
+        callable $verify, ?ModuleEntitlementResolver $entitlements = null): string
+    {
+        $label = self::moduleLabel($module);
+        $verified = self::verifySnapshotWithRevision($db, $actor, $module, $generation, $verify);
+        if ($verified['status'] !== 'matched') {
+            return $verified['status'];
+        }
+        if ($verified['revision'] === null) {
+            return 'no_state';
+        }
+        $manifest = ModuleManifest::fromFile(dirname(__DIR__) . '/modules/' . $module . '/module.json', $module);
+        $resolver = $entitlements ?? new LicenseModuleEntitlementService();
+        $requireEntitlement = static function () use ($resolver, $manifest, $label): void {
+            if (!$resolver->decision($manifest)['entitled']) {
+                throw new DomainException($label . ' не разрешён лицензией', 403);
+            }
+        };
+        $requireEntitlement();
+        if (!$db->beginTransaction()) {
+            throw new \RuntimeException('Не удалось начать публикацию ' . $label);
+        }
+        try {
+            $state = self::lockState($db, $actor, $module, requireIndexAccess: true);
+            if ($state === null || (string) $state['revision'] !== (string) $verified['revision']) {
+                return 'stale';
+            }
+            $lifecycle = ORM::fromTable($db, 'module_lifecycle', 'm', 'm.effective_state')
+                ->where('m.module_id', '=', $module)->firstRowForUpdate();
+            if (($lifecycle['effective_state'] ?? null) !== 'enabled') {
+                throw new DomainException($label . ' не включён', 403);
+            }
+            $requireEntitlement();
+            if ((string) $state['published_generation'] === (string) $generation
+                && (string) $state['published_revision'] === (string) $verified['revision']) {
+                return 'unchanged';
+            }
+            if (self::revisionRow($db, $actor, $module)->where('s.revision', '=', $verified['revision'])
+                ->updateMatchingRows(['published_generation' => $generation, 'published_revision' => $verified['revision']]) !== 1) {
+                throw new \RuntimeException('Не удалось опубликовать поколение ' . $label);
+            }
+            $db->endTransaction(true);
+            return 'published';
+        } finally {
+            if ($db->inTransaction()) {
+                $db->endTransaction(false);
+            }
+        }
     }
 
     /** Один транзакционный шаг общего перестроения; сверка полного снимка выполняется отдельно. */

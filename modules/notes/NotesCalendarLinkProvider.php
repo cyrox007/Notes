@@ -8,6 +8,7 @@ require_once dirname(__DIR__, 2) . '/core/WorkspaceSearchDraftStorage.php';
 
 use App\Services\PermissionService;
 use Core\DatabaseManager;
+use Core\ModuleEntitlementResolver;
 use Core\ORM;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use Core\WorkspaceSearchProvider;
@@ -17,7 +18,7 @@ use InvalidArgumentException;
 
 final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
-    public function __construct(private ?DatabaseManager $db = null)
+    public function __construct(private ?DatabaseManager $db = null, private ?ModuleEntitlementResolver $searchEntitlements = null)
     {
     }
 
@@ -206,6 +207,13 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         $db = $this->database();
         return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'notes', $generation,
             fn (): string => $this->verifySearchDraftPages($actor, $generation));
+    }
+
+    /** Явная операторская публикация, не переключающая штатный поиск. */
+    public function publishSearchMetadataDraft(int $actor, int $generation): string
+    {
+        return WorkspaceSearchDraftStorage::publishDraft($this->database(), $actor, 'notes', $generation,
+            fn (): string => $this->verifySearchDraftPages($actor, $generation), $this->searchEntitlements);
     }
 
     private function verifySearchDraftPages(int $actor, int $generation): string

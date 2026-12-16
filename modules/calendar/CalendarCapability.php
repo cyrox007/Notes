@@ -8,11 +8,9 @@ require_once dirname(__DIR__, 2) . '/core/CalendarAutomationSourceProvider.php';
 require_once dirname(__DIR__, 2) . '/core/WorkspaceSearchDraftStorage.php';
 
 use App\Services\PermissionService;
-use App\Services\LicenseModuleEntitlementService;
 use Core\DatabaseManager;
 use Core\CalendarAutomationSourceProvider;
 use Core\ModuleEntitlementResolver;
-use Core\ModuleManifest;
 use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
@@ -445,54 +443,8 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function publishSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation): string
     {
-        $verified = $this->verifySearchMetadataDraftSnapshotWithRevision($db, $actor, $generation);
-        if ($verified['status'] !== 'matched') {
-            return $verified['status'];
-        }
-        if ($verified['revision'] === null) {
-            return 'no_state';
-        }
-        $this->requireSearchPublicationEntitlement();
-        if (!$db->beginTransaction()) {
-            throw new \RuntimeException('Не удалось начать публикацию Calendar');
-        }
-        try {
-            $state = $this->lockSearchState($db, $actor, requireIndexAccess: true);
-            if ($state === null || (string) $state['revision'] !== (string) $verified['revision']) {
-                return 'stale';
-            }
-            $module = ORM::fromTable($db, 'module_lifecycle', 'm', 'm.effective_state')
-                ->where('m.module_id', '=', 'calendar')->firstRowForUpdate();
-            if (($module['effective_state'] ?? null) !== 'enabled') {
-                throw new DomainException('Calendar не включён', 403);
-            }
-            $this->requireSearchPublicationEntitlement();
-            if ((string) $state['published_generation'] === (string) $generation
-                && (string) $state['published_revision'] === (string) $verified['revision']) {
-                return 'unchanged';
-            }
-            $updated = $this->searchRevisionRow($db, $actor)
-                ->where('s.revision', '=', $verified['revision'])
-                ->updateMatchingRows(['published_generation' => $generation, 'published_revision' => $verified['revision']]);
-            if ($updated !== 1) {
-                throw new \RuntimeException('Не удалось опубликовать поколение Calendar');
-            }
-            $db->endTransaction(true);
-            return 'published';
-        } finally {
-            if ($db->inTransaction()) {
-                $db->endTransaction(false);
-            }
-        }
-    }
-
-    private function requireSearchPublicationEntitlement(): void
-    {
-        $manifest = ModuleManifest::fromFile(__DIR__ . '/module.json', 'calendar');
-        $resolver = $this->searchEntitlements ?? new LicenseModuleEntitlementService();
-        if (!$resolver->decision($manifest)['entitled']) {
-            throw new DomainException('Calendar не разрешён лицензией', 403);
-        }
+        return WorkspaceSearchDraftStorage::publishDraft($db, $actor, 'calendar', $generation,
+            fn (): string => $this->verifySearchSnapshotPages($db, $actor, $generation), $this->searchEntitlements);
     }
 
     /** @return array{array<string,array{string,string}>,array<string,array{string,string}>} */
