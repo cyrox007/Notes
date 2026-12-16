@@ -2281,6 +2281,7 @@ try {
     await editor.getByRole('button', { name: 'Сохранить текст', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
+    let noteRevisionProbe = null;
     if (process.env.E2E_NOTE_REVISION_PROBE === '1') {
         assert.equal(process.env.CI, 'true');
         assert.equal(process.env.DBHOST, '127.0.0.1');
@@ -2327,16 +2328,22 @@ try {
         const trigger = 'note_revision_rollback_' + stamp;
         const owner = Number(committed.user_id);
         assert.ok(Number.isSafeInteger(owner) && owner > 0);
-        sql('$db->exec("CREATE TRIGGER `".$argv[1]."` BEFORE UPDATE ON `{$p}workspace_search_generation_state` FOR EACH ROW BEGIN IF NEW.owner_user_id=".(int)$argv[2]." AND NEW.module_id=\'notes\' THEN SIGNAL SQLSTATE \'45000\' SET MESSAGE_TEXT=\'note revision rollback probe\'; END IF; END");',trigger,String(owner));
-        try {
+        const withRevisionFailure = async (operation) => {
+            sql('$db->exec("CREATE TRIGGER `".$argv[1]."` BEFORE UPDATE ON `{$p}workspace_search_generation_state` FOR EACH ROW BEGIN IF NEW.owner_user_id=".(int)$argv[2]." AND NEW.module_id=\'notes\' THEN SIGNAL SQLSTATE \'45000\' SET MESSAGE_TEXT=\'note revision rollback probe\'; END IF; END");',trigger,String(owner));
+            try {
+                await operation();
+            } finally {
+                sql('$db->exec("DROP TRIGGER `".$argv[1]."`");',trigger);
+            }
+        };
+        await withRevisionFailure(async () => {
             const form = await editor.evaluate(form=>Object.fromEntries(new FormData(form)));
             const failure = await page.request.post(noteUrl,{headers,form:{...form,notename:'Не должно сохраниться',content:'Не должно сохраниться'}});
             assert.equal(failure.status(),500);
             assert.equal((await failure.json()).success,false);
             assert.deepEqual(snapshot(),committed,'Откат должен восстановить источник и ревизию');
-        } finally {
-            sql('$db->exec("DROP TRIGGER `".$argv[1]."`");',trigger);
-        }
+        });
+        noteRevisionProbe = {snapshot, sql, withRevisionFailure};
         const search = await page.request.get(base+'/search/?'+new URLSearchParams({q:renamed,module:'notes'}));
         assert.equal(search.status(),200);
         assert.ok((await search.text()).includes(renamed),'Штатный поиск не увидел новый заголовок');
@@ -2461,6 +2468,65 @@ try {
         await closeVault();
         console.log('Offline sync and UI: session, CSRF, explicit merge, local editors, offline save, lock and key rotation OK.');
     } finally { await page.evaluate(()=>wspace.offlineVault.clear()); }
+    if (noteRevisionProbe) {
+        const {snapshot, sql, withRevisionFailure} = noteRevisionProbe;
+        const before = snapshot();
+        const get = await page.request.get(offlineNoteUrl,{headers:offlineHeaders});
+        assert.equal(get.status(),200);
+        const initial = (await get.json()).current;
+        assert.deepEqual(snapshot(),before,'Чтение не изменяет ревизию');
+        const command = (suffix,revision,changes) => ({schema_version:1,module:'notes',entity_type:'note',
+            uid:offlineNoteUid,command_id:'offline:search-revision:'+stamp+':'+suffix,revision,changes});
+        const send = async (data,status) => {
+            const response = await page.request.post(offlineNoteUrl,{headers:offlineHeaders,data});
+            assert.equal(response.status(),status);
+            return await response.json();
+        };
+        const rename = command('rename',initial.revision,{notename:'Offline search revision '+stamp});
+        const applied = await send(rename,200);
+        const renamed = snapshot();
+        assert.equal(applied.current.notename,rename.changes.notename);
+        assert.equal(applied.applied_revision,applied.current.revision);
+        assert.equal(renamed.notename,rename.changes.notename);
+        assert.equal(Number(renamed.revision),Number(before.revision)+1);
+        assert.equal(renamed.published_generation,null);
+        assert.equal(renamed.published_revision,null);
+        assert.equal(renamed.calendar_revision,before.calendar_revision);
+        const replay = await send(rename,200);
+        assert.equal(replay.replayed,true);
+        assert.equal(replay.applied_revision,applied.applied_revision);
+        assert.deepEqual(snapshot(),renamed);
+        const stale = command('conflict',initial.revision,{notename:'Устаревший заголовок'});
+        assert.equal((await send(stale,409)).code,'version_conflict');
+        assert.equal((await send(stale,409)).replayed,true);
+        assert.deepEqual(snapshot(),renamed);
+        const body = await send(command('body',applied.applied_revision,{content:'Автономная правка текста '+stamp}),200);
+        const bodyOnly = snapshot();
+        assert.equal(bodyOnly.revision,renamed.revision);
+        assert.notEqual(bodyOnly.note_digest,renamed.note_digest);
+        const retry = command('retry',body.applied_revision,{notename:'Offline retry '+stamp});
+        const receiptCount = () => Number(sql('$q=$db->prepare("SELECT COUNT(*) FROM `{$p}mutation_commands` WHERE actor_key=? AND command_id=?"); $q->execute([$argv[1],$argv[2]]); echo $q->fetchColumn();','user:'+before.user_id,retry.command_id));
+        await withRevisionFailure(async () => {
+            assert.equal((await send(retry,500)).code,'temporary_failure');
+            assert.deepEqual(snapshot(),bodyOnly,'Откат автономного источника и ревизии');
+            assert.equal(receiptCount(),0,'Квитанция должна откатиться вместе с заметкой');
+        });
+        const retried = await send(retry,200);
+        const committed = snapshot();
+        assert.equal(retried.current.notename,retry.changes.notename);
+        assert.equal(committed.notename,retry.changes.notename);
+        assert.equal(Number(committed.revision),Number(bodyOnly.revision)+1);
+        assert.equal(receiptCount(),1);
+        assert.equal((await send(retry,200)).replayed,true);
+        assert.deepEqual(snapshot(),committed);
+        assert.equal(committed.calendar_revision,before.calendar_revision);
+        assert.equal(committed.published_generation,null);
+        assert.equal(committed.published_revision,null);
+        const search = await page.request.get(base+'/search/?'+new URLSearchParams({q:retry.changes.notename,module:'notes'}));
+        assert.equal(search.status(),200);
+        assert.ok((await search.text()).includes(retry.changes.notename));
+        console.log('Notes: автономная ревизия, повтор, конфликт и откат квитанции подтверждены');
+    }
     await visit('calendar');
     await page.locator('[data-calendar-create]').click();
     const calendarEditor = page.locator('[data-calendar-editor]');

@@ -290,12 +290,14 @@ final class NoteController extends Controller
             if (isset($changes['notename'])) $changes['notename'] = $this->noteName($changes['notename']);
             if (isset($changes['content'])) $this->assertContentLength($changes['content']);
             return (new OfflineAccess($db))->run($request, 'notes', $uid,
-                fn (int $actor): array => $this->applyOfflineNote($db, $actor, $uid, $command, $changes));
+                fn (int $actor): array => $this->applyOfflineNote($db, $actor, $uid, $command, $changes), exclusiveAccount: true);
         });
     }
 
     private function applyOfflineNote(DatabaseManager $db, int $actor, string $uid, array $command, array $changes): array
     {
+        // Барьер поисковой проекции берётся до блокировки исходной заметки.
+        WorkspaceSearchDraftStorage::lockState($db, $actor, 'notes');
         $query = $this->offlineNoteQuery($db, $actor, $uid);
         $note = $this->admittedOfflineNote($db, $query, $uid);
         $current = $this->offlineSnapshotOf($note);
@@ -314,6 +316,9 @@ final class NoteController extends Controller
             $content = $changes['content'] ?? $current['content'];
             $updated = $this->textUpdateFields($name, $content, $uid);
             if ($query->updateMatchingRows($updated) !== 1) throw new RuntimeException('Не удалось обновить заметку');
+            if ($name !== $current['notename']) {
+                WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'notes');
+            }
             $current = $this->offlineSnapshotOf(array_replace($note, $updated));
             $result = ['success' => true, 'code' => 'applied', 'applied_revision' => $current['revision']];
         }
