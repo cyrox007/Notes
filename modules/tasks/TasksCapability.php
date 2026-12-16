@@ -10,6 +10,8 @@ require_once dirname(__DIR__, 2) . '/core/SharedTaskAutomationProvider.php';
 use App\Services\PermissionService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
+use Core\ORM;
+use Core\WorkspaceSearchDraftStorage;
 use Core\AccountDeactivationGuard;
 use Core\ProfileContentProvider;
 use Core\WorkspaceTaskCreator;
@@ -20,6 +22,7 @@ use App\Services\Tasks\TaskVersionMutationService;
 use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
+use RuntimeException;
 
 final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCreator, AccountDeactivationGuard, PersonalTaskAutomationProvider, SharedTaskAutomationProvider
 {
@@ -201,45 +204,58 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
             }
         }
 
-        $limit = (int) (new RolePolicyService($db))->effectiveValue($userId, 'tasks', 'max_personal_tasks');
-        if ($limit > 0) {
-            $count = (int) $db->fetchValue(
-                'SELECT COUNT(*) FROM tasks WHERE user_id = :user_id AND is_deleted = 0',
-                [':user_id' => $userId]
-            );
-            if ($count >= $limit) {
-                throw new DomainException('Достигнут лимит личных задач для вашей роли', 403);
+        $ownsTransaction = !$db->inTransaction();
+        if ($ownsTransaction && !$db->beginTransaction()) {
+            throw new RuntimeException('Не удалось начать создание задачи');
+        }
+        try {
+            // Внешний владелец транзакции отвечает за её фиксацию или откат.
+            WorkspaceSearchDraftStorage::lockState($db, $userId, 'tasks', requireIndexAccess: true);
+            $limit = (int) (new RolePolicyService($db))->effectiveValue($userId, 'tasks', 'max_personal_tasks');
+            if ($limit > 0) {
+                $count = (int) $db->fetchValue(
+                    'SELECT COUNT(*) FROM tasks WHERE user_id = :user_id AND is_deleted = 0',
+                    [':user_id' => $userId]
+                );
+                if ($count >= $limit) {
+                    throw new DomainException('Достигнут лимит личных задач для вашей роли', 403);
+                }
+            }
+
+            $uid = bin2hex(random_bytes(16));
+            $now = date('Y-m-d H:i:s');
+            if (ORM::insertRow($db, 'tasks', [
+                'uid' => $uid,
+                'user_id' => $userId,
+                'title' => $title,
+                'description' => $description === '' ? null : $description,
+                'status' => 'pending',
+                'priority' => $priority,
+                'due_date' => $normalizedDueDate,
+                'completed_at' => null,
+                'is_deleted' => 0,
+                'deleted_at' => null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]) !== 1) {
+                throw new RuntimeException('Не удалось создать задачу');
+            }
+            WorkspaceSearchDraftStorage::advanceRevision($db, $userId, 'tasks');
+            if ($ownsTransaction) {
+                $db->endTransaction();
+            }
+
+            return [
+                'uid' => $uid,
+                'title' => $title,
+                'priority' => $priority,
+                'due_date' => $normalizedDueDate,
+            ];
+        } finally {
+            if ($ownsTransaction) {
+                $db->endTransaction(false);
             }
         }
-
-        $uid = bin2hex(random_bytes(16));
-        $now = date('Y-m-d H:i:s');
-        $db->execute(
-            'INSERT INTO tasks (
-                uid,user_id,title,description,status,priority,due_date,completed_at,
-                is_deleted,deleted_at,created_at,updated_at
-             ) VALUES (
-                :uid,:user_id,:title,:description,"pending",:priority,:due_date,NULL,
-                0,NULL,:created_at,:updated_at
-             )',
-            [
-                ':uid' => $uid,
-                ':user_id' => $userId,
-                ':title' => $title,
-                ':description' => $description === '' ? null : $description,
-                ':priority' => $priority,
-                ':due_date' => $normalizedDueDate,
-                ':created_at' => $now,
-                ':updated_at' => $now,
-            ]
-        );
-
-        return [
-            'uid' => $uid,
-            'title' => $title,
-            'priority' => $priority,
-            'due_date' => $normalizedDueDate,
-        ];
     }
 
     public function assertAutomationTarget(DatabaseManager $db, int $actor, string $uid, int $version, bool $lock = true): void

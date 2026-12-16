@@ -41,6 +41,7 @@ namespace {
     require_once dirname(__DIR__, 2) . '/modules/tasks/services/TaskApiCreateService.php';
     require_once dirname(__DIR__, 2) . '/modules/tasks/services/TaskVersionMutationService.php';
     require_once dirname(__DIR__, 2) . '/modules/tasks/controllers/TaskController.php';
+    require_once dirname(__DIR__, 2) . '/modules/tasks/TasksCapability.php';
 
     use App\Services\Tasks\TaskVersionMutationService;
     use Core\DatabaseManager;
@@ -71,6 +72,16 @@ namespace {
             account_status VARCHAR(24) NOT NULL DEFAULT 'active', anonymized_at DATETIME NULL
         ) ENGINE=InnoDB");
         $db->execute('INSERT INTO users (id) VALUES (11),(12)');
+        $db->execute('CREATE TABLE roles (id INT PRIMARY KEY, code VARCHAR(64) NOT NULL UNIQUE) ENGINE=InnoDB');
+        $db->execute('CREATE TABLE permissions (id INT PRIMARY KEY, code VARCHAR(96) NOT NULL UNIQUE) ENGINE=InnoDB');
+        $db->execute('CREATE TABLE user_roles (user_id INT NOT NULL, role_id INT NOT NULL,
+            PRIMARY KEY (user_id,role_id)) ENGINE=InnoDB');
+        $db->execute('CREATE TABLE role_permissions (role_id INT NOT NULL, permission_id INT NOT NULL,
+            PRIMARY KEY (role_id,permission_id)) ENGINE=InnoDB');
+        $db->execute("INSERT INTO roles VALUES (1,'user')");
+        $db->execute("INSERT INTO permissions VALUES (1,'tasks.use')");
+        $db->execute('INSERT INTO user_roles VALUES (11,1)');
+        $db->execute('INSERT INTO role_permissions VALUES (1,1)');
         $db->execute("CREATE TABLE workspace_search_generation_state (
             owner_user_id INT NOT NULL, module_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
             revision BIGINT UNSIGNED NOT NULL DEFAULT 0, published_generation BIGINT UNSIGNED NULL,
@@ -324,12 +335,71 @@ namespace {
             $instance->setValue(null, null);
         }
         echo "Tasks: веб-создание, сохранение формы, поисковая ревизия и откат подтверждены\n";
+        // Межмодульный контракт: настоящий поставщик, ACL и БД без HTTP-двойников.
+        $workspaceCreator = new \Modules\Tasks\TasksCapability($db);
+        $workspaceBefore = $searchRevision();
+        $workspaceCount = (int) $db->fetchValue('SELECT COUNT(*) FROM tasks');
+        $sourceDescription = "Описание\nИсточник: сообщение Messenger";
+        $workspaceTask = $workspaceCreator->createWorkspaceTask(
+            11, '  Задача   из сообщения  ', $sourceDescription, 'HIGH', '2026-12-16T12:00');
+        $workspaceRow = $db->fetchOne('SELECT * FROM tasks WHERE uid=:uid', [':uid' => $workspaceTask['uid']]);
+        ensure($workspaceRow !== null && (int) $workspaceRow['user_id'] === 11
+            && $workspaceTask === ['uid' => $workspaceRow['uid'], 'title' => 'Задача из сообщения',
+                'priority' => 'high', 'due_date' => '2026-12-16 12:00:00']
+            && $workspaceRow['title'] === $workspaceTask['title'] && $workspaceRow['description'] === $sourceDescription
+            && $workspaceRow['status'] === 'pending' && $workspaceRow['priority'] === 'high'
+            && $workspaceRow['due_date'] === $workspaceTask['due_date'] && $workspaceRow['completed_at'] === null
+            && (int) $workspaceRow['is_deleted'] === 0 && !$db->inTransaction()
+            && $searchRevision() === $workspaceBefore + 1,
+            'межмодульное создание изменило контракт или не сохранило ревизию');
+        try {
+            $workspaceCreator->createWorkspaceTask(12, 'Без права', '');
+            ensure(false, 'межмодульное создание обошло ACL');
+        } catch (DomainException $error) {
+            ensure($error->getCode() === 403, 'неверный отказ ACL');
+        }
+        $db->beginTransaction();
+        try {
+            $externalTask = $workspaceCreator->createWorkspaceTask(11, 'Внешняя транзакция', '');
+            ensure($db->inTransaction() && $searchRevision() === $workspaceBefore + 2
+                && $db->fetchValue('SELECT id FROM tasks WHERE uid=:uid', [':uid' => $externalTask['uid']]) !== null,
+                'поставщик завершил внешнюю транзакцию или не повысил ревизию');
+        } finally {
+            $db->endTransaction(false);
+        }
+        ensure($searchRevision() === $workspaceBefore + 1
+            && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $workspaceCount + 1,
+            'откат внешней транзакции оставил задачу или ревизию');
+
+        $workspaceLimit = $searchRevision();
+        $db->execute('ALTER TABLE workspace_search_generation_state ADD CONSTRAINT reject_workspace_revision
+            CHECK (revision <= ' . $workspaceLimit . ')');
+        try {
+            $failed = false;
+            try {
+                $workspaceCreator->createWorkspaceTask(11, 'Откатываемая межмодульная задача', '');
+            } catch (PDOException $error) {
+                $failed = (int) ($error->errorInfo[1] ?? 0) === 3819
+                    && str_contains($error->getMessage(), 'reject_workspace_revision');
+            }
+            ensure($failed && !$db->inTransaction() && $searchRevision() === $workspaceLimit
+                && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $workspaceCount + 1,
+                'отказ ревизии не откатил межмодульное создание');
+        } finally {
+            $db->execute('ALTER TABLE workspace_search_generation_state DROP CHECK reject_workspace_revision');
+        }
+        echo "Tasks: межмодульное создание, ACL, внешняя транзакция и откат ревизии подтверждены\n";
+
         echo "Tasks: версионная запись, поисковая ревизия, повтор, архив, восстановление и откат подтверждены\n";
         echo "Tasks API: создание, статусы, версии, даты завершения, повтор, архив и владельцы проверены\n";
     } finally {
         $db->execute('DROP TABLE IF EXISTS mutation_commands');
         $db->execute('DROP TABLE IF EXISTS tasks');
         $db->execute('DROP TABLE IF EXISTS workspace_search_generation_state');
+        $db->execute('DROP TABLE IF EXISTS role_permissions');
+        $db->execute('DROP TABLE IF EXISTS user_roles');
+        $db->execute('DROP TABLE IF EXISTS permissions');
+        $db->execute('DROP TABLE IF EXISTS roles');
         $db->execute('DROP TABLE IF EXISTS users');
     }
 }
