@@ -157,6 +157,29 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             fn () => $this->readSearchDraftPage($actor, $after, $limit, $through), 'title');
     }
 
+    /**
+     * Сверка непубличного поколения Tasks с текущими разрешёнными задачами.
+     * @return array{written:int,removed:int,unchanged:int,next:?string}
+     */
+    public function reconcileSearchMetadataDraftPage(int $actor, int $generation, ?string $after = null): array
+    {
+        $db = $this->database();
+        return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'tasks', $generation,
+            fn (string $uid): string => WorkspaceSearchDraftStorage::writeMetadata(
+                $db, $actor, 'tasks', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
+    }
+
+    private function searchDraftTitle(int $actor, string $uid): ?string
+    {
+        if (!self::isFocusedUid($uid)) {
+            return null;
+        }
+        $row = $this->searchMetadata($actor, 't.uid', 't.title')
+            ->where('t.uid', '=', $uid)->firstRowForUpdate();
+        // В проекции UID сравнивается побайтно, независимо от collation источника.
+        return $row !== null && $row['uid'] === $uid ? $row['title'] : null;
+    }
+
     private function searchMetadata(int $actor, string ...$columns): ORM
     {
         return ORM::fromTable($this->database(), 'tasks', 't', ...$columns)

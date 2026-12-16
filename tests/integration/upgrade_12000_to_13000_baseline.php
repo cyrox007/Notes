@@ -1681,6 +1681,77 @@ try {
                 $taskUid => ['uid' => $taskUid, 'title' => 'Проверка ACL задачи',
                     'href' => Core\RouteTemplate::normalize('/tasks') . '?task=' . $taskUid],
             ], 'Tasks не ограничил выдачу владельцем и разрешёнными метаданными');
+        // Обратный проход: 60 строк; курсор первой страницы тоже удаляется.
+        $physicalTaskUid = '00000000000040008000000000001356';
+        $alphaTaskUid = 'abcdefabcdefabcdefabcdefabcdefab';
+        foreach ([$physicalTaskUid, $alphaTaskUid] as $uid) {
+            Core\ORM::insertRow($indexDb, 'tasks', ['uid' => $uid, 'user_id' => $lifecycleOwner,
+                'title' => 'Задача для сверки', 'description' => 'Закрытое описание']);
+        }
+        $taskSource = static fn (string $uid): Core\ORM => Core\ORM::fromTable($indexDb, 'tasks', 't')
+            ->where('t.user_id', '=', $lifecycleOwner)->where('t.uid', '=', $uid);
+        $taskSource($archivedTaskUid)->updateMatchingRows(['archived_at' => null]);
+        $taskSource($deletedTaskUid)->updateMatchingRows(['is_deleted' => 0]);
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOwner, 33)['written'] === 6,
+            'Не подготовлены шесть строк обратного прохода Tasks');
+        $taskSource($archivedTaskUid)->updateMatchingRows(['archived_at' => '2026-01-01 00:00:00']);
+        $taskSource($deletedTaskUid)->updateMatchingRows(['is_deleted' => 1]);
+        $taskSource($physicalTaskUid)->deleteMatchingRows();
+        $newTaskTitle = 'Актуальный заголовок после сверки';
+        $taskSource($nextTaskUid)->updateMatchingRows(['title' => $newTaskTitle]);
+        $orphanTask = static fn (int $i): string => sprintf('f%031x', $i);
+        $staleTaskUids = [$otherTaskUid, strtoupper($alphaTaskUid)];
+        for ($i = 1; $i <= 52; $i++) {
+            $staleTaskUids[] = $orphanTask($i);
+        }
+        foreach ($staleTaskUids as $uid) {
+            Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
+                'owner_user_id' => $lifecycleOwner, 'module_id' => 'tasks', 'generation' => 33,
+                'resource_uid' => $uid, 'title' => 'Устаревший заголовок',
+                'source_fingerprint' => str_repeat('0', 32),
+            ]);
+        }
+        $taskSourceSnapshot = static fn (): array => $indexDb->fetchAll(
+            'SELECT id,uid,user_id,title,description,is_deleted,archived_at FROM tasks WHERE user_id IN (:owner,:other) ORDER BY id',
+            [':owner' => $lifecycleOwner, ':other' => $lifecycleOther]);
+        $sourceBeforeSweep = $taskSourceSnapshot();
+        $ownerBeforeSweep = $taskProjection($lifecycleOwner, 31);
+        $otherBeforeTaskSweep = $taskProjection($lifecycleOther, 31);
+        $otherTaskState = $taskState($lifecycleOther);
+        $taskRevisionBeforeSweep = (int) $taskState($lifecycleOwner)['revision'];
+        $taskSweep = $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33);
+        checkUpgrade($taskSweep === ['written' => 1, 'removed' => 47, 'unchanged' => 2, 'next' => $orphanTask(42)]
+            && count($taskProjection($lifecycleOwner, 33)) === 13,
+            'Сверка Tasks нарушила размер страницы или потеряла курсор удалённого UID');
+        checkUpgrade($taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33, $taskSweep['next'])
+                === ['written' => 0, 'removed' => 10, 'unchanged' => 0, 'next' => null]
+            && $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33)
+                === ['written' => 0, 'removed' => 0, 'unchanged' => 3, 'next' => null]
+            && $taskProjection($lifecycleOwner, 33) === [
+                ['resource_uid' => $taskUid, 'title' => 'Проверка ACL задачи',
+                    'source_fingerprint' => hash('sha256', $taskUid . ':Проверка ACL задачи', true)],
+                ['resource_uid' => $nextTaskUid, 'title' => $newTaskTitle,
+                    'source_fingerprint' => hash('sha256', $nextTaskUid . ':' . $newTaskTitle, true)],
+                ['resource_uid' => $alphaTaskUid, 'title' => 'Задача для сверки',
+                    'source_fingerprint' => hash('sha256', $alphaTaskUid . ':Задача для сверки', true)],
+            ]
+            && (int) $taskState($lifecycleOwner)['revision'] === $taskRevisionBeforeSweep + 2
+            && $taskState($lifecycleOwner)['published_generation'] === null
+            && $taskState($lifecycleOwner)['published_revision'] === null
+            && $taskState($lifecycleOther) === $otherTaskState
+            && $taskProjection($lifecycleOwner, 31) === $ownerBeforeSweep
+            && $taskProjection($lifecycleOwner, 32) === $ownTasks
+            && $taskProjection($lifecycleOther, 31) === $otherBeforeTaskSweep
+            && $otherStates() === $beforeTaskWrite && $taskSourceSnapshot() === $sourceBeforeSweep,
+            'Обратный проход Tasks изменил источник, соседние поколения, права или ревизию при повторе');
+        foreach ([str_repeat('a', 129), 'не ASCII'] as $badTaskCursor) {
+            try {
+                $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33, $badTaskCursor);
+                checkUpgrade(false, 'Сверка Tasks приняла некорректный курсор');
+            } catch (InvalidArgumentException) {
+                // Проверяем ширину и кодировку ключа проекции.
+            }
+        }
         checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
             ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
             'Не выполнен отзыв ролей владельца задачи');
@@ -1689,6 +1760,7 @@ try {
             fn () => $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
             fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
             fn () => $taskSearch->saveSearchDraftPage($lifecycleOwner, 31),
+            fn () => $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33),
         ] as $denied) {
             try {
                 $denied();
@@ -1724,11 +1796,16 @@ try {
         $taskRevoked = $revokeTaskGrant() === 1;
         checkUpgrade($taskRevoked && $taskPermissions->hasPermission($lifecycleOwner, 'tasks.use'),
             'Не воспроизведён прежний снимок Tasks');
-        try {
-            $taskSearch->readSearchDraftPage($lifecycleOwner);
-            checkUpgrade(false, 'Источник Tasks использовал право из прежнего снимка');
-        } catch (DomainException $error) {
-            checkUpgrade($error->getCode() === 403, 'Неверный отказ источника Tasks');
+        foreach ([
+            fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
+            fn () => $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33),
+        ] as $operation) {
+            try {
+                $operation();
+                checkUpgrade(false, 'Черновик Tasks использовал право из прежнего снимка');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ черновика Tasks');
+            }
         }
     } finally {
         $indexDb->endTransaction(false);
@@ -1742,7 +1819,8 @@ try {
         checkUpgrade($taskSearch->readSearchDraftPage($lifecycleOwner) === []
             && $taskState($lifecycleOwner) === null && $taskState($lifecycleOther) === null
             && $taskProjection($lifecycleOwner, 31) === [] && $taskProjection($lifecycleOther, 31) === []
-            && $taskProjection($lifecycleOwner, 32) === [], 'Откат оставил тестовые задачи или черновик');
+            && $taskProjection($lifecycleOwner, 32) === [] && $taskProjection($lifecycleOwner, 33) === [],
+            'Откат оставил тестовые задачи или черновик');
         $noteAclDb->beginTransaction();
         try {
             $revokeTaskGrant();
@@ -1755,14 +1833,20 @@ try {
     } finally {
         $indexDb->endTransaction(false);
     }
-    try {
-        $taskSearch->readSearchDraftPage($lifecycleOwner);
-        checkUpgrade(false, 'Источник Tasks допустил чтение без транзакции');
-    } catch (LogicException $error) {
-        checkUpgrade(!$indexDb->inTransaction(), 'Отказ источника Tasks оставил транзакцию');
+    foreach ([
+        fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
+        fn () => $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33),
+    ] as $operation) {
+        try {
+            $operation();
+            checkUpgrade(false, 'Черновик Tasks допустил чтение без транзакции');
+        } catch (LogicException $error) {
+            checkUpgrade(!$indexDb->inTransaction(), 'Отказ черновика Tasks оставил транзакцию');
+        }
     }
     echo "Tasks: источник черновика, текущая ACL и блокировка отзыва подтверждены\n";
     echo "Tasks: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
+    echo "Tasks: обратный проход, удаление, курсор и повтор подтверждены\n";
 
     // Files: недоступный предок должен скрыть даже сохранившуюся активную запись файла.
     require_once $root . '/modules/files/services/FileShareService.php';
