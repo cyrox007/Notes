@@ -1207,6 +1207,101 @@ try {
     echo "Notes: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
     echo "Notes: обратный проход, удаление, курсор и повтор подтверждены\n";
 
+    // Полная сверка открывает собственный read-only snapshot, поэтому фикстура фиксируется отдельно.
+    $verifyGeneration = 31;
+    $verifyUid = static fn (int $i): string => $i === 501 ? '913425674' : sprintf('%s-note-verify-%04d', $i % 2 ? 'Z' : 'a', $i);
+    $verifyTitle = 'Заголовок %_ Case';
+    $verifyResult = static fn (int $generation = 31): array => $noteSearch->verifySearchMetadataDraftSnapshotWithRevision($lifecycleOwner, $generation);
+    $different = ['status' => 'different', 'revision' => null];
+    checkUpgrade($verifyResult() === ['status' => 'matched', 'revision' => null], 'Пустая сверка Notes создала состояние');
+    $indexDb->beginTransaction();
+    try {
+        Core\WorkspaceSearchDraftStorage::lockDraftGeneration($indexDb, $lifecycleOwner, 'notes', $verifyGeneration);
+        Core\WorkspaceSearchDraftStorage::lockDraftGeneration($indexDb, $lifecycleOther, 'notes', $verifyGeneration);
+        for ($i = 1; $i <= 501; $i++) {
+            $uid = $verifyUid($i);
+            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $lifecycleOwner, 'notename' => $verifyTitle]);
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, $uid, $verifyTitle);
+        }
+        Core\ORM::insertRow($indexDb, 'notes', ['uid' => 'notes-verify-deleted-13', 'user_id' => $lifecycleOwner,
+            'notename' => 'Удалённая', 'is_deleted' => 1]);
+        Core\ORM::insertRow($indexDb, 'notes', ['uid' => 'notes-verify-other-13', 'user_id' => $lifecycleOther, 'notename' => 'Чужая']);
+        Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOther, 'notes', $verifyGeneration, 'notes-verify-other-13', 'Чужая');
+        Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOther, 'notes');
+        Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOwner, 'notes');
+        $indexDb->endTransaction(true);
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    try {
+        $stateBeforeVerify = $noteState($lifecycleOwner);
+        $otherBeforeVerify = $noteState($lifecycleOther);
+        $projectionBeforeVerify = $noteProjection($lifecycleOwner, $verifyGeneration);
+        $calendarBeforeVerify = Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow();
+        $matched = ['status' => 'matched', 'revision' => (int) $stateBeforeVerify['revision']];
+        checkUpgrade($verifyResult() === $matched && $verifyResult() === $matched && !$indexDb->inTransaction()
+            && $noteSearch->verifySearchMetadataDraftSnapshotWithRevision($lifecycleOther, $verifyGeneration)
+                === ['status' => 'matched', 'revision' => (int) $otherBeforeVerify['revision']],
+            'Сверка Notes пропустила страницу, смешала владельцев или оставила транзакцию');
+        checkUpgrade($verifyResult(32) === $different, 'Сверка Notes приняла пустое поколение');
+        $lastUid = $verifyUid(501);
+        $params = [':owner' => $lifecycleOwner, ':gen' => $verifyGeneration, ':uid' => $lastUid];
+        $where = " WHERE owner_user_id=:owner AND module_id='notes' AND generation=:gen AND resource_uid=:uid";
+        $indexDb->execute('UPDATE workspace_search_metadata SET source_fingerprint=:fp' . $where,
+            $params + [':fp' => str_repeat('x', 32)]);
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила повреждённый отпечаток на последней странице');
+        $indexDb->execute('UPDATE workspace_search_metadata SET source_fingerprint=:fp' . $where,
+            $params + [':fp' => Core\WorkspaceSearchDraftStorage::fingerprint($lastUid, $verifyTitle)]);
+        $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'заголовок %_ case', ':uid' => $lastUid]);
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила изменение регистра заголовка');
+        $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => $verifyTitle, ':uid' => $lastUid]);
+        $indexDb->execute('UPDATE workspace_search_metadata SET resource_uid=:replacement' . $where,
+            $params + [':replacement' => 'notes-verify-extra-13']);
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes приняла лишнюю строку вместо пропущенной');
+        $indexDb->execute('DELETE FROM workspace_search_metadata' . $where, array_replace($params, [':uid' => 'notes-verify-extra-13']));
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила отсутствующий UID');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockDraftGeneration($indexDb, $lifecycleOwner, 'notes', $verifyGeneration);
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, $lastUid, $verifyTitle);
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, 'notes-verify-extra-13', 'Лишняя');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила лишний UID');
+        $indexDb->execute('DELETE FROM workspace_search_metadata' . $where, array_replace($params, [':uid' => 'notes-verify-extra-13']));
+        // 501 * 40 строк, превышение лимита только в черновике, без больших полей источника.
+        $batches = implode(' UNION ALL ', array_map(static fn (int $i): string => 'SELECT ' . $i . ' AS batch_id', range(1, 40)));
+        $indexDb->execute("INSERT INTO workspace_search_metadata (owner_user_id,module_id,generation,resource_uid,title,source_fingerprint)
+            SELECT n.user_id,'notes',32,CONCAT('limit-',b.batch_id,'-',n.id),'fixture',UNHEX(SHA2('fixture',256))
+            FROM notes n CROSS JOIN (" . $batches . ') b WHERE n.user_id=:owner AND n.is_deleted=0', [':owner' => $lifecycleOwner]);
+        checkUpgrade($verifyResult(32) === ['status' => 'too_large', 'revision' => null], 'Сверка Notes обошла верхний предел');
+        checkUpgrade($verifyResult() === $matched && $noteState($lifecycleOwner) === $stateBeforeVerify
+            && $noteState($lifecycleOther) === $otherBeforeVerify && $noteProjection($lifecycleOwner, $verifyGeneration) === $projectionBeforeVerify
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeVerify,
+            'Сверка Notes изменила состояние или поколение');
+        $indexDb->beginTransaction();
+        try {
+            try {
+                $verifyResult();
+                checkUpgrade(false, 'Сверка Notes допустила вложенный снимок');
+            } catch (LogicException) {
+                checkUpgrade($indexDb->inTransaction(), 'Сверка Notes закрыла чужую транзакцию');
+            }
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+    } finally {
+        foreach (['workspace_search_metadata', 'workspace_search_generation_state', 'notes'] as $table) {
+            $ownerColumn = $table === 'notes' ? 'user_id' : 'owner_user_id';
+            $moduleFilter = $table === 'notes' ? '' : " AND module_id='notes'";
+            $indexDb->execute('DELETE FROM ' . $table . ' WHERE ' . $ownerColumn . ' IN (:owner,:other)' . $moduleFilter,
+                [':owner' => $lifecycleOwner, ':other' => $lifecycleOther]);
+        }
+    }
+    echo "Notes: полная сверка поколения, предел, отпечатки и изоляция подтверждены\n";
+
     // Источник черновика Notes должен отказать даже при прежнем снимке RBAC.
     $noteAclPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
     $noteAclPdo->exec('SET SESSION innodb_lock_wait_timeout = 1');

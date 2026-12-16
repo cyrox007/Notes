@@ -28,8 +28,8 @@ use Modules\Calendar\Services\CalendarReminderScheduler;
 final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider, CalendarAutomationSourceProvider
 {
     private const SEARCH_SEED_WINDOW = 50;
-    private const SEARCH_VERIFY_LIMIT = 500;
-    private const SEARCH_VERIFY_SNAPSHOT_LIMIT = 20_000;
+    private const SEARCH_VERIFY_LIMIT = WorkspaceSearchDraftStorage::VERIFY_PAGE_LIMIT;
+    private const SEARCH_VERIFY_SNAPSHOT_LIMIT = WorkspaceSearchDraftStorage::VERIFY_SNAPSHOT_LIMIT;
 
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
@@ -462,48 +462,30 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function verifySearchMetadataDraftSnapshotWithRevision(DatabaseManager $db, int $actor, int $generation): array
     {
-        if ($generation < 1) {
-            throw new InvalidArgumentException('Некорректное поколение проекции событий');
-        }
-        if (!$db->beginReadSnapshot()) {
-            throw new \RuntimeException('Не удалось открыть снимок черновика Calendar');
-        }
-        try {
-            $this->requireAccess($actor, $db);
-            $state = $this->searchRevisionRow($db, $actor)->firstRow();
-            $revision = null;
-            if ($state !== null) {
-                $revision = filter_var($state['revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
-                if ($revision === false) {
-                    throw new \RuntimeException('Некорректная ревизия Calendar');
-                }
+        return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'calendar', $generation,
+            fn (): string => $this->verifySearchSnapshotPages($db, $actor, $generation));
+    }
+
+    private function verifySearchSnapshotPages(DatabaseManager $db, int $actor, int $generation): string
+    {
+        $after = '';
+        $total = 0;
+        do {
+            $limit = min(self::SEARCH_VERIFY_LIMIT, self::SEARCH_VERIFY_SNAPSHOT_LIMIT - $total + 1);
+            [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, $limit, $after);
+            if ($total + max(count($active), count($indexed)) > self::SEARCH_VERIFY_SNAPSHOT_LIMIT) {
+                return 'too_large';
             }
-            $result = ['status' => 'matched', 'revision' => $revision];
-            $after = '';
-            $total = 0;
-            do {
-                $limit = min(self::SEARCH_VERIFY_LIMIT, self::SEARCH_VERIFY_SNAPSHOT_LIMIT - $total + 1);
-                [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, $limit, $after);
-                if ($total + max(count($active), count($indexed)) > self::SEARCH_VERIFY_SNAPSHOT_LIMIT) {
-                    $result = ['status' => 'too_large', 'revision' => null];
-                    break;
-                }
-                if ($active !== $indexed || count(array_filter(array_keys($active), self::isEventUid(...))) !== count($active)) {
-                    $result = ['status' => 'different', 'revision' => null];
-                    break;
-                }
-                $count = count($active);
-                $total += $count;
-                if ($count === $limit) {
-                    $after = array_key_last($active);
-                }
-            } while ($count === $limit);
-        } finally {
-            $db->endTransaction(false);
-        }
-        // Снимок согласован по данным, но мог пережить отзыв права. Не выдаём даже статус сверки.
-        $this->requireAccess($actor, $db);
-        return $result;
+            if ($active !== $indexed || count(array_filter(array_keys($active), self::isEventUid(...))) !== count($active)) {
+                return 'different';
+            }
+            $count = count($active);
+            $total += $count;
+            if ($count === $limit) {
+                $after = array_key_last($active);
+            }
+        } while ($count === $limit);
+        return 'matched';
     }
 
     /**

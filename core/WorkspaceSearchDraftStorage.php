@@ -20,6 +20,42 @@ final class WorkspaceSearchDraftStorage
         };
     }
 
+    public const VERIFY_PAGE_LIMIT = 500;
+    public const VERIFY_SNAPSHOT_LIMIT = 20_000;
+
+    /** Сверка и ревизия читаются одним снимком; после него право проверяется повторно.
+     * @param callable():('matched'|'different'|'too_large') $verify
+     * @return array{status:string,revision:?int}
+     */
+    public static function verifySnapshotWithRevision(DatabaseManager $db, int $actor, string $module, int $generation, callable $verify): array
+    {
+        $label = self::moduleLabel($module);
+        if ($generation < 1) {
+            throw new InvalidArgumentException('Некорректное поколение проекции ' . $label);
+        }
+        if (!$db->beginReadSnapshot()) {
+            throw new \RuntimeException('Не удалось открыть снимок черновика ' . $label);
+        }
+        $permissions = new PermissionService($db);
+        try {
+            $permissions->requirePermission($actor, $module . '.use');
+            $state = self::revisionRow($db, $actor, $module)->firstRow();
+            $revision = null;
+            if ($state !== null) {
+                $revision = filter_var($state['revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+                if ($revision === false) {
+                    throw new \RuntimeException('Некорректная ревизия ' . $label);
+                }
+            }
+            $status = $verify();
+        } finally {
+            $db->endTransaction(false);
+        }
+        // Снимок мог пережить отзыв права: не выдаём даже статус сверки.
+        $permissions->requirePermission($actor, $module . '.use');
+        return ['status' => $status, 'revision' => $status === 'matched' ? $revision : null];
+    }
+
     /** Барьер владельца и ревизии до любых блокировок источника. */
     public static function lockRevision(DatabaseManager $db, int $actor, string $module, bool $requireIndexAccess = false): int
     {
