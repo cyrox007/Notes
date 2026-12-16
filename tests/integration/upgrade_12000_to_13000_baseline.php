@@ -1391,9 +1391,16 @@ try {
         $noteProbe = new ReflectionMethod(Modules\Notes\NotesCalendarLinkProvider::class, 'indexedSearchCandidates');
         checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null,
             'Неопубликованные Notes использованы в поиске');
-        Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')->updateMatchingRows([
-            'published_generation' => $verifyGeneration, 'published_revision' => $stateBeforeVerify['revision'],
-        ]);
+        checkUpgrade($indexDb->beginTransaction(), 'Не открыта транзакция публикации фикстуры Notes');
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'notes', true);
+            checkUpgrade(Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')->updateMatchingRows([
+                'published_generation' => $verifyGeneration, 'published_revision' => $stateBeforeVerify['revision'],
+            ]) === 1, 'Не установлен указатель фикстуры Notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
         $publishedNotes = $noteState($lifecycleOwner);
         foreach (['Узкий', 'узкий', 'Граница', 'Case', '%_', '%', '_', 'несуществующий маркер'] as $term) {
             foreach ([1, 50] as $limit) {
