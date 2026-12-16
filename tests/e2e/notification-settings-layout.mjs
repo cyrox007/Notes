@@ -72,6 +72,27 @@ async function checkMobileTables(page) {
     });
 }
 try {
+    // Мобильная экономия места в заголовке не скрывает действия PWA в настройках устройства.
+    for (const width of [320, 390, 1280]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 } });
+        await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>${readFileSync('assets/css/notification-center.css', 'utf8')}</style>
+          <header class="workspace-notification-center__header">
+            <button class="workspace-notification-center__text-action">Прочитать всё</button>
+          </header>
+          <section data-push-devices>
+            <button class="workspace-notification-center__text-action">Включить Push</button>
+            <button class="workspace-notification-center__text-action" hidden>Установить Notes</button>
+          </section>`);
+        const push = page.getByRole('button', { name: 'Включить Push', exact: true });
+        const install = page.locator('[data-push-devices] button').last();
+        assert.equal(await push.isVisible(), true, `Push action unavailable at ${width}px`);
+        assert.equal(await install.isVisible(), false, 'Install stays hidden before the browser offers it');
+        await install.evaluate(button => { button.hidden = false; });
+        assert.equal(await install.isVisible(), true, `Install action unavailable at ${width}px`);
+        assert.equal(await page.getByRole('button', { name: 'Прочитать всё' }).isVisible(), width > 620);
+        await page.close();
+    }
     for (const theme of ['light', 'dark']) for (const [width, columns, panels] of [[1440, 3, 2], [1024, 2, 1], [390, 1, 1]]) {
         const page = await browser.newPage({ viewport: { width, height: 900 } });
         const errors = [];
