@@ -1091,6 +1091,68 @@ try {
             && $noteProjection($lifecycleOther, 21) === $otherBeforeSweep
             && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeNotes,
             'Обратный проход Notes пропустил хвост, нарушил изоляцию или изменил ревизию при повторе');
+        // Физическая очистка не меняет уже исключённый из поиска источник.
+        require_once $root . '/core/ModuleRetentionCleanup.php';
+        require_once $root . '/core/RetentionFileCleanup.php';
+        require_once $root . '/core/RetentionCleanupContext.php';
+        require_once $root . '/modules/notes/services/NotesRetentionService.php';
+        $retentionRoot = sys_get_temp_dir() . '/notes-search-retention-' . bin2hex(random_bytes(8));
+        checkUpgrade(mkdir($retentionRoot, 0700), 'Не создано изолированное хранилище очистки Notes');
+        $attachmentPath = $retentionRoot . '/attachment.txt';
+        try {
+            checkUpgrade(file_put_contents($attachmentPath, 'fixture') === 7, 'Не создано вложение Notes');
+            $oldDate = '1999-01-01 00:00:00';
+            $cutoff = '2000-01-01 00:00:00';
+            $noteSource($deletedNoteUid)->updateMatchingRows(['deleted_at' => $oldDate]);
+            $deletedId = (int) $indexDb->fetchValue('SELECT id FROM notes WHERE uid=:uid', [':uid' => $deletedNoteUid]);
+            Core\ORM::insertRow($indexDb, 'note_attachments', ['note_id' => $deletedId,
+                'file_uid' => bin2hex(random_bytes(16)), 'file_name' => 'attachment.txt', 'file_path' => $attachmentPath,
+                'file_type' => 'document', 'mime_type' => 'text/plain', 'file_size' => 7,
+                'is_deleted' => 1, 'deleted_at' => '2001-01-01 00:00:00']);
+            Core\ORM::insertRow($indexDb, 'shared_notes', ['note_id' => $deletedId, 'owner_id' => $lifecycleOwner,
+                'share_token' => bin2hex(random_bytes(32)), 'access_type' => 'view', 'is_active' => 0]);
+            Core\ORM::insertRow($indexDb, 'note_history', ['note_id' => $deletedId,
+                'user_id' => $lifecycleOwner, 'action' => 'delete']);
+            $context = new Core\RetentionCleanupContext($indexDb, new Core\RetentionFileCleanup($root, $retentionRoot));
+            $cleanup = new Modules\Notes\NotesRetentionService();
+            $searchSnapshot = static fn (): array => [
+                $noteSearch->readSearchDraftPage($lifecycleOwner), $noteSearch->readSearchDraftPage($lifecycleOther),
+                $noteState($lifecycleOwner), $noteState($lifecycleOther),
+                $noteProjection($lifecycleOwner, 21), $noteProjection($lifecycleOwner, 22),
+                $noteProjection($lifecycleOwner, 24), $noteProjection($lifecycleOther, 21),
+                Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow(),
+            ];
+            $beforeRetention = $searchSnapshot();
+            $result = ['purged' => [], 'files_deleted' => 0, 'files_missing' => 0, 'files_blocked' => 0, 'files_failed' => 0];
+            // Сначала проверяем изоляцию фикстуры: чужие старые записи не трогаем.
+            checkUpgrade($cleanup->preview($cutoff, 50, $context) === ['note_attachments' => 0, 'notes' => 0],
+                'Молодое вложение не задержало очистку заметки или фикстура не изолирована');
+            $cleanup->apply($cutoff, 50, $context, $result);
+            checkUpgrade($result['purged'] === ['note_attachments' => 0, 'notes' => 0]
+                && is_file($attachmentPath) && $noteSource($deletedNoteUid)->firstRow() !== null
+                && $searchSnapshot() === $beforeRetention, 'Преждевременная очистка Notes');
+            Core\ORM::fromTable($indexDb, 'note_attachments', 'a')->where('a.note_id', '=', $deletedId)
+                ->updateMatchingRows(['deleted_at' => $oldDate]);
+            checkUpgrade($cleanup->preview($cutoff, 50, $context) === ['note_attachments' => 1, 'notes' => 1],
+                'Очистка не обнаружила единственную просроченную фикстуру Notes');
+            $cleanup->apply($cutoff, 50, $context, $result);
+            checkUpgrade($result['purged'] === ['note_attachments' => 1, 'notes' => 1]
+                && $result['files_deleted'] === 1 && !is_file($attachmentPath)
+                && $noteSource($deletedNoteUid)->firstRow() === null, 'Физическая очистка Notes не завершилась');
+            foreach (['note_attachments', 'shared_notes', 'note_history'] as $table) {
+                checkUpgrade((int) $indexDb->fetchValue('SELECT COUNT(*) FROM ' . $table . ' WHERE note_id=:id',
+                    [':id' => $deletedId]) === 0, 'Очистка оставила связанные строки Notes: ' . $table);
+            }
+            checkUpgrade($searchSnapshot() === $beforeRetention, 'Физическая очистка изменила источник, ревизию или черновик');
+            $cleanup->apply($cutoff, 50, $context, $result);
+            checkUpgrade($result['purged'] === ['note_attachments' => 1, 'notes' => 1]
+                && $result['files_deleted'] === 1 && $searchSnapshot() === $beforeRetention,
+                'Повтор физической очистки изменил поисковое состояние');
+            echo "Notes: физическая очистка, связанные строки и неизменность ревизии подтверждены\n";
+        } finally {
+            if (is_file($attachmentPath)) unlink($attachmentPath);
+            rmdir($retentionRoot);
+        }
         foreach ([str_repeat('a', 129), 'не ASCII'] as $badCursor) {
             try {
                 $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24, $badCursor);
