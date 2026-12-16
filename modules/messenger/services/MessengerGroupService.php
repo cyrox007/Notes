@@ -103,15 +103,16 @@ final class MessengerGroupService
                     $this->db->execute(
                         'UPDATE user_to_dialogs
                          SET role = :role, joined_at = :joined_at, e2ee_join_version = :join_version,
-                             last_delivered_message_id = :cursor,
-                             last_read_message_id = :cursor,
+                             last_delivered_message_id = :delivered,
+                             last_read_message_id = :read_cursor,
                              is_deleted = 0, archived_at = NULL, muted_until = NULL, pinned_at = NULL
                          WHERE id = :id',
                         [
                             ':role' => 'member',
                             ':joined_at' => $now,
                             ':join_version' => $nextVersion,
-                            ':cursor' => $latestMessageId ?: null,
+                            ':delivered' => $latestMessageId ?: null,
+                            ':read_cursor' => $latestMessageId ?: null,
                             ':id' => (int) $existing['id'],
                         ]
                     );
