@@ -12,6 +12,8 @@ namespace App\Services {
 }
 
 namespace {
+    require_once dirname(__DIR__, 2) . '/core/RuntimeAutoloader.php';
+    Core\RuntimeAutoloader::register(dirname(__DIR__, 2));
     require_once dirname(__DIR__, 2) . '/core/DatabaseManager.php';
     require_once dirname(__DIR__, 2) . '/core/MutationCommandStore.php';
     require_once dirname(__DIR__, 2) . '/modules/tasks/services/TaskApiCreateService.php';
@@ -39,6 +41,18 @@ namespace {
     }
 
     try {
+        $db->execute("CREATE TABLE users (
+            id INT PRIMARY KEY, is_active TINYINT NOT NULL DEFAULT 1,
+            account_status VARCHAR(24) NOT NULL DEFAULT 'active', anonymized_at DATETIME NULL
+        ) ENGINE=InnoDB");
+        $db->execute('INSERT INTO users (id) VALUES (11),(12)');
+        $db->execute("CREATE TABLE workspace_search_generation_state (
+            owner_user_id INT NOT NULL, module_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            revision BIGINT UNSIGNED NOT NULL DEFAULT 0, published_generation BIGINT UNSIGNED NULL,
+            published_revision BIGINT UNSIGNED NULL, PRIMARY KEY (owner_user_id,module_id),
+            FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+            CHECK (module_id='tasks' AND published_generation IS NULL AND published_revision IS NULL)
+        ) ENGINE=InnoDB");
         $db->execute('CREATE TABLE tasks (
             id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
             uid CHAR(32) NOT NULL UNIQUE,
@@ -49,6 +63,7 @@ namespace {
             priority VARCHAR(24) NOT NULL DEFAULT "medium",
             due_date DATETIME NULL, completed_at DATETIME NULL,
             archived_at DATETIME NULL, is_deleted TINYINT NOT NULL DEFAULT 0,
+            is_profile_public TINYINT NOT NULL DEFAULT 0,
             deleted_at DATETIME NULL, version BIGINT UNSIGNED NOT NULL DEFAULT 1,
             created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
         ) ENGINE=InnoDB');
@@ -63,9 +78,13 @@ namespace {
         ensure((int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === 1, 'создалась вторая задача');
 
         $mutator = new TaskVersionMutationService($db);
+        $searchRevision = static fn (): int => (int) $db->fetchValue(
+            "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=11 AND module_id='tasks'");
+        $initialSearchRevision = $searchRevision();
         $updated = $mutator->mutateOwned(11, $created['task_uid'], 1, 'task-update-command-001',
             'task.api.update', ['title' => 'Исправлено']);
         ensure($updated['version'] === 2, 'не повысилась версия');
+        ensure($searchRevision() === $initialSearchRevision + 1, 'изменение названия не повысило поисковую ревизию');
         $repeated = $mutator->mutateOwned(11, $created['task_uid'], 1, 'task-update-command-001',
             'task.api.update', ['title' => 'Исправлено']);
         ensure($repeated['replayed'] === true && $repeated['version'] === 2, 'повтор изменения не сохранён');
@@ -83,6 +102,9 @@ namespace {
             $denied = true;
         }
         ensure($denied, 'можно изменить чужую задачу');
+        ensure($searchRevision() === $initialSearchRevision + 1 && $db->fetchValue(
+            "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=12 AND module_id='tasks'"
+        ) === null, 'повтор, конфликт или чужая команда изменили поисковую ревизию');
 
         // Внешняя команда смены состояния обязана сохранять историю версий и
         // проставлять время завершения на сервере, а не доверять клиенту.
@@ -107,6 +129,8 @@ namespace {
         ensure($returned['version'] === 5 && $db->fetchValue(
             'SELECT completed_at FROM tasks WHERE uid=:uid', [':uid' => $created['task_uid']]
         ) === null, 'возврат задачи в работу не очистил завершение');
+
+        ensure($searchRevision() === $initialSearchRevision + 1, 'смена статуса изменила поисковую ревизию');
 
         $db->execute('UPDATE tasks SET archived_at=NOW() WHERE uid=:uid',
             [':uid' => $created['task_uid']]);
@@ -168,9 +192,50 @@ namespace {
             $collision = true;
         }
         ensure($collision, 'один command_id принят для другого содержимого');
+
+        // Версионный путь изменения личной задачи: только изменение видимого заголовка.
+        $searchTask = $creator->create(11, 'search-source-create-001', ['title' => 'Исходный заголовок']);
+        $searchUid = $searchTask['task_uid'];
+        $baseRevision = $searchRevision();
+        $mutateSearch = static fn (int $version, string $action, array $changes): array => $mutator->mutateOwned(
+            11, $searchUid, $version, 'search-source-change-' . $version, $action, $changes);
+        $expectRevision = static function (int $version, string $action, array $changes, int $delta) use (
+            $mutateSearch, $searchRevision, $baseRevision
+        ): void {
+            $result = $mutateSearch($version, $action, $changes);
+            ensure(($result['success'] ?? false) && $result['version'] === $version + 1
+                && $searchRevision() === $baseRevision + $delta, 'неверная поисковая ревизия: ' . $action);
+        };
+        $expectRevision(1, 'task.update', ['title' => 'Исходный заголовок'], 0);
+        $expectRevision(2, 'task.update', ['description' => 'Закрытое описание'], 0);
+        $expectRevision(3, 'task.update', ['title' => 'Новый заголовок'], 1);
+        $expectRevision(4, 'task.archive', ['archived_at' => '2026-12-16 12:00:00'], 2);
+        $expectRevision(5, 'task.update', ['title' => 'Заголовок в архиве'], 2);
+        $expectRevision(6, 'task.restore', ['archived_at' => null], 3);
+        $db->beginTransaction();
+        try {
+            $offline = $mutator->mutateOffline(11, $searchUid, 7, 'search-source-offline-001',
+                ['title' => 'Откатываемый заголовок']);
+            ensure($offline['success'] && $offline['applied_version'] === 8
+                && $searchRevision() === $baseRevision + 4, 'автономное изменение не повысило ревизию в транзакции');
+        } finally {
+            $db->endTransaction(false);
+        }
+        $restored = $db->fetchOne('SELECT title,version FROM tasks WHERE uid=:uid', [':uid' => $searchUid]);
+        ensure($restored['title'] === 'Заголовок в архиве' && (int) $restored['version'] === 7
+            && $searchRevision() === $baseRevision + 3 && $db->fetchValue(
+                'SELECT id FROM mutation_commands WHERE command_id=:command',
+                [':command' => 'search-source-offline-001']) === null, 'откат оставил заголовок, ревизию или квитанцию');
+        $expectRevision(7, 'task.delete', ['is_deleted' => 1, 'deleted_at' => '2026-12-16 12:00:00'], 4);
+        $deleteReplay = $mutateSearch(7, 'task.delete', ['is_deleted' => 1, 'deleted_at' => '2026-12-16 12:00:00']);
+        ensure($deleteReplay['replayed'] === true && $searchRevision() === $baseRevision + 4,
+            'повтор удаления увеличил поисковую ревизию');
+        echo "Tasks: версионная запись, поисковая ревизия, повтор, архив, восстановление и откат подтверждены\n";
         echo "Tasks API: создание, статусы, версии, даты завершения, повтор, архив и владельцы проверены\n";
     } finally {
         $db->execute('DROP TABLE IF EXISTS mutation_commands');
         $db->execute('DROP TABLE IF EXISTS tasks');
+        $db->execute('DROP TABLE IF EXISTS workspace_search_generation_state');
+        $db->execute('DROP TABLE IF EXISTS users');
     }
 }
