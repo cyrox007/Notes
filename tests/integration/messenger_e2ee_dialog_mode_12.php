@@ -46,7 +46,12 @@ $db = new PrefixPDO(
     ),
     getenv('DBUSER') ?: 'root',
     getenv('DBPASS') ?: '',
-    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]
+    [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        // Используем тот же режим PDO, что и DatabaseManager в приложении.
+        PDO::ATTR_EMULATE_PREPARES => false,
+    ]
 );
 
 foreach (['messenger_attachments', 'messages', 'user_to_dialogs', 'dialogs', 'users'] as $table) {
