@@ -11,6 +11,28 @@ namespace App\Services {
     }
 }
 
+namespace Core {
+    // Только HTTP-граница изолирована; контроллер, ORM и транзакции работают с реальной БД.
+    class Controller {}
+    final class Request {
+        public function __construct(private int $user, private array $data) {}
+        public function session(string $key, mixed $default = null): mixed {
+            return $key === 'user_id' ? $this->user : $default;
+        }
+        public function post(string $key, mixed $default = null): mixed {
+            return $this->data[$key] ?? $default;
+        }
+        public function server(string $key, mixed $default = null): mixed { return $default; }
+    }
+    final class Router {
+        public static array $redirects = [];
+        public static function getInstance(): self { return new self(); }
+        public function redirect(string $to, string $type = 'name', array $params = []): void {
+            self::$redirects[] = [$to, $type, $params];
+        }
+    }
+}
+
 namespace {
     require_once dirname(__DIR__, 2) . '/core/RuntimeAutoloader.php';
     Core\RuntimeAutoloader::register(dirname(__DIR__, 2));
@@ -18,6 +40,7 @@ namespace {
     require_once dirname(__DIR__, 2) . '/core/MutationCommandStore.php';
     require_once dirname(__DIR__, 2) . '/modules/tasks/services/TaskApiCreateService.php';
     require_once dirname(__DIR__, 2) . '/modules/tasks/services/TaskVersionMutationService.php';
+    require_once dirname(__DIR__, 2) . '/modules/tasks/controllers/TaskController.php';
 
     use App\Services\Tasks\TaskVersionMutationService;
     use Core\DatabaseManager;
@@ -42,7 +65,9 @@ namespace {
 
     try {
         $db->execute("CREATE TABLE users (
-            id INT PRIMARY KEY, is_active TINYINT NOT NULL DEFAULT 1,
+            id INT PRIMARY KEY, uid VARCHAR(64) NULL, username VARCHAR(64) NULL,
+            firstname VARCHAR(64) NULL, lastname VARCHAR(64) NULL, avatar VARCHAR(255) NULL, role INT NULL,
+            is_active TINYINT NOT NULL DEFAULT 1,
             account_status VARCHAR(24) NOT NULL DEFAULT 'active', anonymized_at DATETIME NULL
         ) ENGINE=InnoDB");
         $db->execute('INSERT INTO users (id) VALUES (11),(12)');
@@ -198,15 +223,16 @@ namespace {
 
         $beforeCreate = $searchRevision();
         $beforeTaskCount = (int) $db->fetchValue('SELECT COUNT(*) FROM tasks');
-        $db->execute("CREATE TRIGGER reject_search_create_receipt BEFORE UPDATE ON mutation_commands FOR EACH ROW
-            BEGIN IF NEW.command_id='search-create-rollback-001' THEN SIGNAL SQLSTATE '45000'
-                SET MESSAGE_TEXT='search create rollback fixture'; END IF; END");
+        // CHECK отклоняет завершение квитанции, не требуя SUPER при включённом binlog.
+        $db->execute("ALTER TABLE mutation_commands ADD CONSTRAINT reject_search_create_receipt
+            CHECK (command_id <> 'search-create-rollback-001' OR status <> 'applied')");
         try {
             $failed = false;
             try {
                 $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
             } catch (PDOException $error) {
-                $failed = str_contains($error->getMessage(), 'search create rollback fixture');
+                $failed = (int) ($error->errorInfo[1] ?? 0) === 3819
+                    && str_contains($error->getMessage(), 'reject_search_create_receipt');
             }
             ensure($failed && !$db->inTransaction()
                 && $searchRevision() === $beforeCreate
@@ -215,7 +241,7 @@ namespace {
                     [':command' => 'search-create-rollback-001']) === null,
                 'отказ квитанции не откатил создание и поисковую ревизию');
         } finally {
-            $db->execute('DROP TRIGGER IF EXISTS reject_search_create_receipt');
+            $db->execute('ALTER TABLE mutation_commands DROP CHECK reject_search_create_receipt');
         }
         $retryCreate = $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
         ensure(($retryCreate['success'] ?? false) && $searchRevision() === $beforeCreate + 1
@@ -262,6 +288,42 @@ namespace {
         $deleteReplay = $mutateSearch(7, 'task.delete', ['is_deleted' => 1, 'deleted_at' => '2026-12-16 12:00:00']);
         ensure($deleteReplay['replayed'] === true && $searchRevision() === $baseRevision + 4,
             'повтор удаления увеличил поисковую ревизию');
+        // Веб-контроллер использует тот же реальный менеджер и изолированное соединение.
+        $instance = new ReflectionProperty(DatabaseManager::class, 'instance');
+        $instance->setValue(null, $db);
+        $web = new \App\Controllers\TaskController();
+        $webInput = ['title' => '  Веб   задача  ', 'description' => 'Описание',
+            'status' => 'completed', 'priority' => 'high', 'due_date' => '2026-12-16T12:00'];
+        $webBefore = $searchRevision();
+        $webCount = (int) $db->fetchValue('SELECT COUNT(*) FROM tasks');
+        $web->create(new Core\Request(11, $webInput));
+        $webRow = $db->fetchOne("SELECT * FROM tasks WHERE user_id=11 AND title='Веб задача'");
+        ensure($webRow !== null && $webRow['description'] === 'Описание' && $webRow['status'] === 'completed'
+            && $webRow['priority'] === 'high' && $webRow['completed_at'] !== null
+            && $webRow['due_date'] === '2026-12-16 12:00:00' && (int) $webRow['is_deleted'] === 0
+            && $searchRevision() === $webBefore + 1
+            && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $webCount + 1
+            && Core\Router::$redirects === [['tasks', 'name', []]], 'веб-создание нарушило форму, ревизию или редирект');
+
+        $webLimit = $searchRevision();
+        $db->execute('ALTER TABLE workspace_search_generation_state ADD CONSTRAINT reject_web_revision
+            CHECK (revision <= ' . $webLimit . ')');
+        try {
+            $failed = false;
+            try {
+                $web->create(new Core\Request(11, ['title' => 'Откатываемая веб задача']));
+            } catch (PDOException $error) {
+                $failed = (int) ($error->errorInfo[1] ?? 0) === 3819
+                    && str_contains($error->getMessage(), 'reject_web_revision');
+            }
+            ensure($failed && !$db->inTransaction() && $searchRevision() === $webLimit
+                && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $webCount + 1
+                && Core\Router::$redirects === [['tasks', 'name', []]], 'отказ ревизии не откатил веб-создание');
+        } finally {
+            $db->execute('ALTER TABLE workspace_search_generation_state DROP CHECK reject_web_revision');
+            $instance->setValue(null, null);
+        }
+        echo "Tasks: веб-создание, сохранение формы, поисковая ревизия и откат подтверждены\n";
         echo "Tasks: версионная запись, поисковая ревизия, повтор, архив, восстановление и откат подтверждены\n";
         echo "Tasks API: создание, статусы, версии, даты завершения, повтор, архив и владельцы проверены\n";
     } finally {
