@@ -18,7 +18,8 @@ use InvalidArgumentException;
 
 final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
-    public function __construct(private ?DatabaseManager $db = null, private ?ModuleEntitlementResolver $searchEntitlements = null)
+    public function __construct(private ?DatabaseManager $db = null, private ?ModuleEntitlementResolver $searchEntitlements = null,
+        private bool $usePublishedSearchIndex = false)
     {
     }
 
@@ -90,8 +91,37 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             throw new InvalidArgumentException('Некорректный запрос поиска заметок');
         }
         $this->requireAccess($actor);
-        return array_column($this->searchMetadata($actor, 'n.uid')->whereContainsLiteral('n.notename', $query)
-            ->orderBy('n.id', 'DESC')->limit($limit)->rows(), 'uid');
+        $rows = $this->usePublishedSearchIndex ? $this->indexedSearchCandidates($actor, $query, $limit) : null;
+        $rows ??= $this->searchMetadata($actor, 'n.uid')->whereContainsLiteral('n.notename', $query)
+            ->orderBy('n.id', 'DESC')->limit($limit)->rows();
+        if ($this->usePublishedSearchIndex) {
+            $this->requireAccess($actor);
+        }
+        return array_column($rows, 'uid');
+    }
+
+    private function indexedSearchCandidates(int $actor, string $query, int $limit): ?array
+    {
+        $db = $this->database();
+        return WorkspaceSearchDraftStorage::indexedCandidates($db, $actor, 'notes', $query, self::MAX_CANDIDATES,
+            static fn (mixed $uid): bool => is_string($uid) && preg_match('/^[\x21-\x7e]{1,64}$/D', $uid) === 1,
+            function (array $uids) use ($actor, $query, $limit): ?array {
+                $rows = $this->searchMetadata($actor, 'n.uid')->whereContainsLiteral('n.notename', $query)
+                    ->whereGroup(static function (ORM $matches) use ($uids): void {
+                        foreach ($uids as $uid) $matches->whereOR('n.uid', '=', $uid);
+                    })->orderBy('n.id', 'DESC')->limit(count($uids))->rows();
+                // Исходная БД сравнивает UID без учёта регистра. Проверяем весь малый набор побайтно до LIMIT.
+                if (count($rows) !== count($uids)) {
+                    return null;
+                }
+                foreach ($rows as $row) {
+                    if (!in_array($row['uid'], $uids, true)) return null;
+                }
+                return array_slice($rows, 0, $limit);
+            }, static fn (): bool => (int) $db->fetchValue("SELECT COUNT(*) FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA=DATABASE() AND COLLATION_NAME='utf8mb4_unicode_ci'
+                AND ((TABLE_NAME='notes' AND COLUMN_NAME='notename')
+                    OR (TABLE_NAME='workspace_search_metadata' AND COLUMN_NAME='title'))") === 2);
     }
 
     public function resolveSearchResults(int $actor, array $uids): array

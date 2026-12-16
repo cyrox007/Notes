@@ -1229,8 +1229,9 @@ try {
         Core\WorkspaceSearchDraftStorage::lockDraftGeneration($indexDb, $lifecycleOther, 'notes', $verifyGeneration);
         for ($i = 1; $i <= 501; $i++) {
             $uid = $verifyUid($i);
-            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $lifecycleOwner, 'notename' => $verifyTitle]);
-            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, $uid, $verifyTitle);
+            $title = $i <= 50 ? 'Узкий %_ Case' : ($i <= 101 ? 'Граница %_ Case' : $verifyTitle);
+            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $lifecycleOwner, 'notename' => $title]);
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, $uid, $title);
         }
         Core\ORM::insertRow($indexDb, 'notes', ['uid' => 'notes-verify-deleted-13', 'user_id' => $lifecycleOwner,
             'notename' => 'Удалённая', 'is_deleted' => 1]);
@@ -1301,6 +1302,99 @@ try {
         } finally {
             $indexDb->endTransaction(false);
         }
+        // Используем только что полностью сверенную фикстуру; CLI публикации проверяется ниже отдельно.
+        $noteIndexed = new Modules\Notes\NotesCalendarLinkProvider($indexDb, usePublishedSearchIndex: true);
+        $noteProbe = new ReflectionMethod(Modules\Notes\NotesCalendarLinkProvider::class, 'indexedSearchCandidates');
+        checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null,
+            'Неопубликованные Notes использованы в поиске');
+        Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')->updateMatchingRows([
+            'published_generation' => $verifyGeneration, 'published_revision' => $stateBeforeVerify['revision'],
+        ]);
+        $publishedNotes = $noteState($lifecycleOwner);
+        foreach (['Узкий', 'узкий', 'Граница', 'Case', '%_', '%', '_', 'несуществующий маркер'] as $term) {
+            foreach ([1, 50] as $limit) {
+                $expected = $noteSearch->searchCandidateIds($lifecycleOwner, $term, $limit);
+                $actualRows = $noteProbe->invoke($noteIndexed, $lifecycleOwner, $term, $limit);
+                $fallback = in_array($term, ['Граница', 'Case', '%_', '%', '_'], true);
+                checkUpgrade(($fallback ? $actualRows === null : is_array($actualRows) && array_column($actualRows, 'uid') === $expected)
+                    && $noteIndexed->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
+                    && $noteIndexed->resolveSearchResults($lifecycleOwner, $expected) === $noteSearch->resolveSearchResults($lifecycleOwner, $expected)
+                    && !$indexDb->inTransaction(), 'Индекс Notes и прямой поиск расходятся: ' . $term . '/' . $limit);
+            }
+        }
+        checkUpgrade($noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1))
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Чужая', 50) === []
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Удалённая', 50) === [],
+            'Индекс Notes нарушил порядок, LIMIT или границу владельца');
+        // Повреждение UID проверяем отдельно от штатных писателей на одноразовой фикстуре.
+        $firstUid = $verifyUid(1);
+        $firstParams = [':owner' => $lifecycleOwner, ':gen' => $verifyGeneration, ':uid' => $firstUid];
+        foreach ([strtolower($firstUid), str_repeat('x', 65), 'notes-verify-other-13'] as $wrongUid) {
+            $indexDb->execute('UPDATE workspace_search_metadata SET resource_uid=:replacement' . $where,
+                $firstParams + [':replacement' => $wrongUid]);
+            try {
+                checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+                    && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1)),
+                    'Повреждённый UID Notes не вызвал безопасный прямой поиск');
+            } finally {
+                $indexDb->execute('UPDATE workspace_search_metadata SET resource_uid=:replacement' . $where,
+                    array_replace($firstParams, [':uid' => $wrongUid, ':replacement' => $firstUid]));
+            }
+        }
+        $indexDb->beginTransaction();
+        try {
+            checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+                && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1))
+                && $indexDb->inTransaction(), 'Поиск Notes закрыл чужую транзакцию');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $noteIndexTable = chr(96) . $prefix . 'workspace_search_metadata' . chr(96);
+        $noteHiddenTable = chr(96) . $prefix . 'workspace_search_metadata_test_hidden' . chr(96);
+        $raw->query('RENAME TABLE ' . $noteIndexTable . ' TO ' . $noteHiddenTable);
+        try {
+            checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+                && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1))
+                && !$indexDb->inTransaction(), 'Недоступная проекция сломала поиск Notes');
+        } finally {
+            $raw->query('RENAME TABLE ' . $noteHiddenTable . ' TO ' . $noteIndexTable);
+        }
+        $indexDb->execute("UPDATE users SET is_active=0, account_status='inactive' WHERE id=:id", [':id' => $lifecycleOwner]);
+        try {
+            foreach ([
+                fn () => $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50),
+                fn () => $noteIndexed->resolveSearchResults($lifecycleOwner, [$firstUid]),
+            ] as $denied) {
+                try {
+                    $denied();
+                    checkUpgrade(false, 'Индекс Notes обошёл отзыв доступа');
+                } catch (DomainException $error) {
+                    checkUpgrade($error->getCode() === 403, 'Неверный отказ поиска Notes');
+                }
+            }
+        } finally {
+            $indexDb->execute("UPDATE users SET is_active=1, account_status='active' WHERE id=:id", [':id' => $lifecycleOwner]);
+        }
+        checkUpgrade($noteState($lifecycleOwner) === $publishedNotes
+            && $noteState($lifecycleOther) === $otherBeforeVerify
+            && $noteProjection($lifecycleOwner, $verifyGeneration) === $projectionBeforeVerify
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeVerify,
+            'Чтение индекса Notes изменило состояние');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'notes');
+            $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'После сверки', ':uid' => $firstUid]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 2))
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'После сверки', 50) === [$firstUid]
+            && $noteProjection($lifecycleOwner, $verifyGeneration) === $projectionBeforeVerify,
+            'Устаревший указатель Notes повлиял на выдачу');
+        echo "Notes: индексированный поиск, границы, резервный путь и ACL подтверждены\n";
     } finally {
         foreach (['workspace_search_metadata', 'workspace_search_generation_state', 'notes'] as $table) {
             $ownerColumn = $table === 'notes' ? 'user_id' : 'owner_user_id';

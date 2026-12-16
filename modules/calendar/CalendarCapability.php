@@ -168,46 +168,13 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     /** NULL означает резервный прямой поиск, [] — подтверждённое отсутствие совпадений. */
     private function indexedSearchCandidates(DatabaseManager $db, int $actor, string $query, int $limit): ?array
     {
-        if ($db->inTransaction()) {
-            return null;
-        }
-        try {
-            if (!$db->beginReadSnapshot()) {
-                return null;
-            }
-            try {
-                $state = $this->searchRevisionRow($db, $actor)->firstRow();
-                if ($state === null || $state['published_generation'] === null
-                    || $state['published_revision'] === null
-                    || (string) $state['revision'] !== (string) $state['published_revision']) {
-                    return null;
-                }
-                // Для широкого запроса не соединяем и не сортируем весь индекс.
-                // Проба до 51 UID отличает полный малый набор от неполного большого.
-                $candidates = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
-                    ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-                    ->where('i.generation', '=', $state['published_generation'])
-                    ->whereContainsLiteral('i.title', $query)->limit(self::MAX_CANDIDATES + 1)->rows();
-                $uids = array_column($candidates, 'resource_uid');
-                if (count($uids) > self::MAX_CANDIDATES
-                    || count(array_filter($uids, self::isEventUid(...))) !== count($candidates)) {
-                    return null;
-                }
-                $rows = $uids === [] ? [] : ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
-                    ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')
-                    ->whereContainsLiteral('e.title', $query)
-                    ->whereGroup(static function (ORM $matches) use ($uids): void {
-                        foreach ($uids as $uid) $matches->whereOR('e.uid', '=', $uid);
-                    })->orderBy('e.id', 'DESC')->limit($limit)->rows();
-            } finally {
-                $db->endTransaction(false);
-            }
-            // Не использовать результат снимка, если писатель успел инвалидировать указатель.
-            return $this->searchRevisionRow($db, $actor)->firstRow() === $state ? $rows : null;
-        } catch (\PDOException | \LogicException) {
-            // Отсутствие таблиц, ошибка проекции или неподдерживаемый снимок не ломают прямой поиск.
-            return null;
-        }
+        return WorkspaceSearchDraftStorage::indexedCandidates($db, $actor, 'calendar', $query, self::MAX_CANDIDATES,
+            self::isEventUid(...), static fn (array $uids): array => ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
+                ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')
+                ->whereContainsLiteral('e.title', $query)
+                ->whereGroup(static function (ORM $matches) use ($uids): void {
+                    foreach ($uids as $uid) $matches->whereOR('e.uid', '=', $uid);
+                })->orderBy('e.id', 'DESC')->limit($limit)->rows());
     }
 
     public function resolveSearchResults(int $actor, array $uids): array

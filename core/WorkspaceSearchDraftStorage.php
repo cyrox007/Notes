@@ -57,6 +57,47 @@ final class WorkspaceSearchDraftStorage
         return ['status' => $status, 'revision' => $status === 'matched' ? $revision : null];
     }
 
+    /** NULL — прямой поиск; [] — подтверждённое отсутствие совпадений. */
+    public static function indexedCandidates(DatabaseManager $db, int $actor, string $module, string $query,
+        int $maxCandidates, callable $validUid, callable $resolve, ?callable $admit = null): ?array
+    {
+        self::moduleLabel($module);
+        if ($db->inTransaction()) {
+            return null;
+        }
+        try {
+            if (!$db->beginReadSnapshot()) {
+                return null;
+            }
+            try {
+                $state = self::revisionRow($db, $actor, $module)->firstRow();
+                if ($state === null || $state['published_generation'] === null
+                    || $state['published_revision'] === null
+                    || (string) $state['revision'] !== (string) $state['published_revision']) {
+                    return null;
+                }
+                if ($admit !== null && !$admit()) {
+                    return null;
+                }
+                // Не сортируем неполный набор широкого запроса.
+                $candidates = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
+                    ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', $module)
+                    ->where('i.generation', '=', $state['published_generation'])
+                    ->whereContainsLiteral('i.title', $query)->limit($maxCandidates + 1)->rows();
+                $uids = array_column($candidates, 'resource_uid');
+                if (count($uids) > $maxCandidates || count(array_filter($uids, $validUid)) !== count($candidates)) {
+                    return null;
+                }
+                $rows = $uids === [] ? [] : $resolve($uids);
+            } finally {
+                $db->endTransaction(false);
+            }
+            return self::revisionRow($db, $actor, $module)->firstRow() === $state ? $rows : null;
+        } catch (\PDOException | \LogicException) {
+            return null;
+        }
+    }
+
     /** Публикация повторно сверяет источник; ревизия извне не принимается. */
     public static function publishDraft(DatabaseManager $db, int $actor, string $module, int $generation,
         callable $verify, ?ModuleEntitlementResolver $entitlements = null): string
