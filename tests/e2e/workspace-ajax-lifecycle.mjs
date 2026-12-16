@@ -2352,9 +2352,9 @@ try {
         console.log('Notes: штатное сохранение, ревизия, конфликт и откат подтверждены');
         const creationTitle = 'Search create revision ' + stamp;
         const creationBody = 'Закрытый текст новой заметки ' + stamp;
-        const createdRows = () => JSON.parse(sql(
+        const createdRows = (title = creationTitle, body = creationBody) => JSON.parse(sql(
             '$q=$db->prepare("SELECT uid,content_type,is_encrypted,is_deleted,deleted_at,(content <> ?) AS encrypted FROM `{$p}notes` WHERE user_id=? AND notename=?");'
-            + '$q->execute([$argv[1],(int)$argv[2],$argv[3]]); echo json_encode($q->fetchAll(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',creationBody,String(owner),creationTitle));
+            + '$q->execute([$argv[1],(int)$argv[2],$argv[3]]); echo json_encode($q->fetchAll(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',body,String(owner),title));
         const create = () => page.request.post(noteCreationForm.url,{form:{...noteCreationForm.form,notename:creationTitle,content:creationBody},maxRedirects:0});
         assert.deepEqual(createdRows(),[]);
         await withRevisionFailure(async () => {
@@ -2381,6 +2381,41 @@ try {
         assert.equal(createdSearch.status(),200);
         assert.ok((await createdSearch.text()).includes(creationTitle));
         console.log('Notes: создание, ревизия, шифрование и откат подтверждены');
+        const workspaceTitle = 'Workspace search revision ' + stamp;
+        const workspaceBody = 'Закрытый текст межмодульной заметки ' + stamp;
+        const workspaceRows = () => createdRows(workspaceTitle, workspaceBody);
+        const createWorkspace = () => page.request.post(base+'/messenger/workspace/note',{
+            headers,form:{csrf_token:noteCreationForm.form.csrf_token,title:workspaceTitle,content:workspaceBody}});
+        assert.deepEqual(workspaceRows(),[]);
+        await withRevisionFailure(async () => {
+            const failure = await createWorkspace();
+            assert.equal(failure.status(),500);
+            assert.equal((await failure.json()).success,false);
+            assert.deepEqual(workspaceRows(),[]);
+            assert.deepEqual(snapshot(),afterCreate);
+        });
+        const workspaceCreated = await createWorkspace();
+        assert.equal(workspaceCreated.status(),200);
+        const workspaceResult = await workspaceCreated.json();
+        assert.equal(workspaceResult.success,true);
+        assert.equal(workspaceResult.kind,'note');
+        const workspaceSaved = workspaceRows();
+        assert.equal(workspaceSaved.length,1);
+        assert.match(workspaceSaved[0].uid,/^[a-f0-9]{32}$/);
+        assert.deepEqual(workspaceResult.entity,{uid:workspaceSaved[0].uid,title:workspaceTitle});
+        assert.ok(workspaceResult.open_url.includes('/notes/'+workspaceSaved[0].uid+'/edit'));
+        assert.equal(workspaceSaved[0].content_type,'text');
+        assert.equal(Number(workspaceSaved[0].is_encrypted),1);
+        assert.equal(Number(workspaceSaved[0].encrypted),1);
+        assert.equal(Number(workspaceSaved[0].is_deleted),0);
+        assert.equal(workspaceSaved[0].deleted_at,null);
+        const afterWorkspace = snapshot();
+        assert.equal(Number(afterWorkspace.revision),Number(afterCreate.revision)+1);
+        assert.deepEqual({...afterWorkspace,revision:afterCreate.revision},afterCreate);
+        const workspaceSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:workspaceTitle,module:'notes'}));
+        assert.equal(workspaceSearch.status(),200);
+        assert.ok((await workspaceSearch.text()).includes(workspaceTitle));
+        console.log('Notes: межмодульное создание, ревизия и откат подтверждены');
     }
     // Штатный редактор Notes отличает локальное сохранение от серверного.
     await enableFromEditor(editor.locator('[data-offline-select]'));
