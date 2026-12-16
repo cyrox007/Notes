@@ -1463,7 +1463,8 @@ try {
         'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
     $draft = static fn (int $owner, int $gen): array =>
         Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title')
-            ->where('i.owner_user_id', '=', $owner)->where('i.generation', '=', $gen)->rows();
+            ->where('i.owner_user_id', '=', $owner)->where('i.module_id', '=', 'calendar')
+            ->where('i.generation', '=', $gen)->orderBy('i.resource_uid', 'ASC')->rows();
     $readRevision = static fn (int $owner): ?array =>
         Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's',
             's.revision', 's.published_generation', 's.published_revision')
@@ -2138,8 +2139,8 @@ PHPCLI;
             'Перезапуск изменил опубликованное поколение или допущен при публикации');
         $extra = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Новое событие после сверки']));
         $beforeRestart = $readRevision($cliOwner);
-        $oldDraft = $draft($cliOwner, 102);
-        $oldDraftTitles = array_column($oldDraft, 'title', 'resource_uid');
+        $oldDraftRows = $draft($cliOwner, 102);
+        $oldDraftTitles = array_column($oldDraftRows, 'title', 'resource_uid');
         checkUpgrade(count($oldDraftTitles) === 3
             && isset($oldDraftTitles[$cancelled['uid']], $oldDraftTitles[$deleted['uid']])
             && !isset($oldDraftTitles[$extra['uid']]), 'Не подготовлены устаревшие строки для повторного прохода');
@@ -2147,7 +2148,7 @@ PHPCLI;
             && $calendarCli('calendar-draft', 102, true, false, true) === [1, 'fail']
             && $calendarCli('calendar-draft', 102, true, true, true) === [0, 'continue']
             && $readRevision($cliOwner) === $beforeRestart
-            && $draft($cliOwner, 102) === $oldDraft,
+            && $draft($cliOwner, 102) === $oldDraftRows,
             'Явный перезапуск не должен сразу менять строки или указатель');
         checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'not_ready'],
             'Перезапуск не сбросил контрольную точку сверки');
@@ -2246,11 +2247,13 @@ PHPCLI;
         $completeNotes();
         $rebuiltNotes = array_column($noteProjection($cliOwner, $notesGen), 'title', 'resource_uid');
         $notesState = $noteState($cliOwner);
-        checkUpgrade($rebuiltNotes === [$firstNote => 'Изменена', $newNote => 'Новая']
-            && $notesState['published_generation'] === null && $notesState['published_revision'] === null
-            && $notesCli() === [0, 'matched'] && $noteState($cliOwner) === $notesState
-            && $readRevision($cliOwner) === $calendarBefore && $draft($cliOwner, $notesGen) === $calendarRows,
-            'Перестроение Notes не восстановило источник или затронуло Calendar');
+        checkUpgrade($rebuiltNotes === [$firstNote => 'Изменена', $newNote => 'Новая'],
+            'Перестроение Notes не восстановило источник');
+        checkUpgrade($notesState['published_generation'] === null && $notesState['published_revision'] === null
+            && $notesCli() === [0, 'matched'] && $noteState($cliOwner) === $notesState,
+            'Повтор сверки Notes изменил указатель или ревизию');
+        checkUpgrade($readRevision($cliOwner) === $calendarBefore && $draft($cliOwner, $notesGen) === $calendarRows,
+            'Перестроение Notes затронуло Calendar');
         echo "Notes: CLI перестроение, потеря курсора, повтор и перезапуск подтверждены\n";
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
