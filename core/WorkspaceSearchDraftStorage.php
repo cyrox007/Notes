@@ -56,6 +56,63 @@ final class WorkspaceSearchDraftStorage
         return ['status' => $status, 'revision' => $status === 'matched' ? $revision : null];
     }
 
+    /** Один транзакционный шаг общего перестроения; сверка полного снимка выполняется отдельно. */
+    public static function advanceDraft(
+        DatabaseManager $db, int $actor, string $module, int $generation, array $state,
+        ORM $source, callable $seed, callable $sweep, bool $restart = false, ?callable $verify = null
+    ): array {
+        $label = self::moduleLabel($module);
+        if ($generation < 1) {
+            throw new InvalidArgumentException('Некорректное поколение проекции ' . $label);
+        }
+        if (!$db->inTransaction()) {
+            throw new \LogicException('An active transaction is required');
+        }
+        if ($restart && $state !== []) {
+            throw new InvalidArgumentException('Перезапуск ' . $label . ' требует начального состояния');
+        }
+        self::lockState($db, $actor, $module, requireIndexAccess: true);
+        if ($state === []) {
+            self::lockDraftGeneration($db, $actor, $module, $generation);
+            $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
+                ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', $module)
+                ->where('i.generation', '=', $generation)->firstRow();
+            if ($draft !== null && !$restart) {
+                throw new \RuntimeException('Для начала нужна новая пустая проекция ' . $label);
+            }
+            $last = (clone $source)->orderBy('s.id', 'DESC')->firstRow();
+            return ['state' => ['phase' => 'seed', 'through' => (int) ($last['id'] ?? 0), 'after' => 0],
+                'verification' => null];
+        }
+        $phase = $state['phase'] ?? null;
+        if ($phase === 'seed') {
+            $through = $state['through'] ?? null;
+            $after = $state['after'] ?? null;
+            if (count($state) !== 3 || !is_int($through) || !is_int($after) || $after < 0 || $through < $after) {
+                throw new InvalidArgumentException('Некорректный диапазон восстановления ' . $label);
+            }
+            $next = (clone $source)->where('s.id', '>', $after)->where('s.id', '<=', $through)
+                ->orderBy('s.id', 'ASC')->firstRow();
+            if ($next === null) {
+                return ['state' => ['phase' => 'sweep', 'after' => null], 'verification' => null];
+            }
+            $id = (int) $next['id'];
+            $end = $id + min($through - $id, 49);
+            $seed($id - 1, $end);
+            return ['state' => ['phase' => 'seed', 'through' => $through, 'after' => $end], 'verification' => null];
+        }
+        if ($phase === 'sweep' && count($state) === 2 && array_key_exists('after', $state)
+            && ($state['after'] === null || is_string($state['after']))) {
+            $page = $sweep($state['after']);
+            return ['state' => $page['next'] === null ? ['phase' => 'verify'] : ['phase' => 'sweep', 'after' => $page['next']],
+                'verification' => null];
+        }
+        if ($phase === 'verify' && count($state) === 1 && $verify !== null) {
+            return ['state' => $state, 'verification' => $verify()];
+        }
+        throw new InvalidArgumentException('Некорректный этап восстановления ' . $label);
+    }
+
     /** Барьер владельца и ревизии до любых блокировок источника. */
     public static function lockRevision(DatabaseManager $db, int $actor, string $module, bool $requireIndexAccess = false): int
     {

@@ -2035,6 +2035,7 @@ try {
     $cliOwner = $makeOwner('3');
     $cliStorage = $storage . '/calendar-publish-cli';
     $cliDraftEnv = getenv($draftEnv);
+    $notesLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='notes'");
     try {
         checkUpgrade(mkdir($cliStorage, 0700), 'Не удалось создать хранилище тестового CLI');
         putenv($draftEnv);
@@ -2167,15 +2168,96 @@ PHPCLI;
             'Повтор публикации восстановленного поколения изменил состояние или строки');
         echo "Calendar: CLI повторное перестроение после создания, изменения, отмены и удаления подтверждено\n";
         $completeDraft(103);
+        // Тот же оператор, поколение и хранилище, но отдельные Notes и Calendar.
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='notes'");
+        $notesGen = 102;
+        $firstNote = 'notes-cli-first-13';
+        $removedNote = 'notes-cli-removed-13';
+        $newNote = 'notes-cli-new-13';
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'notes', true);
+            foreach ([$firstNote => 'Первая', $removedNote => 'Удаляемая'] as $uid => $title) {
+                Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $cliOwner, 'notename' => $title]);
+            }
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $noteBefore = $noteState($cliOwner);
+        $calendarBefore = $readRevision($cliOwner);
+        $calendarRows = $draft($cliOwner, $notesGen);
+        $notesCli = static fn (bool $restart = false, bool $licensed = true): array =>
+            $calendarCli('notes-draft', $notesGen, true, $licensed, $restart);
+        $completeNotes = static function () use ($notesCli): void {
+            for ($step = 0; $step < 12; $step++) {
+                $result = $notesCli();
+                if ($result === [0, 'matched']) return;
+                checkUpgrade($result === [0, 'continue'], 'Не удалось продвинуть черновик CLI Notes');
+            }
+            checkUpgrade(false, 'Черновик CLI Notes не завершился в тестовом окне');
+        };
+        checkUpgrade($notesCli(false, false) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen) === [1, 'fail']
+            && $noteState($cliOwner) === $noteBefore, 'CLI Notes обошёл лицензию или разрешил публикацию');
+        checkUpgrade($notesCli() === [0, 'continue'], 'CLI Notes не инициализировал черновик');
+        $checkpoints = glob($cliStorage . '/notes-draft-*.json');
+        checkUpgrade(is_array($checkpoints) && count($checkpoints) === 1, 'Нет отдельной контрольной точки Notes');
+        $checkpointPath = $checkpoints[0];
+        $initialCheckpoint = file_get_contents($checkpointPath);
+        checkUpgrade(is_string($initialCheckpoint), 'Не прочитана контрольная точка Notes');
+        checkUpgrade($notesCli() === [0, 'continue'], 'CLI Notes не записал страницу');
+        $committedRows = $noteProjection($cliOwner, $notesGen);
+        $committedState = $noteState($cliOwner);
+        checkUpgrade(count($committedRows) > 0 && (int) $committedState['revision'] > (int) $noteBefore['revision'],
+            'Страница Notes не зафиксирована');
+        // Имитируем потерю новой контрольной точки после коммита.
+        checkUpgrade(file_put_contents($checkpointPath, $initialCheckpoint) === strlen($initialCheckpoint), 'Не восстановлен курсор теста');
+        checkUpgrade($notesCli() === [0, 'continue'] && $noteProjection($cliOwner, $notesGen) === $committedRows
+            && $noteState($cliOwner) === $committedState, 'Повтор страницы создал дубли или увеличил ревизию');
+        $completeNotes();
+        $verifiedRows = $noteProjection($cliOwner, $notesGen);
+        $verifiedState = $noteState($cliOwner);
+        checkUpgrade(count($verifiedRows) === 2 && $notesCli() === [0, 'matched']
+            && $noteState($cliOwner) === $verifiedState, 'Повтор сверки Notes изменил состояние');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'notes', true);
+            $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'Изменена', ':uid' => $firstNote]);
+            $indexDb->execute('UPDATE notes SET is_deleted=1,deleted_at=CURRENT_TIMESTAMP WHERE uid=:uid', [':uid' => $removedNote]);
+            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $newNote, 'user_id' => $cliOwner, 'notename' => 'Новая']);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $changed = $noteState($cliOwner);
+        checkUpgrade($notesCli() === [4, 'different'] && $notesCli(true) === [0, 'continue']
+            && $noteProjection($cliOwner, $notesGen) === $verifiedRows && $noteState($cliOwner) === $changed,
+            'Сверка пропустила изменение источника или перезапуск изменил строки');
+        $completeNotes();
+        $rebuiltNotes = array_column($noteProjection($cliOwner, $notesGen), 'title', 'resource_uid');
+        $notesState = $noteState($cliOwner);
+        checkUpgrade($rebuiltNotes === [$firstNote => 'Изменена', $newNote => 'Новая']
+            && $notesState['published_generation'] === null && $notesState['published_revision'] === null
+            && $notesCli() === [0, 'matched'] && $noteState($cliOwner) === $notesState
+            && $readRevision($cliOwner) === $calendarBefore && $draft($cliOwner, $notesGen) === $calendarRows,
+            'Перестроение Notes не восстановило источник или затронуло Calendar');
+        echo "Notes: CLI перестроение, потеря курсора, повтор и перезапуск подтверждены\n";
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
             && $calendarCli('calendar-draft', 103, true, true, true) === [1, 'fail']
             && $readRevision($cliOwner) === $cliRevoked, 'CLI опубликовал после отзыва роли владельца');
+        checkUpgrade($notesCli() === [1, 'fail'] && $notesCli(true) === [1, 'fail']
+            && $noteState($cliOwner) === $notesState, 'CLI Notes продолжил работу после отзыва права');
     } finally {
         putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);
         $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
             [':state' => $lifecycleState]);
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='notes'",
+            [':state' => $notesLifecycle]);
         $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
         if (is_dir($cliStorage)) {
             $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cliStorage, FilesystemIterator::SKIP_DOTS),

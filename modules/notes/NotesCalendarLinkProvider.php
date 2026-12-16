@@ -128,15 +128,18 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
      * кода; обычный SELECT из прежнего снимка для подготовки индекса непригоден.
      * @return list<array{id:int|string,uid:string,notename:string}>
      */
-    public function readSearchDraftPage(int $actor, int $after = 0, int $limit = self::MAX_CANDIDATES): array
+    public function readSearchDraftPage(int $actor, int $after = 0, int $limit = self::MAX_CANDIDATES, ?int $through = null): array
     {
-        if ($after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+        if ($after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES || ($through !== null && $through < $after)) {
             throw new InvalidArgumentException('Некорректная страница черновика Notes');
         }
         $db = $this->database();
         (new PermissionService($db))->lockGrantsForUser($actor, 'notes.use');
-        return $this->searchMetadata($actor, 'n.id', 'n.uid', 'n.notename')
-            ->where('n.id', '>', $after)->orderBy('n.id', 'ASC')->limit($limit)->rowsForUpdate();
+        $query = $this->searchMetadata($actor, 'n.id', 'n.uid', 'n.notename')->where('n.id', '>', $after);
+        if ($through !== null) {
+            $query->where('n.id', '<=', $through);
+        }
+        return $query->orderBy('n.id', 'ASC')->limit($limit)->rowsForUpdate();
     }
 
     /**
@@ -145,14 +148,14 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
      * Обратный проход удаления и публикация в эту операцию не входят.
      * @return array{written:int,unchanged:int,next:?int}
      */
-    public function saveSearchDraftPage(int $actor, int $generation, int $after = 0, int $limit = self::MAX_CANDIDATES): array
+    public function saveSearchDraftPage(int $actor, int $generation, int $after = 0, int $limit = self::MAX_CANDIDATES, ?int $through = null): array
     {
-        if ($generation < 1 || $after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES) {
+        if ($generation < 1 || $after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES || ($through !== null && $through < $after)) {
             throw new InvalidArgumentException('Некорректная страница сохранения черновика Notes');
         }
         $db = $this->database();
         WorkspaceSearchDraftStorage::lockDraftGeneration($db, $actor, 'notes', $generation);
-        $rows = $this->readSearchDraftPage($actor, $after, $limit);
+        $rows = $this->readSearchDraftPage($actor, $after, $limit, $through);
         foreach ($rows as $row) {
             if (preg_match('/^[\x21-\x7e]{1,64}$/D', $row['uid']) !== 1) {
                 throw new InvalidArgumentException('Некорректный UID источника Notes');
@@ -183,6 +186,16 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
         return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'notes', $generation,
             fn (string $uid): string => WorkspaceSearchDraftStorage::writeMetadata(
                 $db, $actor, 'notes', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
+    }
+
+    /** Один шаг операторского перестроения; полная сверка выполняется вне транзакции записи. */
+    public function advanceSearchMetadataDraft(int $actor, int $generation, array $state, bool $restart = false): array
+    {
+        $db = $this->database();
+        $source = ORM::fromTable($db, 'notes', 's', 's.id')->where('s.user_id', '=', $actor)->where('s.is_deleted', '=', 0);
+        return WorkspaceSearchDraftStorage::advanceDraft($db, $actor, 'notes', $generation, $state, $source,
+            fn (int $after, int $through): array => $this->saveSearchDraftPage($actor, $generation, $after, through: $through),
+            fn (?string $after): array => $this->reconcileSearchMetadataDraftPage($actor, $generation, $after), $restart);
     }
 
     /** Полная сверка непубличного поколения; не меняет источник, индекс или указатель.

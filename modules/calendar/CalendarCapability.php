@@ -354,61 +354,11 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function advanceSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation, array $state, bool $restart = false): array
     {
-        if ($generation < 1) {
-            throw new InvalidArgumentException('Некорректное поколение проекции событий');
-        }
-        if (!$db->inTransaction()) {
-            throw new \LogicException('An active transaction is required');
-        }
-        if ($restart && $state !== []) {
-            throw new InvalidArgumentException('Перезапуск Calendar требует начального состояния');
-        }
-        // Даже чтение курсора не должно использовать прежнее разрешение.
-        $this->lockSearchState($db, $actor, requireIndexAccess: true);
-        $source = static fn (): ORM => ORM::fromTable($db, 'calendar_events', 'e', 'e.id')
-            ->where('e.owner_user_id', '=', $actor);
-
-        if ($state === []) {
-            $this->lockDraftGeneration($db, $actor, $generation);
-            $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
-                ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-                ->where('i.generation', '=', $generation)->firstRow();
-            if ($draft !== null && !$restart) {
-                throw new \RuntimeException('Для начала нужна новая пустая проекция Calendar');
-            }
-            $last = $source()->orderBy('e.id', 'DESC')->firstRow();
-            return ['state' => ['phase' => 'seed', 'through' => (int) ($last['id'] ?? 0), 'after' => 0],
-                'verification' => null];
-        }
-
-        $phase = $state['phase'] ?? null;
-        if ($phase === 'seed') {
-            $through = $state['through'] ?? null;
-            $after = $state['after'] ?? null;
-            if (count($state) !== 3 || !is_int($through) || !is_int($after) || $after < 0 || $through < $after) {
-                throw new InvalidArgumentException('Некорректный диапазон восстановления Calendar');
-            }
-            // Глобальные ID могут иметь большие разрывы между событиями одного владельца.
-            $next = $source()->where('e.id', '>', $after)->where('e.id', '<=', $through)
-                ->orderBy('e.id', 'ASC')->firstRow();
-            if ($next === null) {
-                return ['state' => ['phase' => 'sweep', 'after' => null], 'verification' => null];
-            }
-            $id = (int) $next['id'];
-            $end = $id + min($through - $id, self::SEARCH_SEED_WINDOW - 1);
-            $this->seedSearchMetadataRange($db, $actor, $generation, $id - 1, $end);
-            return ['state' => ['phase' => 'seed', 'through' => $through, 'after' => $end], 'verification' => null];
-        }
-        if ($phase === 'sweep' && count($state) === 2 && array_key_exists('after', $state)
-            && ($state['after'] === null || is_string($state['after']))) {
-            $page = $this->reconcileSearchMetadataDraftPage($db, $actor, $generation, $state['after']);
-            return ['state' => $page['next'] === null ? ['phase' => 'verify'] : ['phase' => 'sweep', 'after' => $page['next']],
-                'verification' => null];
-        }
-        if ($phase === 'verify' && count($state) === 1) {
-            return ['state' => $state, 'verification' => $this->verifySearchMetadataDraft($db, $actor, $generation)];
-        }
-        throw new InvalidArgumentException('Некорректный этап восстановления Calendar');
+        $source = ORM::fromTable($db, 'calendar_events', 's', 's.id')->where('s.owner_user_id', '=', $actor);
+        return WorkspaceSearchDraftStorage::advanceDraft($db, $actor, 'calendar', $generation, $state, $source,
+            fn (int $after, int $through): array => $this->seedSearchMetadataRange($db, $actor, $generation, $after, $through),
+            fn (?string $after): array => $this->reconcileSearchMetadataDraftPage($db, $actor, $generation, $after),
+            $restart, fn (): string => $this->verifySearchMetadataDraft($db, $actor, $generation));
     }
 
     /**
