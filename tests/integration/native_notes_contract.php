@@ -162,8 +162,12 @@ nativeNotesAssertOrder($updateMethod, [
     "if (\$name !== (string) \$note['notename']) {",
     "WorkspaceSearchDraftStorage::advanceRevision(\$db, (int) \$user->id, 'notes');",
     '$db->endTransaction();',
-    '$db->endTransaction(false);',
 ], 'NoteController update must lock the owner before the source row and advance only after a successful write');
+nativeNotesAssert(
+    strpos($updateMethod, 'finally {') !== false
+    && strrpos($updateMethod, '$db->endTransaction(false);') > strpos($updateMethod, 'finally {'),
+    'NoteController update must retain rollback in its transaction finally block'
+);
 nativeNotesAssert(substr_count($updateMethod, 'WorkspaceSearchDraftStorage::advanceRevision(') === 1,
     'NoteController update must have one conditional revision advance');
 
