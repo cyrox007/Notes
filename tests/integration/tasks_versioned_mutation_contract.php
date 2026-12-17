@@ -127,7 +127,7 @@ foreach ([
 
 $relations = $read('modules/tasks/services/TaskRelationMutationService.php');
 versionedTasksAssert(
-    str_contains($relations, "'UPDATE tasks SET version=version+1,updated_at=NOW()'")
+    str_contains($relations, 'UPDATE tasks SET version=version+1,updated_at=NOW()')
     && substr_count($relations, 'UPDATE tasks SET') === 1,
     'операции связей и подзадач не должны менять поисковые поля личной задачи'
 );
@@ -151,7 +151,7 @@ versionedTasksAssert(
 );
 
 versionedTasksAssert(
-    str_contains($capability, "'UPDATE tasks SET is_profile_public = :is_public'")
+    str_contains($capability, 'UPDATE tasks SET is_profile_public = :is_public')
     && str_contains($source, "->where('t.is_deleted', '=', 0)")
     && str_contains($source, "->where('t.archived_at', 'IS', null)")
     && !str_contains($source, "is_profile_public"),
