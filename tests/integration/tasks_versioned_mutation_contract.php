@@ -150,6 +150,7 @@ versionedTasksAssert(
     'TaskModel::complete не должен изменять поисковый источник'
 );
 
+$source = $read('modules/tasks/TasksCalendarLinkProvider.php');
 versionedTasksAssert(
     str_contains($capability, 'UPDATE tasks SET is_profile_public = :is_public')
     && str_contains($source, "->where('t.is_deleted', '=', 0)")

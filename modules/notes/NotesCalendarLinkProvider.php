@@ -238,46 +238,9 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
 
     private function verifySearchDraftPages(int $actor, int $generation): string
     {
-        $source = $this->searchMetadata($actor, 'n.id', 'n.uid', 'n.notename');
-        $draft = ORM::fromTable($this->database(), 'workspace_search_metadata', 'i',
-            'i.resource_uid', 'i.title', 'i.source_fingerprint')
-            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'notes')
-            ->where('i.generation', '=', $generation);
-        $sourceCount = $source->count();
-        $draftCount = $draft->count();
-        if (max($sourceCount, $draftCount) > WorkspaceSearchDraftStorage::VERIFY_SNAPSHOT_LIMIT) {
-            return 'too_large';
-        }
-        if ($sourceCount !== $draftCount) {
-            return 'different';
-        }
-        // ID-курсор не зависит от различий collation UID источника и индекса.
-        $after = 0;
-        $checked = 0;
-        while ($checked < $sourceCount) {
-            $rows = (clone $source)->where('n.id', '>', $after)->orderBy('n.id', 'ASC')
-                ->limit(WorkspaceSearchDraftStorage::VERIFY_PAGE_LIMIT)->rows();
-            if ($rows === []) return 'different';
-            $uids = array_column($rows, 'uid');
-            foreach ($uids as $uid) {
-                if (preg_match('/^[\x21-\x7e]{1,64}$/D', $uid) !== 1) return 'different';
-            }
-            $indexed = array_column((clone $draft)->whereGroup(static function (ORM $matches) use ($uids): void {
-                foreach ($uids as $uid) $matches->whereOR('i.resource_uid', '=', $uid);
-            })->limit(count($uids))->rows(), null, 'resource_uid');
-            foreach ($rows as $row) {
-                $uid = $row['uid'];
-                $entry = $indexed[$uid] ?? null;
-                if ($entry === null || $entry['resource_uid'] !== $uid || $entry['title'] !== $row['notename']
-                    || !hash_equals(WorkspaceSearchDraftStorage::fingerprint($uid, $row['notename']), $entry['source_fingerprint'])) {
-                    return 'different';
-                }
-            }
-            $checked += count($rows);
-            $after = (int) $rows[array_key_last($rows)]['id'];
-        }
-        // Равные количества и точное соответствие каждого уникального UID исключают лишние строки.
-        return $checked === $sourceCount ? 'matched' : 'different';
+        return WorkspaceSearchDraftStorage::verifyMetadataPages($this->database(), $actor, 'notes', $generation,
+            $this->searchMetadata($actor, 'n.id', 'n.uid', 'n.notename'), 'n', 'notename',
+            static fn (string $uid): bool => preg_match('/^[\x21-\x7e]{1,64}$/D', $uid) === 1);
     }
 
     private function searchDraftTitle(int $actor, string $uid): ?string

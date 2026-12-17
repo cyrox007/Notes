@@ -24,6 +24,7 @@ use Core\UpdateStepCheckpoint;
 use Core\Version;
 use Modules\Calendar\CalendarCapability;
 use Modules\Notes\NotesCalendarLinkProvider;
+use Modules\Tasks\TasksCalendarLinkProvider;
 
 /** @param list<string> $args */
 function controlHasFlag(array $args, string $flag): bool
@@ -103,6 +104,7 @@ function controlUsage(): void
     echo "  php bin/control.php modules disable <module-id> [--json]\n";
     echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  php bin/control.php search notes-draft --owner=N --generation=N [--restart] [--json]\n";
+    echo "  php bin/control.php search tasks-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
     echo "  php bin/control.php search calendar-publish --owner=N --generation=N --yes [--json]\n";
     echo "  php bin/control.php search notes-publish --owner=N --generation=N --yes [--json]\n";
@@ -202,9 +204,9 @@ try {
         exit(0);
     }
 
-    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish'], true)) {
-        $module = str_starts_with($action, 'notes-') ? 'notes' : 'calendar';
-        $label = $module === 'notes' ? 'Notes' : 'Calendar';
+    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish', 'tasks-draft'], true)) {
+        $module = explode('-', $action, 2)[0];
+        $label = ucfirst($module);
         $draftAction = $module . '-draft';
         $owner = filter_var(controlOptionValue($args, '--owner'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         $generation = filter_var(controlOptionValue($args, '--generation'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
@@ -236,6 +238,13 @@ try {
             $advance = fn (array $state, bool $restart): array => $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state, $restart);
             $verify = fn (): string => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation);
             $publish = fn (): string => $calendar->publishSearchMetadataDraft($db, $owner, $generation);
+        } elseif ($module === 'tasks') {
+            $tasks = $provider->capabilities()['workspace.search.tasks'] ?? null;
+            if (!$tasks instanceof TasksCalendarLinkProvider) {
+                throw new RuntimeException('Tasks не предоставил capability');
+            }
+            $advance = fn (array $state, bool $restart): array => $tasks->advanceSearchMetadataDraft($owner, $generation, $state, $restart);
+            $verify = fn (): string => $tasks->verifySearchMetadataDraftSnapshotWithRevision($owner, $generation)['status'];
         } else {
             $notes = $provider->capabilities()['workspace.search.notes'] ?? null;
             if (!$notes instanceof NotesCalendarLinkProvider) {

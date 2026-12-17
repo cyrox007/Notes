@@ -2405,6 +2405,7 @@ try {
     $cliStorage = $storage . '/calendar-publish-cli';
     $cliDraftEnv = getenv($draftEnv);
     $notesLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='notes'");
+    $tasksLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='tasks'");
     try {
         checkUpgrade(mkdir($cliStorage, 0700), 'Не удалось создать хранилище тестового CLI');
         putenv($draftEnv);
@@ -2709,6 +2710,119 @@ PHPCLI;
             && $noteSearch->searchCandidateIds($cliOwner, 'Изменена', 50) === [],
             'Устаревшее опубликованное поколение Notes изменено или повлияло на прямой поиск');
         echo "Notes: операторская публикация, повтор, откат и устаревание подтверждены\n";
+        // Tasks: отдельный непубличный проход в том же операторском хранилище.
+        if ($tasksLifecycle === null) {
+            $manifest = Core\ModuleManifest::fromFile($root . '/modules/tasks/module.json', 'tasks');
+            $indexDb->execute("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+                VALUES ('tasks',:version,:hash,'enabled','enabled')",
+                [':version' => $manifest->version(), ':hash' => $manifest->integrityHash()]);
+        }
+        $tasksGen = $notesGen;
+        $tasksCli = static fn (bool $restart = false, bool $licensed = true): array =>
+            $calendarCli('tasks-draft', $tasksGen, true, $licensed, $restart);
+        $completeTasks = static function () use ($tasksCli): void {
+            for ($step = 0; $step < 12; $step++) {
+                $result = $tasksCli();
+                if ($result === [0, 'matched']) return;
+                checkUpgrade($result === [0, 'continue'], 'Не удалось продвинуть черновик CLI Tasks');
+            }
+            checkUpgrade(false, 'Черновик CLI Tasks не завершился в тестовом окне');
+        };
+        $expectedTasks = [];
+        for ($i = 0; $i < 53; $i++) {
+            $expectedTasks[sprintf('e%031x', $i)] = 'CLI Tasks ' . $i;
+        }
+        [$firstTask, $archivedTask, $removedTask] = array_slice(array_keys($expectedTasks), 0, 3);
+        $newTask = sprintf('e%031x', 53);
+        $otherTaskBefore = [$taskState($lifecycleOwner), $taskProjection($lifecycleOwner, 33),
+            $taskState($lifecycleOther), $taskProjection($lifecycleOther, 31)];
+        $notesBeforeTasks = [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen)];
+        $calendarBeforeTasks = [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)];
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            foreach ($expectedTasks as $uid => $title) {
+                Core\ORM::insertRow($indexDb, 'tasks', ['uid' => $uid, 'user_id' => $cliOwner, 'title' => $title]);
+            }
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $tasksBefore = $taskState($cliOwner);
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='tasks'");
+        checkUpgrade($tasksCli() === [1, 'fail'] && $taskState($cliOwner) === $tasksBefore,
+            'CLI допустил отключённый Tasks');
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='tasks'");
+        checkUpgrade($tasksCli(false, false) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen) === [1, 'fail']
+            && $taskState($cliOwner) === $tasksBefore, 'CLI Tasks обошёл лицензию или запрет публикации');
+        checkUpgrade($tasksCli() === [0, 'continue'], 'CLI Tasks не инициализировал черновик');
+        $checkpoints = glob($cliStorage . '/tasks-draft-*.json');
+        checkUpgrade(is_array($checkpoints) && count($checkpoints) === 1, 'Нет отдельной контрольной точки Tasks');
+        $tasksCheckpoint = $checkpoints[0];
+        $initialTaskCheckpoint = file_get_contents($tasksCheckpoint);
+        checkUpgrade(is_string($initialTaskCheckpoint), 'Не прочитана контрольная точка Tasks');
+        checkUpgrade($tasksCli() === [0, 'continue'], 'CLI Tasks не записал страницу');
+        $taskRows = $taskProjection($cliOwner, $tasksGen);
+        $committedTaskState = $taskState($cliOwner);
+        checkUpgrade(count($taskRows) === 50 && (int) $committedTaskState['revision'] === (int) $tasksBefore['revision'] + 1,
+            'Первая страница Tasks не зафиксирована');
+        checkUpgrade(file_put_contents($tasksCheckpoint, $initialTaskCheckpoint) === strlen($initialTaskCheckpoint),
+            'Не восстановлен старый курсор Tasks');
+        checkUpgrade($tasksCli() === [0, 'continue'] && $taskProjection($cliOwner, $tasksGen) === $taskRows
+            && $taskState($cliOwner) === $committedTaskState, 'Повтор страницы Tasks изменил данные');
+        $completeTasks();
+        $verifiedTasks = $taskProjection($cliOwner, $tasksGen);
+        $verifiedTaskState = $taskState($cliOwner);
+        checkUpgrade(array_column($verifiedTasks, 'title', 'resource_uid') === $expectedTasks
+            && $tasksCli() === [0, 'matched'] && $taskState($cliOwner) === $verifiedTaskState,
+            'Сверка Tasks или повтор не сработали');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            $indexDb->execute('UPDATE tasks SET title=:title WHERE uid=:uid',
+                [':title' => 'CLI Tasks обновлена', ':uid' => $firstTask]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $expectedTasks[$firstTask] = 'CLI Tasks обновлена';
+        checkUpgrade($tasksCli() === [4, 'different']
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50) === [$firstTask],
+            'Сверка пропустила изменение заголовка или изменилась прямая выдача');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            $indexDb->execute('UPDATE tasks SET archived_at=CURRENT_TIMESTAMP WHERE uid=:uid', [':uid' => $archivedTask]);
+            $indexDb->execute('DELETE FROM tasks WHERE uid=:uid', [':uid' => $removedTask]);
+            Core\ORM::insertRow($indexDb, 'tasks', ['uid' => $newTask, 'user_id' => $cliOwner, 'title' => 'CLI Tasks новая']);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        unset($expectedTasks[$archivedTask], $expectedTasks[$removedTask]);
+        $expectedTasks[$newTask] = 'CLI Tasks новая';
+        $changedTasks = $taskState($cliOwner);
+        checkUpgrade($tasksCli() === [4, 'different'] && $tasksCli(true) === [0, 'continue']
+            && $taskProjection($cliOwner, $tasksGen) === $verifiedTasks && $taskState($cliOwner) === $changedTasks,
+            'Перезапуск Tasks изменил строки до прохода или не обнаружил устаревание');
+        $completeTasks();
+        $rebuiltTasks = $taskProjection($cliOwner, $tasksGen);
+        $finalTaskState = $taskState($cliOwner);
+        checkUpgrade(array_column($rebuiltTasks, 'title', 'resource_uid') === $expectedTasks
+            && $finalTaskState['published_generation'] === null && $finalTaskState['published_revision'] === null
+            && $tasksCli() === [0, 'matched'] && $taskState($cliOwner) === $finalTaskState
+            && $calendarCli('tasks-publish', $tasksGen) === [1, 'fail'],
+            'Перестроение Tasks не восстановило источник или допустило публикацию');
+        checkUpgrade([$taskState($lifecycleOwner), $taskProjection($lifecycleOwner, 33),
+            $taskState($lifecycleOther), $taskProjection($lifecycleOther, 31)] === $otherTaskBefore
+            && [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen)] === $notesBeforeTasks
+            && [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)] === $calendarBeforeTasks,
+            'Перестроение Tasks затронуло другого владельца или модуль');
+        echo "Tasks: CLI перестроение, потеря курсора, повтор и перезапуск подтверждены\n";
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
@@ -2717,6 +2831,9 @@ PHPCLI;
         checkUpgrade($calendarCli('notes-publish', $notesGen) === [1, 'fail']
             && $notesCli() === [1, 'fail'] && $notesCli(true) === [1, 'fail']
             && $noteState($cliOwner) === $notesState, 'CLI Notes продолжил работу после отзыва права');
+        checkUpgrade($tasksCli() === [1, 'fail'] && $tasksCli(true) === [1, 'fail']
+            && $taskState($cliOwner) === $finalTaskState && $taskProjection($cliOwner, $tasksGen) === $rebuiltTasks,
+            'CLI Tasks продолжил работу после отзыва права');
     } finally {
         putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);
         $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
@@ -2726,6 +2843,12 @@ PHPCLI;
         } else {
             $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='notes'",
                 [':state' => $notesLifecycle]);
+        }
+        if ($tasksLifecycle === null) {
+            $indexDb->execute("DELETE FROM module_lifecycle WHERE module_id='tasks'");
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='tasks'",
+                [':state' => $tasksLifecycle]);
         }
         $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
         if (is_dir($cliStorage)) {

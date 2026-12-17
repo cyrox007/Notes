@@ -169,6 +169,28 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
                 $db, $actor, 'tasks', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
     }
 
+    /** Один шаг непубличного перестроения; транзакцией управляет вызывающая сторона. */
+    public function advanceSearchMetadataDraft(int $actor, int $generation, array $state, bool $restart = false): array
+    {
+        $db = $this->database();
+        $source = ORM::fromTable($db, 'tasks', 's', 's.id')
+            ->where('s.user_id', '=', $actor)->where('s.is_deleted', '=', 0)->where('s.archived_at', 'IS', null);
+        return WorkspaceSearchDraftStorage::advanceDraft($db, $actor, 'tasks', $generation, $state, $source,
+            fn (int $after, int $through): array => $this->saveSearchDraftPage($actor, $generation, $after, through: $through),
+            fn (?string $after): array => $this->reconcileSearchMetadataDraftPage($actor, $generation, $after), $restart);
+    }
+
+    /** Полная сверка черновика без публикации или изменения источника.
+     * @return array{status:string,revision:?int}
+     */
+    public function verifySearchMetadataDraftSnapshotWithRevision(int $actor, int $generation): array
+    {
+        $db = $this->database();
+        return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'tasks', $generation,
+            fn (): string => WorkspaceSearchDraftStorage::verifyMetadataPages($db, $actor, 'tasks', $generation,
+                $this->searchMetadata($actor, 't.id', 't.uid', 't.title'), 't', 'title', self::isFocusedUid(...)));
+    }
+
     private function searchDraftTitle(int $actor, string $uid): ?string
     {
         if (!self::isFocusedUid($uid)) {

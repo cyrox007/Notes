@@ -58,6 +58,51 @@ final class WorkspaceSearchDraftStorage
         return ['status' => $status, 'revision' => $status === 'matched' ? $revision : null];
     }
 
+    /** Сверка метаданных по ID-курсору внутри общего согласованного снимка. */
+    public static function verifyMetadataPages(DatabaseManager $db, int $actor, string $module, int $generation,
+        ORM $source, string $sourceAlias, string $titleColumn, callable $validUid): string
+    {
+        $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i',
+            'i.resource_uid', 'i.title', 'i.source_fingerprint')
+            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', $module)
+            ->where('i.generation', '=', $generation);
+        $sourceCount = $source->count();
+        $draftCount = $draft->count();
+        if (max($sourceCount, $draftCount) > self::VERIFY_SNAPSHOT_LIMIT) {
+            return 'too_large';
+        }
+        if ($sourceCount !== $draftCount) {
+            return 'different';
+        }
+        // ID-курсор не зависит от различий collation UID источника и индекса.
+        $after = 0;
+        $checked = 0;
+        while ($checked < $sourceCount) {
+            $rows = (clone $source)->where($sourceAlias . '.id', '>', $after)->orderBy($sourceAlias . '.id', 'ASC')
+                ->limit(self::VERIFY_PAGE_LIMIT)->rows();
+            if ($rows === []) return 'different';
+            $uids = array_column($rows, 'uid');
+            foreach ($uids as $uid) {
+                if (!$validUid($uid)) return 'different';
+            }
+            $indexed = array_column((clone $draft)->whereGroup(static function (ORM $matches) use ($uids): void {
+                foreach ($uids as $uid) $matches->whereOR('i.resource_uid', '=', $uid);
+            })->limit(count($uids))->rows(), null, 'resource_uid');
+            foreach ($rows as $row) {
+                $uid = $row['uid'];
+                $entry = $indexed[$uid] ?? null;
+                if ($entry === null || $entry['resource_uid'] !== $uid || $entry['title'] !== $row[$titleColumn]
+                    || !hash_equals(self::fingerprint($uid, $row[$titleColumn]), $entry['source_fingerprint'])) {
+                    return 'different';
+                }
+            }
+            $checked += count($rows);
+            $after = (int) $rows[array_key_last($rows)]['id'];
+        }
+        // Равные количества и точное соответствие каждого уникального UID исключают лишние строки.
+        return $checked === $sourceCount ? 'matched' : 'different';
+    }
+
     /** NULL — прямой поиск; [] — подтверждённое отсутствие совпадений. */
     public static function indexedCandidates(DatabaseManager $db, int $actor, string $module, string $query,
         int $maxCandidates, callable $validUid, callable $resolve, ?callable $admit = null): ?array
