@@ -1864,18 +1864,20 @@ try {
     $taskIndexProbe = new ReflectionMethod(Modules\Tasks\TasksCalendarLinkProvider::class, 'indexedSearchCandidates');
     $taskIndexGeneration = 41;
     $taskIndexUids = [];
+    $taskIndexWideUids = [];
     $indexDb->beginTransaction();
     try {
-        for ($i = 1; $i <= 51; $i++) {
+        for ($i = 1; $i <= 501; $i++) {
             $uid = sprintf('c%031x', $i);
             $title = $i <= 2
-                ? sprintf('Широкий запрос %02d · Узкий индекс %%_', $i)
-                : sprintf('Широкий запрос %02d', $i);
+                ? sprintf('Широкий запрос %02d · Узкий индекс %%_', $i) . ($i === 1 ? ' · Редкий маркер Tasks' : '')
+                : ($i <= 51 ? sprintf('Широкий запрос %02d', $i) : sprintf('Контрольная задача %03d', $i));
             Core\ORM::insertRow($indexDb, 'tasks', [
                 'uid' => $uid, 'user_id' => $lifecycleOwner, 'title' => $title,
                 'description' => 'Не индексировать описание',
             ]);
             $taskIndexUids[] = $uid;
+            if ($i <= 51) $taskIndexWideUids[] = $uid;
         }
         $after = 0;
         do {
@@ -1927,14 +1929,31 @@ try {
     $wideExpected = $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50);
     checkUpgrade($taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, 'Широкий запрос', 50) === null
         && count($wideExpected) === 50
-        && $wideExpected === array_slice(array_reverse($taskIndexUids), 0, 50)
+        && $wideExpected === array_slice(array_reverse($taskIndexWideUids), 0, 50)
         && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50) === $wideExpected
         && $taskIndexEnabled->resolveSearchResults($lifecycleOwner, $wideExpected)
             === $taskIndexDirect->resolveSearchResults($lifecycleOwner, $wideExpected),
         'Широкий индекс Tasks не перешёл на полный прямой поиск');
+    $literalTaskUids = $taskIndexDirect->searchCandidateIds($lifecycleOwner, '%_', 50);
+    $rareTaskUids = $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Редкий маркер Tasks', 50);
+    $missingTaskUids = $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'несуществующий маркер', 50);
+    checkUpgrade(count($literalTaskUids) === 2 && $rareTaskUids === [$taskIndexUids[0]] && $missingTaskUids === [],
+        'Фикстура профиля Tasks не содержит буквальный, редкий и отсутствующий сценарии');
+    $tasksProfile = profileWorkspaceSearch($pdo, $indexDb, $lifecycleOwner, $taskIndexDirect, $taskIndexEnabled,
+        fn (string $term, int $limit): ?array => $taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, $term, $limit),
+        ['wide' => 'Широкий запрос', 'literal' => '%_', 'rare' => 'Редкий маркер Tasks',
+            'miss' => 'несуществующий маркер'],
+        ['wide']);
+    echo 'TASKS_SEARCH_PROFILE ' . json_encode([
+        'schema' => 1, 'db' => $pdo->getAttribute(PDO::ATTR_SERVER_VERSION),
+        'php' => PHP_VERSION, 'prefix' => $prefix, 'composition' => getenv('UPGRADE_COMPOSITION'),
+        'active_tasks' => 501, 'warmups_per_mode' => 4,
+        'scope' => 'provider_candidates_and_resolution_without_http',
+        'results' => $tasksProfile,
+    ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . PHP_EOL;
     $publishedTaskState = $taskState($lifecycleOwner);
     $publishedTaskProjection = $taskProjection($lifecycleOwner, $taskIndexGeneration);
-    $staleTaskUid = $taskIndexUids[50];
+    $staleTaskUid = $taskIndexUids[500];
     $indexDb->beginTransaction();
     try {
         Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'tasks', true);
@@ -1988,7 +2007,7 @@ try {
             ->where('i.generation', '=', $taskIndexGeneration)->deleteMatchingRows();
         $deletedState = Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
             ->deleteMatchingRows();
-        checkUpgrade($deletedTasks === 51 && $deletedMetadata === 51 && $deletedState === 1,
+        checkUpgrade($deletedTasks === count($taskIndexUids) && $deletedMetadata === count($taskIndexUids) && $deletedState === 1,
             'Не удалены тестовые данные индексного поиска Tasks');
         $indexDb->endTransaction(true);
     } catch (Throwable $error) {
