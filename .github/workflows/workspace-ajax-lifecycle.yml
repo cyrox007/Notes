@@ -197,6 +197,8 @@ jobs:
           php -l core/routerConfig.php
           php -l tests/e2e/router.php
           php tests/integration/native_admin_contract.php
+          php -l tests/integration/native_notes_contract.php
+          php tests/integration/native_notes_contract.php
           php tests/integration/storage_capacity_contract.php
           node --check modules/admin/assets/admin-page.js
           node --check modules/admin/assets/admin-settings-nav.js
