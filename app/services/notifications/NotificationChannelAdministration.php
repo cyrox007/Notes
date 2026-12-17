@@ -191,13 +191,12 @@ final class NotificationChannelAdministration
             $config = $this->db->fetchOne(
                 'SELECT id FROM notification_channel_configs
                  WHERE channel=:channel AND enabled=1
-                   AND ((:is_webhook=0 AND owner_user_id = :actor)
-                     OR (:is_webhook=1 AND owner_user_id IS NULL))
+                   AND ((channel <> \'webhook\' AND owner_user_id = :actor)
+                     OR (channel = \'webhook\' AND owner_user_id IS NULL))
                  ORDER BY owner_user_id IS NULL ASC,id ASC LIMIT 1',
                 [
                     ':channel' => $channel,
                     ':actor' => $actorId,
-                    ':is_webhook' => $channel === 'webhook' ? 1 : 0,
                 ]
             );
             if ($config === null) {
