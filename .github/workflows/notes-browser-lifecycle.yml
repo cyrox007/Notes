@@ -1,6 +1,8 @@
 name: Notes browser lifecycle
 
 on:
+  push:
+    branches: [feature/580-calendar-draft-restart]
   pull_request:
     branches: [master, '1.0', '1.1', '1.3', 0.13-ux-foundation]
 

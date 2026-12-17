@@ -616,8 +616,10 @@ try {
     throw new Error('Повторное удаление изменило связанные данные или увеличило ревизию');
   }
 
+  const foreignDeletePath = deletePath.replace(noteUid, foreignNoteUid);
+  if (foreignDeletePath === deletePath) throw new Error('Не удалось сформировать маршрут для чужого UID');
   const foreignDelete = await ownerContext.request.post(
-    baseUrl + '/notes/' + foreignNoteUid + '/delete',
+    origin + foreignDeletePath,
     {
       form: { csrf_token: csrfToken },
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -631,7 +633,7 @@ try {
       || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionAfterDelete) {
     throw new Error('Удаление по чужому UID изменило чужую заметку или ревизию владельца');
   }
-  console.log('Soft delete rollback, attachment/share atomicity, repeat, foreign UID and revision: OK.');
+  console.log('Мягкое удаление: откат, атомарность вложений/ссылок, повтор, чужой UID и ревизия подтверждены.');
 
   if (otherNotes === 0) {
     await ownerPage.locator('#personal').getByText('Здесь ничего нет', { exact: true })
