@@ -108,6 +108,7 @@ function controlUsage(): void
     echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
     echo "  php bin/control.php search calendar-publish --owner=N --generation=N --yes [--json]\n";
     echo "  php bin/control.php search notes-publish --owner=N --generation=N --yes [--json]\n";
+    echo "  php bin/control.php search tasks-publish --owner=N --generation=N --yes [--json]\n";
     echo "  Публикует проверенное поколение завершённого черновика, не переключая рабочий поиск.\n";
 }
 
@@ -204,7 +205,7 @@ try {
         exit(0);
     }
 
-    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish', 'tasks-draft'], true)) {
+    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish', 'tasks-draft', 'tasks-publish'], true)) {
         $module = explode('-', $action, 2)[0];
         $label = ucfirst($module);
         $draftAction = $module . '-draft';
@@ -245,6 +246,7 @@ try {
             }
             $advance = fn (array $state, bool $restart): array => $tasks->advanceSearchMetadataDraft($owner, $generation, $state, $restart);
             $verify = fn (): string => $tasks->verifySearchMetadataDraftSnapshotWithRevision($owner, $generation)['status'];
+            $publish = fn (): string => $tasks->publishSearchMetadataDraft($owner, $generation);
         } else {
             $notes = $provider->capabilities()['workspace.search.notes'] ?? null;
             if (!$notes instanceof NotesCalendarLinkProvider) {

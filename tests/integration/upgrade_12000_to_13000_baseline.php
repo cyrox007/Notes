@@ -352,6 +352,7 @@ $newMigrations = [
     '20261215_workspace_search_notes_draft.sql',
     '20261216_workspace_search_notes_publication.sql',
     '20261216_workspace_search_tasks_draft.sql',
+    '20261217_workspace_search_tasks_publication.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -388,6 +389,7 @@ $automationReasonsSchema = 'database/migrations/20261214_automation_operation_re
 $searchNotesSchema = 'database/migrations/20261215_workspace_search_notes_draft.sql';
 $searchNotesPublicationSchema = 'database/migrations/20261216_workspace_search_notes_publication.sql';
 $searchTasksSchema = 'database/migrations/20261216_workspace_search_tasks_draft.sql';
+$searchTasksPublicationSchema = 'database/migrations/20261217_workspace_search_tasks_publication.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchStateSchema, $targetSchemas, true)
@@ -399,7 +401,8 @@ checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchNotesSchema, $targetSchemas, true)
     && in_array($searchNotesPublicationSchema, $targetSchemas, true)
     && in_array($searchTasksSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema, $searchNotesPublicationSchema, $searchTasksSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($searchTasksPublicationSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema, $searchNotesPublicationSchema, $searchTasksSchema, $searchTasksPublicationSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
@@ -1665,12 +1668,19 @@ try {
             && $taskProjection($lifecycleOwner, 32) === $ownTasks
             && (int) $taskState($lifecycleOwner)['revision'] === 4 && $otherStates() === $beforeTaskWrite,
             'Сохранение Tasks усекло заголовок или затронуло чужое состояние');
-        try {
-            Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
-                ->updateMatchingRows(['published_generation' => 31, 'published_revision' => 4]);
-            checkUpgrade(false, 'Схема допустила публикацию Tasks');
-        } catch (PDOException) {
-            // До отдельного этапа публикация Tasks запрещена даже на уровне БД.
+        foreach ([
+            ['published_generation' => 31, 'published_revision' => null],
+            ['published_generation' => null, 'published_revision' => 4],
+            ['published_generation' => 0, 'published_revision' => 4],
+            ['published_generation' => 31, 'published_revision' => 5],
+        ] as $invalidTaskPublication) {
+            try {
+                Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
+                    ->updateMatchingRows($invalidTaskPublication);
+                checkUpgrade(false, 'Схема допустила некорректный указатель Tasks');
+            } catch (PDOException) {
+                // Общий CHECK пары указателя и ревизии сохраняется.
+            }
         }
         checkUpgrade($taskState($lifecycleOwner)['published_generation'] === null
             && $taskState($lifecycleOwner)['published_revision'] === null,
@@ -2755,8 +2765,11 @@ PHPCLI;
             'CLI допустил отключённый Tasks');
         $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='tasks'");
         checkUpgrade($tasksCli(false, false) === [1, 'fail']
-            && $calendarCli('tasks-publish', $tasksGen) === [1, 'fail']
-            && $taskState($cliOwner) === $tasksBefore, 'CLI Tasks обошёл лицензию или запрет публикации');
+            && $calendarCli('tasks-publish', $tasksGen, false) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen, true, false) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen, true, true, true) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen) === [4, 'not_ready']
+            && $taskState($cliOwner) === $tasksBefore, 'CLI Tasks обошёл лицензию, подтверждение или готовность');
         checkUpgrade($tasksCli() === [0, 'continue'], 'CLI Tasks не инициализировал черновик');
         $checkpoints = glob($cliStorage . '/tasks-draft-*.json');
         checkUpgrade(is_array($checkpoints) && count($checkpoints) === 1, 'Нет отдельной контрольной точки Tasks');
@@ -2814,15 +2827,91 @@ PHPCLI;
         $finalTaskState = $taskState($cliOwner);
         checkUpgrade(array_column($rebuiltTasks, 'title', 'resource_uid') === $expectedTasks
             && $finalTaskState['published_generation'] === null && $finalTaskState['published_revision'] === null
-            && $tasksCli() === [0, 'matched'] && $taskState($cliOwner) === $finalTaskState
-            && $calendarCli('tasks-publish', $tasksGen) === [1, 'fail'],
-            'Перестроение Tasks не восстановило источник или допустило публикацию');
+            && $tasksCli() === [0, 'matched'] && $taskState($cliOwner) === $finalTaskState,
+            'Перестроение Tasks не восстановило источник');
         checkUpgrade([$taskState($lifecycleOwner), $taskProjection($lifecycleOwner, 33),
             $taskState($lifecycleOther), $taskProjection($lifecycleOther, 31)] === $otherTaskBefore
             && [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen)] === $notesBeforeTasks
             && [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)] === $calendarBeforeTasks,
             'Перестроение Tasks затронуло другого владельца или модуль');
         echo "Tasks: CLI перестроение, потеря курсора, повтор и перезапуск подтверждены\n";
+        // Публикация заново сверяет снимок, а затем атомарно фиксирует указатель.
+        $taskPublisher = new Modules\Tasks\TasksCalendarLinkProvider($indexDb, $entitlements);
+        $entitlements->allowed = true;
+        $entitlements->before = static function () use ($revisionDb, $cliOwner): void {
+            $revisionDb->beginTransaction();
+            try {
+                Core\WorkspaceSearchDraftStorage::advanceRevision($revisionDb, $cliOwner, 'tasks');
+                $revisionDb->endTransaction(true);
+            } finally {
+                $revisionDb->endTransaction(false);
+            }
+        };
+        checkUpgrade($taskPublisher->publishSearchMetadataDraft($cliOwner, $tasksGen) === 'stale'
+            && $taskState($cliOwner)['published_generation'] === null && !$indexDb->inTransaction(),
+            'Публикация Tasks приняла изменившуюся ревизию');
+        $beforeTaskPublish = $taskState($cliOwner);
+        $raw->query('CREATE TRIGGER ' . chr(96) . $publicationTrigger . chr(96)
+            . ' BEFORE UPDATE ON ' . chr(96) . $prefix . 'workspace_search_generation_state' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='tasks publication rollback probe'");
+        try {
+            try {
+                $taskPublisher->publishSearchMetadataDraft($cliOwner, $tasksGen);
+                checkUpgrade(false, 'Не получен отказ БД при публикации Tasks');
+            } catch (PDOException $error) {
+                checkUpgrade((string) $error->getCode() === '45000', 'Не подтверждён контролируемый отказ Tasks');
+            }
+            checkUpgrade($taskState($cliOwner) === $beforeTaskPublish && !$indexDb->inTransaction(),
+                'Отказ публикации Tasks изменил состояние');
+        } finally {
+            $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
+        }
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='tasks'");
+        try {
+            checkUpgrade($calendarCli('tasks-publish', $tasksGen) === [1, 'fail']
+                && $taskState($cliOwner) === $beforeTaskPublish, 'CLI опубликовал отключённый Tasks');
+        } finally {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='tasks'");
+        }
+        checkUpgrade($calendarCli('tasks-publish', $tasksGen, true, false) === [1, 'fail']
+            && $taskState($cliOwner) === $beforeTaskPublish, 'CLI опубликовал Tasks без лицензии');
+        $taskLiveBefore = $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50);
+        checkUpgrade($calendarCli('tasks-publish', $tasksGen) === [0, 'published']
+            && $calendarCli('tasks-publish', $tasksGen) === [0, 'unchanged'], 'Публикация Tasks или повтор не сработали');
+        $publishedTasks = $taskState($cliOwner);
+        checkUpgrade((int) $publishedTasks['published_generation'] === $tasksGen
+            && (int) $publishedTasks['published_revision'] === (int) $beforeTaskPublish['revision']
+            && $publishedTasks['revision'] === $beforeTaskPublish['revision']
+            && $taskProjection($cliOwner, $tasksGen) === $rebuiltTasks
+            && $taskLiveBefore === [$firstTask]
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50) === $taskLiveBefore,
+            'Публикация Tasks изменила ревизию, метаданные или прямой поиск');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            $indexDb->execute('UPDATE tasks SET title=:title WHERE uid=:uid',
+                [':title' => 'CLI Tasks после публикации', ':uid' => $firstTask]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $finalTaskState = $taskState($cliOwner);
+        checkUpgrade((int) $finalTaskState['revision'] === (int) $publishedTasks['revision'] + 1
+            && $finalTaskState['published_generation'] === $publishedTasks['published_generation']
+            && $finalTaskState['published_revision'] === $publishedTasks['published_revision']
+            && $calendarCli('tasks-publish', $tasksGen) === [4, 'different']
+            && $tasksCli(true) === [1, 'fail'] && $taskState($cliOwner) === $finalTaskState
+            && $taskProjection($cliOwner, $tasksGen) === $rebuiltTasks
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks после публикации', 50) === [$firstTask]
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50) === [],
+            'Устаревшее опубликованное поколение Tasks изменено или повлияло на прямой поиск');
+        checkUpgrade([$taskState($lifecycleOwner), $taskProjection($lifecycleOwner, 33),
+            $taskState($lifecycleOther), $taskProjection($lifecycleOther, 31)] === $otherTaskBefore
+            && [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen)] === $notesBeforeTasks
+            && [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)] === $calendarBeforeTasks,
+            'Публикация Tasks затронула другого владельца или модуль');
+        echo "Tasks: операторская публикация, повтор, откат и устаревание подтверждены\n";
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
@@ -2831,7 +2920,8 @@ PHPCLI;
         checkUpgrade($calendarCli('notes-publish', $notesGen) === [1, 'fail']
             && $notesCli() === [1, 'fail'] && $notesCli(true) === [1, 'fail']
             && $noteState($cliOwner) === $notesState, 'CLI Notes продолжил работу после отзыва права');
-        checkUpgrade($tasksCli() === [1, 'fail'] && $tasksCli(true) === [1, 'fail']
+        checkUpgrade($calendarCli('tasks-publish', $tasksGen) === [1, 'fail']
+            && $tasksCli() === [1, 'fail'] && $tasksCli(true) === [1, 'fail']
             && $taskState($cliOwner) === $finalTaskState && $taskProjection($cliOwner, $tasksGen) === $rebuiltTasks,
             'CLI Tasks продолжил работу после отзыва права');
     } finally {

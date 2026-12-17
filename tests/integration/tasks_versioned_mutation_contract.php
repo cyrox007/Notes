@@ -200,14 +200,14 @@ versionedTasksAssert(
 );
 
 $backup = $read('modules/admin/services/AdminBackupService.php');
-$tasksDraftMigration = $read('database/migrations/20261216_workspace_search_tasks_draft.sql');
+$tasksPublicationMigration = $read('database/migrations/20261217_workspace_search_tasks_publication.sql');
 versionedTasksAssert(
     str_contains($backup, "module_id IN ('calendar','notes','tasks')")
-    && str_contains($tasksDraftMigration, 'module_id')
-    && str_contains($tasksDraftMigration, 'tasks')
-    && str_contains($tasksDraftMigration, 'published_generation')
-    && str_contains($tasksDraftMigration, 'IS NULL'),
-    'восстановление должно сбрасывать указатель Tasks, публикация пока запрещена схемой'
+    && str_contains($tasksPublicationMigration, 'ck_workspace_search_state_module_v5')
+    && str_contains($tasksPublicationMigration, "''calendar'', ''notes'', ''tasks''")
+    && str_contains($source, 'WorkspaceSearchDraftStorage::publishDraft(')
+    && !str_contains($source, 'WorkspaceSearchDraftStorage::indexedCandidates('),
+    'публикация Tasks должна иметь безопасное восстановление и не переключать прямой поиск'
 );
 
 fwrite(STDOUT, "[OK] Tasks использует version + expected_version + command_id на HTTP/AJAX границе\n");

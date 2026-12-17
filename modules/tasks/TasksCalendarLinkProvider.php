@@ -6,6 +6,7 @@ namespace Modules\Tasks;
 
 use App\Services\PermissionService;
 use Core\DatabaseManager;
+use Core\ModuleEntitlementResolver;
 use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
@@ -16,7 +17,7 @@ use InvalidArgumentException;
 
 final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
-    public function __construct(private ?DatabaseManager $db = null)
+    public function __construct(private ?DatabaseManager $db = null, private ?ModuleEntitlementResolver $searchEntitlements = null)
     {
     }
 
@@ -187,8 +188,20 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
     {
         $db = $this->database();
         return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'tasks', $generation,
-            fn (): string => WorkspaceSearchDraftStorage::verifyMetadataPages($db, $actor, 'tasks', $generation,
-                $this->searchMetadata($actor, 't.id', 't.uid', 't.title'), 't', 'title', self::isFocusedUid(...)));
+            fn (): string => $this->verifySearchDraftPages($actor, $generation));
+    }
+
+    /** Операторская публикация не переключает прямой поиск. */
+    public function publishSearchMetadataDraft(int $actor, int $generation): string
+    {
+        return WorkspaceSearchDraftStorage::publishDraft($this->database(), $actor, 'tasks', $generation,
+            fn (): string => $this->verifySearchDraftPages($actor, $generation), $this->searchEntitlements);
+    }
+
+    private function verifySearchDraftPages(int $actor, int $generation): string
+    {
+        return WorkspaceSearchDraftStorage::verifyMetadataPages($this->database(), $actor, 'tasks', $generation,
+            $this->searchMetadata($actor, 't.id', 't.uid', 't.title'), 't', 'title', self::isFocusedUid(...));
     }
 
     private function searchDraftTitle(int $actor, string $uid): ?string
