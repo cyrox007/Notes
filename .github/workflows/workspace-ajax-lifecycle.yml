@@ -621,6 +621,7 @@ jobs:
         if: env.E2E_BACKUP_FOCUSED != '1'
         env:
           E2E_NOTES_REQUIRE_EMPTY: '1'
+          E2E_USER: admin-target-user
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
           DBHOST: 127.0.0.1
