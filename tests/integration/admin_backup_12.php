@@ -53,15 +53,22 @@ $db->query("INSERT INTO {$quoted}(id,value_text) VALUES(1,'исходное со
 $calendarSource = chr(96) . $prefix . 'calendar_events' . chr(96);
 $calendarProjection = chr(96) . $prefix . 'workspace_search_metadata' . chr(96);
 $calendarState = chr(96) . $prefix . 'workspace_search_generation_state' . chr(96);
+$taskSource = chr(96) . $prefix . 'tasks' . chr(96);
 $db->query("CREATE TABLE {$calendarSource} (id INT PRIMARY KEY, title VARCHAR(190)) ENGINE=InnoDB");
+$db->query("CREATE TABLE {$taskSource} (id INT PRIMARY KEY, title VARCHAR(190)) ENGINE=InnoDB");
 $db->query("CREATE TABLE {$calendarProjection} (id INT PRIMARY KEY, title VARCHAR(190)) ENGINE=InnoDB");
 $db->query("CREATE TABLE {$calendarState} (owner_user_id INT NOT NULL, module_id VARCHAR(64) NOT NULL,
     revision BIGINT UNSIGNED NOT NULL, published_generation BIGINT UNSIGNED NULL, published_revision BIGINT UNSIGNED NULL,
     PRIMARY KEY(owner_user_id,module_id)) ENGINE=InnoDB");
 $db->query("INSERT INTO {$calendarSource} VALUES(1,'Исходное событие')");
 $db->query("INSERT INTO {$calendarProjection} VALUES(1,'Исходное событие')");
-$db->query("INSERT INTO {$calendarState} VALUES(1,'calendar',5,7,5),(2,'calendar',3,NULL,NULL),(1,'notes',8,9,7)");
-$assertCalendarRestore = static function (string $title, int $revision) use ($db, $calendarSource, $calendarProjection, $calendarState): void {
+// Изолированная схема намеренно допускает будущий опубликованный Tasks.
+$db->query("INSERT INTO {$taskSource} VALUES(1,'Исходная задача')");
+$db->query("INSERT INTO {$calendarProjection} VALUES(2,'Исходная задача')");
+$db->query("INSERT INTO {$calendarState} VALUES(1,'calendar',5,7,5),(2,'calendar',3,NULL,NULL),(1,'notes',8,9,7),
+    (1,'tasks',11,12,11),(2,'tasks',4,NULL,NULL),(1,'files',9,10,9)");
+$assertSearchRestore = static function (string $title, int $revision, string $taskTitle, int $taskRevision)
+    use ($db, $calendarSource, $calendarProjection, $calendarState, $taskSource): void {
     $rows = $db->query("SELECT owner_user_id,revision,published_generation,published_revision FROM {$calendarState}
         WHERE module_id='calendar' ORDER BY owner_user_id")->fetch_all(MYSQLI_ASSOC);
     $notes = $db->query("SELECT revision,published_generation,published_revision FROM {$calendarState}
@@ -73,6 +80,20 @@ $assertCalendarRestore = static function (string $title, int $revision) use ($db
         || $db->query("SELECT title FROM {$calendarSource} WHERE id=1")->fetch_row()[0] !== $title
         || $db->query("SELECT title FROM {$calendarProjection} WHERE id=1")->fetch_row()[0] !== 'Исходное событие') {
         throw new RuntimeException('Восстановление сохранило указатель Calendar/Notes или изменило исходные/производные данные');
+    }
+    $tasks = $db->query("SELECT owner_user_id,revision,published_generation,published_revision FROM {$calendarState}
+        WHERE module_id='tasks' ORDER BY owner_user_id")->fetch_all(MYSQLI_ASSOC);
+    $other = $db->query("SELECT revision,published_generation,published_revision FROM {$calendarState}
+        WHERE owner_user_id=1 AND module_id='files'")->fetch_assoc();
+    if (count($tasks) !== 2 || (int) $tasks[0]['owner_user_id'] !== 1 || (int) $tasks[1]['owner_user_id'] !== 2
+        || (int) $tasks[0]['revision'] !== $taskRevision || (int) $tasks[1]['revision'] !== 4
+        || $tasks[0]['published_generation'] !== null || $tasks[0]['published_revision'] !== null
+        || $tasks[1]['published_generation'] !== null || $tasks[1]['published_revision'] !== null
+        || $db->query("SELECT title FROM {$taskSource} WHERE id=1")->fetch_row()[0] !== $taskTitle
+        || $db->query("SELECT title FROM {$calendarProjection} WHERE id=2")->fetch_row()[0] !== 'Исходная задача'
+        || !$other || (int) $other['revision'] !== 9 || (int) $other['published_generation'] !== 10
+        || (int) $other['published_revision'] !== 9) {
+        throw new RuntimeException('Восстановление не сбросило указатель Tasks или изменило источник/ревизию/чужой модуль');
     }
 };
 
@@ -129,6 +150,8 @@ try {
     $db->query("UPDATE {$quoted} SET value_text='изменённое состояние' WHERE id=1");
     $db->query("UPDATE {$calendarSource} SET title='Изменённое событие' WHERE id=1");
     $db->query("UPDATE {$calendarState} SET revision=6 WHERE owner_user_id=1 AND module_id='calendar'");
+    $db->query("UPDATE {$taskSource} SET title='Изменённая задача' WHERE id=1");
+    $db->query("UPDATE {$calendarState} SET revision=12 WHERE owner_user_id=1 AND module_id='tasks'");
     file_put_contents($private . '/user-data/document.txt', 'Изменённое вложение');
     file_put_contents($private . '/user-data/extra.txt', 'Лишний файл');
     file_put_contents($legacyDirectory . '/avatar.jpg', 'изменённый старый аватар');
@@ -207,7 +230,7 @@ try {
 
     $result = $service->restore($backup['id']);
     if ($result['id'] !== $backup['id']) throw new RuntimeException('Восстановлена не та копия');
-    $assertCalendarRestore('Исходное событие', 5);
+    $assertSearchRestore('Исходное событие', 5, 'Исходная задача', 11);
     $row = $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_assoc();
     if (($row['value_text'] ?? '') !== 'исходное состояние') {
         throw new RuntimeException('Строка в MySQL не восстановлена');
@@ -235,7 +258,7 @@ try {
     // Защитная копия должна не просто существовать, а возвращать состояние
     // непосредственно перед восстановлением, включая ранее удалённый файл.
     $service->restore($result['safety_id']);
-    $assertCalendarRestore('Изменённое событие', 6);
+    $assertSearchRestore('Изменённое событие', 6, 'Изменённая задача', 12);
     if ($db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
         || file_get_contents($private . '/user-data/document.txt') !== $beforeFile
         || file_get_contents($private . '/user-data/extra.txt') !== 'Лишний файл'
@@ -243,7 +266,7 @@ try {
         throw new RuntimeException('Защитный снимок не восстановил предыдущее состояние');
     }
     $service->restore($backup['id']);
-    $assertCalendarRestore('Исходное событие', 5);
+    $assertSearchRestore('Исходное событие', 5, 'Исходная задача', 11);
     if ($db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== 'исходное состояние'
         || file_get_contents($private . '/user-data/document.txt') !== "Содержимое вложения №1\n"
         || file_exists($private . '/user-data/extra.txt')
@@ -266,7 +289,7 @@ try {
     $db->query("DROP TABLE {$quoted}");
     file_put_contents($private . '/user-data/document.txt', 'Неполное восстановление');
     $recovered = $service->recoverInterrupted($transaction);
-    $assertCalendarRestore('Изменённое событие', 6);
+    $assertSearchRestore('Изменённое событие', 6, 'Изменённая задача', 12);
     if ($recovered['safety_id'] !== $result['safety_id']
         || $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
         || file_get_contents($private . '/user-data/document.txt') !== $beforeFile
@@ -278,6 +301,7 @@ try {
         throw new RuntimeException('Аварийный возврат не восстановил защитный снимок');
     }
     backupReject(fn () => $service->recoverInterrupted($transaction), 'Нет совпадающей');
+    echo 'Подтверждён сброс указателей Calendar/Notes/Tasks при обычном, повторном и аварийном восстановлении.' . PHP_EOL;
     echo 'Подтверждён аварийный возврат защитного снимка после частичного изменения БД.' . PHP_EOL;
     echo 'Подтверждены отказ повреждения, конкурирующая операция, возврат защитного снимка и повтор без смены версии.' . PHP_EOL;
     echo "[OK] Резервная копия, повреждение, восстановление MySQL и файлов; префикс: "

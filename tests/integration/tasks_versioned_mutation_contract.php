@@ -202,12 +202,12 @@ versionedTasksAssert(
 $backup = $read('modules/admin/services/AdminBackupService.php');
 $tasksDraftMigration = $read('database/migrations/20261216_workspace_search_tasks_draft.sql');
 versionedTasksAssert(
-    str_contains($backup, "module_id IN ('calendar','notes')")
+    str_contains($backup, "module_id IN ('calendar','notes','tasks')")
     && str_contains($tasksDraftMigration, 'module_id')
     && str_contains($tasksDraftMigration, 'tasks')
     && str_contains($tasksDraftMigration, 'published_generation')
     && str_contains($tasksDraftMigration, 'IS NULL'),
-    'публикация Tasks должна оставаться запрещённой до расширения сброса указателей при восстановлении'
+    'восстановление должно сбрасывать указатель Tasks, публикация пока запрещена схемой'
 );
 
 fwrite(STDOUT, "[OK] Tasks использует version + expected_version + command_id на HTTP/AJAX границе\n");
