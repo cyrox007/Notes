@@ -6,6 +6,7 @@ on:
     paths:
       - 'modules/tasks/**'
       - 'tests/integration/tasks_api_write_mysql_12.php'
+      - 'tests/integration/tasks_versioned_mutation_contract.php'
       - '.github/workflows/tasks-api-write-12.yml'
   push:
     branches: ['1.3']
@@ -57,5 +58,7 @@ jobs:
           php -l modules/tasks/services/TaskApiCreateService.php
           php -l modules/tasks/controllers/TaskWriteApiController.php
           php -l tests/integration/tasks_api_write_mysql_12.php
+          php -l tests/integration/tasks_versioned_mutation_contract.php
+          php tests/integration/tasks_versioned_mutation_contract.php
           php tests/integration/tasks_api_write_mysql_12.php
           php tests/integration/tasks_api_tokens_12.php
