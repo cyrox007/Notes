@@ -10,13 +10,21 @@ const pushUI = fs.readFileSync(new URL('assets/js/pwa-push.js', root), 'utf8');
 const handlers = new Map();
 const displayed = [];
 const navigations = [];
+const logs = [];
 const scope = 'https://notes.example.test/notes/';
 let opened = null;
 let focused = false;
+let tabs;
+let openWindowFailure = null;
 const tab = {
     url: scope + 'tasks',
     async navigate(url) { navigations.push(url); return tab; },
     async focus() { focused = true; return tab; },
+};
+
+const workerConsole = {
+    info(...args) { logs.push(['info', ...args]); },
+    error(...args) { logs.push(['error', ...args]); },
 };
 
 const worker = {
@@ -26,14 +34,24 @@ const worker = {
         async showNotification(title, options) { displayed.push({ title, ...options }); },
     },
     clients: {
-        async matchAll() { return [tab]; },
-        async openWindow(url) { opened = url; return { url }; },
+        async matchAll() { return tabs; },
+        async openWindow(url) {
+            opened = url;
+            if (openWindowFailure) throw openWindowFailure;
+            return { url };
+        },
         async claim() {},
     },
     async skipWaiting() {},
     addEventListener(name, listener) { handlers.set(name, listener); },
 };
-vm.runInNewContext(source, { self: worker, URL, Promise }, { filename: 'service-worker.js' });
+tabs = [tab];
+vm.runInNewContext(source, {
+    self: worker,
+    URL,
+    Promise,
+    console: workerConsole,
+}, { filename: 'service-worker.js' });
 assert(handlers.has('push') && handlers.has('notificationclick'));
 assert(!handlers.has('fetch'), 'нельзя кэшировать страницы или API');
 
@@ -50,15 +68,20 @@ assert.equal(displayed[0].data.url, scope + 'messenger/12');
 let clicked;
 handlers.get('notificationclick')({
     notification: { data: { url: displayed[0].data.url }, close() {} },
+    action: '',
     waitUntil(promise) { clicked = promise; },
 });
 await clicked;
 assert.deepEqual(navigations, [scope + 'messenger/12']);
 assert(focused, 'должна открыться существующая вкладка');
+assert(logs.some((entry) => entry[1] === 'notificationclick.received'));
+assert(logs.some((entry) => entry[1] === 'notificationclick.focused'));
+assert(!JSON.stringify(logs).includes('Секрет'), 'журнал не должен содержать текст уведомления');
 
 focused = false;
 handlers.get('notificationclick')({
     notification: { data: { url: 'https://attacker.example.org/steal' }, close() {} },
+    action: '',
     waitUntil(promise) { clicked = promise; },
 });
 await clicked;
@@ -72,6 +95,64 @@ await background;
 assert.equal(displayed.at(-1).data.url, scope, 'сетевой путь без домена Notes запрещён');
 assert.equal(opened, null, 'внешняя вкладка не должна открываться');
 
+// Если вкладок Notes нет, клик обязан открыть новую вкладку.
+tabs = [];
+opened = null;
+handlers.get('notificationclick')({
+    notification: { data: { url: scope + 'admin/notifications' }, close() {} },
+    action: '',
+    waitUntil(promise) { clicked = promise; },
+});
+await clicked;
+assert.equal(opened, scope + 'admin/notifications');
+assert(logs.some((entry) => entry[1] === 'notificationclick.window_opened'));
+
+// Сломанная или уже закрытая вкладка не должна блокировать открытие нового окна.
+const staleTab = {
+    url: scope + 'tasks',
+    async navigate() { throw new Error('client is gone'); },
+    async focus() { throw new Error('focus must not be called'); },
+};
+tabs = [staleTab];
+opened = null;
+handlers.get('notificationclick')({
+    notification: { data: { url: scope + 'messenger/12' }, close() {} },
+    action: '',
+    waitUntil(promise) { clicked = promise; },
+});
+await clicked;
+assert.equal(opened, scope + 'messenger/12');
+assert(logs.some((entry) => entry[1] === 'notificationclick.navigate_failed'));
+
+// Окно другой установки на том же origin нельзя переиспользовать.
+const outsideTab = {
+    url: 'https://notes.example.test/tasks',
+    async navigate() { throw new Error('other installation must not be navigated'); },
+    async focus() { throw new Error('other installation must not be focused'); },
+};
+tabs = [outsideTab];
+opened = null;
+handlers.get('notificationclick')({
+    notification: { data: { url: scope + 'tasks' }, close() {} },
+    action: '',
+    waitUntil(promise) { clicked = promise; },
+});
+await clicked;
+assert.equal(opened, scope + 'tasks');
+
+// Ошибка браузера при открытии окна фиксируется и не становится необработанным Promise.
+tabs = [];
+openWindowFailure = new Error('window opening denied');
+handlers.get('notificationclick')({
+    notification: { data: { url: scope + 'tasks' }, close() {} },
+    action: '',
+    waitUntil(promise) { clicked = promise; },
+});
+await clicked;
+assert(logs.some((entry) => entry[1] === 'notificationclick.open_window_failed'
+    && entry[0] === 'error'));
+openWindowFailure = null;
+
 assert.equal(manifest.display, 'standalone');
 assert(manifest.icons.length > 0);
 assert(manifest.shortcuts.some(x => x.name === 'Задачи'));
@@ -80,7 +161,7 @@ assert(pushUI.includes('Notification.requestPermission()'));
 assert(pushUI.includes("request('/subscribe'") && pushUI.includes("request('/unsubscribe'"));
 assert(pushUI.includes("'/api/notifications/push'"), 'браузерная регистрация должна использовать защищённый API Notes');
 assert(!pushUI.includes('localStorage.setItem'), 'приватные Push-ключи не сохраняются в браузерном хранилище');
-console.log('Проверен PWA Push: безопасный переход, закрытый браузер, установка и явная привязка');
+console.log('Проверен PWA Push: безопасный переход, повторное открытие, диагностика и явная привязка');
 
 // Две обычные локальные установки используют разные worker-регистрации на одном origin.
 // Моделируем выдачу клиентов так же, как браузер: без includeUncontrolled
@@ -109,14 +190,20 @@ for (const [ownScope, ownPath, otherPath] of [
                     assert.equal(type, 'window');
                     return includeUncontrolled ? [other, ...(ownOpen ? [own] : [])] : (ownOpen ? [own] : []);
                 },
-                async openWindow(url) { actions.push(['open', url]); },
+                async openWindow(url) { actions.push(['open', url]); return { url }; },
             },
             addEventListener(name, listener) { listeners.set(name, listener); },
         };
-        vm.runInNewContext(source, { self: globals, URL, Promise });
+        vm.runInNewContext(source, {
+            self: globals,
+            URL,
+            Promise,
+            console: workerConsole,
+        });
         let result;
         listeners.get('notificationclick')({
             notification: { data: { url: target }, close() {} },
+            action: '',
             waitUntil(promise) { result = promise; },
         });
         await result;
