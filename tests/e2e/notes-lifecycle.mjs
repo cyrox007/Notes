@@ -74,7 +74,7 @@ if (!Number.isSafeInteger(ownerId) || ownerId <= 0
   || !Number.isSafeInteger(foreignOwnerId) || foreignOwnerId <= 0) {
   throw new Error('Не удалось получить владельцев фикстур Notes');
 }
-if (databaseQuery("SELECT CONCAT(user_id,'|',is_deleted) FROM notes WHERE uid=" + quoteUid(foreignNoteUid))
+if (databaseQuery(`SELECT CONCAT(user_id,'|',is_deleted) FROM ${notesTable} WHERE uid=` + quoteUid(foreignNoteUid))
   !== foreignOwnerId + '|0') {
   throw new Error('Не подготовлена чужая заметка для проверки ACL удаления');
 }
