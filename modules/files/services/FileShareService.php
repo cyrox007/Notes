@@ -8,6 +8,7 @@ use Core\DatabaseManager;
 use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceSearchProvider;
+use Core\WorkspaceSearchDraftStorage;
 use DomainException;
 use InvalidArgumentException;
 use RuntimeException;
@@ -350,6 +351,16 @@ final class FileShareService
         return ['items' => $items, 'next' => $next];
     }
 
+    /** Сохранить только разрешённую страницу непубличного поколения; транзакцией управляет вызывающая сторона. */
+    public function saveSearchDraftPage(int $actor, int $generation, int $after = 0, int $limit = WorkspaceSearchProvider::MAX_CANDIDATES, ?int $through = null): array
+    {
+        if ($generation < 1 || $after < 0 || $limit < 1 || $limit > WorkspaceSearchProvider::MAX_CANDIDATES || ($through !== null && $through < $after)) {
+            throw new InvalidArgumentException('Некорректная страница сохранения черновика Files');
+        }
+        return WorkspaceSearchDraftStorage::savePage($this->db(), $actor, 'files', $generation, $limit,
+            fn (): array => $this->readSearchDraftPage($actor, $after, $limit, $through), 'name', explicitCursor: true);
+    }
+
     public function searchCandidateIds(int $userId, string $query, int $limit): array
     {
         $query = trim($query);
@@ -439,7 +450,7 @@ final class FileShareService
                 ->whereGroup(static function (ORM $matches) use ($needed): void {
                     foreach (array_keys($needed) as $id) $matches->whereOR('p.id', '=', $id);
                 });
-            $found = $lock ? $query->rowsForUpdate() : $query->rows();
+            $found = $lock ? $query->limit(count($needed))->rowsForUpdate() : $query->rows();
             $frontier = [];
             foreach ($found as $parent) {
                 $parents[(int) $parent['id']] = $parent;
