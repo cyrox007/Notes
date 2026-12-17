@@ -105,6 +105,40 @@ nativeNotesAssert(str_contains($item, "route('delete_note'"), 'note delete route
 nativeNotesAssert(str_contains($item, '$view->csrfInput()'), 'note delete form lost CSRF input');
 nativeNotesAssert(str_contains($item, '$readOnly'), 'read-only admin metadata contract is missing');
 
+
+$noteController = (string) file_get_contents($moduleRoot . '/controllers/NoteController.php');
+$deleteStart = strpos($noteController, 'public function delete(');
+$deleteEnd = strpos($noteController, 'private function currentUser(', $deleteStart === false ? 0 : $deleteStart);
+nativeNotesAssert($deleteStart !== false && $deleteEnd !== false, 'NoteController delete method is missing');
+$deleteMethod = substr($noteController, $deleteStart, $deleteEnd - $deleteStart);
+$deleteOrder = [
+    '$db->beginTransaction()',
+    "WorkspaceSearchDraftStorage::lockState(\$db, \$userId, 'notes');",
+    '$query->firstRowForUpdate()',
+    'UPDATE note_attachments',
+    'UPDATE shared_notes',
+    "'is_deleted' => 1",
+    "WorkspaceSearchDraftStorage::advanceRevision(\$db, \$userId, 'notes');",
+    '$db->endTransaction();',
+    '$db->endTransaction(false);',
+];
+$deletePositions = array_map(static fn (string $needle): int|false => strpos($deleteMethod, $needle), $deleteOrder);
+$sortedDeletePositions = $deletePositions;
+sort($sortedDeletePositions);
+nativeNotesAssert(!in_array(false, $deletePositions, true) && $deletePositions === $sortedDeletePositions,
+    'NoteController delete lost transaction, owner barrier, related updates, revision or rollback order');
+$deleteBranchStart = strpos($deleteMethod, 'if ($note !== null) {');
+$deleteBranchEnd = strpos($deleteMethod, "\n            }\n            \$db->endTransaction();", $deleteBranchStart === false ? 0 : $deleteBranchStart);
+$revisionPosition = $deletePositions[6];
+nativeNotesAssert(
+    str_contains($deleteMethod, "->where('n.user_id', '=', \$userId)")
+    && str_contains($deleteMethod, "->where('n.is_deleted', '=', 0)")
+    && $deleteBranchStart !== false && $deleteBranchEnd !== false
+    && $revisionPosition > $deleteBranchStart && $revisionPosition < $deleteBranchEnd
+    && substr_count($deleteMethod, 'WorkspaceSearchDraftStorage::advanceRevision(') === 1,
+    'NoteController delete must be owner-scoped, active-only and advance revision only for a real deletion'
+);
+
 $edit = (string) file_get_contents($moduleRoot . '/views/edit_view.php');
 nativeNotesAssert(str_contains($edit, "partial('@notes/editor-013'"), 'isolated native editor partial is not used');
 nativeNotesAssert(str_contains($edit, "moduleAsset('notes', 'notes-editor-013.js')"), 'Notes editor behavior is not module-owned');
