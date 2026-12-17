@@ -325,6 +325,31 @@ final class FileShareService
             ->where('f.type', '<>', 'folder')->where('f.uid', 'IS NOT', null);
     }
 
+    /**
+     * Внутренний источник черновика Files: только ID, UID и имя без расширения.
+     * Курсор продвигается по прочитанным строкам, даже если вся страница скрыта ACL.
+     * Права, файлы и цепочки папок блокируются до конца транзакции вызывающего кода.
+     * @return array{items:list<array{id:int,uid:string,name:string}>,next:?int}
+     */
+    public function readSearchDraftPage(int $actor, int $after = 0, int $limit = WorkspaceSearchProvider::MAX_CANDIDATES, ?int $through = null): array
+    {
+        if ($after < 0 || $limit < 1 || $limit > WorkspaceSearchProvider::MAX_CANDIDATES || ($through !== null && $through < $after)) {
+            throw new InvalidArgumentException('Некорректная страница черновика Files');
+        }
+        (new PermissionService($this->db()))->lockGrantsForUser($actor, 'files.use');
+        $query = $this->activePersonalFiles($actor, 'f.id', 'f.uid', 'f.parent_id', 'f.user_id', 'f.name')
+            ->where('f.id', '>', $after);
+        if ($through !== null) {
+            $query->where('f.id', '<=', $through);
+        }
+        $rows = $query->orderBy('f.id', 'ASC')->limit($limit)->rowsForUpdate();
+        $next = count($rows) === $limit ? (int) $rows[array_key_last($rows)]['id'] : null;
+        $items = array_map(static fn (array $row): array => [
+            'id' => (int) $row['id'], 'uid' => $row['uid'], 'name' => $row['name'],
+        ], $this->authorizedSearchItems($actor, $rows, lock: true));
+        return ['items' => $items, 'next' => $next];
+    }
+
     public function searchCandidateIds(int $userId, string $query, int $limit): array
     {
         $query = trim($query);
@@ -397,7 +422,7 @@ final class FileShareService
      * Загружает родительские папки одним запросом на уровень, не по запросу на результат.
      * Права и ограничение глубины проверяются тем же методом, что у обычного открытия.
      */
-    private function authorizedSearchItems(int $userId, array $rows): array
+    private function authorizedSearchItems(int $userId, array $rows, bool $lock = false): array
     {
         $parents = [];
         $frontier = array_column($rows, 'parent_id');
@@ -409,11 +434,12 @@ final class FileShareService
             }
             if ($needed === []) break;
             foreach ($needed as $id => $_) $parents[$id] = null;
-            $found = ORM::fromTable($this->db(), 'user_files', 'p', 'p.id', 'p.parent_id')
+            $query = ORM::fromTable($this->db(), 'user_files', 'p', 'p.id', 'p.parent_id')
                 ->where('p.user_id', '=', $userId)->where('p.type', '=', 'folder')->where('p.is_deleted', '=', 0)
                 ->whereGroup(static function (ORM $matches) use ($needed): void {
                     foreach (array_keys($needed) as $id) $matches->whereOR('p.id', '=', $id);
-                })->rows();
+                });
+            $found = $lock ? $query->rowsForUpdate() : $query->rows();
             $frontier = [];
             foreach ($found as $parent) {
                 $parents[(int) $parent['id']] = $parent;

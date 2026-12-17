@@ -2180,8 +2180,11 @@ try {
         $hiddenId = $insertFile(['uid' => $hiddenUid, 'name' => 'ACL поиск вложенный',
             'type' => 'file', 'extension' => 'txt', 'parent_id' => $nestedFolder]);
         $controlUid = 'acl-search-control-file-13';
-        $insertFile(['uid' => $controlUid, 'name' => 'ACL поиск независимый',
+        $controlId = $insertFile(['uid' => $controlUid, 'name' => 'ACL поиск независимый',
             'type' => 'file', 'extension' => 'txt']);
+        Core\ORM::insertRow($indexDb, 'user_files', ['uid' => 'acl-search-foreign-file-13',
+            'name' => 'ACL поиск чужой', 'type' => 'file', 'user_id' => $lifecycleOther]);
+        $foreignId = (int) $indexDb->lastInsertId();
         $fileCandidates = $fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50);
         $expectedHidden = ['uid' => $hiddenUid, 'title' => 'ACL поиск вложенный.txt',
             'href' => Core\RouteTemplate::normalize('/files') . '?file=' . $hiddenUid];
@@ -2194,6 +2197,18 @@ try {
             && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) !== null,
             'Files не вернул исходные разрешённые метаданные');
 
+        $draftHidden = ['id' => $hiddenId, 'uid' => $hiddenUid, 'name' => 'ACL поиск вложенный'];
+        $draftControl = ['id' => $controlId, 'uid' => $controlUid, 'name' => 'ACL поиск независимый'];
+        checkUpgrade($fileSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $foreignId)
+                === ['items' => [$draftHidden, $draftControl], 'next' => null]
+            && $fileSearch->readSearchDraftPage($lifecycleOwner, 0, 1, $foreignId)
+                === ['items' => [$draftHidden], 'next' => $hiddenId]
+            && $fileSearch->readSearchDraftPage($lifecycleOwner, $hiddenId, 1, $foreignId)
+                === ['items' => [$draftControl], 'next' => $controlId]
+            && $fileSearch->readSearchDraftPage($lifecycleOwner, $controlId, 1, $foreignId)
+                === ['items' => [], 'next' => null],
+            'Черновик Files нарушил границы, порядок или область метаданных');
+
         $rootRow = Core\ORM::fromTable($indexDb, 'user_files', 'f')
             ->where('f.id', '=', $rootFolder)->where('f.user_id', '=', $lifecycleOwner);
         checkUpgrade($rootRow->updateMatchingRows(['is_deleted' => 1]) === 1,
@@ -2205,6 +2220,11 @@ try {
             ] && $fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50) === [$controlUid]
             && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) === null,
             'Недоступный предок раскрыл название, ссылку или карточку файла');
+        checkUpgrade($fileSearch->readSearchDraftPage($lifecycleOwner, 0, 1, $foreignId)
+                === ['items' => [], 'next' => $hiddenId]
+            && $fileSearch->readSearchDraftPage($lifecycleOwner, $hiddenId, 50, $foreignId)
+                === ['items' => [$draftControl], 'next' => null],
+            'Скрытая страница Files остановила курсор или раскрыла метаданные');
 
         checkUpgrade($rootRow->updateMatchingRows(['is_deleted' => 0]) === 1,
             'Не восстановлена верхняя папка');
@@ -2212,9 +2232,30 @@ try {
         checkUpgrade($fileSearch->searchCandidateIds($lifecycleOwner, 'ACL поиск', 50) === $fileCandidates
             && $restored == $before && $fileSearch->personalFileCard($lifecycleOwner, $hiddenUid) !== null,
             'Files не восстановил разрешённый доступ после восстановления папки');
+        checkUpgrade($fileSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $foreignId)
+            === ['items' => [$draftHidden, $draftControl], 'next' => null],
+            'Черновик Files не восстановил доступ после восстановления папки');
+        Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.id', '=', $hiddenId)
+            ->updateMatchingRows(['is_deleted' => 1]);
+        checkUpgrade($fileSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $foreignId)
+            === ['items' => [$draftControl], 'next' => null], 'Черновик Files выдал удалённый файл');
+        Core\ORM::fromTable($indexDb, 'user_roles', 'ur')->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows();
+        try {
+            $fileSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $foreignId);
+            checkUpgrade(false, 'Черновик Files принял отозванное право');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Черновик Files неверно отклонил отзыв права');
+        }
     } finally {
         $indexDb->endTransaction(false);
     }
+    try {
+        $fileSearch->readSearchDraftPage($lifecycleOwner);
+        checkUpgrade(false, 'Черновик Files принял чтение без транзакции');
+    } catch (LogicException) {
+        // Блокирующее чтение допускается только в транзакции.
+    }
+    echo "Files: источник черновика, скрытая страница, курсор и ACL подтверждены\n";
 
     $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
     $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',
