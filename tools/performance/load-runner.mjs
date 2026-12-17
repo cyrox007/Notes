@@ -913,6 +913,7 @@ class Metrics {
     this.byOperation = new Map();
     this.coveredOperations = new Set();
     this.byPhase = new Map();
+    this.steadyByKind = new Map();
     this.transportFailures = 0;
   }
 
@@ -956,6 +957,9 @@ class Metrics {
     if (!ok) this.errors += 1;
     this.statuses[String(status)] = (this.statuses[String(status)] || 0) + 1;
     this.bucket(this.byKind, kind).record(duration, ok, status);
+    if (phase === 'steady' && (kind === 'read' || kind === 'write')) {
+      this.bucket(this.steadyByKind, kind).record(duration, ok, status);
+    }
     this.bucket(this.byOperation, name).record(duration, ok, status);
     if (ok) this.coveredOperations.add(name);
     this.bucket(this.byPhase, phase).record(duration, ok, status);
@@ -976,6 +980,8 @@ class Metrics {
     const read = this.byKind.get('read')?.histogram.summary() || emptySummary();
     const write = this.byKind.get('write')?.histogram.summary() || emptySummary();
     const overall = mergeBuckets([...this.byKind.values()]).histogram.summary();
+    const steadyReadP95 = this.steadyByKind.get('read')?.histogram.percentile(0.95) ?? null;
+    const steadyWriteP95 = this.steadyByKind.get('write')?.histogram.percentile(0.95) ?? null;
     const activity = Object.fromEntries(this.phaseActivity);
     const missingOperations = profile.operations
       .map(op => op.name).filter(name => !this.coveredOperations.has(name));
@@ -1014,7 +1020,9 @@ class Metrics {
         && errorRate < 0.005
         && read.p95_ms <= 700
         && write.p95_ms <= 1200
-        && overall.p99_ms <= 2500,
+        && overall.p99_ms <= 2500
+        && steadyReadP95 !== null && steadyReadP95 <= 700
+        && steadyWriteP95 !== null && steadyWriteP95 <= 1200,
       evaluated_as_release_evidence: this.runMode === 'full',
       requirements: {
         nominal_sessions_ready: { expected: this.runSettings.nominalUsers, actual: this.sessionsReady },
@@ -1028,6 +1036,8 @@ class Metrics {
         read_p95_ms_le_700: { expected: 700, actual: read.p95_ms },
         write_p95_ms_le_1200: { expected: 1200, actual: write.p95_ms },
         overall_p99_ms_le_2500: { expected: 2500, actual: overall.p99_ms },
+        steady_read_p95_ms_le_700: { expected: 700, actual: steadyReadP95 },
+        steady_write_p95_ms_le_1200: { expected: 1200, actual: steadyWriteP95 },
       },
     };
 
