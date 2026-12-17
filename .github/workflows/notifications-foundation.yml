@@ -2,7 +2,7 @@ name: Уведомления — SMTP, очередь и диагностика
 
 on:
   push:
-    branches: ['1.1', '1.2', 'fix/1.1-notification-http-fallback-*', 'feature/1.2-notification-*', 'feature/1.2-pwa-*']
+    branches: ['1.1', '1.2', '1.3', 'fix/1.1-notification-http-fallback-*', 'feature/1.2-notification-*', 'feature/1.2-pwa-*']
     paths:
       - 'core/SystemEventOutbox.php'
       - 'tests/integration/system_*contract.php'
@@ -56,7 +56,7 @@ on:
       - 'tests/integration/notification_smtp_auth_methods_12.php'
       - '.github/workflows/notifications-foundation.yml'
   pull_request:
-    branches: ['1.1', '1.2']
+    branches: ['1.1', '1.2', '1.3']
     paths:
       - 'core/SystemEventOutbox.php'
       - 'tests/integration/system_*contract.php'
