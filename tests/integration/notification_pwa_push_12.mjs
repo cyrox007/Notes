@@ -15,6 +15,7 @@ const scope = 'https://notes.example.test/notes/';
 let opened = null;
 let focused = false;
 let tabs;
+let matchAllFailure = null;
 let openWindowFailure = null;
 const tab = {
     url: scope + 'tasks',
@@ -34,7 +35,10 @@ const worker = {
         async showNotification(title, options) { displayed.push({ title, ...options }); },
     },
     clients: {
-        async matchAll() { return tabs; },
+        async matchAll() {
+            if (matchAllFailure) throw matchAllFailure;
+            return tabs;
+        },
         async openWindow(url) {
             opened = url;
             if (openWindowFailure) throw openWindowFailure;
@@ -139,6 +143,38 @@ handlers.get('notificationclick')({
 });
 await clicked;
 assert.equal(opened, scope + 'tasks');
+
+
+// Ошибка перечисления окон не должна отменять открытие приложения.
+tabs = [];
+matchAllFailure = new Error('client enumeration failed');
+opened = null;
+handlers.get('notificationclick')({
+    notification: { data: { url: scope + 'tasks' }, close() {} },
+    action: '',
+    waitUntil(promise) { clicked = promise; },
+});
+await clicked;
+assert.equal(opened, scope + 'tasks');
+assert(logs.some((entry) => entry[1] === 'notificationclick.match_all_failed'));
+matchAllFailure = null;
+
+// Ошибка фокусировки после навигации также приводит к открытию отдельного окна.
+const unfocusableTab = {
+    url: scope + 'tasks',
+    async navigate() { return this; },
+    async focus() { throw new Error('focus denied'); },
+};
+tabs = [unfocusableTab];
+opened = null;
+handlers.get('notificationclick')({
+    notification: { data: { url: scope + 'messenger/12' }, close() {} },
+    action: '',
+    waitUntil(promise) { clicked = promise; },
+});
+await clicked;
+assert.equal(opened, scope + 'messenger/12');
+assert(logs.some((entry) => entry[1] === 'notificationclick.focus_failed'));
 
 // Ошибка браузера при открытии окна фиксируется и не становится необработанным Promise.
 tabs = [];
