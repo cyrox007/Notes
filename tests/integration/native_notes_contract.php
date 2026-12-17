@@ -137,7 +137,7 @@ nativeNotesAssert(substr_count($createMethod, 'WorkspaceSearchDraftStorage::adva
     'NoteController create must advance the Notes revision exactly once');
 
 $offlineUpdateMethod = nativeNotesMethodBody($noteController, 'public function offlineUpdate(', 'private function applyOfflineNote(', 'NoteController offline update method is missing');
-nativeNotesAssert(str_contains($offlineUpdateMethod, 'OfflineAccess::run')
+nativeNotesAssert(str_contains($offlineUpdateMethod, 'new OfflineAccess($db))->run(')
     && str_contains($offlineUpdateMethod, 'exclusiveAccount: true'),
     'Offline Notes update must use the shared exclusive account transaction');
 $applyOfflineMethod = nativeNotesMethodBody($noteController, 'private function applyOfflineNote(', 'public function update(', 'Offline Notes mutation method is missing');
