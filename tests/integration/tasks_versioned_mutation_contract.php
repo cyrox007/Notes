@@ -125,6 +125,34 @@ foreach ([
     );
 }
 
+$mutationService = $read('modules/tasks/services/TaskVersionMutationService.php');
+$ownedMutationStart = strpos($mutationService, 'private function mutateOwnedAttempt(');
+$ownedMutation = $ownedMutationStart === false ? '' : substr($mutationService, $ownedMutationStart);
+$searchBarrier = strpos($ownedMutation, 'WorkspaceSearchDraftStorage::lockState($this->db, $userId, \'tasks\');');
+$commandAcquire = strpos($ownedMutation, '$this->commands->acquire(');
+$taskLock = strpos($ownedMutation, '$task = $this->lockTask($userId, $taskUid);');
+$revisionGuard = strpos($ownedMutation,
+    'if ($touchesSearch && self::searchSourceTitle($task) !== self::searchSourceTitle($current))');
+$advanceRevision = strpos($ownedMutation,
+    'WorkspaceSearchDraftStorage::advanceRevision($this->db, $userId, \'tasks\');');
+versionedTasksAssert(
+    $searchBarrier !== false && $commandAcquire !== false && $taskLock !== false
+    && $revisionGuard !== false && $advanceRevision !== false
+    && $searchBarrier < $commandAcquire && $commandAcquire < $taskLock
+    && $taskLock < $revisionGuard && $revisionGuard < $advanceRevision
+    && str_contains($mutationService, "array_key_exists('title', \$changes)")
+    && str_contains($mutationService, "array_key_exists('archived_at', \$changes)")
+    && str_contains($mutationService, "array_key_exists('is_deleted', \$changes)")
+    && str_contains($mutationService, "(int) \$task['is_deleted'] === 0 && \$task['archived_at'] === null"),
+    'версионная мутация должна блокировать владельца до чтения задачи и менять ревизию только при изменении видимого источника'
+);
+versionedTasksAssert(
+    str_contains($controller, "'task.archive'") && str_contains($controller, "'task.restore'")
+    && str_contains($controller, "'task.delete'")
+    && str_contains($controller, "['is_deleted' => 1, 'deleted_at' => \$now]"),
+    'архивирование, восстановление и мягкое удаление должны идти через версионный сервис'
+);
+
 $relations = $read('modules/tasks/services/TaskRelationMutationService.php');
 versionedTasksAssert(
     str_contains($relations, 'UPDATE tasks SET version=version+1,updated_at=NOW()')

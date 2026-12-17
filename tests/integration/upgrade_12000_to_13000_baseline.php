@@ -1788,6 +1788,152 @@ try {
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'tasks.use'),
         'Тест Tasks не восстановил права после отката');
 
+    // Tasks: реальная синхронизация поисковой ревизии при версионных мутациях.
+    require_once $root . '/modules/tasks/services/TaskVersionMutationService.php';
+    $taskMutationUid = '00000000000040008000000000001357';
+    $taskRollbackUid = '00000000000040008000000000001358';
+    $taskRevisionTrigger = $prefix . 'tasks_revision_rollback_probe';
+    $taskRevisionTriggerCreated = false;
+    $taskMutationService = new App\Services\Tasks\TaskVersionMutationService($indexDb);
+
+    $indexDb->beginTransaction();
+    try {
+        Core\ORM::insertRow($indexDb, 'tasks', [
+            'uid' => $taskMutationUid, 'user_id' => $lifecycleOwner,
+            'title' => 'К07 исходная личная задача', 'description' => 'Исходное описание',
+        ]);
+        Core\ORM::insertRow($indexDb, 'tasks', [
+            'uid' => $taskRollbackUid, 'user_id' => $lifecycleOwner,
+            'title' => 'К07 задача для проверки отката', 'description' => 'Исходное описание',
+        ]);
+        $indexDb->endTransaction(true);
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+
+    try {
+        checkUpgrade($taskState($lifecycleOwner) === null, 'Для Tasks осталось состояние от предыдущего теста');
+        $renamed = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 1, 'task-search-title-0001', 'task.update',
+            ['title' => 'К07 переименованная личная задача']
+        );
+        $afterRename = $taskState($lifecycleOwner);
+        $renamedTask = $indexDb->fetchOne('SELECT title,version FROM tasks WHERE uid=:uid AND user_id=:owner',
+            [':uid' => $taskMutationUid, ':owner' => $lifecycleOwner]);
+        checkUpgrade(($renamed['success'] ?? false) === true && (int) ($renamed['version'] ?? 0) === 2
+            && (int) ($afterRename['revision'] ?? 0) === 1
+            && $renamedTask['title'] === 'К07 переименованная личная задача'
+            && (int) $renamedTask['version'] === 2
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [$taskMutationUid],
+            'Переименование личной задачи не увеличило поисковую ревизию ровно один раз');
+
+        $replayed = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 1, 'task-search-title-0001', 'task.update',
+            ['title' => 'К07 переименованная личная задача']
+        );
+        checkUpgrade(($replayed['replayed'] ?? false) === true
+            && $taskState($lifecycleOwner) === $afterRename
+            && (int) $indexDb->fetchValue('SELECT version FROM tasks WHERE uid=:uid',
+                [':uid' => $taskMutationUid]) === 2,
+            'Повтор версионной команды Tasks повторно увеличил поисковую ревизию');
+
+        $conflict = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 1, 'task-search-conflict-0001', 'task.update',
+            ['title' => 'К07 конфликтующее название']
+        );
+        checkUpgrade(($conflict['success'] ?? true) === false
+            && ($conflict['error'] ?? '') === 'version_conflict'
+            && $taskState($lifecycleOwner) === $afterRename
+            && $indexDb->fetchValue('SELECT title FROM tasks WHERE uid=:uid', [':uid' => $taskMutationUid])
+                === 'К07 переименованная личная задача',
+            'Конфликт версии Tasks изменил источник или поисковую ревизию');
+
+        $description = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 2, 'task-search-description-0001', 'task.update',
+            ['description' => 'Обновлено только описание']
+        );
+        checkUpgrade(($description['success'] ?? false) === true
+            && (int) ($description['version'] ?? 0) === 3
+            && $taskState($lifecycleOwner) === $afterRename,
+            'Изменение непоискового поля Tasks увеличило поисковую ревизию');
+
+        $archived = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 3, 'task-search-archive-0001', 'task.archive',
+            ['archived_at' => '2026-12-17 00:00:00']
+        );
+        $afterArchive = $taskState($lifecycleOwner);
+        checkUpgrade(($archived['success'] ?? false) === true
+            && (int) ($archived['version'] ?? 0) === 4
+            && (int) ($afterArchive['revision'] ?? 0) === 2
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [],
+            'Архивирование личной задачи не исключило её из поиска с одной ревизией');
+
+        $restored = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 4, 'task-search-restore-0001', 'task.restore',
+            ['archived_at' => null]
+        );
+        $afterRestore = $taskState($lifecycleOwner);
+        checkUpgrade(($restored['success'] ?? false) === true
+            && (int) ($restored['version'] ?? 0) === 5
+            && (int) ($afterRestore['revision'] ?? 0) === 3
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [$taskMutationUid],
+            'Восстановление личной задачи не вернуло её в поиск с одной ревизией');
+
+        $deleted = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 5, 'task-search-delete-0001', 'task.delete',
+            ['is_deleted' => 1, 'deleted_at' => '2026-12-17 00:00:01']
+        );
+        $beforeRollback = $taskState($lifecycleOwner);
+        checkUpgrade(($deleted['success'] ?? false) === true
+            && (int) ($deleted['version'] ?? 0) === 6
+            && (int) ($beforeRollback['revision'] ?? 0) === 4
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [],
+            'Мягкое удаление личной задачи не исключило её из поиска с одной ревизией');
+
+        $raw->query('CREATE TRIGGER ' . chr(96) . $taskRevisionTrigger . chr(96)
+            . ' BEFORE UPDATE ON ' . chr(96) . $prefix . 'workspace_search_generation_state' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='tasks revision rollback probe'");
+        $taskRevisionTriggerCreated = true;
+        try {
+            $taskMutationService->mutateOwned(
+                $lifecycleOwner, $taskRollbackUid, 1, 'task-search-rollback-0001', 'task.update',
+                ['title' => 'К07 название, которое не должно сохраниться']
+            );
+            checkUpgrade(false, 'Отказ обновления ревизии не прервал изменение личной задачи');
+        } catch (PDOException $error) {
+            checkUpgrade((string) ($error->errorInfo[0] ?? $error->getCode()) === '45000',
+                'Ожидался контролируемый отказ обновления ревизии Tasks');
+        } finally {
+            $raw->query('DROP TRIGGER ' . chr(96) . $taskRevisionTrigger . chr(96));
+            $taskRevisionTriggerCreated = false;
+        }
+        $rollbackTask = $indexDb->fetchOne('SELECT title,version FROM tasks WHERE uid=:uid AND user_id=:owner',
+            [':uid' => $taskRollbackUid, ':owner' => $lifecycleOwner]);
+        $rollbackReceipt = (int) $indexDb->fetchValue(
+            'SELECT COUNT(*) FROM mutation_commands WHERE actor_key=:actor AND command_id=:command',
+            [':actor' => 'user:' . $lifecycleOwner, ':command' => 'task-search-rollback-0001']
+        );
+        checkUpgrade($rollbackTask['title'] === 'К07 задача для проверки отката'
+            && (int) $rollbackTask['version'] === 1
+            && $taskState($lifecycleOwner) === $beforeRollback
+            && $rollbackReceipt === 0 && !$indexDb->inTransaction(),
+            'Отказ ревизии Tasks не откатил источник, версию и квитанцию одной транзакцией');
+    } finally {
+        if ($taskRevisionTriggerCreated) {
+            $raw->query('DROP TRIGGER ' . chr(96) . $taskRevisionTrigger . chr(96));
+        }
+        if ($indexDb->inTransaction()) {
+            $indexDb->endTransaction(false);
+        }
+        $indexDb->execute('DELETE FROM mutation_commands WHERE actor_key=:actor AND command_id LIKE :command_prefix',
+            [':actor' => 'user:' . $lifecycleOwner, ':command_prefix' => 'task-search-%']);
+        $indexDb->execute('DELETE FROM tasks WHERE uid IN (:uid,:rollback_uid)',
+            [':uid' => $taskMutationUid, ':rollback_uid' => $taskRollbackUid]);
+        $indexDb->execute('DELETE FROM workspace_search_generation_state WHERE owner_user_id=:owner AND module_id=:module',
+            [':owner' => $lifecycleOwner, ':module' => 'tasks']);
+    }
+    echo "Tasks: версионные изменения источника, ревизии, повторы, конфликты и откат подтверждены\n";
+
     // Повторно используем отдельное соединение с коротким таймаутом блокировки.
     $taskGrant = $noteAclDb->fetchOne('SELECT rp.role_id,rp.permission_id,rp.granted_at
         FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
