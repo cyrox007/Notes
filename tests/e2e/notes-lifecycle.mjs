@@ -217,115 +217,115 @@ try {
   }
 
   if (!deleteFocused) {
-    // Две независимые сессии того же владельца, без подмены ответа сервера.
-    const secondContext = await browser.newContext();
-    const secondPage = await secondContext.newPage();
-    await login(secondPage);
-    await secondPage.goto(editUrl);
-    const textBox = (page) => page.locator('.note__edit textarea[name="content"]');
-    const saveButton = (page) => page.getByRole('button', { name: 'Сохранить текст', exact: true });
-    const isSave = (request) => new URL(request.url()).pathname === updatePath && request.method() === 'POST';
-    const saveText = (page, button = saveButton(page)) => Promise.all([
-      page.waitForResponse((response) => isSave(response.request())), button.press('Enter'),
-    ]).then(([response]) => response);
-    let ownerWrites = 0;
-    ownerPage.on('request', (request) => { if (isSave(request)) ownerWrites++; });
-    const conflictHeading = ownerPage.getByRole('heading', { name: 'Заметка изменилась в другой вкладке' });
-    const serverText = ownerPage.getByRole('textbox', { name: 'Текст на сервере' });
-    const ownerDraft = 'Правка без сети ' + stamp;
-    const remoteText = 'Сохранено в другой вкладке ' + stamp;
-    await ownerPage.setViewportSize({ width: 320, height: 800 });
-    const draftStatus = ownerPage.locator('.note-draft-status');
-    const statusText = (message) => draftStatus.and(ownerPage.getByText(message, { exact: true }));
-    await ownerContext.setOffline(true);
-    await statusText('Нет подключения. Все изменения сохранены на сервере').waitFor({ timeout: 5000 });
-    await textBox(ownerPage).fill(ownerDraft);
-    await statusText('Нет подключения. Есть несохранённые изменения (только в открытом редакторе)').waitFor();
-    await Promise.all([ownerPage.waitForEvent('requestfailed', { predicate: isSave }), saveButton(ownerPage).press('Enter')]);
-    await ownerPage.locator('.note__edit').getByRole('alert').filter({ hasText: 'Не удалось связаться с сервером' }).waitFor();
-    await textBox(secondPage).fill(remoteText);
-    if ((await saveText(secondPage)).status() !== 200) throw new Error('Вторая вкладка не сохранила версию');
-    await statusText('Нет подключения. Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
-    await ownerContext.setOffline(false);
-    await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
-    if (ownerWrites !== 1) throw new Error('Заметка отправилась без действия пользователя');
-    const conflictResponse = await saveText(ownerPage);
-    if (conflictResponse.status() !== 409 || (await conflictResponse.json()).code !== 'version_conflict') {
-      throw new Error('Устаревшая версия заметки должна быть отклонена');
-    }
-    await conflictHeading.waitFor();
-    const checks = {
-      focused: await conflictHeading.evaluate((element) => document.activeElement === element),
-      localPreserved: (await textBox(ownerPage).inputValue()) === ownerDraft,
-      remoteDisplayed: (await serverText.inputValue()) === remoteText,
-      ordinarySaveDisabled: !await saveButton(ownerPage).isEnabled(),
-      panelFits: await ownerPage.locator('[data-note-conflict]').evaluate((panel) => panel.scrollWidth <= panel.clientWidth + 1),
-    };
-    if (!Object.values(checks).every(Boolean)) throw new Error('Состояние конфликта: ' + JSON.stringify(checks));
-    await secondPage.reload();
-    if ((await textBox(secondPage).inputValue()) !== remoteText) throw new Error('Конфликт изменил версию на сервере');
+  // Две независимые сессии того же владельца, без подмены ответа сервера.
+  const secondContext = await browser.newContext();
+  const secondPage = await secondContext.newPage();
+  await login(secondPage);
+  await secondPage.goto(editUrl);
+  const textBox = (page) => page.locator('.note__edit textarea[name="content"]');
+  const saveButton = (page) => page.getByRole('button', { name: 'Сохранить текст', exact: true });
+  const isSave = (request) => new URL(request.url()).pathname === updatePath && request.method() === 'POST';
+  const saveText = (page, button = saveButton(page)) => Promise.all([
+    page.waitForResponse((response) => isSave(response.request())), button.press('Enter'),
+  ]).then(([response]) => response);
+  let ownerWrites = 0;
+  ownerPage.on('request', (request) => { if (isSave(request)) ownerWrites++; });
+  const conflictHeading = ownerPage.getByRole('heading', { name: 'Заметка изменилась в другой вкладке' });
+  const serverText = ownerPage.getByRole('textbox', { name: 'Текст на сервере' });
+  const ownerDraft = 'Правка без сети ' + stamp;
+  const remoteText = 'Сохранено в другой вкладке ' + stamp;
+  await ownerPage.setViewportSize({ width: 320, height: 800 });
+  const draftStatus = ownerPage.locator('.note-draft-status');
+  const statusText = (message) => draftStatus.and(ownerPage.getByText(message, { exact: true }));
+  await ownerContext.setOffline(true);
+  await statusText('Нет подключения. Все изменения сохранены на сервере').waitFor({ timeout: 5000 });
+  await textBox(ownerPage).fill(ownerDraft);
+  await statusText('Нет подключения. Есть несохранённые изменения (только в открытом редакторе)').waitFor();
+  await Promise.all([ownerPage.waitForEvent('requestfailed', { predicate: isSave }), saveButton(ownerPage).press('Enter')]);
+  await ownerPage.locator('.note__edit').getByRole('alert').filter({ hasText: 'Не удалось связаться с сервером' }).waitFor();
+  await textBox(secondPage).fill(remoteText);
+  if ((await saveText(secondPage)).status() !== 200) throw new Error('Вторая вкладка не сохранила версию');
+  await statusText('Нет подключения. Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
+  await ownerContext.setOffline(false);
+  await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
+  if (ownerWrites !== 1) throw new Error('Заметка отправилась без действия пользователя');
+  const conflictResponse = await saveText(ownerPage);
+  if (conflictResponse.status() !== 409 || (await conflictResponse.json()).code !== 'version_conflict') {
+    throw new Error('Устаревшая версия заметки должна быть отклонена');
+  }
+  await conflictHeading.waitFor();
+  const checks = {
+    focused: await conflictHeading.evaluate((element) => document.activeElement === element),
+    localPreserved: (await textBox(ownerPage).inputValue()) === ownerDraft,
+    remoteDisplayed: (await serverText.inputValue()) === remoteText,
+    ordinarySaveDisabled: !await saveButton(ownerPage).isEnabled(),
+    panelFits: await ownerPage.locator('[data-note-conflict]').evaluate((panel) => panel.scrollWidth <= panel.clientWidth + 1),
+  };
+  if (!Object.values(checks).every(Boolean)) throw new Error('Состояние конфликта: ' + JSON.stringify(checks));
+  await secondPage.reload();
+  if ((await textBox(secondPage).inputValue()) !== remoteText) throw new Error('Конфликт изменил версию на сервере');
 
-    // Выбор версии сервера не отправляет запись. Затем проверяем второй выбор.
-    await ownerPage.getByRole('button', { name: 'Оставить версию с сервера' }).press('Enter');
-    await conflictHeading.waitFor({ state: 'hidden' });
-    if (ownerWrites !== 2 || (await textBox(ownerPage).inputValue()) !== remoteText) {
-      throw new Error('Чтение выбранной версии не должно отправлять запись');
-    }
-    const newerText = 'Ещё одна правка с сервера ' + stamp;
-    await textBox(secondPage).fill(newerText);
-    if ((await saveText(secondPage)).status() !== 200) throw new Error('Не сохранена следующая версия');
-    await textBox(ownerPage).fill(updatedContent);
-    if ((await saveText(ownerPage)).status() !== 409) throw new Error('Второй конфликт не обнаружен');
-    await conflictHeading.waitFor();
-    const keepDraft = ownerPage.getByRole('button', { name: 'Сохранить мой текст' });
-    if ((await saveText(ownerPage, keepDraft)).status() !== 200) throw new Error('Явный выбор локальной версии не сохранён');
-    await conflictHeading.waitFor({ state: 'hidden' });
-    await ownerPage.getByText('Все изменения сохранены на сервере', { exact: true }).waitFor();
-    if (ownerWrites !== 4 || (await saveEditorRoot.getAttribute('data-ajax-sentinel')) !== saveSentinel) {
-      throw new Error('Сравнение версий вызвало повторную запись или перезагрузку');
-    }
-    console.log('Notes stale revision: offline preserves both versions; both keyboard choices verified without reload.');
-    // The actual server commits, but the first response is lost before the editor sees it.
-    const lostResponseText = 'Сохранено, но ответ потерян ' + stamp;
-    const lostResponseRoute = (url) => url.pathname === updatePath;
-    let committedResponse;
-    await ownerPage.route(lostResponseRoute, async (route) => {
-      committedResponse = (await route.fetch()).status();
-      await route.abort('failed');
-    }, { times: 1 });
-    await textBox(ownerPage).fill(lostResponseText);
-    await Promise.all([ownerPage.waitForEvent('requestfailed', { predicate: isSave }), saveButton(ownerPage).press('Enter')]);
-    await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
-    if (committedResponse !== 200 || ownerWrites !== 5) throw new Error('Стенд не воспроизвёл сохранение с потерей ответа');
-    await secondPage.reload();
-    if ((await textBox(secondPage).inputValue()) !== lostResponseText) throw new Error('Запись после потери ответа не сохранилась');
-    // Returning to the last confirmed draft does not settle a lost response.
-    await textBox(ownerPage).fill(updatedContent);
-    await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor({ timeout: 5000 });
-    await ownerPage.getByRole('link', { name: 'К списку', exact: true }).click();
-    const leaveDialog = ownerPage.getByRole('dialog', { name: 'Несохранённые изменения' });
-    await leaveDialog.getByRole('button', { name: 'Отмена', exact: true }).press('Enter');
-    await leaveDialog.waitFor({ state: 'hidden' });
-    if (ownerPage.url() !== editUrl || ownerWrites !== 5
-        || (await textBox(ownerPage).inputValue()) !== updatedContent) {
-      throw new Error('Отмена перехода должна сохранить неподтверждённый текст без новой записи');
-    }
-    await textBox(ownerPage).fill(lostResponseText);
-    const sameTextResponse = await saveText(ownerPage);
-    if (sameTextResponse.status() !== 409) throw new Error('Повтор должен получить текущий снимок, а не записать новый');
-    await statusText('Все изменения сохранены на сервере').waitFor({ timeout: 5000 });
-    if (await conflictHeading.isVisible() || ownerWrites !== 6) throw new Error('Совпавший снимок показал конфликт или отправил лишнюю запись');
-    if ((await ownerPage.locator('.note__edit input[name="revision"]').inputValue()) !== (await secondPage.locator('.note__edit input[name="revision"]').inputValue())) {
-      throw new Error('Редактор не принял подтверждённую ревизию');
-    }
-    await textBox(ownerPage).fill(updatedContent);
-    if ((await saveText(ownerPage)).status() !== 200) throw new Error('Новая правка не сохранилась после подтверждения версии');
-    await statusText('Все изменения сохранены на сервере').waitFor();
-    if (ownerWrites !== 7 || (await saveEditorRoot.getAttribute('data-ajax-sentinel')) !== saveSentinel) {
-      throw new Error('Подтверждение версии вызвало повторную запись или перезагрузку');
-    }
-    console.log('Notes lost save response: matching snapshot confirms saved text; real conflicts still require user choice.');
-    await secondContext.close();
+  // Выбор версии сервера не отправляет запись. Затем проверяем второй выбор.
+  await ownerPage.getByRole('button', { name: 'Оставить версию с сервера' }).press('Enter');
+  await conflictHeading.waitFor({ state: 'hidden' });
+  if (ownerWrites !== 2 || (await textBox(ownerPage).inputValue()) !== remoteText) {
+    throw new Error('Чтение выбранной версии не должно отправлять запись');
+  }
+  const newerText = 'Ещё одна правка с сервера ' + stamp;
+  await textBox(secondPage).fill(newerText);
+  if ((await saveText(secondPage)).status() !== 200) throw new Error('Не сохранена следующая версия');
+  await textBox(ownerPage).fill(updatedContent);
+  if ((await saveText(ownerPage)).status() !== 409) throw new Error('Второй конфликт не обнаружен');
+  await conflictHeading.waitFor();
+  const keepDraft = ownerPage.getByRole('button', { name: 'Сохранить мой текст' });
+  if ((await saveText(ownerPage, keepDraft)).status() !== 200) throw new Error('Явный выбор локальной версии не сохранён');
+  await conflictHeading.waitFor({ state: 'hidden' });
+  await ownerPage.getByText('Все изменения сохранены на сервере', { exact: true }).waitFor();
+  if (ownerWrites !== 4 || (await saveEditorRoot.getAttribute('data-ajax-sentinel')) !== saveSentinel) {
+    throw new Error('Сравнение версий вызвало повторную запись или перезагрузку');
+  }
+  console.log('Notes stale revision: offline preserves both versions; both keyboard choices verified without reload.');
+  // The actual server commits, but the first response is lost before the editor sees it.
+  const lostResponseText = 'Сохранено, но ответ потерян ' + stamp;
+  const lostResponseRoute = (url) => url.pathname === updatePath;
+  let committedResponse;
+  await ownerPage.route(lostResponseRoute, async (route) => {
+    committedResponse = (await route.fetch()).status();
+    await route.abort('failed');
+  }, { times: 1 });
+  await textBox(ownerPage).fill(lostResponseText);
+  await Promise.all([ownerPage.waitForEvent('requestfailed', { predicate: isSave }), saveButton(ownerPage).press('Enter')]);
+  await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor();
+  if (committedResponse !== 200 || ownerWrites !== 5) throw new Error('Стенд не воспроизвёл сохранение с потерей ответа');
+  await secondPage.reload();
+  if ((await textBox(secondPage).inputValue()) !== lostResponseText) throw new Error('Запись после потери ответа не сохранилась');
+  // Returning to the last confirmed draft does not settle a lost response.
+  await textBox(ownerPage).fill(updatedContent);
+  await statusText('Не удалось подтвердить сохранение. Черновик только в открытом редакторе').waitFor({ timeout: 5000 });
+  await ownerPage.getByRole('link', { name: 'К списку', exact: true }).click();
+  const leaveDialog = ownerPage.getByRole('dialog', { name: 'Несохранённые изменения' });
+  await leaveDialog.getByRole('button', { name: 'Отмена', exact: true }).press('Enter');
+  await leaveDialog.waitFor({ state: 'hidden' });
+  if (ownerPage.url() !== editUrl || ownerWrites !== 5
+      || (await textBox(ownerPage).inputValue()) !== updatedContent) {
+    throw new Error('Отмена перехода должна сохранить неподтверждённый текст без новой записи');
+  }
+  await textBox(ownerPage).fill(lostResponseText);
+  const sameTextResponse = await saveText(ownerPage);
+  if (sameTextResponse.status() !== 409) throw new Error('Повтор должен получить текущий снимок, а не записать новый');
+  await statusText('Все изменения сохранены на сервере').waitFor({ timeout: 5000 });
+  if (await conflictHeading.isVisible() || ownerWrites !== 6) throw new Error('Совпавший снимок показал конфликт или отправил лишнюю запись');
+  if ((await ownerPage.locator('.note__edit input[name="revision"]').inputValue()) !== (await secondPage.locator('.note__edit input[name="revision"]').inputValue())) {
+    throw new Error('Редактор не принял подтверждённую ревизию');
+  }
+  await textBox(ownerPage).fill(updatedContent);
+  if ((await saveText(ownerPage)).status() !== 200) throw new Error('Новая правка не сохранилась после подтверждения версии');
+  await statusText('Все изменения сохранены на сервере').waitFor();
+  if (ownerWrites !== 7 || (await saveEditorRoot.getAttribute('data-ajax-sentinel')) !== saveSentinel) {
+    throw new Error('Подтверждение версии вызвало повторную запись или перезагрузку');
+  }
+  console.log('Notes lost save response: matching snapshot confirms saved text; real conflicts still require user choice.');
+  await secondContext.close();
   } else {
     console.log('Notes focused delete: сценарии конфликтов и потери ответа пропущены для изолированной проверки удаления.');
   }
