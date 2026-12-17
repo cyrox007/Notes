@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -289,8 +290,8 @@ try {
             typeof value==='string' && (value.includes('Неотправленная правка после ротации') || value.includes('Отозванная правка')))),false);
         assert.deepEqual(errors,[]);
         console.log('Offline focused E2E OK: '+offlineProfile+'; '+browser.version()+'; restart, lost receipt, concurrent tabs, quota, revoke, rotation, clear.');
-    } else if (process.env.E2E_SEARCH_EXPECTATIONS) {
-        const fixture = JSON.parse(process.env.E2E_SEARCH_EXPECTATIONS);
+    } else if (process.env.E2E_SEARCH_EXPECTATIONS_FILE) {
+        const fixture = JSON.parse(await readFile(process.env.E2E_SEARCH_EXPECTATIONS_FILE,'utf8'));
         const guest = await browser.newPage();
         await guest.goto(base + '/auth/login/');
         await guest.locator('#login').fill(process.env.E2E_TARGET_USER);
@@ -299,11 +300,14 @@ try {
             guest.waitForURL(url => !url.pathname.includes('/auth/login')),
             guest.getByRole('button', {name:'Войти',exact:true}).click(),
         ]);
-        const readSearch = async (viewer, query, module = '') => {
-            const response = await viewer.request.get(base + '/search/?' + new URLSearchParams({q:query,module,sort:'title'}), {maxRedirects:0});
+        const readSearch = async (viewer, query, module = '', pageNo = 1, hasPagination = false) => {
+            const started = performance.now();
+            const response = await viewer.request.get(base + '/search/?' + new URLSearchParams({q:query,module,sort:'title',page:String(pageNo)}), {maxRedirects:0});
             assert.equal(response.status(),200, 'HTTP-поиск: ' + module);
             assert.match(response.headers()['cache-control'] || '', /\bno-store\b/i);
             const html = await response.text();
+            const latency = performance.now() - started;
+            await response.dispose();
             const result = await viewer.evaluate(html => {
                 const root = new DOMParser().parseFromString(html, 'text/html').querySelector('[data-workspace-search]');
                 if (!root) throw new Error('Нет области поиска');
@@ -314,9 +318,9 @@ try {
                 filters:[...root.querySelectorAll('[name="module"] option')].map(option=>option.value).filter(Boolean)};
             }, html);
             assert.equal(result.partial,false,'Частичный отказ поставщика: ' + module);
-            assert.equal(result.pages,false,'Лишняя страница поиска');
+            assert.equal(result.pages,hasPagination,'Неверная пагинация поиска');
             for (const uid of fixture.hidden) assert.ok(!html.includes(uid),'Раскрыт скрытый UID');
-            return {...result,rows:result.rows.map(row=>({...row,href:new URL(row.href,base).href}))};
+            return {...result,latency,rows:result.rows.map(row=>({...row,href:new URL(row.href,base).href}))};
         };
         const asRow = value => ({title:value.title,href:base+value.href});
         for (const [viewer, username, other] of [[page,process.env.E2E_USER,process.env.E2E_TARGET_USER],
@@ -344,6 +348,88 @@ try {
             assert.deepEqual(body.rows,[],'Поиск раскрыл содержимое');
             assert.equal(body.empty,true);
         }
+        // Ограниченный HTTP-профиль: 50 активных записей на поставщика и владельца.
+        // Два независимых сеанса; время HTTP отделено от разбора DOM и SQL-диагностики.
+        const viewers = [[page,process.env.E2E_USER],[guest,process.env.E2E_TARGET_USER]];
+        await Promise.all(viewers.map(([viewer])=>viewer.goto('about:blank')));
+        const sortRows = rows => rows.sort((a,b)=>a.title<b.title?-1:a.title>b.title?1:0);
+        const loadRows = viewers.map(([,username])=>sortRows(fixture.load.users[username].map(asRow)));
+        const query = fixture.load.query;
+        const cases = [
+            {name:'narrow',query:query+' single',rows:loadRows.map(rows=>rows.filter(row=>row.title.startsWith(query+' single ')))},
+            {name:'wide',query,rows:loadRows},
+            {name:'miss',query:query+' absent',rows:[[],[]]},
+        ];
+        for (const rows of loadRows) assert.equal(rows.length,350);
+        for (const rows of cases[0].rows) assert.equal(rows.length,7);
+        const probe = async (scenario, index, pageNo = 1) => {
+            const rows = scenario.rows[index];
+            const result = await readSearch(viewers[index][0],scenario.query,'',pageNo,rows.length>20 || pageNo>1);
+            assert.deepEqual(result.rows,rows.slice((pageNo-1)*20,pageNo*20));
+            assert.equal(result.empty,rows.length===0);
+            assert.equal(new Set(result.rows.map(row=>row.href)).size,result.rows.length);
+            return result.latency;
+        };
+        // Полная сверка ограниченного окна 7 × 50, включая последнюю страницу.
+        for (let index=0;index<viewers.length;index++) {
+            for (let pageNo=1;pageNo<=Math.ceil(loadRows[index].length/20);pageNo++) {
+                await probe(cases[1],index,pageNo);
+            }
+        }
+        const percentile = (samples,p) => [...samples].sort((a,b)=>a-b)[Math.ceil(samples.length*p)-1];
+        const summary = samples => ({
+            samples:samples.length,p50_ms:+percentile(samples,0.5).toFixed(2),
+            p95_ms:+percentile(samples,0.95).toFixed(2),max_ms:+Math.max(...samples).toFixed(2),
+        });
+        const http = [];
+        for (const scenario of cases) {
+            for (const concurrency of [1,2]) {
+                // Два прогрева на режим, затем 30 измерений, поровну на оба сеанса.
+                for (let i=0;i<2;i++) await Promise.all(Array.from({length:concurrency},(_,j)=>probe(scenario,(i+j)%2)));
+                const samples = [];
+                for (let i=0;i<30;i+=concurrency) {
+                    samples.push(...await Promise.all(Array.from({length:concurrency},(_,j)=>probe(scenario,(i+j)%2))));
+                }
+                http.push({case:scenario.name,concurrency,...summary(samples)});
+            }
+        }
+        assert.equal(process.env.CI,'true');
+        assert.equal(process.env.DBHOST,'127.0.0.1');
+        assert.equal(process.env.DBNAME,'ajax_browser_lifecycle');
+        // General Log только для отдельной последовательной SQL-пробы.
+        // Общий SqlProfile исключает наблюдателя и Prepare, не выводит исходные SQL.
+        const sqlControl = (code,...args) => execFileSync('php',['-r',
+            '$pdo = new PDO("mysql:host=127.0.0.1;port=3306;charset=utf8mb4",getenv("DBUSER"),getenv("DBPASS"),[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);'
+            + "$pdo->exec(\"SET time_zone = '+00:00'\");" + code,...args],
+            {encoding:'utf8',timeout:30000}).trim();
+        const originalOutput = sqlControl('if ((int)$pdo->query("SELECT @@global.general_log")->fetchColumn() !== 0) throw new RuntimeException("General Log уже включён"); echo $pdo->query("SELECT @@global.log_output")->fetchColumn();');
+        const sql = {narrow:[],wide:[]};
+        try {
+            sqlControl('$pdo->exec("SET GLOBAL log_output = \'TABLE\'"); $pdo->exec("SET GLOBAL general_log = ON");');
+            for (let i=0;i<3;i++) {
+                for (const scenario of cases.slice(0,2)) {
+                    const since = sqlControl('require "tools/performance/SqlProfile.php"; (new SqlProfile($pdo,getenv("DBNAME")))->waitForQuiet(); echo $pdo->query("SELECT CAST(NOW(6) AS CHAR)")->fetchColumn();');
+                    await probe(scenario,i%2);
+                    const report = JSON.parse(execFileSync('php',['tools/performance/sample-metrics.php','--sql-general-counts','--since='+since],{
+                        encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024,env:{...process.env,
+                            PERF_FIXTURE_CONFIRM:'WORKSPACE_PERFORMANCE_ONLY',PERF_ISOLATED_STAND:'1',PERF_SQL_LOG_DISPOSABLE:'1',
+                            PERF_SQL_DBUSER:process.env.DBUSER,PERF_SQL_DBPASS:process.env.DBPASS},
+                    }));
+                    assert.equal(report.valid,true,'Недостоверный SQL-профиль');
+                    assert.ok(report.executions>0,'Пустой SQL-профиль');
+                    sql[scenario.name].push(report.executions);
+                }
+            }
+        } finally {
+            sqlControl('$pdo->exec("SET GLOBAL general_log = OFF"); $pdo->exec("SET GLOBAL log_output = " . $pdo->quote($argv[1]));',originalOutput);
+        }
+        // Допуск на служебные запросы: рост на 49 кандидатов даже одного
+        // поставщика не должен превращаться в отдельные SQL-вызовы на каждый UID.
+        const narrowMedian = percentile(sql.narrow,0.5), wideMedian = percentile(sql.wide,0.5);
+        console.log('WORKSPACE_SEARCH_PROFILE '+JSON.stringify({schema:1,prefix:process.env.DBPREFIX,
+            sessions:2,rows_per_provider:50,scope:'bounded_ci_http_and_sequential_sql',http,sql,
+            sql_source:'general_log_query_execute',sql_growth_budget:20}));
+        assert.ok(wideMedian<=narrowMedian+20,'Рост SQL-выполнений при увеличении числа кандидатов: '+narrowMedian+' → '+wideMedian);
         await guest.close();
         assert.deepEqual(errors,[]);
         console.log('Общий HTTP-поиск: 7 поставщиков, 2 владельца, фильтры, скрытые записи, отсутствие дублей, ссылки и no-store — OK');
@@ -2183,6 +2269,8 @@ try {
     await page.waitForFunction(()=>[...document.querySelectorAll('[data-offline-editor-status]')].some(node=>node.textContent.includes('Подтверждено сервером')));
     await clearVaultUI();
     await visit('notes');
+    const noteCreationForm = process.env.E2E_NOTE_REVISION_PROBE === '1'
+        ? await page.locator('form.notes__create').evaluate(form=>({url:form.action,form:Object.fromEntries(new FormData(form))})) : null;
     await page.locator('.notes__create input[name="notename"]').fill(`AJAX note ${stamp}`);
     await action(() => page.locator('.notes__create button[type="submit"]').click());
     const editor = page.locator('form.note__edit');
@@ -2195,6 +2283,196 @@ try {
     await editor.getByRole('button', { name: 'Сохранить текст', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
+    let noteRevisionProbe = null;
+    if (process.env.E2E_NOTE_REVISION_PROBE === '1') {
+        assert.equal(process.env.CI, 'true');
+        assert.equal(process.env.DBHOST, '127.0.0.1');
+        assert.equal(process.env.DBNAME, 'ajax_browser_lifecycle');
+        const noteUrl = new URL(await editor.getAttribute('action'), base).href;
+        const noteUid = new URL(noteUrl).pathname.match(/\/notes\/([a-f0-9]{32})\/edit\/?$/)?.[1];
+        assert.match(noteUid, /^[a-f0-9]{32}$/);
+        const sql = (code, ...args) => execFileSync('php', ['-r',
+            '$p = getenv("DBPREFIX"); if (!preg_match("/^[a-zA-Z0-9_]*$/D", $p)) throw new RuntimeException("DBPREFIX");'
+            + '$db = new PDO("mysql:host=127.0.0.1;dbname=" . getenv("DBNAME") . ";charset=utf8mb4", getenv("DBUSER"), getenv("DBPASS"), [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);'
+            + code, ...args], {encoding:'utf8',timeout:30000}).trim();
+        const snapshot = () => JSON.parse(sql(
+            '$q=$db->prepare("SELECT n.user_id,n.notename,n.content,n.updated_note,n.content_type,n.is_encrypted,s.revision,s.published_generation,s.published_revision,c.revision AS calendar_revision FROM `{$p}notes` n LEFT JOIN `{$p}workspace_search_generation_state` s ON s.owner_user_id=n.user_id AND s.module_id=\'notes\' LEFT JOIN `{$p}workspace_search_generation_state` c ON c.owner_user_id=n.user_id AND c.module_id=\'calendar\' WHERE n.uid=?");'
+            + '$q->execute([$argv[1]]); $r=$q->fetch(PDO::FETCH_ASSOC); if (!$r) throw new RuntimeException("Notes fixture missing"); $r["note_digest"]=hash("sha256",serialize(array_intersect_key($r,array_flip(["notename","content","updated_note","content_type","is_encrypted"])))); unset($r["content"]); echo json_encode($r,JSON_THROW_ON_ERROR);', noteUid));
+        const revisionInput = editor.locator('input[name="revision"]');
+        const save = async (name, body) => {
+            const previous = await revisionInput.inputValue();
+            await editor.locator('input[name="notename"]').fill(name);
+            await editor.locator('textarea[name="content"]').fill(body);
+            await editor.getByRole('button', {name:'Сохранить текст',exact:true}).click();
+            await page.waitForFunction(old => document.querySelector('form.note__edit input[name="revision"]')?.value !== old
+                && document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере', previous);
+        };
+        const original = snapshot();
+        const body = 'Проверка изменения текста ' + stamp;
+        await save(original.notename, body);
+        const bodyOnly = snapshot();
+        assert.equal(bodyOnly.revision, original.revision, 'Текст не входит в поисковую проекцию');
+        assert.notEqual(bodyOnly.note_digest, original.note_digest);
+        const oldForm = await editor.evaluate(form=>Object.fromEntries(new FormData(form)));
+        const renamed = 'Search revision ' + stamp;
+        await save(renamed, body);
+        const committed = snapshot();
+        assert.equal(committed.notename, renamed);
+        assert.equal(Number(committed.revision), Number(original.revision ?? 0) + 1);
+        assert.equal(committed.published_generation, null);
+        assert.equal(committed.published_revision, null);
+        assert.equal(committed.calendar_revision, original.calendar_revision);
+        const headers = {Accept:'application/json','X-Requested-With':'XMLHttpRequest','X-CSRF-Token':await page.evaluate(()=>wspace.security.getCSRFToken())};
+        const conflict = await page.request.post(noteUrl,{headers,form:{...oldForm,notename:'Устаревшая версия'}});
+        assert.equal(conflict.status(),409);
+        assert.equal((await conflict.json()).code,'version_conflict');
+        assert.deepEqual(snapshot(),committed);
+        const trigger = 'note_revision_rollback_' + stamp;
+        const owner = Number(committed.user_id);
+        assert.ok(Number.isSafeInteger(owner) && owner > 0);
+        const withRevisionFailure = async (operation) => {
+            sql('$db->exec("CREATE TRIGGER `".$argv[1]."` BEFORE UPDATE ON `{$p}workspace_search_generation_state` FOR EACH ROW BEGIN IF NEW.owner_user_id=".(int)$argv[2]." AND NEW.module_id=\'notes\' THEN SIGNAL SQLSTATE \'45000\' SET MESSAGE_TEXT=\'note revision rollback probe\'; END IF; END");',trigger,String(owner));
+            try {
+                await operation();
+            } finally {
+                sql('$db->exec("DROP TRIGGER `".$argv[1]."`");',trigger);
+            }
+        };
+        await withRevisionFailure(async () => {
+            const form = await editor.evaluate(form=>Object.fromEntries(new FormData(form)));
+            const failure = await page.request.post(noteUrl,{headers,form:{...form,notename:'Не должно сохраниться',content:'Не должно сохраниться'}});
+            assert.equal(failure.status(),500);
+            assert.equal((await failure.json()).success,false);
+            assert.deepEqual(snapshot(),committed,'Откат должен восстановить источник и ревизию');
+        });
+        noteRevisionProbe = {snapshot, sql, withRevisionFailure};
+        const search = await page.request.get(base+'/search/?'+new URLSearchParams({q:renamed,module:'notes'}));
+        assert.equal(search.status(),200);
+        assert.ok((await search.text()).includes(renamed),'Штатный поиск не увидел новый заголовок');
+        console.log('Notes: штатное сохранение, ревизия, конфликт и откат подтверждены');
+        const creationTitle = 'Search create revision ' + stamp;
+        const creationBody = 'Закрытый текст новой заметки ' + stamp;
+        const createdRows = (title = creationTitle, body = creationBody) => JSON.parse(sql(
+            '$q=$db->prepare("SELECT uid,content_type,is_encrypted,is_deleted,deleted_at,(content <> ?) AS encrypted FROM `{$p}notes` WHERE user_id=? AND notename=?");'
+            + '$q->execute([$argv[1],(int)$argv[2],$argv[3]]); echo json_encode($q->fetchAll(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',body,String(owner),title));
+        const create = () => page.request.post(noteCreationForm.url,{form:{...noteCreationForm.form,notename:creationTitle,content:creationBody},maxRedirects:0});
+        assert.deepEqual(createdRows(),[]);
+        await withRevisionFailure(async () => {
+            const failure = await create();
+            assert.equal(failure.status(),500);
+            assert.deepEqual(createdRows(),[],'Неудачное создание не должно оставлять заметку');
+            assert.deepEqual(snapshot(),committed,'Неудачное создание не должно менять ревизию');
+        });
+        const created = await create();
+        assert.equal(created.status(),302);
+        const rows = createdRows();
+        assert.equal(rows.length,1);
+        assert.match(rows[0].uid,/^[a-f0-9]{32}$/);
+        assert.ok((created.headers().location || '').includes('/notes/'+rows[0].uid+'/edit'));
+        assert.equal(rows[0].content_type,'text');
+        assert.equal(Number(rows[0].is_encrypted),1);
+        assert.equal(Number(rows[0].encrypted),1);
+        assert.equal(Number(rows[0].is_deleted),0);
+        assert.equal(rows[0].deleted_at,null);
+        const afterCreate = snapshot();
+        assert.equal(Number(afterCreate.revision),Number(committed.revision)+1);
+        assert.deepEqual({...afterCreate,revision:committed.revision},committed);
+        const createdSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:creationTitle,module:'notes'}));
+        assert.equal(createdSearch.status(),200);
+        assert.ok((await createdSearch.text()).includes(creationTitle));
+        console.log('Notes: создание, ревизия, шифрование и откат подтверждены');
+        const workspaceTitle = 'Workspace search revision ' + stamp;
+        const workspaceBody = 'Закрытый текст межмодульной заметки ' + stamp;
+        const workspaceRows = () => createdRows(workspaceTitle, workspaceBody);
+        const createWorkspace = () => page.request.post(base+'/messenger/workspace/note',{
+            headers,form:{csrf_token:noteCreationForm.form.csrf_token,title:workspaceTitle,content:workspaceBody}});
+        assert.deepEqual(workspaceRows(),[]);
+        await withRevisionFailure(async () => {
+            const failure = await createWorkspace();
+            assert.equal(failure.status(),500);
+            assert.equal((await failure.json()).success,false);
+            assert.deepEqual(workspaceRows(),[]);
+            assert.deepEqual(snapshot(),afterCreate);
+        });
+        const workspaceCreated = await createWorkspace();
+        assert.equal(workspaceCreated.status(),200);
+        const workspaceResult = await workspaceCreated.json();
+        assert.equal(workspaceResult.success,true);
+        assert.equal(workspaceResult.kind,'note');
+        const workspaceSaved = workspaceRows();
+        assert.equal(workspaceSaved.length,1);
+        assert.match(workspaceSaved[0].uid,/^[a-f0-9]{32}$/);
+        assert.deepEqual(workspaceResult.entity,{uid:workspaceSaved[0].uid,title:workspaceTitle});
+        assert.ok(workspaceResult.open_url.includes('/notes/'+workspaceSaved[0].uid+'/edit'));
+        assert.equal(workspaceSaved[0].content_type,'text');
+        assert.equal(Number(workspaceSaved[0].is_encrypted),1);
+        assert.equal(Number(workspaceSaved[0].encrypted),1);
+        assert.equal(Number(workspaceSaved[0].is_deleted),0);
+        assert.equal(workspaceSaved[0].deleted_at,null);
+        const afterWorkspace = snapshot();
+        assert.equal(Number(afterWorkspace.revision),Number(afterCreate.revision)+1);
+        assert.deepEqual({...afterWorkspace,revision:afterCreate.revision},afterCreate);
+        const workspaceSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:workspaceTitle,module:'notes'}));
+        assert.equal(workspaceSearch.status(),200);
+        assert.ok((await workspaceSearch.text()).includes(workspaceTitle));
+        console.log('Notes: межмодульное создание, ревизия и откат подтверждены');
+        const deleteUid = workspaceSaved[0].uid;
+        const deleteNote = uid => page.request.post(base+'/notes/'+uid+'/delete',{
+            headers,form:{csrf_token:noteCreationForm.form.csrf_token},maxRedirects:0});
+        const attachment = await page.request.post(base+'/notes/upload/'+deleteUid,{
+            headers,multipart:{csrf_token:noteCreationForm.form.csrf_token,
+                attachment:{name:'delete-probe.txt',mimeType:'text/plain',buffer:Buffer.from('Приватное вложение для проверки удаления')}}});
+        assert.equal(attachment.status(),200);
+        assert.equal((await attachment.json()).success,true);
+        const shared = await page.request.post(base+'/notes/share/'+deleteUid,{
+            headers,form:{csrf_token:noteCreationForm.form.csrf_token,access_type:'view',expires_in:'0'}});
+        assert.equal(shared.status(),200);
+        assert.equal((await shared.json()).success,true);
+        const deletionSnapshot = () => JSON.parse(sql(
+            '$q=$db->prepare("SELECT n.is_deleted,n.deleted_at,a.is_deleted AS attachment_deleted,a.deleted_at AS attachment_deleted_at,s.is_active AS share_active FROM `{$p}notes` n JOIN `{$p}note_attachments` a ON a.note_id=n.id JOIN `{$p}shared_notes` s ON s.note_id=n.id WHERE n.uid=?");'
+            + '$q->execute([$argv[1]]); echo json_encode($q->fetchAll(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',deleteUid));
+        const active = deletionSnapshot();
+        assert.equal(active.length,1);
+        assert.equal(Number(active[0].is_deleted),0);
+        assert.equal(Number(active[0].attachment_deleted),0);
+        assert.equal(Number(active[0].share_active),1);
+        const beforeDelete = snapshot();
+        await withRevisionFailure(async () => {
+            assert.equal((await deleteNote(deleteUid)).status(),500);
+            assert.deepEqual(deletionSnapshot(),active,'Откат заметки, вложения и ссылки');
+            assert.deepEqual(snapshot(),beforeDelete,'Откат ревизии удаления');
+        });
+        assert.equal((await deleteNote(deleteUid)).status(),302);
+        const deleted = deletionSnapshot();
+        assert.equal(deleted.length,1);
+        assert.equal(Number(deleted[0].is_deleted),1);
+        assert.ok(deleted[0].deleted_at);
+        assert.equal(Number(deleted[0].attachment_deleted),1);
+        assert.ok(deleted[0].attachment_deleted_at);
+        assert.equal(Number(deleted[0].share_active),0);
+        const afterDelete = snapshot();
+        assert.equal(Number(afterDelete.revision),Number(beforeDelete.revision)+1);
+        assert.deepEqual({...afterDelete,revision:beforeDelete.revision},beforeDelete);
+        assert.equal((await deleteNote(deleteUid)).status(),302);
+        assert.deepEqual(deletionSnapshot(),deleted);
+        assert.deepEqual(snapshot(),afterDelete);
+        const foreignUid = sql('$uid=bin2hex(random_bytes(16)); $q=$db->prepare("INSERT INTO `{$p}notes` (uid,user_id,notename,content,is_encrypted) SELECT ?,id,?,NULL,0 FROM `{$p}users` WHERE username=? AND id<>?"); $q->execute([$uid,"Foreign deletion probe",getenv("E2E_TARGET_USER"),(int)$argv[1]]); if ($q->rowCount()!==1) throw new RuntimeException("Нет второго пользователя"); echo $uid;',String(owner));
+        try {
+            const foreignSnapshot = () => JSON.parse(sql('$q=$db->prepare("SELECT user_id,is_deleted,deleted_at FROM `{$p}notes` WHERE uid=?"); $q->execute([$argv[1]]); echo json_encode($q->fetch(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',foreignUid));
+            const foreign = foreignSnapshot();
+            assert.notEqual(Number(foreign.user_id),owner);
+            assert.equal(Number(foreign.is_deleted),0);
+            assert.equal((await deleteNote(foreignUid)).status(),302);
+            assert.deepEqual(foreignSnapshot(),foreign);
+            assert.deepEqual(snapshot(),afterDelete);
+        } finally {
+            sql('$q=$db->prepare("DELETE FROM `{$p}notes` WHERE uid=? AND user_id<>?"); $q->execute([$argv[1],(int)$argv[2]]);',foreignUid,String(owner));
+        }
+        const deletedSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:workspaceTitle,module:'notes'}));
+        assert.equal(deletedSearch.status(),200);
+        assert.ok(!(await deletedSearch.text()).includes('/notes/'+deleteUid+'/edit'));
+        console.log('Notes: мягкое удаление, ревизия, повтор, чужой UID и откат подтверждены');
+    }
     // Штатный редактор Notes отличает локальное сохранение от серверного.
     await enableFromEditor(editor.locator('[data-offline-select]'));
     await editor.locator('textarea[name="content"]').fill('Локальный текст из штатного редактора ' + stamp);
@@ -2314,6 +2592,65 @@ try {
         await closeVault();
         console.log('Offline sync and UI: session, CSRF, explicit merge, local editors, offline save, lock and key rotation OK.');
     } finally { await page.evaluate(()=>wspace.offlineVault.clear()); }
+    if (noteRevisionProbe) {
+        const {snapshot, sql, withRevisionFailure} = noteRevisionProbe;
+        const before = snapshot();
+        const get = await page.request.get(offlineNoteUrl,{headers:offlineHeaders});
+        assert.equal(get.status(),200);
+        const initial = (await get.json()).current;
+        assert.deepEqual(snapshot(),before,'Чтение не изменяет ревизию');
+        const command = (suffix,revision,changes) => ({schema_version:1,module:'notes',entity_type:'note',
+            uid:offlineNoteUid,command_id:'offline:search-revision:'+stamp+':'+suffix,revision,changes});
+        const send = async (data,status) => {
+            const response = await page.request.post(offlineNoteUrl,{headers:offlineHeaders,data});
+            assert.equal(response.status(),status);
+            return await response.json();
+        };
+        const rename = command('rename',initial.revision,{notename:'Offline search revision '+stamp});
+        const applied = await send(rename,200);
+        const renamed = snapshot();
+        assert.equal(applied.current.notename,rename.changes.notename);
+        assert.equal(applied.applied_revision,applied.current.revision);
+        assert.equal(renamed.notename,rename.changes.notename);
+        assert.equal(Number(renamed.revision),Number(before.revision)+1);
+        assert.equal(renamed.published_generation,null);
+        assert.equal(renamed.published_revision,null);
+        assert.equal(renamed.calendar_revision,before.calendar_revision);
+        const replay = await send(rename,200);
+        assert.equal(replay.replayed,true);
+        assert.equal(replay.applied_revision,applied.applied_revision);
+        assert.deepEqual(snapshot(),renamed);
+        const stale = command('conflict',initial.revision,{notename:'Устаревший заголовок'});
+        assert.equal((await send(stale,409)).code,'version_conflict');
+        assert.equal((await send(stale,409)).replayed,true);
+        assert.deepEqual(snapshot(),renamed);
+        const body = await send(command('body',applied.applied_revision,{content:'Автономная правка текста '+stamp}),200);
+        const bodyOnly = snapshot();
+        assert.equal(bodyOnly.revision,renamed.revision);
+        assert.notEqual(bodyOnly.note_digest,renamed.note_digest);
+        const retry = command('retry',body.applied_revision,{notename:'Offline retry '+stamp});
+        const receiptCount = () => Number(sql('$q=$db->prepare("SELECT COUNT(*) FROM `{$p}mutation_commands` WHERE actor_key=? AND command_id=?"); $q->execute([$argv[1],$argv[2]]); echo $q->fetchColumn();','user:'+before.user_id,retry.command_id));
+        await withRevisionFailure(async () => {
+            assert.equal((await send(retry,500)).code,'temporary_failure');
+            assert.deepEqual(snapshot(),bodyOnly,'Откат автономного источника и ревизии');
+            assert.equal(receiptCount(),0,'Квитанция должна откатиться вместе с заметкой');
+        });
+        const retried = await send(retry,200);
+        const committed = snapshot();
+        assert.equal(retried.current.notename,retry.changes.notename);
+        assert.equal(committed.notename,retry.changes.notename);
+        assert.equal(Number(committed.revision),Number(bodyOnly.revision)+1);
+        assert.equal(receiptCount(),1);
+        assert.equal((await send(retry,200)).replayed,true);
+        assert.deepEqual(snapshot(),committed);
+        assert.equal(committed.calendar_revision,before.calendar_revision);
+        assert.equal(committed.published_generation,null);
+        assert.equal(committed.published_revision,null);
+        const search = await page.request.get(base+'/search/?'+new URLSearchParams({q:retry.changes.notename,module:'notes'}));
+        assert.equal(search.status(),200);
+        assert.ok((await search.text()).includes(retry.changes.notename));
+        console.log('Notes: автономная ревизия, повтор, конфликт и откат квитанции подтверждены');
+    }
     await visit('calendar');
     await page.locator('[data-calendar-create]').click();
     const calendarEditor = page.locator('[data-calendar-editor]');

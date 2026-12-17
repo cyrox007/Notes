@@ -18,7 +18,7 @@ final class OfflineAccess
     public function __construct(private readonly DatabaseManager $db) {}
 
     /** Сессионная область, права и допуск проверяются заново даже при повторе квитанции. */
-    public function run(Request $request, string $module, string $uid, callable $operation): array
+    public function run(Request $request, string $module, string $uid, callable $operation, bool $exclusiveAccount = false): array
     {
         if (!in_array($module, ['tasks', 'notes'], true) || preg_match('/^[a-f0-9]{32}$/D', $uid) !== 1) {
             throw new InvalidArgumentException('Некорректная автономная запись');
@@ -31,12 +31,13 @@ final class OfflineAccess
             throw new DomainException('Сессия автономного хранилища изменилась', 401);
         }
 
-        return $this->db->retryRolledBackWrite(function () use ($request, $module, $uid, $operation, $actor, $scope): array {
+        return $this->db->retryRolledBackWrite(function () use ($request, $module, $uid, $operation, $actor, $scope, $exclusiveAccount): array {
             // Отсутствие связи в необязательной таблице также блокируется до COMMIT.
             $this->db->getPdo()->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
             if (!$this->db->beginTransaction()) throw new RuntimeException('Не удалось начать транзакцию');
             try {
-                (new AccountStateTransaction($this->db))->lockAccounts([$actor], false);
+                // Писатель поисковой проекции берёт исключительный барьер сразу, без повышения shared-блокировки.
+                (new AccountStateTransaction($this->db))->lockAccounts([$actor], $exclusiveAccount);
                 $account = $this->db->fetchOne('SELECT is_active,account_status,auth_session_epoch FROM users
                     WHERE id=:id LOCK IN SHARE MODE', [':id' => $actor]);
                 if (!$account || (int) $account['is_active'] !== 1 || $account['account_status'] !== 'active'

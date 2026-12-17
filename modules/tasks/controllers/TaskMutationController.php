@@ -43,7 +43,8 @@ final class TaskMutationController extends Controller
             $command = OfflineAccess::command($request, 'tasks', $uid);
             return (new OfflineAccess($db))->run($request, 'tasks', $uid,
                 fn (int $actor): array => (new TaskVersionMutationService($db))->mutateOffline(
-                    $actor, $uid, $command['expected_version'], $command['command_id'], $command['changes']));
+                    $actor, $uid, $command['expected_version'], $command['command_id'], $command['changes']),
+                exclusiveAccount: array_key_exists('title', $command['changes']));
         });
     }
 

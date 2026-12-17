@@ -5,17 +5,17 @@ declare(strict_types=1);
 namespace Modules\Calendar;
 
 require_once dirname(__DIR__, 2) . '/core/CalendarAutomationSourceProvider.php';
+require_once dirname(__DIR__, 2) . '/core/WorkspaceSearchDraftStorage.php';
 
 use App\Services\PermissionService;
-use App\Services\LicenseModuleEntitlementService;
 use Core\DatabaseManager;
 use Core\CalendarAutomationSourceProvider;
 use Core\ModuleEntitlementResolver;
-use Core\ModuleManifest;
 use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use Core\WorkspaceSearchProvider;
+use Core\WorkspaceSearchDraftStorage;
 use DateTimeImmutable;
 use DomainException;
 use InvalidArgumentException;
@@ -26,8 +26,8 @@ use Modules\Calendar\Services\CalendarReminderScheduler;
 final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider, CalendarAutomationSourceProvider
 {
     private const SEARCH_SEED_WINDOW = 50;
-    private const SEARCH_VERIFY_LIMIT = 500;
-    private const SEARCH_VERIFY_SNAPSHOT_LIMIT = 20_000;
+    private const SEARCH_VERIFY_LIMIT = WorkspaceSearchDraftStorage::VERIFY_PAGE_LIMIT;
+    private const SEARCH_VERIFY_SNAPSHOT_LIMIT = WorkspaceSearchDraftStorage::VERIFY_SNAPSHOT_LIMIT;
 
     public function __construct(
         private ?CalendarReminderScheduler $scheduler = null,
@@ -168,46 +168,13 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
     /** NULL означает резервный прямой поиск, [] — подтверждённое отсутствие совпадений. */
     private function indexedSearchCandidates(DatabaseManager $db, int $actor, string $query, int $limit): ?array
     {
-        if ($db->inTransaction()) {
-            return null;
-        }
-        try {
-            if (!$db->beginReadSnapshot()) {
-                return null;
-            }
-            try {
-                $state = $this->searchRevisionRow($db, $actor)->firstRow();
-                if ($state === null || $state['published_generation'] === null
-                    || $state['published_revision'] === null
-                    || (string) $state['revision'] !== (string) $state['published_revision']) {
-                    return null;
-                }
-                // Для широкого запроса не соединяем и не сортируем весь индекс.
-                // Проба до 51 UID отличает полный малый набор от неполного большого.
-                $candidates = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
-                    ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-                    ->where('i.generation', '=', $state['published_generation'])
-                    ->whereContainsLiteral('i.title', $query)->limit(self::MAX_CANDIDATES + 1)->rows();
-                $uids = array_column($candidates, 'resource_uid');
-                if (count($uids) > self::MAX_CANDIDATES
-                    || count(array_filter($uids, self::isEventUid(...))) !== count($candidates)) {
-                    return null;
-                }
-                $rows = $uids === [] ? [] : ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
-                    ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')
-                    ->whereContainsLiteral('e.title', $query)
-                    ->whereGroup(static function (ORM $matches) use ($uids): void {
-                        foreach ($uids as $uid) $matches->whereOR('e.uid', '=', $uid);
-                    })->orderBy('e.id', 'DESC')->limit($limit)->rows();
-            } finally {
-                $db->endTransaction(false);
-            }
-            // Не использовать результат снимка, если писатель успел инвалидировать указатель.
-            return $this->searchRevisionRow($db, $actor)->firstRow() === $state ? $rows : null;
-        } catch (\PDOException | \LogicException) {
-            // Отсутствие таблиц, ошибка проекции или неподдерживаемый снимок не ломают прямой поиск.
-            return null;
-        }
+        return WorkspaceSearchDraftStorage::indexedCandidates($db, $actor, 'calendar', $query, self::MAX_CANDIDATES,
+            self::isEventUid(...), static fn (array $uids): array => ORM::fromTable($db, 'calendar_events', 'e', 'e.uid')
+                ->where('e.owner_user_id', '=', $actor)->where('e.status', '=', 'active')
+                ->whereContainsLiteral('e.title', $query)
+                ->whereGroup(static function (ORM $matches) use ($uids): void {
+                    foreach ($uids as $uid) $matches->whereOR('e.uid', '=', $uid);
+                })->orderBy('e.id', 'DESC')->limit($limit)->rows());
     }
 
     public function resolveSearchResults(int $actor, array $uids): array
@@ -244,79 +211,27 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function lockSearchRevision(DatabaseManager $db, int $actor, bool $requireIndexAccess = false): int
     {
-        $state = $this->lockSearchState($db, $actor, $requireIndexAccess);
-        if ($state === null) {
-            ORM::insertRow($db, 'workspace_search_generation_state', [
-                'owner_user_id' => $actor, 'module_id' => 'calendar',
-            ]);
-            return 0;
-        }
-        $revision = filter_var($state['revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
-        if ($revision === false) {
-            throw new \RuntimeException('Некорректная ревизия Calendar');
-        }
-        return $revision;
+        return WorkspaceSearchDraftStorage::lockRevision($db, $actor, 'calendar', $requireIndexAccess);
     }
 
-    /** Блокировка без создания состояния; публикация не создаёт строку задним числом. */
     private function lockSearchState(DatabaseManager $db, int $actor, bool $requireIndexAccess = false): ?array
     {
-        if ($requireIndexAccess && $actor <= 0) {
-            throw new DomainException('Требуется авторизация', 401);
-        }
-        $owner = ORM::fromTable($db, 'users', 'u', 'u.id', 'u.is_active', 'u.account_status', 'u.anonymized_at')
-            ->where('u.id', '=', $actor)->firstRowForUpdate();
-        if ($owner === null) {
-            if ($requireIndexAccess) {
-                throw new DomainException('Недостаточно прав для операции', 403);
-            }
-            throw new DomainException('Владелец Calendar не найден', 404);
-        }
-        // Текущее блокирующее чтение, а не ACL из ранее открытого снимка.
-        if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
-            || $owner['anonymized_at'] !== null) {
-            throw new DomainException('Владелец Calendar неактивен', 403);
-        }
-        if ($requireIndexAccess) {
-            (new PermissionService($db))->lockGrantsForUser($actor, 'calendar.use');
-        }
-        return $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
+        return WorkspaceSearchDraftStorage::lockState($db, $actor, 'calendar', $requireIndexAccess);
     }
 
-    /** Увеличение ревизии в той же транзакции, что и изменение источника/проекции. */
     public function advanceSearchRevision(DatabaseManager $db, int $actor): void
     {
-        $revision = $this->lockSearchRevision($db, $actor);
-        if ($revision === PHP_INT_MAX) {
-            throw new \RuntimeException('Исчерпана ревизия Calendar');
-        }
-        if ($this->searchRevisionRow($db, $actor)->updateMatchingRows(['revision' => $revision + 1]) !== 1) {
-            throw new \RuntimeException('Не удалось изменить ревизию Calendar');
-        }
+        WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'calendar');
     }
 
     private function searchRevisionRow(DatabaseManager $db, int $actor): ORM
     {
-        return ORM::fromTable($db, 'workspace_search_generation_state', 's', 's.revision', 's.published_generation', 's.published_revision')
-            ->where('s.owner_user_id', '=', $actor)->where('s.module_id', '=', 'calendar');
+        return WorkspaceSearchDraftStorage::revisionRow($db, $actor, 'calendar');
     }
 
-    /**
-     * Проверка указателя только после общего барьера писателей, текущим чтением.
-     * Даже устаревшее опубликованное поколение защищено от изменения.
-     * Штатный CRUD вправе пропустить такой черновик, но не изменять его.
-     */
     private function lockDraftGeneration(DatabaseManager $db, int $actor, int $generation, bool $skipPublished = false): bool
     {
-        $this->lockSearchRevision($db, $actor, requireIndexAccess: true);
-        $state = $this->searchRevisionRow($db, $actor)->firstRowForUpdate();
-        if ((string) ($state['published_generation'] ?? '') !== (string) $generation) {
-            return true;
-        }
-        if ($skipPublished) {
-            return false;
-        }
-        throw new DomainException('Опубликованное поколение Calendar нельзя изменять как черновик', 409);
+        return WorkspaceSearchDraftStorage::lockDraftGeneration($db, $actor, 'calendar', $generation, $skipPublished);
     }
 
     /**
@@ -388,97 +303,27 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         int $generation,
         ?string $after = null
     ): array {
-        if ($generation < 1 || ($after !== null && (strlen($after) > 128 || !mb_check_encoding($after, 'ASCII')))) {
-            throw new InvalidArgumentException('Некорректный курсор сверки проекции событий');
-        }
-        if (!$db->inTransaction()) {
-            throw new \LogicException('An active transaction is required');
-        }
-        $this->lockDraftGeneration($db, $actor, $generation);
-        $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
-            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-            ->where('i.generation', '=', $generation);
-        if ($after !== null) {
-            $draft->where('i.resource_uid', '>', $after);
-        }
-        $uids = array_column(
-            $draft->orderBy('i.resource_uid', 'ASC')->limit(self::SEARCH_SEED_WINDOW + 1)->rows(),
-            'resource_uid'
-        );
-        $uidsToCheck = array_slice($uids, 0, self::SEARCH_SEED_WINDOW);
-        $result = ['written' => 0, 'removed' => 0, 'unchanged' => 0,
-            'next' => count($uids) > self::SEARCH_SEED_WINDOW ? $uidsToCheck[self::SEARCH_SEED_WINDOW - 1] : null];
-        foreach ($uidsToCheck as $uid) {
-            $result[$this->writeSearchMetadata($db, $actor, $uid, $generation)]++;
-        }
-        if ($result['written'] + $result['removed'] > 0) {
-            $this->advanceSearchRevision($db, $actor);
-        }
-        return $result;
+        return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'calendar', $generation,
+            fn (string $uid): string => $this->writeSearchMetadata($db, $actor, $uid, $generation), $after);
     }
 
     /**
      * Один шаг восстановления непубличного черновика. Пустое состояние только
      * фиксирует верхнюю границу, не пишет проекцию. После падения вызывающий
      * код повторяет шаг со старым курсором, пока новый не сохранён после коммита.
+     * Явный перезапуск снимает требование пустого черновика: новый проход
+     * обновляет строки и убирает устаревшие, не удаляя поколение целиком.
      * Результат сверки действителен только в момент чтения.
      * @param array<string,mixed> $state
      * @return array{state:array<string,mixed>,verification:?string}
      */
-    public function advanceSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation, array $state): array
+    public function advanceSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation, array $state, bool $restart = false): array
     {
-        if ($generation < 1) {
-            throw new InvalidArgumentException('Некорректное поколение проекции событий');
-        }
-        if (!$db->inTransaction()) {
-            throw new \LogicException('An active transaction is required');
-        }
-        // Даже чтение курсора не должно использовать прежнее разрешение.
-        $this->lockSearchState($db, $actor, requireIndexAccess: true);
-        $source = static fn (): ORM => ORM::fromTable($db, 'calendar_events', 'e', 'e.id')
-            ->where('e.owner_user_id', '=', $actor);
-
-        if ($state === []) {
-            $this->lockDraftGeneration($db, $actor, $generation);
-            $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.resource_uid')
-                ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-                ->where('i.generation', '=', $generation)->firstRow();
-            if ($draft !== null) {
-                throw new \RuntimeException('Для начала нужна новая пустая проекция Calendar');
-            }
-            $last = $source()->orderBy('e.id', 'DESC')->firstRow();
-            return ['state' => ['phase' => 'seed', 'through' => (int) ($last['id'] ?? 0), 'after' => 0],
-                'verification' => null];
-        }
-
-        $phase = $state['phase'] ?? null;
-        if ($phase === 'seed') {
-            $through = $state['through'] ?? null;
-            $after = $state['after'] ?? null;
-            if (count($state) !== 3 || !is_int($through) || !is_int($after) || $after < 0 || $through < $after) {
-                throw new InvalidArgumentException('Некорректный диапазон восстановления Calendar');
-            }
-            // Глобальные ID могут иметь большие разрывы между событиями одного владельца.
-            $next = $source()->where('e.id', '>', $after)->where('e.id', '<=', $through)
-                ->orderBy('e.id', 'ASC')->firstRow();
-            if ($next === null) {
-                return ['state' => ['phase' => 'sweep', 'after' => null], 'verification' => null];
-            }
-            $id = (int) $next['id'];
-            $end = $id + min($through - $id, self::SEARCH_SEED_WINDOW - 1);
-            $this->seedSearchMetadataRange($db, $actor, $generation, $id - 1, $end);
-            return ['state' => ['phase' => 'seed', 'through' => $through, 'after' => $end], 'verification' => null];
-        }
-        if ($phase === 'sweep' && count($state) === 2 && array_key_exists('after', $state)
-            && ($state['after'] === null || is_string($state['after']))) {
-            $page = $this->reconcileSearchMetadataDraftPage($db, $actor, $generation, $state['after']);
-            return ['state' => $page['next'] === null ? ['phase' => 'verify'] : ['phase' => 'sweep', 'after' => $page['next']],
-                'verification' => null];
-        }
-        if ($phase === 'verify' && count($state) === 1) {
-            return ['state' => $state, 'verification' => $this->verifySearchMetadataDraft($db, $actor, $generation)];
-        }
-        throw new InvalidArgumentException('Некорректный этап восстановления Calendar');
+        $source = ORM::fromTable($db, 'calendar_events', 's', 's.id')->where('s.owner_user_id', '=', $actor);
+        return WorkspaceSearchDraftStorage::advanceDraft($db, $actor, 'calendar', $generation, $state, $source,
+            fn (int $after, int $through): array => $this->seedSearchMetadataRange($db, $actor, $generation, $after, $through),
+            fn (?string $after): array => $this->reconcileSearchMetadataDraftPage($db, $actor, $generation, $after),
+            $restart, fn (): string => $this->verifySearchMetadataDraft($db, $actor, $generation));
     }
 
     /**
@@ -532,48 +377,30 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function verifySearchMetadataDraftSnapshotWithRevision(DatabaseManager $db, int $actor, int $generation): array
     {
-        if ($generation < 1) {
-            throw new InvalidArgumentException('Некорректное поколение проекции событий');
-        }
-        if (!$db->beginReadSnapshot()) {
-            throw new \RuntimeException('Не удалось открыть снимок черновика Calendar');
-        }
-        try {
-            $this->requireAccess($actor, $db);
-            $state = $this->searchRevisionRow($db, $actor)->firstRow();
-            $revision = null;
-            if ($state !== null) {
-                $revision = filter_var($state['revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
-                if ($revision === false) {
-                    throw new \RuntimeException('Некорректная ревизия Calendar');
-                }
+        return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'calendar', $generation,
+            fn (): string => $this->verifySearchSnapshotPages($db, $actor, $generation));
+    }
+
+    private function verifySearchSnapshotPages(DatabaseManager $db, int $actor, int $generation): string
+    {
+        $after = '';
+        $total = 0;
+        do {
+            $limit = min(self::SEARCH_VERIFY_LIMIT, self::SEARCH_VERIFY_SNAPSHOT_LIMIT - $total + 1);
+            [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, $limit, $after);
+            if ($total + max(count($active), count($indexed)) > self::SEARCH_VERIFY_SNAPSHOT_LIMIT) {
+                return 'too_large';
             }
-            $result = ['status' => 'matched', 'revision' => $revision];
-            $after = '';
-            $total = 0;
-            do {
-                $limit = min(self::SEARCH_VERIFY_LIMIT, self::SEARCH_VERIFY_SNAPSHOT_LIMIT - $total + 1);
-                [$active, $indexed] = $this->searchMetadataVerificationPage($db, $actor, $generation, $limit, $after);
-                if ($total + max(count($active), count($indexed)) > self::SEARCH_VERIFY_SNAPSHOT_LIMIT) {
-                    $result = ['status' => 'too_large', 'revision' => null];
-                    break;
-                }
-                if ($active !== $indexed || count(array_filter(array_keys($active), self::isEventUid(...))) !== count($active)) {
-                    $result = ['status' => 'different', 'revision' => null];
-                    break;
-                }
-                $count = count($active);
-                $total += $count;
-                if ($count === $limit) {
-                    $after = array_key_last($active);
-                }
-            } while ($count === $limit);
-        } finally {
-            $db->endTransaction(false);
-        }
-        // Снимок согласован по данным, но мог пережить отзыв права. Не выдаём даже статус сверки.
-        $this->requireAccess($actor, $db);
-        return $result;
+            if ($active !== $indexed || count(array_filter(array_keys($active), self::isEventUid(...))) !== count($active)) {
+                return 'different';
+            }
+            $count = count($active);
+            $total += $count;
+            if ($count === $limit) {
+                $after = array_key_last($active);
+            }
+        } while ($count === $limit);
+        return 'matched';
     }
 
     /**
@@ -583,54 +410,8 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
      */
     public function publishSearchMetadataDraft(DatabaseManager $db, int $actor, int $generation): string
     {
-        $verified = $this->verifySearchMetadataDraftSnapshotWithRevision($db, $actor, $generation);
-        if ($verified['status'] !== 'matched') {
-            return $verified['status'];
-        }
-        if ($verified['revision'] === null) {
-            return 'no_state';
-        }
-        $this->requireSearchPublicationEntitlement();
-        if (!$db->beginTransaction()) {
-            throw new \RuntimeException('Не удалось начать публикацию Calendar');
-        }
-        try {
-            $state = $this->lockSearchState($db, $actor, requireIndexAccess: true);
-            if ($state === null || (string) $state['revision'] !== (string) $verified['revision']) {
-                return 'stale';
-            }
-            $module = ORM::fromTable($db, 'module_lifecycle', 'm', 'm.effective_state')
-                ->where('m.module_id', '=', 'calendar')->firstRowForUpdate();
-            if (($module['effective_state'] ?? null) !== 'enabled') {
-                throw new DomainException('Calendar не включён', 403);
-            }
-            $this->requireSearchPublicationEntitlement();
-            if ((string) $state['published_generation'] === (string) $generation
-                && (string) $state['published_revision'] === (string) $verified['revision']) {
-                return 'unchanged';
-            }
-            $updated = $this->searchRevisionRow($db, $actor)
-                ->where('s.revision', '=', $verified['revision'])
-                ->updateMatchingRows(['published_generation' => $generation, 'published_revision' => $verified['revision']]);
-            if ($updated !== 1) {
-                throw new \RuntimeException('Не удалось опубликовать поколение Calendar');
-            }
-            $db->endTransaction(true);
-            return 'published';
-        } finally {
-            if ($db->inTransaction()) {
-                $db->endTransaction(false);
-            }
-        }
-    }
-
-    private function requireSearchPublicationEntitlement(): void
-    {
-        $manifest = ModuleManifest::fromFile(__DIR__ . '/module.json', 'calendar');
-        $resolver = $this->searchEntitlements ?? new LicenseModuleEntitlementService();
-        if (!$resolver->decision($manifest)['entitled']) {
-            throw new DomainException('Calendar не разрешён лицензией', 403);
-        }
+        return WorkspaceSearchDraftStorage::publishDraft($db, $actor, 'calendar', $generation,
+            fn (): string => $this->verifySearchSnapshotPages($db, $actor, $generation), $this->searchEntitlements);
     }
 
     /** @return array{array<string,array{string,string}>,array<string,array{string,string}>} */
@@ -658,7 +439,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         foreach ($rows as $row) {
             $uid = $row['uid'];
             if ($row['source_kind'] === 'active') {
-                $active[$uid] = [$row['title'], self::searchFingerprint($uid, $row['title'])];
+                $active[$uid] = [$row['title'], WorkspaceSearchDraftStorage::fingerprint($uid, $row['title'])];
             } else {
                 // UNION может расширить BINARY(32) до ширины ветки с UID и дополнить нулями.
                 $indexed[$uid] = [$row['title'], substr($row['fingerprint'], 0, 32)];
@@ -669,11 +450,6 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
         return [$active, $indexed];
     }
 
-    private static function searchFingerprint(string $uid, string $title): string
-    {
-        return hash('sha256', $uid . ':' . $title, true);
-    }
-
     /** @return 'written'|'removed'|'unchanged' */
     private function writeSearchMetadata(DatabaseManager $db, int $actor, string $uid, int $generation): string
     {
@@ -681,28 +457,8 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             ? ORM::fromTable($db, 'calendar_events', 'e', 'e.title', 'e.status')
                 ->where('e.owner_user_id', '=', $actor)->where('e.uid', '=', $uid)->firstRowForUpdate()
             : null;
-        $projection = ORM::fromTable($db, 'workspace_search_metadata', 'i', 'i.title', 'i.source_fingerprint')
-            ->where('i.owner_user_id', '=', $actor)->where('i.module_id', '=', 'calendar')
-            ->where('i.generation', '=', $generation)->where('i.resource_uid', '=', $uid);
-        $current = $projection->firstRowForUpdate();
-        if ($source === null || $source['status'] !== 'active') {
-            if ($current === null) return 'unchanged';
-            $projection->deleteMatchingRows();
-            return 'removed';
-        }
-        $title = $source['title'];
-        $fingerprint = self::searchFingerprint($uid, $title);
-        if ($current !== null && $current['title'] === $title
-            && hash_equals($current['source_fingerprint'], $fingerprint)) {
-            return 'unchanged';
-        }
-
-        if ($current !== null) $projection->deleteMatchingRows();
-        ORM::insertRow($db, 'workspace_search_metadata', [
-            'owner_user_id' => $actor, 'module_id' => 'calendar', 'generation' => $generation,
-            'resource_uid' => $uid, 'title' => $title, 'source_fingerprint' => $fingerprint,
-        ]);
-        return 'written';
+        return WorkspaceSearchDraftStorage::writeMetadata($db, $actor, 'calendar', $generation, $uid,
+            $source !== null && $source['status'] === 'active' ? $source['title'] : null);
     }
 
     private function searchMetadata(int $actor, string ...$columns): ORM
