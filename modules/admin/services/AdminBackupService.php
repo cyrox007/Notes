@@ -383,8 +383,8 @@ final class AdminBackupService
             // Сбрасываем указатели до снятия обслуживания; события и поколения сохраняем.
             if ($db->physicalTableExists($db->namespace->name('workspace_search_generation_state'))
                 && $db->query("UPDATE workspace_search_generation_state SET published_generation=NULL, published_revision=NULL
-                    WHERE module_id='calendar' AND published_generation IS NOT NULL") !== true) {
-                throw new RuntimeException('Не удалось сбросить публикацию поискового индекса Calendar');
+                    WHERE module_id IN ('calendar','notes','tasks') AND published_generation IS NOT NULL") !== true) {
+                throw new RuntimeException('Не удалось сбросить публикацию поисковых индексов');
             }
         } finally {
             $db->close();

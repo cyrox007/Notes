@@ -7,6 +7,8 @@ namespace App\Controllers;
 use App\Services\ListQuery;
 use Core\Controller;
 use Core\DatabaseManager;
+use Core\ORM;
+use Core\WorkspaceSearchDraftStorage;
 use Core\Request;
 use Core\Router;
 use Modules\Tasks\TaskDayOrderService;
@@ -234,27 +236,34 @@ final class TaskController extends Controller
             $uid = bin2hex(random_bytes(16));
             $now = date('Y-m-d H:i:s');
 
-            DatabaseManager::getInstance()->execute(
-                'INSERT INTO tasks (
-                    uid,user_id,title,description,status,priority,due_date,completed_at,
-                    is_deleted,deleted_at,created_at,updated_at
-                 ) VALUES (
-                    :uid,:user_id,:title,:description,:status,:priority,:due_date,:completed_at,
-                    0,NULL,:created_at,:updated_at
-                 )',
-                [
-                    ':uid' => $uid,
-                    ':user_id' => (int) $user->id,
-                    ':title' => $title,
-                    ':description' => $description,
-                    ':status' => $status,
-                    ':priority' => $priority,
-                    ':due_date' => $dueDate,
-                    ':completed_at' => $status === 'completed' ? $now : null,
-                    ':created_at' => $now,
-                    ':updated_at' => $now,
-                ]
-            );
+            $db = DatabaseManager::getInstance();
+            $actor = (int) $user->id;
+            if (!$db->beginTransaction()) {
+                throw new RuntimeException('Не удалось начать создание задачи');
+            }
+            try {
+                WorkspaceSearchDraftStorage::lockState($db, $actor, 'tasks');
+                if (ORM::insertRow($db, 'tasks', [
+                    'uid' => $uid,
+                    'user_id' => $actor,
+                    'title' => $title,
+                    'description' => $description,
+                    'status' => $status,
+                    'priority' => $priority,
+                    'due_date' => $dueDate,
+                    'completed_at' => $status === 'completed' ? $now : null,
+                    'is_deleted' => 0,
+                    'deleted_at' => null,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]) !== 1) {
+                    throw new RuntimeException('Не удалось создать задачу');
+                }
+                WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'tasks');
+                $db->endTransaction();
+            } finally {
+                $db->endTransaction(false);
+            }
 
             Router::getInstance()->redirect('tasks', 'name');
         } catch (InvalidArgumentException $e) {

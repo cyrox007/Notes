@@ -1,10 +1,72 @@
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 const { chromium } = createRequire(import.meta.url)('playwright');
 
 function requiredEnv(name) {
   const value = process.env[name];
   if (!value) throw new Error(`Missing required environment variable: ${name}`);
   return value;
+}
+
+
+const dbHost = requiredEnv('DBHOST');
+const dbPort = requiredEnv('DBPORT');
+const dbUser = requiredEnv('DBUSER');
+const dbPass = requiredEnv('DBPASS');
+const dbName = requiredEnv('DBNAME');
+
+function databaseQuery(sql) {
+  return execFileSync('mysql', [
+    '--batch', '--skip-column-names', '--raw', '--default-character-set=utf8mb4',
+    '-h', dbHost, '-P', dbPort, '-u', dbUser, dbName,
+  ], {
+    input: sql,
+    encoding: 'utf8',
+    env: { ...process.env, MYSQL_PWD: dbPass },
+  }).trim();
+}
+
+function quoteUid(uid) {
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(uid)) throw new Error('Некорректный UID фикстуры Notes');
+  return "'" + uid + "'";
+}
+
+function noteSnapshotQuery(uid) {
+  const literal = quoteUid(uid);
+  return "SELECT CONCAT(n.is_deleted, '|', "
+    + "COALESCE(DATE_FORMAT(n.deleted_at, '%Y-%m-%d %H:%i:%s'), 'NULL'), '|', "
+    + "(SELECT COUNT(*) FROM note_attachments WHERE note_id=n.id), '|', "
+    + "(SELECT COALESCE(SUM(is_deleted=0), 0) FROM note_attachments WHERE note_id=n.id), '|', "
+    + "(SELECT COUNT(*) FROM shared_notes WHERE note_id=n.id), '|', "
+    + "(SELECT COALESCE(SUM(is_active=1), 0) FROM shared_notes WHERE note_id=n.id)) "
+    + "FROM notes n WHERE n.uid=" + literal;
+}
+
+function noteRevisionQuery(ownerId) {
+  return "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id="
+    + Number(ownerId) + " AND module_id='notes'";
+}
+
+const foreignUserUid = 'ba5e0000-0000-4000-8000-000000000015';
+const foreignNoteUid = 'ba5e0000000040008000000000000015';
+databaseQuery(
+  "INSERT IGNORE INTO users "
+  + "(uid,username,email,password_hash,firstname,lastname,role,is_active,created_at,updated_at) "
+  + "VALUES ('" + foreignUserUid + "','notes-lifecycle-foreign','notes-lifecycle-foreign@example.test',"
+  + "'unused','Notes','Foreign',888,1,NOW(),NOW()); "
+  + "INSERT IGNORE INTO notes (uid,user_id,notename,content,content_type,is_encrypted,is_deleted) "
+  + "SELECT '" + foreignNoteUid + "',id,'Notes lifecycle foreign ownership probe',NULL,'text',1,0 "
+  + "FROM users WHERE username='notes-lifecycle-foreign';"
+);
+const ownerId = Number(databaseQuery("SELECT id FROM users WHERE username='notes-lifecycle-user'"));
+const foreignOwnerId = Number(databaseQuery("SELECT id FROM users WHERE username='notes-lifecycle-foreign'"));
+if (!Number.isSafeInteger(ownerId) || ownerId <= 0
+  || !Number.isSafeInteger(foreignOwnerId) || foreignOwnerId <= 0) {
+  throw new Error('Не удалось получить владельцев фикстур Notes');
+}
+if (databaseQuery("SELECT CONCAT(user_id,'|',is_deleted) FROM notes WHERE uid=" + quoteUid(foreignNoteUid))
+  !== foreignOwnerId + '|0') {
+  throw new Error('Не подготовлена чужая заметка для проверки ACL удаления');
 }
 
 const origin = requiredEnv('E2E_ORIGIN');
@@ -21,8 +83,9 @@ const browser = await chromium.launch({
 const browserErrors = [];
 const escapedRequests = [];
 const unexpectedHttpErrors = [];
+let expectedDeleteFailurePath = '';
 
-function instrumentPage(page, { allow404 = () => false, allowConflict = () => false } = {}) {
+function instrumentPage(page, { allow404 = () => false, allowConflict = () => false, allowFailure = () => false } = {}) {
   page.on('pageerror', (error) => browserErrors.push(error));
   page.on('request', (request) => {
     const url = new URL(request.url());
@@ -33,7 +96,7 @@ function instrumentPage(page, { allow404 = () => false, allowConflict = () => fa
   page.on('response', (response) => {
     const url = new URL(response.url());
     if (url.origin !== origin || response.status() < 400 || allow404(url, response)
-      || (response.status() === 409 && allowConflict(url, response))) return;
+      || (response.status() === 409 && allowConflict(url, response)) || allowFailure(url, response)) return;
     unexpectedHttpErrors.push(`${response.status()} ${url.pathname}`);
   });
 }
@@ -84,7 +147,10 @@ try {
   const ownerContext = await browser.newContext();
   const ownerPage = await ownerContext.newPage();
   let conflictPath = '';
-  instrumentPage(ownerPage, { allowConflict: (url, response) => url.pathname === conflictPath && response.request().method() === 'POST' });
+  instrumentPage(ownerPage, {
+    allowConflict: (url, response) => url.pathname === conflictPath && response.request().method() === 'POST',
+    allowFailure: (url, response) => url.pathname === expectedDeleteFailurePath && response.status() === 500,
+  });
   await login(ownerPage);
 
   const stamp = Date.now();
@@ -299,9 +365,9 @@ try {
 
   const publicContext = await browser.newContext();
   const publicPage = await publicContext.newPage();
-  let sharedLinkRevoked = false;
+  const revokedShareUrls = new Set();
   instrumentPage(publicPage, {
-    allow404: (url, response) => sharedLinkRevoked && url.href === shareUrl && response.status() === 404,
+    allow404: (url, response) => revokedShareUrls.has(url.href) && response.status() === 404,
   });
   const publicResponse = await publicPage.goto(shareUrl, { waitUntil: 'domcontentloaded' });
   if (!publicResponse || publicResponse.status() !== 200) {
@@ -327,7 +393,7 @@ try {
   await ownerPage.locator('#shareForm').waitFor({ state: 'visible', timeout: 15000 });
   await assertEditorStayedMounted('после отключения публичной ссылки');
 
-  sharedLinkRevoked = true;
+  revokedShareUrls.add(shareUrl);
   const revokedResponse = await publicPage.goto(shareUrl, { waitUntil: 'domcontentloaded' });
   if (!revokedResponse || revokedResponse.status() !== 404) {
     throw new Error(`Revoked share must return 404, got ${revokedResponse?.status()}`);
@@ -339,7 +405,21 @@ try {
   await publicPage.getByText('Заметка не найдена, ссылка отключена или срок её действия истёк', { exact: true })
     .waitFor({ state: 'visible', timeout: 10000 });
 
-  await ownerPage.goto(`${baseUrl}/notes/`, { waitUntil: 'domcontentloaded' });
+  // Повторно создаём активную ссылку: удаление обязано отозвать её атомарно.
+  await ownerPage.locator('#shareForm button[type="submit"]').click();
+  await ownerPage.locator('#shareUrl').waitFor({ state: 'visible', timeout: 15000 });
+  await assertEditorStayedMounted('после повторного создания публичной ссылки');
+  const deletionShareUrl = new URL(await ownerPage.locator('#shareUrl').inputValue(), ownerPage.url()).href;
+  if (new URL(deletionShareUrl).origin !== origin
+      || !new URL(deletionShareUrl).pathname.startsWith(basePath + '/notes/shared/')) {
+    throw new Error('Новая публичная ссылка для проверки удаления имеет неверный адрес');
+  }
+  const activeShareResponse = await publicPage.goto(deletionShareUrl, { waitUntil: 'domcontentloaded' });
+  if (!activeShareResponse || activeShareResponse.status() !== 200) {
+    throw new Error('Новая публичная ссылка должна быть активна до удаления, HTTP ' + activeShareResponse?.status());
+  }
+
+  await ownerPage.goto(baseUrl + '/notes/', { waitUntil: 'domcontentloaded' });
   await ownerPage.setViewportSize({ width: 390, height: 844 });
   await ownerPage.emulateMedia({ reducedMotion: 'reduce' });
   const listUrl = ownerPage.url();
@@ -353,6 +433,10 @@ try {
   if (!deleteAction) throw new Error('У формы удаления отсутствует маршрут');
   const deletePath = new URL(deleteAction, listUrl).pathname;
   const deleteButton = deleteRow.locator('.notes__btn--delete');
+  const csrfToken = await deleteRow.locator('input[name="csrf_token"]').inputValue();
+  const noteUidMatch = new URL(editUrl).pathname.match(/\/notes\/([A-Za-z0-9-]+)\/edit\/?$/);
+  if (!csrfToken || !noteUidMatch) throw new Error('Не удалось получить CSRF-токен или UID удаляемой заметки');
+  const noteUid = noteUidMatch[1];
   const matchesDelete = (url) => url.origin === origin && url.pathname === deletePath;
   const otherNotes = await ownerPage.locator('#personal .notes__name a[href]').count() - 1;
   if (process.env.E2E_NOTES_REQUIRE_EMPTY === '1' && otherNotes !== 0) {
@@ -398,9 +482,51 @@ try {
   }
   await ownerPage.waitForFunction(() => document.activeElement?.matches('.notes__btn--delete'));
 
-  // Только первая попытка работает через сетевую заглушку. Повтор и его
-  // перенаправление должен обрабатывать сам браузер, без route.continue().
+  // Сетевую заглушку отключаем перед проверкой SQL-отката и успешным повтором.
   await ownerPage.unroute(matchesDelete, injectOutage);
+
+  const noteSnapshotBeforeDelete = databaseQuery(noteSnapshotQuery(noteUid));
+  const noteRevisionBeforeDelete = Number(databaseQuery(noteRevisionQuery(ownerId)));
+  const beforeDeleteParts = noteSnapshotBeforeDelete.split('|');
+  if (beforeDeleteParts.length !== 6 || beforeDeleteParts[0] !== '0' || beforeDeleteParts[1] !== 'NULL'
+      || beforeDeleteParts[2] !== '1' || beforeDeleteParts[3] !== '1'
+      || beforeDeleteParts[4] !== '2' || beforeDeleteParts[5] !== '1'
+      || !Number.isSafeInteger(noteRevisionBeforeDelete) || noteRevisionBeforeDelete < 0) {
+    throw new Error('Перед удалением не подтверждено активное состояние заметки, вложения, ссылки и ревизии');
+  }
+
+  const revisionTrigger = 'notes_lifecycle_revision_rollback_probe';
+  databaseQuery('DROP TRIGGER IF EXISTS ' + revisionTrigger + ';');
+  databaseQuery('CREATE TRIGGER ' + revisionTrigger
+    + " BEFORE UPDATE ON workspace_search_generation_state FOR EACH ROW"
+    + " SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes revision rollback probe';");
+  expectedDeleteFailurePath = deletePath;
+  try {
+    const rollbackResponsePromise = ownerPage.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.origin === origin && url.pathname === deletePath && response.request().method() === 'POST';
+    }, { timeout: 15000 });
+    const rollbackDialogPromise = acceptNextDialog(ownerPage, 'Вы уверены, что хотите удалить эту заметку?');
+    await deleteButton.focus();
+    await ownerPage.keyboard.press('Enter');
+    await rollbackDialogPromise;
+    const rollbackResponse = await rollbackResponsePromise;
+    if (rollbackResponse.status() !== 500) {
+      throw new Error('Принудительный отказ ревизии должен вернуть HTTP 500');
+    }
+    await failureMessage.waitFor({ state: 'visible', timeout: 5000 });
+    if (await deleteButton.isDisabled() || !(await deleteRow.isVisible())) {
+      throw new Error('После отказа ревизии кнопка повтора или исходная заметка не восстановились');
+    }
+    if (databaseQuery(noteSnapshotQuery(noteUid)) !== noteSnapshotBeforeDelete
+        || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionBeforeDelete) {
+      throw new Error('Отказ ревизии не откатил заметку, вложения, общую ссылку и состояние поиска');
+    }
+  } finally {
+    expectedDeleteFailurePath = '';
+    databaseQuery('DROP TRIGGER IF EXISTS ' + revisionTrigger + ';');
+  }
+
   let refreshResponse = null;
   let refreshFailure = null;
   const fromDelete = (request) => {
@@ -455,13 +581,60 @@ try {
     throw new Error('Deleted note is still visible in the personal Notes list');
   }
 
-  if (deleteRequests.length !== 2) {
-    throw new Error(`Ожидался один POST на попытку, получено: ${deleteRequests.length}`);
+  if (deleteRequests.length !== 3) {
+    throw new Error(`Ожидались сетевая ошибка, отказ ревизии и успешный повтор; получено POST: ${deleteRequests.length}`);
   }
   if (deleteResponse.status() !== 302 || refreshResponse?.status() !== 200 || refreshFailure) {
     throw new Error('Вторая попытка не получила штатный переход POST → список 200');
   }
-  console.log('Повтор удаления: 2 POST, штатный переход к списку 200 без сетевой заглушки.');
+  console.log('Повтор удаления: 3 POST, штатный переход к списку 200 после сетевой и SQL-ошибок.');
+
+  const noteSnapshotAfterDelete = databaseQuery(noteSnapshotQuery(noteUid));
+  const afterDeleteParts = noteSnapshotAfterDelete.split('|');
+  const noteRevisionAfterDelete = Number(databaseQuery(noteRevisionQuery(ownerId)));
+  if (afterDeleteParts.length !== 6 || afterDeleteParts[0] !== '1' || afterDeleteParts[1] === 'NULL'
+      || afterDeleteParts[2] !== '1' || afterDeleteParts[3] !== '0'
+      || afterDeleteParts[4] !== '2' || afterDeleteParts[5] !== '0'
+      || noteRevisionAfterDelete !== noteRevisionBeforeDelete + 1) {
+    throw new Error('Удаление не зафиксировало заметку, вложение, отзыв всех ссылок и ровно одну ревизию');
+  }
+
+  revokedShareUrls.add(deletionShareUrl);
+  const deletedShareResponse = await publicPage.goto(deletionShareUrl, { waitUntil: 'domcontentloaded' });
+  if (!deletedShareResponse || deletedShareResponse.status() !== 404) {
+    throw new Error('Публичная ссылка осталась доступной после удаления заметки');
+  }
+
+  const repeatedDelete = await ownerContext.request.post(origin + deletePath, {
+    form: { csrf_token: csrfToken },
+    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    maxRedirects: 0,
+  });
+  if (repeatedDelete.status() !== 302
+      || databaseQuery(noteSnapshotQuery(noteUid)) !== noteSnapshotAfterDelete
+      || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionAfterDelete) {
+    throw new Error('Повторное удаление изменило связанные данные или увеличило ревизию');
+  }
+
+  const foreignDeletePath = deletePath.replace(noteUid, foreignNoteUid);
+  if (foreignDeletePath === deletePath) throw new Error('Не удалось сформировать маршрут для чужого UID');
+  const foreignDelete = await ownerContext.request.post(
+    origin + foreignDeletePath,
+    {
+      form: { csrf_token: csrfToken },
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      maxRedirects: 0,
+    },
+  );
+  const foreignNoteState = databaseQuery(
+    "SELECT CONCAT(user_id,'|',is_deleted) FROM notes WHERE uid=" + quoteUid(foreignNoteUid),
+  );
+  if (foreignDelete.status() !== 302 || foreignNoteState !== foreignOwnerId + '|0'
+      || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionAfterDelete) {
+    throw new Error('Удаление по чужому UID изменило чужую заметку или ревизию владельца');
+  }
+  console.log('Мягкое удаление: откат, атомарность вложений/ссылок, повтор, чужой UID и ревизия подтверждены.');
+
   if (otherNotes === 0) {
     await ownerPage.locator('#personal').getByText('Здесь ничего нет', { exact: true })
       .waitFor({ state: 'visible', timeout: 5000 });

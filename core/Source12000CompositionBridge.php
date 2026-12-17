@@ -44,10 +44,14 @@ PHP;
             || !$db->namespace->scoped || $this->ownership === null) {
             throw new RuntimeException('Мост r2 требует подтверждённый журнал и изолированное подключение.');
         }
-        if ($this->ownership->moduleIds() !== $plan['target_modules']
-            || $this->ownership->tables() !== $plan['target_tables']
-            || $files !== $plan['target_migrations']) {
-            throw new RuntimeException('Состав кандидата отличается от подготовленного перехода r2.');
+        if ($this->ownership->moduleIds() !== $plan['target_modules']) {
+            throw new RuntimeException('Список модулей кандидата отличается от подготовленного перехода r2.');
+        }
+        if ($this->ownership->tables() !== $plan['target_tables']) {
+            throw new RuntimeException('Состав таблиц кандидата отличается от подготовленного перехода r2.');
+        }
+        if ($files !== $plan['target_migrations']) {
+            throw new RuntimeException('Состав миграций кандидата отличается от подготовленного перехода r2.');
         }
         foreach ($plan['hashes'] as $relative => $hash) {
             $path = $this->compositionCandidateRoot . '/' . $relative;

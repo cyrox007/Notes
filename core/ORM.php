@@ -210,14 +210,29 @@ abstract class ORM {
 
     /** Одна строка с блокировкой; транзакцией управляет вызывающая сторона. */
     public function firstRowForUpdate(): ?array {
-        $db = $this->structuredTransaction();
-        if ($this->whereConditions === [] || $this->joins !== [] || $this->groupBy !== null || $this->offset !== null) {
-            throw new LogicException('A locking read requires a filtered single-table query');
-        }
+        $db = $this->lockingReadDatabase();
         $query = clone $this;
         $query->limit = 1;
         self::$queryCounter++;
         return $db->fetchOne($query->buildQuery() . ' FOR UPDATE', $query->params);
+    }
+
+    /** Ограниченная страница текущих строк, без чтения из старого снимка. */
+    public function rowsForUpdate(): array {
+        $db = $this->lockingReadDatabase();
+        if (($this->limit ?? 0) < 1) {
+            throw new LogicException('A locking page requires a positive limit');
+        }
+        self::$queryCounter++;
+        return $db->fetchAll($this->buildQuery() . ' FOR UPDATE', $this->params);
+    }
+
+    private function lockingReadDatabase(): DatabaseManager {
+        $db = $this->structuredTransaction();
+        if ($this->whereConditions === [] || $this->joins !== [] || $this->groupBy !== null || $this->offset !== null) {
+            throw new LogicException('A locking read requires a filtered single-table query');
+        }
+        return $db;
     }
 
     /** @param non-empty-array<string,scalar|null> $values */

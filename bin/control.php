@@ -23,6 +23,8 @@ use Core\UpdateApplyOperationLock;
 use Core\UpdateStepCheckpoint;
 use Core\Version;
 use Modules\Calendar\CalendarCapability;
+use Modules\Notes\NotesCalendarLinkProvider;
+use Modules\Tasks\TasksCalendarLinkProvider;
 
 /** @param list<string> $args */
 function controlHasFlag(array $args, string $flag): bool
@@ -100,9 +102,13 @@ function controlUsage(): void
     echo "  php bin/control.php modules install <module-id> [--json]\n";
     echo "  php bin/control.php modules enable <module-id> [--json]\n";
     echo "  php bin/control.php modules disable <module-id> [--json]\n";
-    echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--json]\n";
+    echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--restart] [--json]\n";
+    echo "  php bin/control.php search notes-draft --owner=N --generation=N [--restart] [--json]\n";
+    echo "  php bin/control.php search tasks-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
     echo "  php bin/control.php search calendar-publish --owner=N --generation=N --yes [--json]\n";
+    echo "  php bin/control.php search notes-publish --owner=N --generation=N --yes [--json]\n";
+    echo "  php bin/control.php search tasks-publish --owner=N --generation=N --yes [--json]\n";
     echo "  Публикует проверенное поколение завершённого черновика, не переключая рабочий поиск.\n";
 }
 
@@ -199,57 +205,85 @@ try {
         exit(0);
     }
 
-    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish'], true)) {
+    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish', 'tasks-draft', 'tasks-publish'], true)) {
+        $module = explode('-', $action, 2)[0];
+        $label = ucfirst($module);
+        $draftAction = $module . '-draft';
         $owner = filter_var(controlOptionValue($args, '--owner'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         $generation = filter_var(controlOptionValue($args, '--generation'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         if ($owner === false || $generation === false) {
             throw new InvalidArgumentException('Укажите положительные --owner и --generation');
         }
-        if ($action === 'calendar-publish' && !controlHasFlag($args, '--yes')) {
-            throw new RuntimeException('Для публикации поколения Calendar требуется явное подтверждение --yes');
+        $restart = controlHasFlag($args, '--restart');
+        if ($restart && $action !== $draftAction) {
+            throw new InvalidArgumentException('--restart допустим только для команды перестроения');
+        }
+        if ($action !== $draftAction && !controlHasFlag($args, '--yes')) {
+            throw new RuntimeException('Для публикации поколения ' . $label . ' требуется явное подтверждение --yes');
         }
         CliRuntime::admitBackground($root, $json, false);
         $db = DatabaseManager::getInstance();
-        $calendarModule = ModuleManifest::fromFile($root . '/modules/calendar/module.json', 'calendar');
+        $manifest = ModuleManifest::fromFile($root . '/modules/' . $module . '/module.json', $module);
         $lifecycle = ORM::fromTable($db, 'module_lifecycle', 'm', 'm.effective_state')
-            ->where('m.module_id', '=', 'calendar')->firstRow();
+            ->where('m.module_id', '=', $module)->firstRow();
         if (($lifecycle['effective_state'] ?? null) !== 'enabled'
-            || !(new LicenseModuleEntitlementService())->isEntitled($calendarModule)) {
-            throw new RuntimeException('Calendar должен быть включён и разрешён лицензией');
+            || !(new LicenseModuleEntitlementService())->isEntitled($manifest)) {
+            throw new RuntimeException($label . ' должен быть включён и разрешён лицензией');
         }
-        $provider = require $root . '/modules/calendar/runtime.php';
-        $calendar = $provider->capabilities()['workspace.calendar'] ?? null;
-        if (!$calendar instanceof CalendarCapability) {
-            throw new RuntimeException('Calendar не предоставил capability');
+        $provider = require $root . '/modules/' . $module . '/runtime.php';
+        if ($module === 'calendar') {
+            $calendar = $provider->capabilities()['workspace.calendar'] ?? null;
+            if (!$calendar instanceof CalendarCapability) {
+                throw new RuntimeException('Calendar не предоставил capability');
+            }
+            $advance = fn (array $state, bool $restart): array => $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state, $restart);
+            $verify = fn (): string => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation);
+            $publish = fn (): string => $calendar->publishSearchMetadataDraft($db, $owner, $generation);
+        } elseif ($module === 'tasks') {
+            $tasks = $provider->capabilities()['workspace.search.tasks'] ?? null;
+            if (!$tasks instanceof TasksCalendarLinkProvider) {
+                throw new RuntimeException('Tasks не предоставил capability');
+            }
+            $advance = fn (array $state, bool $restart): array => $tasks->advanceSearchMetadataDraft($owner, $generation, $state, $restart);
+            $verify = fn (): string => $tasks->verifySearchMetadataDraftSnapshotWithRevision($owner, $generation)['status'];
+            $publish = fn (): string => $tasks->publishSearchMetadataDraft($owner, $generation);
+        } else {
+            $notes = $provider->capabilities()['workspace.search.notes'] ?? null;
+            if (!$notes instanceof NotesCalendarLinkProvider) {
+                throw new RuntimeException('Notes не предоставил capability');
+            }
+            $advance = fn (array $state, bool $restart): array => $notes->advanceSearchMetadataDraft($owner, $generation, $state, $restart);
+            $verify = fn (): string => $notes->verifySearchMetadataDraftSnapshotWithRevision($owner, $generation)['status'];
+            $publish = fn (): string => $notes->publishSearchMetadataDraft($owner, $generation);
         }
         $connection = Config::$db_connection;
         $identity = hash('sha256', json_encode([
-            'calendar-search-draft-v1', $connection['driver'], $connection['hostname'],
+            $module . '-search-draft-v1', $connection['driver'], $connection['hostname'],
             (string) $connection['port'], $connection['database'], (new DatabasePrefix())->prefix,
             $owner, $generation,
         ], JSON_THROW_ON_ERROR));
         $storage = new PrivateStoragePath($root);
-        $lock = new UpdateApplyOperationLock($storage->root(), 'calendar-draft-' . $identity);
+        $lock = new UpdateApplyOperationLock($storage->root(), $draftAction . '-' . $identity);
         try {
-            $checkpoint = new UpdateStepCheckpoint($storage->child('calendar-draft-' . $identity . '.json'), $identity);
+            $checkpoint = new UpdateStepCheckpoint($storage->child($draftAction . '-' . $identity . '.json'), $identity);
             $state = $checkpoint->read();
-            if ($action === 'calendar-publish') {
+            if ($action !== $draftAction) {
                 // Контрольная точка подтверждает завершение прохода, но не свежесть данных.
                 // Публикация самостоятельно выполняет новую сверку и проверяет ревизию/ACL.
                 $status = $state === ['phase' => 'verify']
-                    ? $calendar->publishSearchMetadataDraft($db, $owner, $generation)
+                    ? $publish()
                     : 'not_ready';
                 $phase = $state['phase'] ?? 'init';
             } else {
-                if ($state === ['phase' => 'verify']) {
+                if (!$restart && $state === ['phase' => 'verify']) {
                     $result = ['state' => $state,
-                        'verification' => $calendar->verifySearchMetadataDraftSnapshot($db, $owner, $generation)];
+                        'verification' => $verify()];
                 } else {
                     if (!$db->beginTransaction()) {
-                        throw new RuntimeException('Не удалось начать транзакцию черновика Calendar');
+                        throw new RuntimeException('Не удалось начать транзакцию черновика ' . $label);
                     }
                     try {
-                        $result = $calendar->advanceSearchMetadataDraft($db, $owner, $generation, $state);
+                        $result = $advance($restart ? [] : $state, $restart);
                         $db->endTransaction(true);
                     } catch (Throwable $e) {
                         $db->endTransaction(false);
@@ -271,11 +305,11 @@ try {
             echo match ($status) {
                 'continue' => 'Черновик: шаг сохранён. Повторите команду с теми же параметрами.',
                 'matched' => 'Черновик совпал с источником на момент сверки. Поиск не переключён.',
-                'different' => 'Черновик не совпал с источником. Поиск не переключён.',
+                'different' => 'Черновик не совпал с источником. Поиск не переключён. Для неопубликованного поколения можно повторить ' . $draftAction . ' с --restart.',
                 'too_large' => 'Размер черновика превышает безопасную границу сверки. Поиск не переключён.',
                 'published' => 'Проверенное поколение опубликовано. Поиск не переключён.',
                 'unchanged' => 'Это поколение уже опубликовано на текущей ревизии. Поиск не переключён.',
-                'not_ready' => 'Черновик не завершён. Повторяйте calendar-draft до сверки.',
+                'not_ready' => 'Черновик не завершён. Повторяйте ' . $draftAction . ' до сверки.',
                 'stale' => 'Ревизия изменилась во время публикации. Указатель не изменён.',
                 'no_state' => 'Нет состояния индекса владельца. Указатель не изменён.',
             } . PHP_EOL;

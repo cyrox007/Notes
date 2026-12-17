@@ -754,13 +754,18 @@ ruleAssert($createdRows->fetchAll() === [], 'Подготовка не созд�
 $receiptCount = $pdo->prepare("SELECT COUNT(*) FROM mutation_commands WHERE actor_key=? AND action='task.automation.create'");
 $receiptCount->execute(['automation:user:' . $peer]);
 ruleAssert((int) $receiptCount->fetchColumn() === 0, 'До исполнения нет квитанции создания');
+$taskSearchRevision = static fn (): int => (int) $db->fetchValue(
+    "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=:owner AND module_id='tasks'",
+    [':owner' => $peer]);
+$beforeTaskCreateRevision = $taskSearchRevision();
 $pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
     BEGIN IF NEW.state='completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='create rollback fixture'; END IF; END");
 try {
     ruleAssert($queue->runConfigured(20, $nextAt)['retry'] === 1, 'Отказ завершения откатывает создание задачи');
     $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
     $receiptCount->execute(['automation:user:' . $peer]);
-    ruleAssert($createdRows->fetchAll() === [] && (int) $receiptCount->fetchColumn() === 0, 'Задача и квитанция откатились вместе');
+    ruleAssert($createdRows->fetchAll() === [] && (int) $receiptCount->fetchColumn() === 0
+        && $taskSearchRevision() === $beforeTaskCreateRevision, 'Задача, квитанция и поисковая ревизия откатились вместе');
 } finally {
     $pdo->exec("DROP TRIGGER `{$trigger}`");
 }
@@ -774,12 +779,14 @@ ruleAssert(count($created) === 1 && (int) $created[0]['user_id'] === $peer
     && $created[0]['status'] === 'pending' && (int) $created[0]['version'] === 1, 'Создана личная незавершённая задача по шаблону');
 $receiptCount->execute(['automation:user:' . $peer]);
 ruleAssert((int) $receiptCount->fetchColumn() === 1, 'Одна квитанция новой команды');
+ruleAssert($taskSearchRevision() === $beforeTaskCreateRevision + 1, 'Создание автоматизацией повышает поисковую ревизию один раз');
 $publisher->publish($createEvent);
 $queue->run(20, $createAt);
 ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 0
     && $operationFor($createRule['id'], $createEvent)['state'] === 'completed', 'Повтор публикации не создаёт новую задачу');
 $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
-ruleAssert($createdRows->fetchAll() === $created, 'Дубликатов задач нет');
+ruleAssert($createdRows->fetchAll() === $created && $taskSearchRevision() === $beforeTaskCreateRevision + 1,
+    'Повтор автоматизации не создаёт дубликаты и не повышает ревизию');
 $service->disable($peer, $createRule['id']);
 
 $createRevoked = $publishReminder(410, $peer, false);
@@ -793,7 +800,8 @@ try {
     ruleAssert($queue->runConfigured(20, $createAt)['cancelled'] === 1
         && $operationFor($createRevokedRule['id'], $createRevoked)['reason_code'] === 'access_revoked', 'Отзыв после подготовки останавливает создание');
     $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
-    ruleAssert($createdRows->fetchAll() === $created, 'Отозванное право не создаёт задачу');
+    ruleAssert($createdRows->fetchAll() === $created && $taskSearchRevision() === $beforeTaskCreateRevision + 1,
+        'Отозванное право не создаёт задачу и не повышает ревизию');
 } finally {
     $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
 }

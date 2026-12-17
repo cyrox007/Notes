@@ -17,6 +17,89 @@ function checkUpgrade(bool $condition, string $message): void
     }
 }
 
+function profileWorkspaceSearch(PDO $pdo, Core\DatabaseManager $indexDb, int $owner,
+    Core\WorkspaceSearchProvider $directSearch, Core\WorkspaceSearchProvider $indexedSearch,
+    callable $probe, array $terms, array $fallbackCases): array
+{
+    // SHOW STATUS выполняется вне таймера и не увеличивает Com_select.
+    $selectCount = static function () use ($pdo): int {
+        $stmt = $pdo->query("SHOW SESSION STATUS LIKE 'Com_select'");
+        $value = $stmt->fetchColumn(1);
+        $stmt->closeCursor();
+        checkUpgrade(is_numeric($value), 'Не доступен счётчик SELECT соединения');
+        return (int) $value;
+    };
+    $percentile = static function (array $samples, float $p): float {
+        sort($samples, SORT_NUMERIC);
+        return round($samples[(int) ceil(count($samples) * $p) - 1], 3);
+    };
+    $profileSearch = static function ($provider, string $query, int $limit) use ($owner): array {
+        $ids = $provider->searchCandidateIds($owner, $query, $limit);
+        $resolved = $ids === [] ? [] : $provider->resolveSearchResults($owner, $ids);
+        $ordered = [];
+        foreach ($ids as $id) {
+            checkUpgrade(isset($resolved[$id]), 'Кандидат потерян при разрешении');
+            $ordered[] = $resolved[$id];
+        }
+        return $ordered;
+    };
+    $profileResults = [];
+    foreach ($terms as $case => $term) {
+        foreach ([1, 50] as $limit) {
+            $reference = $profileSearch($directSearch, $term, $limit);
+            $freshRows = $probe($term, $limit);
+            $fallback = in_array($case, $fallbackCases, true);
+            checkUpgrade($fallback ? $freshRows === null
+                : is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
+                'Профиль не подтвердил ожидаемый путь поиска');
+            checkUpgrade(count(array_unique(array_column($reference, 'uid'))) === count($reference),
+                'Дубли в контрольной выдаче');
+            $samples = ['direct' => [], 'indexed' => []];
+            $sql = $orm = $samples;
+            $providers = ['direct' => $directSearch, 'indexed' => $indexedSearch];
+            for ($sample = -4; $sample < 30; $sample++) {
+                $order = $sample % 2 === 0 ? ['direct', 'indexed'] : ['indexed', 'direct'];
+                foreach ($order as $mode) {
+                    $beforeSelect = $selectCount();
+                    $beforeOrm = Core\ORM::getQueryStats();
+                    $started = hrtime(true);
+                    $actual = $profileSearch($providers[$mode], $term, $limit);
+                    $elapsed = (hrtime(true) - $started) / 1e6;
+                    $ormDelta = Core\ORM::getQueryStats() - $beforeOrm;
+                    $selectDelta = $selectCount() - $beforeSelect;
+                    checkUpgrade($actual === $reference && !$indexDb->inTransaction(),
+                        'Расхождение результатов или незакрытая транзакция в профиле');
+                    if ($sample < 0) continue;
+                    $samples[$mode][] = $elapsed;
+                    $sql[$mode][] = $selectDelta;
+                    $orm[$mode][] = $ormDelta;
+                }
+            }
+            $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30,
+                'indexed_path' => $fallback ? 'direct_fallback' : 'bounded_index'];
+            foreach (['direct', 'indexed'] as $mode) {
+                checkUpgrade(min($sql[$mode]) === max($sql[$mode]) && min($orm[$mode]) === max($orm[$mode]),
+                    'Нестабильное число SQL/ORM обращений в неизменном наборе');
+                $row[$mode] = ['p50_ms' => $percentile($samples[$mode], 0.50),
+                    'p95_ms' => $percentile($samples[$mode], 0.95),
+                    'selects' => max($sql[$mode]), 'orm_queries' => max($orm[$mode])];
+            }
+            // Порог диагностический; шум CI не должен ломать функциональный тест.
+            $row['regression'] = $row['indexed']['p95_ms'] > max(
+                $row['direct']['p95_ms'] * 1.25, $row['direct']['p95_ms'] + 1.0);
+            $profileResults[$case][$limit] = $row;
+        }
+    }
+    foreach ($profileResults as $case => $limits) {
+        foreach (['direct', 'indexed'] as $mode) {
+            checkUpgrade($limits[1][$mode]['selects'] === $limits[50][$mode]['selects']
+                && $limits[1][$mode]['orm_queries'] === $limits[50][$mode]['orm_queries'],
+                'Рост числа запросов при увеличении LIMIT: ' . $case . '/' . $mode);
+        }
+    }
+    return array_merge(...array_map('array_values', array_values($profileResults)));
+}
+
 function expectBlocked(callable $call, string $message): void
 {
     try {
@@ -266,6 +349,10 @@ $newMigrations = [
     '20261214_automation_execution_guard.sql',
     '20261214_automation_calendar_tasks.sql',
     '20261214_automation_operation_reasons.sql',
+    '20261215_workspace_search_notes_draft.sql',
+    '20261216_workspace_search_notes_publication.sql',
+    '20261216_workspace_search_tasks_draft.sql',
+    '20261217_workspace_search_tasks_publication.sql',
 ];
 $newTables = [
     'notification_sms_quota',
@@ -299,6 +386,10 @@ $automationOperationsSchema = 'database/migrations/20261213_automation_operation
 $automationExecutionSchema = 'database/migrations/20261214_automation_execution_guard.sql';
 $automationScenarioSchema = 'database/migrations/20261214_automation_calendar_tasks.sql';
 $automationReasonsSchema = 'database/migrations/20261214_automation_operation_reasons.sql';
+$searchNotesSchema = 'database/migrations/20261215_workspace_search_notes_draft.sql';
+$searchNotesPublicationSchema = 'database/migrations/20261216_workspace_search_notes_publication.sql';
+$searchTasksSchema = 'database/migrations/20261216_workspace_search_tasks_draft.sql';
+$searchTasksPublicationSchema = 'database/migrations/20261217_workspace_search_tasks_publication.sql';
 $targetSchemas = $targetOwnership->schemaFiles();
 checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($searchStateSchema, $targetSchemas, true)
@@ -307,7 +398,11 @@ checkUpgrade(in_array($searchIndexSchema, $targetSchemas, true)
     && in_array($automationExecutionSchema, $targetSchemas, true)
     && in_array($automationScenarioSchema, $targetSchemas, true)
     && in_array($automationReasonsSchema, $targetSchemas, true)
-    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema])) === $sourceOwnership->schemaFiles(),
+    && in_array($searchNotesSchema, $targetSchemas, true)
+    && in_array($searchNotesPublicationSchema, $targetSchemas, true)
+    && in_array($searchTasksSchema, $targetSchemas, true)
+    && in_array($searchTasksPublicationSchema, $targetSchemas, true)
+    && array_values(array_diff($targetSchemas, [$searchIndexSchema, $searchStateSchema, $automationRulesSchema, $automationOperationsSchema, $automationExecutionSchema, $automationScenarioSchema, $automationReasonsSchema, $searchNotesSchema, $searchNotesPublicationSchema, $searchTasksSchema, $searchTasksPublicationSchema])) === $sourceOwnership->schemaFiles(),
     'Неожиданно изменился состав файлов схемы');
 checkUpgrade($sourceOwnership->moduleIds() === $targetOwnership->moduleIds(), 'Изменился состав модулей');
 foreach ($names as $name) {
@@ -967,18 +1062,212 @@ try {
                 'notename' => 'Проверка ACL заметки', 'content' => 'Закрытый текст',
             ]);
         }
+        $deletedNoteUid = 'acl-search-deleted-note-13';
+        Core\ORM::insertRow($indexDb, 'notes', [
+            'uid' => $deletedNoteUid, 'user_id' => $lifecycleOwner,
+            'notename' => 'Удалённая заметка', 'content' => 'Закрытый текст', 'is_deleted' => 1,
+        ]);
+        $draftPage = $noteSearch->readSearchDraftPage($lifecycleOwner, 0, 1);
+        checkUpgrade(count($draftPage) === 1 && array_keys($draftPage[0]) === ['id', 'uid', 'notename']
+            && $draftPage[0]['uid'] === $noteUid && $draftPage[0]['notename'] === 'Проверка ACL заметки'
+            && $noteSearch->readSearchDraftPage($lifecycleOwner, (int) $draftPage[0]['id']) === [],
+            'Источник индекса Notes раскрыл лишние поля, чужую или удалённую заметку');
+        checkUpgrade(array_column($noteSearch->readSearchDraftPage($lifecycleOther), 'uid') === [$otherNoteUid],
+            'Страница черновика смешала владельцев');
         $candidatesBeforeRevoke = $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
         checkUpgrade($candidatesBeforeRevoke === [$noteUid]
             && $noteSearch->resolveSearchResults($lifecycleOwner, [$noteUid, $otherNoteUid]) === [
                 $noteUid => ['uid' => $noteUid, 'title' => 'Проверка ACL заметки',
                     'href' => '/notes/' . $noteUid . '/edit'],
             ], 'Notes не ограничил исходную выдачу владельцем и метаданными');
+        // Писатель использует только закрытую транзакционную страницу источника.
+        $noteProjection = static fn (int $owner, int $gen): array => Core\ORM::fromTable(
+            $indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title', 'i.source_fingerprint')
+            ->where('i.owner_user_id', '=', $owner)->where('i.module_id', '=', 'notes')
+            ->where('i.generation', '=', $gen)->orderBy('i.resource_uid', 'ASC')->rows();
+        $noteState = static fn (int $owner): ?array => Core\WorkspaceSearchDraftStorage::revisionRow(
+            $indexDb, $owner, 'notes')->firstRow();
+        $calendar->advanceSearchRevision($indexDb, $lifecycleOwner);
+        $calendarBeforeNotes = Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow();
+        $pageSaved = $noteSearch->saveSearchDraftPage($lifecycleOwner, 21, 0, 1);
+        $savedNoteState = $noteState($lifecycleOwner);
+        checkUpgrade($pageSaved === ['written' => 1, 'unchanged' => 0, 'next' => (int) $draftPage[0]['id']]
+            && $noteSearch->saveSearchDraftPage($lifecycleOwner, 21, 0, 1)
+                === ['written' => 0, 'unchanged' => 1, 'next' => $pageSaved['next']]
+            && $noteSearch->saveSearchDraftPage($lifecycleOwner, 21, $pageSaved['next'], 1)
+                === ['written' => 0, 'unchanged' => 0, 'next' => null]
+            && $noteState($lifecycleOwner) === $savedNoteState
+            && (int) $savedNoteState['revision'] === 1 && $savedNoteState['published_generation'] === null
+            && $savedNoteState['published_revision'] === null, 'Повтор страницы изменил ревизию или указатель Notes');
+        $ownRows = $noteProjection($lifecycleOwner, 21);
+        checkUpgrade($ownRows === [['resource_uid' => $noteUid, 'title' => 'Проверка ACL заметки',
+            'source_fingerprint' => hash('sha256', $noteUid . ':Проверка ACL заметки', true)]],
+            'Черновик Notes раскрыл чужие/удалённые данные или сохранил неверный отпечаток');
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOther, 21)['written'] === 1
+            && array_column($noteProjection($lifecycleOther, 21), 'resource_uid') === [$otherNoteUid]
+            && $noteProjection($lifecycleOwner, 21) === $ownRows, 'Смешались черновики владельцев');
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOwner, 22)['written'] === 1,
+            'Не создано отдельное поколение Notes');
+        $longTitle = str_repeat('Я', 255);
+        Core\ORM::fromTable($indexDb, 'notes', 'n')->where('n.user_id', '=', $lifecycleOwner)
+            ->where('n.uid', '=', $noteUid)->updateMatchingRows(['notename' => $longTitle]);
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOwner, 21)['written'] === 1
+            && $noteProjection($lifecycleOwner, 21) === [['resource_uid' => $noteUid, 'title' => $longTitle,
+                'source_fingerprint' => hash('sha256', $noteUid . ':' . $longTitle, true)]]
+            && $noteProjection($lifecycleOwner, 22) === $ownRows
+            && (int) $noteState($lifecycleOwner)['revision'] === 3
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeNotes,
+            'Изменение Notes усекло заголовок, затронуло другое поколение или Calendar');
+        foreach ([
+            ['published_generation' => 21, 'published_revision' => null],
+            ['published_generation' => null, 'published_revision' => 3],
+            ['published_generation' => 0, 'published_revision' => 3],
+            ['published_generation' => 21, 'published_revision' => 4],
+        ] as $invalid) {
+            try {
+                Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')->updateMatchingRows($invalid);
+                checkUpgrade(false, 'Схема допустила некорректный указатель Notes');
+            } catch (PDOException) {
+                // Общий CHECK сохраняет атомарность и не допускает будущую ревизию.
+            }
+        }
+        foreach (['workspace_search_generation_state', 'workspace_search_metadata'] as $table) {
+            try {
+                Core\ORM::insertRow($indexDb, $table, ['owner_user_id' => $lifecycleOwner, 'module_id' => 'messenger']
+                    + ($table === 'workspace_search_metadata' ? ['generation' => 21, 'resource_uid' => $noteUid,
+                        'title' => 'Запрещено', 'source_fingerprint' => hash('sha256', $noteUid, true)] : []));
+                checkUpgrade(false, 'Схема допустила посторонний модуль');
+            } catch (PDOException) {
+                // Допуск ограничен Calendar, Notes и Tasks.
+            }
+        }
+        checkUpgrade($noteState($lifecycleOwner)['published_generation'] === null
+            && $noteState($lifecycleOwner)['published_revision'] === null, 'Отказ публикации изменил указатель');
+        // Обратный проход: 57 строк, включая исчезнувший источник, удалённую
+        // заметку, чужой UID и неканонический регистр. Курсор первой страницы удаляется.
+        $physicalNoteUid = 'acl-search-physical-note-13';
+        Core\ORM::insertRow($indexDb, 'notes', ['uid' => $physicalNoteUid, 'user_id' => $lifecycleOwner,
+            'notename' => 'Исчезающая заметка', 'content' => 'Закрытый текст']);
+        $noteSource = static fn (string $uid): Core\ORM => Core\ORM::fromTable($indexDb, 'notes', 'n')
+            ->where('n.user_id', '=', $lifecycleOwner)->where('n.uid', '=', $uid);
+        $noteSource($deletedNoteUid)->updateMatchingRows(['is_deleted' => 0]);
+        checkUpgrade($noteSearch->saveSearchDraftPage($lifecycleOwner, 24)['written'] === 3,
+            'Не подготовлены три исходные строки обратного прохода Notes');
+        $noteSource($deletedNoteUid)->updateMatchingRows(['is_deleted' => 1]);
+        $noteSource($physicalNoteUid)->deleteMatchingRows();
+        $newTitle = 'Актуальный заголовок после сверки';
+        $noteSource($noteUid)->updateMatchingRows(['notename' => $newTitle]);
+        $orphanNote = static fn (int $i): string => sprintf('z-note-orphan-%03d', $i);
+        $staleUids = [$otherNoteUid, strtoupper($noteUid)];
+        for ($i = 1; $i <= 52; $i++) {
+            $staleUids[] = $orphanNote($i);
+        }
+        foreach ($staleUids as $uid) {
+            Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
+                'owner_user_id' => $lifecycleOwner, 'module_id' => 'notes', 'generation' => 24,
+                'resource_uid' => $uid, 'title' => 'Устаревший заголовок',
+                'source_fingerprint' => str_repeat('0', 32),
+            ]);
+        }
+        $otherBeforeSweep = $noteProjection($lifecycleOther, 21);
+        $ownBeforeSweep = $noteProjection($lifecycleOwner, 21);
+        $revisionBeforeSweep = (int) $noteState($lifecycleOwner)['revision'];
+        $sweepPage = $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24);
+        checkUpgrade($sweepPage === ['written' => 1, 'removed' => 49, 'unchanged' => 0, 'next' => $orphanNote(45)]
+            && count($noteProjection($lifecycleOwner, 24)) === 8,
+            'Сверка Notes не ограничила страницу или потеряла курсор удалённого UID');
+        checkUpgrade($noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24, $sweepPage['next'])
+                === ['written' => 0, 'removed' => 7, 'unchanged' => 0, 'next' => null]
+            && $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24)
+                === ['written' => 0, 'removed' => 0, 'unchanged' => 1, 'next' => null]
+            && $noteProjection($lifecycleOwner, 24) === [['resource_uid' => $noteUid, 'title' => $newTitle,
+                'source_fingerprint' => hash('sha256', $noteUid . ':' . $newTitle, true)]]
+            && (int) $noteState($lifecycleOwner)['revision'] === $revisionBeforeSweep + 2
+            && $noteState($lifecycleOwner)['published_generation'] === null
+            && $noteProjection($lifecycleOwner, 21) === $ownBeforeSweep
+            && $noteProjection($lifecycleOwner, 22) === $ownRows
+            && $noteProjection($lifecycleOther, 21) === $otherBeforeSweep
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeNotes,
+            'Обратный проход Notes пропустил хвост, нарушил изоляцию или изменил ревизию при повторе');
+        // Физическая очистка не меняет уже исключённый из поиска источник.
+        require_once $root . '/core/ModuleRetentionCleanup.php';
+        require_once $root . '/core/RetentionFileCleanup.php';
+        require_once $root . '/core/RetentionCleanupContext.php';
+        require_once $root . '/modules/notes/services/NotesRetentionService.php';
+        $retentionRoot = sys_get_temp_dir() . '/notes-search-retention-' . bin2hex(random_bytes(8));
+        checkUpgrade(mkdir($retentionRoot, 0700), 'Не создано изолированное хранилище очистки Notes');
+        $attachmentPath = $retentionRoot . '/attachment.txt';
+        try {
+            checkUpgrade(file_put_contents($attachmentPath, 'fixture') === 7, 'Не создано вложение Notes');
+            $oldDate = '1999-01-01 00:00:00';
+            $cutoff = '2000-01-01 00:00:00';
+            $noteSource($deletedNoteUid)->updateMatchingRows(['deleted_at' => $oldDate]);
+            $deletedId = (int) $indexDb->fetchValue('SELECT id FROM notes WHERE uid=:uid', [':uid' => $deletedNoteUid]);
+            Core\ORM::insertRow($indexDb, 'note_attachments', ['note_id' => $deletedId,
+                'file_uid' => bin2hex(random_bytes(16)), 'file_name' => 'attachment.txt', 'file_path' => $attachmentPath,
+                'file_type' => 'document', 'mime_type' => 'text/plain', 'file_size' => 7,
+                'is_deleted' => 1, 'deleted_at' => '2001-01-01 00:00:00']);
+            Core\ORM::insertRow($indexDb, 'shared_notes', ['note_id' => $deletedId, 'owner_id' => $lifecycleOwner,
+                'share_token' => bin2hex(random_bytes(32)), 'access_type' => 'view', 'is_active' => 0]);
+            Core\ORM::insertRow($indexDb, 'note_history', ['note_id' => $deletedId,
+                'user_id' => $lifecycleOwner, 'action' => 'delete']);
+            $context = new Core\RetentionCleanupContext($indexDb, new Core\RetentionFileCleanup($root, $retentionRoot));
+            $cleanup = new Modules\Notes\NotesRetentionService();
+            $searchSnapshot = static fn (): array => [
+                $noteSearch->readSearchDraftPage($lifecycleOwner), $noteSearch->readSearchDraftPage($lifecycleOther),
+                $noteState($lifecycleOwner), $noteState($lifecycleOther),
+                $noteProjection($lifecycleOwner, 21), $noteProjection($lifecycleOwner, 22),
+                $noteProjection($lifecycleOwner, 24), $noteProjection($lifecycleOther, 21),
+                Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow(),
+            ];
+            $beforeRetention = $searchSnapshot();
+            $result = ['purged' => [], 'files_deleted' => 0, 'files_missing' => 0, 'files_blocked' => 0, 'files_failed' => 0];
+            // Сначала проверяем изоляцию фикстуры: чужие старые записи не трогаем.
+            checkUpgrade($cleanup->preview($cutoff, 50, $context) === ['note_attachments' => 0, 'notes' => 0],
+                'Молодое вложение не задержало очистку заметки или фикстура не изолирована');
+            $cleanup->apply($cutoff, 50, $context, $result);
+            checkUpgrade($result['purged'] === ['note_attachments' => 0, 'notes' => 0]
+                && is_file($attachmentPath) && $noteSource($deletedNoteUid)->firstRow() !== null
+                && $searchSnapshot() === $beforeRetention, 'Преждевременная очистка Notes');
+            Core\ORM::fromTable($indexDb, 'note_attachments', 'a')->where('a.note_id', '=', $deletedId)
+                ->updateMatchingRows(['deleted_at' => $oldDate]);
+            checkUpgrade($cleanup->preview($cutoff, 50, $context) === ['note_attachments' => 1, 'notes' => 1],
+                'Очистка не обнаружила единственную просроченную фикстуру Notes');
+            $cleanup->apply($cutoff, 50, $context, $result);
+            checkUpgrade($result['purged'] === ['note_attachments' => 1, 'notes' => 1]
+                && $result['files_deleted'] === 1 && !is_file($attachmentPath)
+                && $noteSource($deletedNoteUid)->firstRow() === null, 'Физическая очистка Notes не завершилась');
+            foreach (['note_attachments', 'shared_notes', 'note_history'] as $table) {
+                checkUpgrade((int) $indexDb->fetchValue('SELECT COUNT(*) FROM ' . $table . ' WHERE note_id=:id',
+                    [':id' => $deletedId]) === 0, 'Очистка оставила связанные строки Notes: ' . $table);
+            }
+            checkUpgrade($searchSnapshot() === $beforeRetention, 'Физическая очистка изменила источник, ревизию или черновик');
+            $cleanup->apply($cutoff, 50, $context, $result);
+            checkUpgrade($result['purged'] === ['note_attachments' => 1, 'notes' => 1]
+                && $result['files_deleted'] === 1 && $searchSnapshot() === $beforeRetention,
+                'Повтор физической очистки изменил поисковое состояние');
+            echo "Notes: физическая очистка, связанные строки и неизменность ревизии подтверждены\n";
+        } finally {
+            if (is_file($attachmentPath)) unlink($attachmentPath);
+            rmdir($retentionRoot);
+        }
+        foreach ([str_repeat('a', 129), 'не ASCII'] as $badCursor) {
+            try {
+                $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24, $badCursor);
+                checkUpgrade(false, 'Сверка Notes приняла недопустимый курсор');
+            } catch (InvalidArgumentException) {
+                // Курсор ограничен шириной и кодировкой ключа проекции.
+            }
+        }
         checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
             ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
             'Не выполнен отзыв ролей тестового владельца');
         foreach ([
             fn () => $noteSearch->resolveSearchResults($lifecycleOwner, $candidatesBeforeRevoke),
             fn () => $noteSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+            fn () => $noteSearch->readSearchDraftPage($lifecycleOwner),
+            fn () => $noteSearch->saveSearchDraftPage($lifecycleOwner, 23),
+            fn () => $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24),
         ] as $denied) {
             try {
                 $denied();
@@ -996,6 +1285,298 @@ try {
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'notes.use'),
         'Тест Notes не восстановил права после отката');
 
+    checkUpgrade($noteState($lifecycleOwner) === null && $noteState($lifecycleOther) === null
+        && $noteProjection($lifecycleOwner, 21) === [] && $noteProjection($lifecycleOwner, 22) === []
+        && $noteProjection($lifecycleOther, 21) === [] && $noteProjection($lifecycleOwner, 24) === []
+        && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === null,
+        'Откат оставил проекцию или ревизию Notes/Calendar');
+    try {
+        $noteSearch->saveSearchDraftPage($lifecycleOwner, 21);
+        checkUpgrade(false, 'Писатель Notes допустил запись без транзакции');
+    } catch (LogicException $error) {
+        checkUpgrade(!$indexDb->inTransaction(), 'Отказ писателя оставил транзакцию');
+    }
+    try {
+        $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24);
+        checkUpgrade(false, 'Сверка Notes допустила запись без транзакции');
+    } catch (LogicException $error) {
+        checkUpgrade(!$indexDb->inTransaction(), 'Отказ сверки оставил транзакцию');
+    }
+    echo "Notes: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
+    echo "Notes: обратный проход, удаление, курсор и повтор подтверждены\n";
+
+    // Полная сверка открывает собственный read-only snapshot, поэтому фикстура фиксируется отдельно.
+    $verifyGeneration = 31;
+    $verifyUid = static fn (int $i): string => $i === 501 ? '913425674' : sprintf('%s-note-verify-%04d', $i % 2 ? 'Z' : 'a', $i);
+    $verifyTitle = 'Заголовок %_ Case';
+    $verifyResult = static fn (int $generation = 31): array => $noteSearch->verifySearchMetadataDraftSnapshotWithRevision($lifecycleOwner, $generation);
+    $different = ['status' => 'different', 'revision' => null];
+    checkUpgrade($verifyResult() === ['status' => 'matched', 'revision' => null], 'Пустая сверка Notes создала состояние');
+    $indexDb->beginTransaction();
+    try {
+        Core\WorkspaceSearchDraftStorage::lockDraftGeneration($indexDb, $lifecycleOwner, 'notes', $verifyGeneration);
+        Core\WorkspaceSearchDraftStorage::lockDraftGeneration($indexDb, $lifecycleOther, 'notes', $verifyGeneration);
+        for ($i = 1; $i <= 501; $i++) {
+            $uid = $verifyUid($i);
+            $title = $i <= 50 ? 'Узкий %_ Case' : ($i <= 101 ? 'Граница %_ Case' : $verifyTitle);
+            if ($i === 102) $title .= ' редкий';
+            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $lifecycleOwner, 'notename' => $title]);
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, $uid, $title);
+        }
+        Core\ORM::insertRow($indexDb, 'notes', ['uid' => 'notes-verify-deleted-13', 'user_id' => $lifecycleOwner,
+            'notename' => 'Удалённая', 'is_deleted' => 1]);
+        Core\ORM::insertRow($indexDb, 'notes', ['uid' => 'notes-verify-other-13', 'user_id' => $lifecycleOther, 'notename' => 'Чужая']);
+        Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOther, 'notes', $verifyGeneration, 'notes-verify-other-13', 'Чужая');
+        Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOther, 'notes');
+        Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOwner, 'notes');
+        $indexDb->endTransaction(true);
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    try {
+        $stateBeforeVerify = $noteState($lifecycleOwner);
+        $otherBeforeVerify = $noteState($lifecycleOther);
+        $projectionBeforeVerify = $noteProjection($lifecycleOwner, $verifyGeneration);
+        $calendarBeforeVerify = Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow();
+        $matched = ['status' => 'matched', 'revision' => (int) $stateBeforeVerify['revision']];
+        checkUpgrade($verifyResult() === $matched && $verifyResult() === $matched && !$indexDb->inTransaction()
+            && $noteSearch->verifySearchMetadataDraftSnapshotWithRevision($lifecycleOther, $verifyGeneration)
+                === ['status' => 'matched', 'revision' => (int) $otherBeforeVerify['revision']],
+            'Сверка Notes пропустила страницу, смешала владельцев или оставила транзакцию');
+        checkUpgrade($verifyResult(32) === $different, 'Сверка Notes приняла пустое поколение');
+        $lastUid = $verifyUid(501);
+        $params = [':owner' => $lifecycleOwner, ':gen' => $verifyGeneration, ':uid' => $lastUid];
+        $where = " WHERE owner_user_id=:owner AND module_id='notes' AND generation=:gen AND resource_uid=:uid";
+        $indexDb->execute('UPDATE workspace_search_metadata SET source_fingerprint=:fp' . $where,
+            $params + [':fp' => str_repeat('x', 32)]);
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила повреждённый отпечаток на последней странице');
+        $indexDb->execute('UPDATE workspace_search_metadata SET source_fingerprint=:fp' . $where,
+            $params + [':fp' => Core\WorkspaceSearchDraftStorage::fingerprint($lastUid, $verifyTitle)]);
+        $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'заголовок %_ case', ':uid' => $lastUid]);
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила изменение регистра заголовка');
+        $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => $verifyTitle, ':uid' => $lastUid]);
+        $indexDb->execute('UPDATE workspace_search_metadata SET resource_uid=:replacement' . $where,
+            $params + [':replacement' => 'notes-verify-extra-13']);
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes приняла лишнюю строку вместо пропущенной');
+        $indexDb->execute('DELETE FROM workspace_search_metadata' . $where, array_replace($params, [':uid' => 'notes-verify-extra-13']));
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила отсутствующий UID');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockDraftGeneration($indexDb, $lifecycleOwner, 'notes', $verifyGeneration);
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, $lastUid, $verifyTitle);
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'notes', $verifyGeneration, 'notes-verify-extra-13', 'Лишняя');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        checkUpgrade($verifyResult() === $different, 'Сверка Notes пропустила лишний UID');
+        $indexDb->execute('DELETE FROM workspace_search_metadata' . $where, array_replace($params, [':uid' => 'notes-verify-extra-13']));
+        // 501 * 40 строк, превышение лимита только в черновике, без больших полей источника.
+        $batches = implode(' UNION ALL ', array_map(static fn (int $i): string => 'SELECT ' . $i . ' AS batch_id', range(1, 40)));
+        $indexDb->execute("INSERT INTO workspace_search_metadata (owner_user_id,module_id,generation,resource_uid,title,source_fingerprint)
+            SELECT n.user_id,'notes',32,CONCAT('limit-',b.batch_id,'-',n.id),'fixture',UNHEX(SHA2('fixture',256))
+            FROM notes n CROSS JOIN (" . $batches . ') b WHERE n.user_id=:owner AND n.is_deleted=0', [':owner' => $lifecycleOwner]);
+        checkUpgrade($verifyResult(32) === ['status' => 'too_large', 'revision' => null], 'Сверка Notes обошла верхний предел');
+        checkUpgrade($verifyResult() === $matched && $noteState($lifecycleOwner) === $stateBeforeVerify
+            && $noteState($lifecycleOther) === $otherBeforeVerify && $noteProjection($lifecycleOwner, $verifyGeneration) === $projectionBeforeVerify
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeVerify,
+            'Сверка Notes изменила состояние или поколение');
+        $indexDb->beginTransaction();
+        try {
+            try {
+                $verifyResult();
+                checkUpgrade(false, 'Сверка Notes допустила вложенный снимок');
+            } catch (LogicException) {
+                checkUpgrade($indexDb->inTransaction(), 'Сверка Notes закрыла чужую транзакцию');
+            }
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        // Используем только что полностью сверенную фикстуру; CLI публикации проверяется ниже отдельно.
+        $noteIndexed = new Modules\Notes\NotesCalendarLinkProvider($indexDb, usePublishedSearchIndex: true);
+        $noteProbe = new ReflectionMethod(Modules\Notes\NotesCalendarLinkProvider::class, 'indexedSearchCandidates');
+        checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null,
+            'Неопубликованные Notes использованы в поиске');
+        checkUpgrade($indexDb->beginTransaction(), 'Не открыта транзакция публикации фикстуры Notes');
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'notes', true);
+            checkUpgrade(Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'notes')->updateMatchingRows([
+                'published_generation' => $verifyGeneration, 'published_revision' => $stateBeforeVerify['revision'],
+            ]) === 1, 'Не установлен указатель фикстуры Notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $publishedNotes = $noteState($lifecycleOwner);
+        foreach (['Узкий', 'узкий', 'Граница', 'Case', '%_', '%', '_', 'несуществующий маркер'] as $term) {
+            foreach ([1, 50] as $limit) {
+                $expected = $noteSearch->searchCandidateIds($lifecycleOwner, $term, $limit);
+                $actualRows = $noteProbe->invoke($noteIndexed, $lifecycleOwner, $term, $limit);
+                $fallback = in_array($term, ['Граница', 'Case', '%_', '%', '_'], true);
+                checkUpgrade(($fallback ? $actualRows === null : is_array($actualRows) && array_column($actualRows, 'uid') === $expected)
+                    && $noteIndexed->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
+                    && $noteIndexed->resolveSearchResults($lifecycleOwner, $expected) === $noteSearch->resolveSearchResults($lifecycleOwner, $expected)
+                    && !$indexDb->inTransaction(), 'Индекс Notes и прямой поиск расходятся: ' . $term . '/' . $limit);
+            }
+        }
+        checkUpgrade($noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1))
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Чужая', 50) === []
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Удалённая', 50) === [],
+            'Индекс Notes нарушил порядок, LIMIT или границу владельца');
+        checkUpgrade($noteSearch->searchCandidateIds($lifecycleOwner, 'редкий', 50) === [$verifyUid(102)],
+            'Профиль Notes не содержит единственного редкого совпадения');
+        $notesProfile = profileWorkspaceSearch($pdo, $indexDb, $lifecycleOwner, $noteSearch, $noteIndexed,
+            fn (string $term, int $limit): ?array => $noteProbe->invoke($noteIndexed, $lifecycleOwner, $term, $limit),
+            ['wide' => 'Case', 'literal' => '%_', 'rare' => 'редкий', 'miss' => 'несуществующий маркер'],
+            ['wide', 'literal']);
+        echo 'NOTES_SEARCH_PROFILE ' . json_encode([
+            'schema' => 1, 'db' => $pdo->getAttribute(PDO::ATTR_SERVER_VERSION),
+            'php' => PHP_VERSION, 'prefix' => $prefix, 'composition' => getenv('UPGRADE_COMPOSITION'),
+            'active_notes' => 501, 'warmups_per_mode' => 4,
+            'scope' => 'provider_candidates_and_resolution_without_http',
+            'results' => $notesProfile,
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+        // Повреждение UID проверяем отдельно от штатных писателей на одноразовой фикстуре.
+        $firstUid = $verifyUid(1);
+        $firstParams = [':owner' => $lifecycleOwner, ':gen' => $verifyGeneration, ':uid' => $firstUid];
+        foreach ([strtolower($firstUid), str_repeat('x', 65), 'notes-verify-other-13'] as $wrongUid) {
+            $indexDb->execute('UPDATE workspace_search_metadata SET resource_uid=:replacement' . $where,
+                $firstParams + [':replacement' => $wrongUid]);
+            try {
+                checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+                    && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1)),
+                    'Повреждённый UID Notes не вызвал безопасный прямой поиск');
+            } finally {
+                $indexDb->execute('UPDATE workspace_search_metadata SET resource_uid=:replacement' . $where,
+                    array_replace($firstParams, [':uid' => $wrongUid, ':replacement' => $firstUid]));
+            }
+        }
+        $indexDb->beginTransaction();
+        try {
+            checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+                && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1))
+                && $indexDb->inTransaction(), 'Поиск Notes закрыл чужую транзакцию');
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $noteIndexTable = chr(96) . $prefix . 'workspace_search_metadata' . chr(96);
+        $noteHiddenTable = chr(96) . $prefix . 'workspace_search_metadata_test_hidden' . chr(96);
+        $raw->query('RENAME TABLE ' . $noteIndexTable . ' TO ' . $noteHiddenTable);
+        try {
+            checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+                && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 1))
+                && !$indexDb->inTransaction(), 'Недоступная проекция сломала поиск Notes');
+        } finally {
+            $raw->query('RENAME TABLE ' . $noteHiddenTable . ' TO ' . $noteIndexTable);
+        }
+        $indexDb->execute("UPDATE users SET is_active=0, account_status='inactive' WHERE id=:id", [':id' => $lifecycleOwner]);
+        try {
+            foreach ([
+                fn () => $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50),
+                fn () => $noteIndexed->resolveSearchResults($lifecycleOwner, [$firstUid]),
+            ] as $denied) {
+                try {
+                    $denied();
+                    checkUpgrade(false, 'Индекс Notes обошёл отзыв доступа');
+                } catch (DomainException $error) {
+                    checkUpgrade($error->getCode() === 403, 'Неверный отказ поиска Notes');
+                }
+            }
+        } finally {
+            $indexDb->execute("UPDATE users SET is_active=1, account_status='active' WHERE id=:id", [':id' => $lifecycleOwner]);
+        }
+        checkUpgrade($noteState($lifecycleOwner) === $publishedNotes
+            && $noteState($lifecycleOther) === $otherBeforeVerify
+            && $noteProjection($lifecycleOwner, $verifyGeneration) === $projectionBeforeVerify
+            && Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'calendar')->firstRow() === $calendarBeforeVerify,
+            'Чтение индекса Notes изменило состояние');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'notes');
+            $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'После сверки', ':uid' => $firstUid]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        checkUpgrade($noteProbe->invoke($noteIndexed, $lifecycleOwner, 'Узкий', 50) === null
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'Узкий', 50) === array_map($verifyUid, range(50, 2))
+            && $noteIndexed->searchCandidateIds($lifecycleOwner, 'После сверки', 50) === [$firstUid]
+            && $noteProjection($lifecycleOwner, $verifyGeneration) === $projectionBeforeVerify,
+            'Устаревший указатель Notes повлиял на выдачу');
+        echo "Notes: индексированный поиск, границы, резервный путь и ACL подтверждены\n";
+    } finally {
+        foreach (['workspace_search_metadata', 'workspace_search_generation_state', 'notes'] as $table) {
+            $ownerColumn = $table === 'notes' ? 'user_id' : 'owner_user_id';
+            $moduleFilter = $table === 'notes' ? '' : " AND module_id='notes'";
+            $indexDb->execute('DELETE FROM ' . $table . ' WHERE ' . $ownerColumn . ' IN (:owner,:other)' . $moduleFilter,
+                [':owner' => $lifecycleOwner, ':other' => $lifecycleOther]);
+        }
+    }
+    echo "Notes: полная сверка поколения, предел, отпечатки и изоляция подтверждены\n";
+
+    // Источник черновика Notes должен отказать даже при прежнем снимке RBAC.
+    $noteAclPdo = (new InstallerDatabaseService())->connect($host, $port, $dbName, $user, $password);
+    $noteAclPdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+    $noteAclDb = Core\DatabaseManager::forConnection($noteAclPdo);
+    $noteGrant = $noteAclDb->fetchOne('SELECT rp.role_id,rp.permission_id,rp.granted_at
+        FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
+        JOIN permissions p ON p.id=rp.permission_id WHERE ur.user_id=:owner AND p.code=:code',
+        [':owner' => $lifecycleOwner, ':code' => 'notes.use']);
+    checkUpgrade($noteGrant !== null, 'Нет исходной выдачи Notes');
+    $noteGrantParams = [':role' => $noteGrant['role_id'], ':permission' => $noteGrant['permission_id']];
+    $revokeNoteGrant = static fn () => $noteAclDb->execute(
+        'DELETE FROM role_permissions WHERE role_id=:role AND permission_id=:permission', $noteGrantParams);
+    $notePermissions = new App\Services\PermissionService($indexDb);
+    $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $indexDb->beginTransaction();
+    $noteRevoked = false;
+    try {
+        checkUpgrade($notePermissions->hasPermission($lifecycleOwner, 'notes.use'), 'Нет исходного права Notes');
+        $noteRevoked = $revokeNoteGrant() === 1;
+        checkUpgrade($noteRevoked && $notePermissions->hasPermission($lifecycleOwner, 'notes.use'),
+            'Не воспроизведён прежний снимок Notes');
+        foreach ([
+            fn () => $noteSearch->saveSearchDraftPage($lifecycleOwner, 23),
+            fn () => $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 24),
+        ] as $operation) {
+            try {
+                $operation();
+                checkUpgrade(false, 'Писатель Notes использовал право из прежнего снимка');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ источника индекса Notes');
+            }
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+        if ($noteRevoked) {
+            $noteAclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+                VALUES (:role,:permission,:granted_at)', $noteGrantParams + [':granted_at' => $noteGrant['granted_at']]);
+        }
+    }
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($noteSearch->readSearchDraftPage($lifecycleOwner) === [], 'Откат оставил тестовые заметки');
+        $noteAclDb->beginTransaction();
+        try {
+            $revokeNoteGrant();
+            checkUpgrade(false, 'Отзыв права Notes обошёл блокировку источника черновика');
+        } catch (PDOException $error) {
+            checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался таймаут блокировки Notes');
+        } finally {
+            $noteAclDb->endTransaction(false);
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    try {
+        $noteSearch->readSearchDraftPage($lifecycleOwner);
+        checkUpgrade(false, 'Источник индекса Notes допустил чтение без транзакции');
+    } catch (LogicException $error) {
+        checkUpgrade(!$indexDb->inTransaction(), 'Отказ источника оставил транзакцию');
+    }
+    echo "Notes: источник черновика, текущая ACL и блокировка отзыва подтверждены\n";
+
     // Tasks: отзыв полномочий после выдачи UID и повторная проверка живого объекта.
     require_once $root . '/modules/tasks/TasksCalendarLinkProvider.php';
     $taskSearch = new Modules\Tasks\TasksCalendarLinkProvider($indexDb);
@@ -1009,18 +1590,187 @@ try {
                 'title' => 'Проверка ACL задачи', 'description' => 'Закрытое описание',
             ]);
         }
+        $nextTaskUid = '00000000000040008000000000001353';
+        $archivedTaskUid = '00000000000040008000000000001354';
+        $deletedTaskUid = '00000000000040008000000000001355';
+        foreach ([
+            ['uid' => $nextTaskUid, 'title' => 'Следующая задача'],
+            ['uid' => $archivedTaskUid, 'title' => 'Проверка ACL архив', 'archived_at' => '2026-01-01 00:00:00'],
+            ['uid' => $deletedTaskUid, 'title' => 'Проверка ACL удаление', 'is_deleted' => 1],
+        ] as $taskData) {
+            Core\ORM::insertRow($indexDb, 'tasks', $taskData + [
+                'user_id' => $lifecycleOwner, 'description' => 'Закрытое описание',
+            ]);
+        }
+        $taskPage = $taskSearch->readSearchDraftPage($lifecycleOwner, 0, 1);
+        checkUpgrade(count($taskPage) === 1 && array_keys($taskPage[0]) === ['id', 'uid', 'title']
+            && $taskPage[0]['uid'] === $taskUid && $taskPage[0]['title'] === 'Проверка ACL задачи',
+            'Источник Tasks раскрыл лишние поля или нарушил порядок');
+        $taskAfter = (int) $taskPage[0]['id'];
+        $taskNext = $taskSearch->readSearchDraftPage($lifecycleOwner, $taskAfter, 1);
+        checkUpgrade(count($taskNext) === 1 && $taskNext[0]['uid'] === $nextTaskUid
+            && $taskSearch->readSearchDraftPage($lifecycleOwner, (int) $taskNext[0]['id']) === []
+            && $taskSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $taskAfter) === $taskPage
+            && $taskSearch->readSearchDraftPage($lifecycleOwner, $taskAfter, 50, $taskAfter) === [],
+            'Источник Tasks нарушил курсор, верхнюю границу или исключение архива/удаления');
+        checkUpgrade(array_column($taskSearch->readSearchDraftPage($lifecycleOther), 'uid') === [$otherTaskUid],
+            'Черновик Tasks смешал владельцев');
+        foreach ([[-1, 1, null], [0, 0, null], [0, 51, null], [2, 1, 1]] as $invalidPage) {
+            try {
+                $taskSearch->readSearchDraftPage($lifecycleOwner, ...$invalidPage);
+                checkUpgrade(false, 'Источник Tasks принял неверную границу');
+            } catch (InvalidArgumentException) {
+                // Проверяем границы до чтения БД.
+            }
+        }
+        $taskProjection = static fn (int $owner, int $gen): array => Core\ORM::fromTable(
+            $indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title', 'i.source_fingerprint')
+            ->where('i.owner_user_id', '=', $owner)->where('i.module_id', '=', 'tasks')
+            ->where('i.generation', '=', $gen)->orderBy('i.resource_uid', 'ASC')->rows();
+        $taskState = static fn (int $owner): ?array => Core\WorkspaceSearchDraftStorage::revisionRow(
+            $indexDb, $owner, 'tasks')->firstRow();
+        $calendar->advanceSearchRevision($indexDb, $lifecycleOwner);
+        Core\WorkspaceSearchDraftStorage::lockRevision($indexDb, $lifecycleOwner, 'notes');
+        $otherStates = static fn (): array => array_map(
+            fn (string $module): ?array => Core\WorkspaceSearchDraftStorage::revisionRow(
+                $indexDb, $lifecycleOwner, $module)->firstRow(), ['calendar', 'notes']);
+        $beforeTaskWrite = $otherStates();
+        $saved = $taskSearch->saveSearchDraftPage($lifecycleOwner, 31, 0, 1, $taskAfter);
+        $savedTaskState = $taskState($lifecycleOwner);
+        checkUpgrade($saved === ['written' => 1, 'unchanged' => 0, 'next' => $taskAfter]
+            && $taskSearch->saveSearchDraftPage($lifecycleOwner, 31, 0, 1, $taskAfter)
+                === ['written' => 0, 'unchanged' => 1, 'next' => $taskAfter]
+            && $taskState($lifecycleOwner) === $savedTaskState
+            && (int) $savedTaskState['revision'] === 1,
+            'Повтор сохранения Tasks изменил ревизию или курсор');
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOwner, 31, $taskAfter, 50)
+            === ['written' => 1, 'unchanged' => 0, 'next' => null],
+            'Следующая страница Tasks не сохранена');
+        $ownTasks = $taskProjection($lifecycleOwner, 31);
+        checkUpgrade($ownTasks === [
+            ['resource_uid' => $taskUid, 'title' => 'Проверка ACL задачи',
+                'source_fingerprint' => hash('sha256', $taskUid . ':Проверка ACL задачи', true)],
+            ['resource_uid' => $nextTaskUid, 'title' => 'Следующая задача',
+                'source_fingerprint' => hash('sha256', $nextTaskUid . ':Следующая задача', true)],
+        ], 'Черновик Tasks содержит лишние строки или неверный отпечаток');
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOther, 31)['written'] === 1
+            && array_column($taskProjection($lifecycleOther, 31), 'resource_uid') === [$otherTaskUid]
+            && $taskSearch->saveSearchDraftPage($lifecycleOwner, 32)['written'] === 2
+            && $taskProjection($lifecycleOwner, 31) === $ownTasks,
+            'Черновик Tasks смешал владельцев или поколения');
+        $longTaskTitle = str_repeat('Я', 255);
+        Core\ORM::fromTable($indexDb, 'tasks', 't')->where('t.user_id', '=', $lifecycleOwner)
+            ->where('t.uid', '=', $nextTaskUid)->updateMatchingRows(['title' => $longTaskTitle]);
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOwner, 31)
+            === ['written' => 1, 'unchanged' => 1, 'next' => null]
+            && $taskProjection($lifecycleOwner, 31)[1] === ['resource_uid' => $nextTaskUid,
+                'title' => $longTaskTitle, 'source_fingerprint' => hash('sha256', $nextTaskUid . ':' . $longTaskTitle, true)]
+            && $taskProjection($lifecycleOwner, 32) === $ownTasks
+            && (int) $taskState($lifecycleOwner)['revision'] === 4 && $otherStates() === $beforeTaskWrite,
+            'Сохранение Tasks усекло заголовок или затронуло чужое состояние');
+        foreach ([
+            ['published_generation' => 31, 'published_revision' => null],
+            ['published_generation' => null, 'published_revision' => 4],
+            ['published_generation' => 0, 'published_revision' => 4],
+            ['published_generation' => 31, 'published_revision' => 5],
+        ] as $invalidTaskPublication) {
+            try {
+                Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
+                    ->updateMatchingRows($invalidTaskPublication);
+                checkUpgrade(false, 'Схема допустила некорректный указатель Tasks');
+            } catch (PDOException) {
+                // Общий CHECK пары указателя и ревизии сохраняется.
+            }
+        }
+        checkUpgrade($taskState($lifecycleOwner)['published_generation'] === null
+            && $taskState($lifecycleOwner)['published_revision'] === null,
+            'Отказ публикации изменил указатель Tasks');
         $taskCandidates = $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50);
         checkUpgrade($taskCandidates === [$taskUid]
             && $taskSearch->resolveSearchResults($lifecycleOwner, [$taskUid, $otherTaskUid]) === [
                 $taskUid => ['uid' => $taskUid, 'title' => 'Проверка ACL задачи',
                     'href' => Core\RouteTemplate::normalize('/tasks') . '?task=' . $taskUid],
             ], 'Tasks не ограничил выдачу владельцем и разрешёнными метаданными');
+        // Обратный проход: 60 строк; курсор первой страницы тоже удаляется.
+        $physicalTaskUid = '00000000000040008000000000001356';
+        $alphaTaskUid = 'abcdefabcdefabcdefabcdefabcdefab';
+        foreach ([$physicalTaskUid, $alphaTaskUid] as $uid) {
+            Core\ORM::insertRow($indexDb, 'tasks', ['uid' => $uid, 'user_id' => $lifecycleOwner,
+                'title' => 'Задача для сверки', 'description' => 'Закрытое описание']);
+        }
+        $taskSource = static fn (string $uid): Core\ORM => Core\ORM::fromTable($indexDb, 'tasks', 't')
+            ->where('t.user_id', '=', $lifecycleOwner)->where('t.uid', '=', $uid);
+        $taskSource($archivedTaskUid)->updateMatchingRows(['archived_at' => null]);
+        $taskSource($deletedTaskUid)->updateMatchingRows(['is_deleted' => 0]);
+        checkUpgrade($taskSearch->saveSearchDraftPage($lifecycleOwner, 33)['written'] === 6,
+            'Не подготовлены шесть строк обратного прохода Tasks');
+        $taskSource($archivedTaskUid)->updateMatchingRows(['archived_at' => '2026-01-01 00:00:00']);
+        $taskSource($deletedTaskUid)->updateMatchingRows(['is_deleted' => 1]);
+        $taskSource($physicalTaskUid)->deleteMatchingRows();
+        $newTaskTitle = 'Актуальный заголовок после сверки';
+        $taskSource($nextTaskUid)->updateMatchingRows(['title' => $newTaskTitle]);
+        $orphanTask = static fn (int $i): string => sprintf('f%031x', $i);
+        $staleTaskUids = [$otherTaskUid, strtoupper($alphaTaskUid)];
+        for ($i = 1; $i <= 52; $i++) {
+            $staleTaskUids[] = $orphanTask($i);
+        }
+        foreach ($staleTaskUids as $uid) {
+            Core\ORM::insertRow($indexDb, 'workspace_search_metadata', [
+                'owner_user_id' => $lifecycleOwner, 'module_id' => 'tasks', 'generation' => 33,
+                'resource_uid' => $uid, 'title' => 'Устаревший заголовок',
+                'source_fingerprint' => str_repeat('0', 32),
+            ]);
+        }
+        $taskSourceSnapshot = static fn (): array => $indexDb->fetchAll(
+            'SELECT id,uid,user_id,title,description,is_deleted,archived_at FROM tasks WHERE user_id IN (:owner,:other) ORDER BY id',
+            [':owner' => $lifecycleOwner, ':other' => $lifecycleOther]);
+        $sourceBeforeSweep = $taskSourceSnapshot();
+        $ownerBeforeSweep = $taskProjection($lifecycleOwner, 31);
+        $otherBeforeTaskSweep = $taskProjection($lifecycleOther, 31);
+        $otherTaskState = $taskState($lifecycleOther);
+        $taskRevisionBeforeSweep = (int) $taskState($lifecycleOwner)['revision'];
+        $taskSweep = $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33);
+        checkUpgrade($taskSweep === ['written' => 1, 'removed' => 47, 'unchanged' => 2, 'next' => $orphanTask(42)]
+            && count($taskProjection($lifecycleOwner, 33)) === 13,
+            'Сверка Tasks нарушила размер страницы или потеряла курсор удалённого UID');
+        checkUpgrade($taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33, $taskSweep['next'])
+                === ['written' => 0, 'removed' => 10, 'unchanged' => 0, 'next' => null]
+            && $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33)
+                === ['written' => 0, 'removed' => 0, 'unchanged' => 3, 'next' => null]
+            && $taskProjection($lifecycleOwner, 33) === [
+                ['resource_uid' => $taskUid, 'title' => 'Проверка ACL задачи',
+                    'source_fingerprint' => hash('sha256', $taskUid . ':Проверка ACL задачи', true)],
+                ['resource_uid' => $nextTaskUid, 'title' => $newTaskTitle,
+                    'source_fingerprint' => hash('sha256', $nextTaskUid . ':' . $newTaskTitle, true)],
+                ['resource_uid' => $alphaTaskUid, 'title' => 'Задача для сверки',
+                    'source_fingerprint' => hash('sha256', $alphaTaskUid . ':Задача для сверки', true)],
+            ]
+            && (int) $taskState($lifecycleOwner)['revision'] === $taskRevisionBeforeSweep + 2
+            && $taskState($lifecycleOwner)['published_generation'] === null
+            && $taskState($lifecycleOwner)['published_revision'] === null
+            && $taskState($lifecycleOther) === $otherTaskState
+            && $taskProjection($lifecycleOwner, 31) === $ownerBeforeSweep
+            && $taskProjection($lifecycleOwner, 32) === $ownTasks
+            && $taskProjection($lifecycleOther, 31) === $otherBeforeTaskSweep
+            && $otherStates() === $beforeTaskWrite && $taskSourceSnapshot() === $sourceBeforeSweep,
+            'Обратный проход Tasks изменил источник, соседние поколения, права или ревизию при повторе');
+        foreach ([str_repeat('a', 129), 'не ASCII'] as $badTaskCursor) {
+            try {
+                $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33, $badTaskCursor);
+                checkUpgrade(false, 'Сверка Tasks приняла некорректный курсор');
+            } catch (InvalidArgumentException) {
+                // Проверяем ширину и кодировку ключа проекции.
+            }
+        }
         checkUpgrade(Core\ORM::fromTable($indexDb, 'user_roles', 'ur')
             ->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows() > 0,
             'Не выполнен отзыв ролей владельца задачи');
         foreach ([
             fn () => $taskSearch->resolveSearchResults($lifecycleOwner, $taskCandidates),
             fn () => $taskSearch->searchCandidateIds($lifecycleOwner, 'Проверка ACL', 50),
+            fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
+            fn () => $taskSearch->saveSearchDraftPage($lifecycleOwner, 31),
+            fn () => $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33),
         ] as $denied) {
             try {
                 $denied();
@@ -1037,6 +1787,382 @@ try {
     }
     checkUpgrade((new App\Services\PermissionService($indexDb))->hasPermission($lifecycleOwner, 'tasks.use'),
         'Тест Tasks не восстановил права после отката');
+
+    // Tasks: реальная синхронизация поисковой ревизии при версионных мутациях.
+    require_once $root . '/modules/tasks/services/TaskVersionMutationService.php';
+    $taskMutationUid = '00000000000040008000000000001357';
+    $taskRollbackUid = '00000000000040008000000000001358';
+    $taskRevisionTrigger = $prefix . 'tasks_revision_rollback_probe';
+    $taskRevisionTriggerCreated = false;
+    $taskMutationService = new App\Services\Tasks\TaskVersionMutationService($indexDb);
+
+    $indexDb->beginTransaction();
+    try {
+        Core\ORM::insertRow($indexDb, 'tasks', [
+            'uid' => $taskMutationUid, 'user_id' => $lifecycleOwner,
+            'title' => 'К07 исходная личная задача', 'description' => 'Исходное описание',
+        ]);
+        Core\ORM::insertRow($indexDb, 'tasks', [
+            'uid' => $taskRollbackUid, 'user_id' => $lifecycleOwner,
+            'title' => 'К07 задача для проверки отката', 'description' => 'Исходное описание',
+        ]);
+        $indexDb->endTransaction(true);
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+
+    try {
+        checkUpgrade($taskState($lifecycleOwner) === null, 'Для Tasks осталось состояние от предыдущего теста');
+        $renamed = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 1, 'task-search-title-0001', 'task.update',
+            ['title' => 'К07 переименованная личная задача']
+        );
+        $afterRename = $taskState($lifecycleOwner);
+        $renamedTask = $indexDb->fetchOne('SELECT title,version FROM tasks WHERE uid=:uid AND user_id=:owner',
+            [':uid' => $taskMutationUid, ':owner' => $lifecycleOwner]);
+        checkUpgrade(($renamed['success'] ?? false) === true && (int) ($renamed['version'] ?? 0) === 2
+            && (int) ($afterRename['revision'] ?? 0) === 1
+            && $renamedTask['title'] === 'К07 переименованная личная задача'
+            && (int) $renamedTask['version'] === 2
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [$taskMutationUid],
+            'Переименование личной задачи не увеличило поисковую ревизию ровно один раз');
+
+        $replayed = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 1, 'task-search-title-0001', 'task.update',
+            ['title' => 'К07 переименованная личная задача']
+        );
+        checkUpgrade(($replayed['replayed'] ?? false) === true
+            && $taskState($lifecycleOwner) === $afterRename
+            && (int) $indexDb->fetchValue('SELECT version FROM tasks WHERE uid=:uid',
+                [':uid' => $taskMutationUid]) === 2,
+            'Повтор версионной команды Tasks повторно увеличил поисковую ревизию');
+
+        $conflict = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 1, 'task-search-conflict-0001', 'task.update',
+            ['title' => 'К07 конфликтующее название']
+        );
+        checkUpgrade(($conflict['success'] ?? true) === false
+            && ($conflict['error'] ?? '') === 'version_conflict'
+            && $taskState($lifecycleOwner) === $afterRename
+            && $indexDb->fetchValue('SELECT title FROM tasks WHERE uid=:uid', [':uid' => $taskMutationUid])
+                === 'К07 переименованная личная задача',
+            'Конфликт версии Tasks изменил источник или поисковую ревизию');
+
+        $description = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 2, 'task-search-description-0001', 'task.update',
+            ['description' => 'Обновлено только описание']
+        );
+        checkUpgrade(($description['success'] ?? false) === true
+            && (int) ($description['version'] ?? 0) === 3
+            && $taskState($lifecycleOwner) === $afterRename,
+            'Изменение непоискового поля Tasks увеличило поисковую ревизию');
+
+        $archived = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 3, 'task-search-archive-0001', 'task.archive',
+            ['archived_at' => '2026-12-17 00:00:00']
+        );
+        $afterArchive = $taskState($lifecycleOwner);
+        checkUpgrade(($archived['success'] ?? false) === true
+            && (int) ($archived['version'] ?? 0) === 4
+            && (int) ($afterArchive['revision'] ?? 0) === 2
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [],
+            'Архивирование личной задачи не исключило её из поиска с одной ревизией');
+
+        $restored = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 4, 'task-search-restore-0001', 'task.restore',
+            ['archived_at' => null]
+        );
+        $afterRestore = $taskState($lifecycleOwner);
+        checkUpgrade(($restored['success'] ?? false) === true
+            && (int) ($restored['version'] ?? 0) === 5
+            && (int) ($afterRestore['revision'] ?? 0) === 3
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [$taskMutationUid],
+            'Восстановление личной задачи не вернуло её в поиск с одной ревизией');
+
+        $deleted = $taskMutationService->mutateOwned(
+            $lifecycleOwner, $taskMutationUid, 5, 'task-search-delete-0001', 'task.delete',
+            ['is_deleted' => 1, 'deleted_at' => '2026-12-17 00:00:01']
+        );
+        $beforeRollback = $taskState($lifecycleOwner);
+        checkUpgrade(($deleted['success'] ?? false) === true
+            && (int) ($deleted['version'] ?? 0) === 6
+            && (int) ($beforeRollback['revision'] ?? 0) === 4
+            && $taskSearch->searchCandidateIds($lifecycleOwner, 'К07 переименованная', 50) === [],
+            'Мягкое удаление личной задачи не исключило её из поиска с одной ревизией');
+
+        $raw->query('CREATE TRIGGER ' . chr(96) . $taskRevisionTrigger . chr(96)
+            . ' BEFORE UPDATE ON ' . chr(96) . $prefix . 'workspace_search_generation_state' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='tasks revision rollback probe'");
+        $taskRevisionTriggerCreated = true;
+        try {
+            $taskMutationService->mutateOwned(
+                $lifecycleOwner, $taskRollbackUid, 1, 'task-search-rollback-0001', 'task.update',
+                ['title' => 'К07 название, которое не должно сохраниться']
+            );
+            checkUpgrade(false, 'Отказ обновления ревизии не прервал изменение личной задачи');
+        } catch (PDOException $error) {
+            checkUpgrade((string) ($error->errorInfo[0] ?? $error->getCode()) === '45000',
+                'Ожидался контролируемый отказ обновления ревизии Tasks');
+        } finally {
+            $raw->query('DROP TRIGGER ' . chr(96) . $taskRevisionTrigger . chr(96));
+            $taskRevisionTriggerCreated = false;
+        }
+        $rollbackTask = $indexDb->fetchOne('SELECT title,version FROM tasks WHERE uid=:uid AND user_id=:owner',
+            [':uid' => $taskRollbackUid, ':owner' => $lifecycleOwner]);
+        $rollbackReceipt = (int) $indexDb->fetchValue(
+            'SELECT COUNT(*) FROM mutation_commands WHERE actor_key=:actor AND command_id=:command',
+            [':actor' => 'user:' . $lifecycleOwner, ':command' => 'task-search-rollback-0001']
+        );
+        checkUpgrade($rollbackTask['title'] === 'К07 задача для проверки отката'
+            && (int) $rollbackTask['version'] === 1
+            && $taskState($lifecycleOwner) === $beforeRollback
+            && $rollbackReceipt === 0 && !$indexDb->inTransaction(),
+            'Отказ ревизии Tasks не откатил источник, версию и квитанцию одной транзакцией');
+    } finally {
+        if ($taskRevisionTriggerCreated) {
+            $raw->query('DROP TRIGGER ' . chr(96) . $taskRevisionTrigger . chr(96));
+        }
+        if ($indexDb->inTransaction()) {
+            $indexDb->endTransaction(false);
+        }
+        $indexDb->execute('DELETE FROM mutation_commands WHERE actor_key=:actor AND command_id LIKE :command_prefix',
+            [':actor' => 'user:' . $lifecycleOwner, ':command_prefix' => 'task-search-%']);
+        $indexDb->execute('DELETE FROM tasks WHERE uid IN (:uid,:rollback_uid)',
+            [':uid' => $taskMutationUid, ':rollback_uid' => $taskRollbackUid]);
+        $indexDb->execute('DELETE FROM workspace_search_generation_state WHERE owner_user_id=:owner AND module_id=:module',
+            [':owner' => $lifecycleOwner, ':module' => 'tasks']);
+    }
+    echo "Tasks: версионные изменения источника, ревизии, повторы, конфликты и откат подтверждены\n";
+
+    // Повторно используем отдельное соединение с коротким таймаутом блокировки.
+    $taskGrant = $noteAclDb->fetchOne('SELECT rp.role_id,rp.permission_id,rp.granted_at
+        FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
+        JOIN permissions p ON p.id=rp.permission_id WHERE ur.user_id=:owner AND p.code=:code',
+        [':owner' => $lifecycleOwner, ':code' => 'tasks.use']);
+    checkUpgrade($taskGrant !== null, 'Нет исходной выдачи Tasks');
+    $taskGrantParams = [':role' => $taskGrant['role_id'], ':permission' => $taskGrant['permission_id']];
+    $revokeTaskGrant = static fn () => $noteAclDb->execute(
+        'DELETE FROM role_permissions WHERE role_id=:role AND permission_id=:permission', $taskGrantParams);
+    $taskPermissions = new App\Services\PermissionService($indexDb);
+    $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $indexDb->beginTransaction();
+    $taskRevoked = false;
+    try {
+        checkUpgrade($taskPermissions->hasPermission($lifecycleOwner, 'tasks.use'), 'Нет исходного права Tasks');
+        $taskRevoked = $revokeTaskGrant() === 1;
+        checkUpgrade($taskRevoked && $taskPermissions->hasPermission($lifecycleOwner, 'tasks.use'),
+            'Не воспроизведён прежний снимок Tasks');
+        foreach ([
+            fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
+            fn () => $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33),
+        ] as $operation) {
+            try {
+                $operation();
+                checkUpgrade(false, 'Черновик Tasks использовал право из прежнего снимка');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ черновика Tasks');
+            }
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+        if ($taskRevoked) {
+            $noteAclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+                VALUES (:role,:permission,:granted_at)', $taskGrantParams + [':granted_at' => $taskGrant['granted_at']]);
+        }
+    }
+    $indexDb->beginTransaction();
+    try {
+        checkUpgrade($taskSearch->readSearchDraftPage($lifecycleOwner) === []
+            && $taskState($lifecycleOwner) === null && $taskState($lifecycleOther) === null
+            && $taskProjection($lifecycleOwner, 31) === [] && $taskProjection($lifecycleOther, 31) === []
+            && $taskProjection($lifecycleOwner, 32) === [] && $taskProjection($lifecycleOwner, 33) === [],
+            'Откат оставил тестовые задачи или черновик');
+        $noteAclDb->beginTransaction();
+        try {
+            $revokeTaskGrant();
+            checkUpgrade(false, 'Отзыв права Tasks обошёл блокировку источника');
+        } catch (PDOException $error) {
+            checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205, 'Ожидался таймаут блокировки Tasks');
+        } finally {
+            $noteAclDb->endTransaction(false);
+        }
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    foreach ([
+        fn () => $taskSearch->readSearchDraftPage($lifecycleOwner),
+        fn () => $taskSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 33),
+    ] as $operation) {
+        try {
+            $operation();
+            checkUpgrade(false, 'Черновик Tasks допустил чтение без транзакции');
+        } catch (LogicException $error) {
+            checkUpgrade(!$indexDb->inTransaction(), 'Отказ черновика Tasks оставил транзакцию');
+        }
+    }
+    echo "Tasks: источник черновика, текущая ACL и блокировка отзыва подтверждены\n";
+    echo "Tasks: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
+    echo "Tasks: обратный проход, удаление, курсор и повтор подтверждены\n";
+
+    // Tasks: изолированный индексный поиск, безопасные границы и прямой резервный путь.
+    $taskIndexDirect = new Modules\Tasks\TasksCalendarLinkProvider($indexDb);
+    $taskIndexEnabled = new Modules\Tasks\TasksCalendarLinkProvider($indexDb, usePublishedSearchIndex: true);
+    $taskIndexProbe = new ReflectionMethod(Modules\Tasks\TasksCalendarLinkProvider::class, 'indexedSearchCandidates');
+    $taskIndexGeneration = 41;
+    $taskIndexUids = [];
+    $taskIndexWideUids = [];
+    $indexDb->beginTransaction();
+    try {
+        for ($i = 1; $i <= 501; $i++) {
+            $uid = sprintf('c%031x', $i);
+            $title = $i <= 2
+                ? sprintf('Широкий запрос %02d · Узкий индекс %%_', $i) . ($i === 1 ? ' · Редкий маркер Tasks' : '')
+                : ($i <= 51 ? sprintf('Широкий запрос %02d', $i) : sprintf('Контрольная задача %03d', $i));
+            Core\ORM::insertRow($indexDb, 'tasks', [
+                'uid' => $uid, 'user_id' => $lifecycleOwner, 'title' => $title,
+                'description' => 'Не индексировать описание',
+            ]);
+            $taskIndexUids[] = $uid;
+            if ($i <= 51) $taskIndexWideUids[] = $uid;
+        }
+        $after = 0;
+        do {
+            $page = $taskIndexDirect->saveSearchDraftPage($lifecycleOwner, $taskIndexGeneration, $after);
+            $after = $page['next'] ?? null;
+        } while ($after !== null);
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    $taskIndexVerification = $taskIndexDirect->verifySearchMetadataDraftSnapshotWithRevision(
+        $lifecycleOwner, $taskIndexGeneration
+    );
+    checkUpgrade($taskIndexVerification['status'] === 'matched' && $taskIndexVerification['revision'] !== null,
+        'Изолированный черновик Tasks не прошёл полную сверку');
+    checkUpgrade($taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, 'Узкий индекс', 50) === null
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Узкий индекс', 50)
+            === $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Узкий индекс', 50),
+        'Неопубликованный индекс Tasks использован вместо прямого поиска');
+    $indexDb->beginTransaction();
+    try {
+        Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'tasks', true);
+        checkUpgrade(Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
+            ->updateMatchingRows([
+                'published_generation' => $taskIndexGeneration,
+                'published_revision' => $taskIndexVerification['revision'],
+            ]) === 1, 'Не установлен изолированный указатель Tasks');
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    foreach (['Узкий индекс', 'узкий индекс', '%_', '%', '_', 'несуществующий маркер'] as $term) {
+        foreach ([1, 50] as $limit) {
+            $expected = $taskIndexDirect->searchCandidateIds($lifecycleOwner, $term, $limit);
+            $indexedRows = $taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, $term, $limit);
+            checkUpgrade(is_array($indexedRows) && array_column($indexedRows, 'uid') === $expected
+                && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
+                && $taskIndexEnabled->resolveSearchResults($lifecycleOwner, $expected)
+                    === $taskIndexDirect->resolveSearchResults($lifecycleOwner, $expected)
+                && !$indexDb->inTransaction(),
+                'Индекс Tasks расходится с прямым поиском: ' . $term . '/' . $limit);
+        }
+    }
+    checkUpgrade($taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Узкий индекс', 50)
+        === [$taskIndexUids[1], $taskIndexUids[0]],
+        'Индекс Tasks нарушил точный порядок id DESC');
+    $wideExpected = $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50);
+    checkUpgrade($taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, 'Широкий запрос', 50) === null
+        && count($wideExpected) === 50
+        && $wideExpected === array_slice(array_reverse($taskIndexWideUids), 0, 50)
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50) === $wideExpected
+        && $taskIndexEnabled->resolveSearchResults($lifecycleOwner, $wideExpected)
+            === $taskIndexDirect->resolveSearchResults($lifecycleOwner, $wideExpected),
+        'Широкий индекс Tasks не перешёл на полный прямой поиск');
+    $literalTaskUids = $taskIndexDirect->searchCandidateIds($lifecycleOwner, '%_', 50);
+    $rareTaskUids = $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Редкий маркер Tasks', 50);
+    $missingTaskUids = $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'несуществующий маркер', 50);
+    checkUpgrade(count($literalTaskUids) === 2 && $rareTaskUids === [$taskIndexUids[0]] && $missingTaskUids === [],
+        'Фикстура профиля Tasks не содержит буквальный, редкий и отсутствующий сценарии');
+    $tasksProfile = profileWorkspaceSearch($pdo, $indexDb, $lifecycleOwner, $taskIndexDirect, $taskIndexEnabled,
+        fn (string $term, int $limit): ?array => $taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, $term, $limit),
+        ['wide' => 'Широкий запрос', 'literal' => '%_', 'rare' => 'Редкий маркер Tasks',
+            'miss' => 'несуществующий маркер'],
+        ['wide']);
+    echo 'TASKS_SEARCH_PROFILE ' . json_encode([
+        'schema' => 1, 'db' => $pdo->getAttribute(PDO::ATTR_SERVER_VERSION),
+        'php' => PHP_VERSION, 'prefix' => $prefix, 'composition' => getenv('UPGRADE_COMPOSITION'),
+        'active_tasks' => 501, 'warmups_per_mode' => 4,
+        'scope' => 'provider_candidates_and_resolution_without_http',
+        'results' => $tasksProfile,
+    ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+    $publishedTaskState = $taskState($lifecycleOwner);
+    $publishedTaskProjection = $taskProjection($lifecycleOwner, $taskIndexGeneration);
+    $staleTaskUid = $taskIndexUids[500];
+    $indexDb->beginTransaction();
+    try {
+        Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'tasks', true);
+        checkUpgrade(Core\ORM::fromTable($indexDb, 'tasks', 't')->where('t.user_id', '=', $lifecycleOwner)
+            ->where('t.uid', '=', $staleTaskUid)->updateMatchingRows(['title' => 'Уникальный после публикации']) === 1,
+            'Не изменён источник для проверки устаревшего указателя Tasks');
+        Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOwner, 'tasks');
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    $staleTaskState = $taskState($lifecycleOwner);
+    checkUpgrade((int) $staleTaskState['revision'] === (int) $publishedTaskState['revision'] + 1
+        && $staleTaskState['published_generation'] === $publishedTaskState['published_generation']
+        && $staleTaskState['published_revision'] === $publishedTaskState['published_revision']
+        && $taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, 'Широкий запрос', 50) === null
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50)
+            === $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50)
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Уникальный после публикации', 50) === [$staleTaskUid]
+        && $taskIndexEnabled->resolveSearchResults($lifecycleOwner, [$staleTaskUid]) ===
+            $taskIndexDirect->resolveSearchResults($lifecycleOwner, [$staleTaskUid])
+        && $taskProjection($lifecycleOwner, $taskIndexGeneration) === $publishedTaskProjection,
+        'Устаревший индекс Tasks не вернул прямую актуальную выдачу');
+    $taskIndexRevoked = $revokeTaskGrant() === 1;
+    checkUpgrade($taskIndexRevoked, 'Не удалось отозвать tasks.use для проверки индексной ACL');
+    try {
+        foreach ([
+            fn () => $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50),
+            fn () => $taskIndexEnabled->resolveSearchResults($lifecycleOwner, [$staleTaskUid]),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Индекс Tasks обошёл отзыв доступа');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ индексного поиска Tasks');
+            }
+        }
+    } finally {
+        $noteAclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+            VALUES (:role,:permission,:granted_at)', $taskGrantParams + [':granted_at' => $taskGrant['granted_at']]);
+    }
+    $indexDb->beginTransaction();
+    try {
+        $deletedTasks = Core\ORM::fromTable($indexDb, 'tasks', 't')->where('t.user_id', '=', $lifecycleOwner)
+            ->whereGroup(static function (Core\ORM $uids) use ($taskIndexUids): void {
+                foreach ($taskIndexUids as $uid) $uids->whereOR('t.uid', '=', $uid);
+            })->deleteMatchingRows();
+        $deletedMetadata = Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i')
+            ->where('i.owner_user_id', '=', $lifecycleOwner)->where('i.module_id', '=', 'tasks')
+            ->where('i.generation', '=', $taskIndexGeneration)->deleteMatchingRows();
+        $deletedState = Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
+            ->deleteMatchingRows();
+        checkUpgrade($deletedTasks === count($taskIndexUids) && $deletedMetadata === count($taskIndexUids) && $deletedState === 1,
+            'Не удалены тестовые данные индексного поиска Tasks');
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    checkUpgrade($taskState($lifecycleOwner) === null && $taskProjection($lifecycleOwner, $taskIndexGeneration) === [],
+        'Изолированный тест оставил состояние или метаданные Tasks');
+    echo "Tasks: изолированный индексный поиск, порядок, широкий запрос, устаревание и ACL подтверждены\n";
 
     // Files: недоступный предок должен скрыть даже сохранившуюся активную запись файла.
     require_once $root . '/modules/files/services/FileShareService.php';
@@ -1095,7 +2221,8 @@ try {
         'starts_at' => '2026-12-01T10:00', 'timezone' => 'UTC', 'all_day' => false, 'reminder_offsets' => []];
     $draft = static fn (int $owner, int $gen): array =>
         Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title')
-            ->where('i.owner_user_id', '=', $owner)->where('i.generation', '=', $gen)->rows();
+            ->where('i.owner_user_id', '=', $owner)->where('i.module_id', '=', 'calendar')
+            ->where('i.generation', '=', $gen)->orderBy('i.resource_uid', 'ASC')->rows();
     $readRevision = static fn (int $owner): ?array =>
         Core\ORM::fromTable($indexDb, 'workspace_search_generation_state', 's',
             's.revision', 's.published_generation', 's.published_revision')
@@ -1472,90 +2599,16 @@ try {
             && $indexedSearch->searchCandidateIds($lifecycleOther, 'заголовок', 50) === [$protectedUid]
             && $indexedSearch->searchCandidateIds($lifecycleOwner, 'заголовок', 50) === [],
             'Индекс раскрыл чужих кандидатов');
-        // Измеряем штатные две фазы поставщика, а не упрощённый SQL.
-        // SHOW STATUS выполняется вне таймера и не увеличивает Com_select.
-        $selectCount = static function () use ($pdo): int {
-            $stmt = $pdo->query("SHOW SESSION STATUS LIKE 'Com_select'");
-            $value = $stmt->fetchColumn(1);
-            $stmt->closeCursor();
-            checkUpgrade(is_numeric($value), 'Не доступен счётчик SELECT соединения');
-            return (int) $value;
-        };
-        $percentile = static function (array $samples, float $p): float {
-            sort($samples, SORT_NUMERIC);
-            return round($samples[(int) ceil(count($samples) * $p) - 1], 3);
-        };
-        $profileSearch = static function ($provider, string $query, int $limit) use ($lifecycleOwner): array {
-            $ids = $provider->searchCandidateIds($lifecycleOwner, $query, $limit);
-            $resolved = $ids === [] ? [] : $provider->resolveSearchResults($lifecycleOwner, $ids);
-            $ordered = [];
-            foreach ($ids as $id) {
-                checkUpgrade(isset($resolved[$id]), 'Кандидат потерян при разрешении');
-                $ordered[] = $resolved[$id];
-            }
-            return $ordered;
-        };
-        $profileResults = [];
-        foreach (['wide' => 'Город', 'literal' => '%_', 'rare' => 'редкий', 'miss' => 'несуществующий маркер'] as $case => $term) {
-            foreach ([1, 50] as $limit) {
-                $reference = $profileSearch($directSearch, $term, $limit);
-                $freshRows = $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit);
-                $fallback = in_array($case, ['wide', 'literal'], true);
-                checkUpgrade($fallback ? $freshRows === null
-                    : is_array($freshRows) && array_column($freshRows, 'uid') === array_column($reference, 'uid'),
-                    'Профиль не подтвердил ожидаемый путь поиска');
-                checkUpgrade(count(array_unique(array_column($reference, 'uid'))) === count($reference),
-                    'Дубли в контрольной выдаче');
-                $samples = ['direct' => [], 'indexed' => []];
-                $sql = $orm = $samples;
-                $providers = ['direct' => $directSearch, 'indexed' => $indexedSearch];
-                for ($sample = -4; $sample < 30; $sample++) {
-                    $order = $sample % 2 === 0 ? ['direct', 'indexed'] : ['indexed', 'direct'];
-                    foreach ($order as $mode) {
-                        $beforeSelect = $selectCount();
-                        $beforeOrm = Core\ORM::getQueryStats();
-                        $started = hrtime(true);
-                        $actual = $profileSearch($providers[$mode], $term, $limit);
-                        $elapsed = (hrtime(true) - $started) / 1e6;
-                        $ormDelta = Core\ORM::getQueryStats() - $beforeOrm;
-                        $selectDelta = $selectCount() - $beforeSelect;
-                        checkUpgrade($actual === $reference && !$indexDb->inTransaction(),
-                            'Расхождение результатов или незакрытая транзакция в профиле');
-                        if ($sample < 0) continue;
-                        $samples[$mode][] = $elapsed;
-                        $sql[$mode][] = $selectDelta;
-                        $orm[$mode][] = $ormDelta;
-                    }
-                }
-                $row = ['case' => $case, 'limit' => $limit, 'results' => count($reference), 'samples' => 30,
-                    'indexed_path' => $fallback ? 'direct_fallback' : 'bounded_index'];
-                foreach (['direct', 'indexed'] as $mode) {
-                    checkUpgrade(min($sql[$mode]) === max($sql[$mode]) && min($orm[$mode]) === max($orm[$mode]),
-                        'Нестабильное число SQL/ORM обращений в неизменном наборе');
-                    $row[$mode] = ['p50_ms' => $percentile($samples[$mode], 0.50),
-                        'p95_ms' => $percentile($samples[$mode], 0.95),
-                        'selects' => max($sql[$mode]), 'orm_queries' => max($orm[$mode])];
-                }
-                // Шум общего CI не должен ломать функциональный тест. Порог оценки —
-                // одновременно +25% и +1 мс; не разрешает включение индекса автоматически.
-                $row['regression'] = $row['indexed']['p95_ms'] > max(
-                    $row['direct']['p95_ms'] * 1.25, $row['direct']['p95_ms'] + 1.0);
-                $profileResults[$case][$limit] = $row;
-            }
-        }
-        foreach ($profileResults as $case => $limits) {
-            foreach (['direct', 'indexed'] as $mode) {
-                checkUpgrade($limits[1][$mode]['selects'] === $limits[50][$mode]['selects']
-                    && $limits[1][$mode]['orm_queries'] === $limits[50][$mode]['orm_queries'],
-                    'Рост числа запросов при увеличении LIMIT: ' . $case . '/' . $mode);
-            }
-        }
+        $profileResults = profileWorkspaceSearch($pdo, $indexDb, $lifecycleOwner, $directSearch, $indexedSearch,
+            fn (string $term, int $limit): ?array => $readIndexed->invoke($indexedSearch, $indexDb, $lifecycleOwner, $term, $limit),
+            ['wide' => 'Город', 'literal' => '%_', 'rare' => 'редкий', 'miss' => 'несуществующий маркер'],
+            ['wide', 'literal']);
         echo 'CALENDAR_SEARCH_PROFILE ' . json_encode([
             'schema' => 1, 'db' => $pdo->getAttribute(PDO::ATTR_SERVER_VERSION),
             'php' => PHP_VERSION, 'prefix' => $prefix, 'composition' => getenv('UPGRADE_COMPOSITION'),
             'active_events' => $largeCount, 'warmups_per_mode' => 4,
             'scope' => 'provider_candidates_and_resolution_without_http',
-            'results' => array_merge(...array_map('array_values', array_values($profileResults))),
+            'results' => $profileResults,
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . PHP_EOL;
 
         $resolved = $indexedSearch->resolveSearchResults($lifecycleOther, [$lastUid, $protectedUid]);
@@ -1667,6 +2720,8 @@ try {
     $cliOwner = $makeOwner('3');
     $cliStorage = $storage . '/calendar-publish-cli';
     $cliDraftEnv = getenv($draftEnv);
+    $notesLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='notes'");
+    $tasksLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='tasks'");
     try {
         checkUpgrade(mkdir($cliStorage, 0700), 'Не удалось создать хранилище тестового CLI');
         putenv($draftEnv);
@@ -1688,11 +2743,12 @@ namespace {
     require $argv[0];
 }
 PHPCLI;
-        $calendarCli = static function (string $action, int $gen, bool $yes = true, bool $licensed = true)
+        $calendarCli = static function (string $action, int $gen, bool $yes = true, bool $licensed = true, bool $restart = false)
             use ($root, $cliStorage, $cliOwner, $bootstrap): array {
             $command = [PHP_BINARY, '-r', $bootstrap, $root . '/bin/control.php', 'search', $action,
                 '--owner=' . $cliOwner, '--generation=' . $gen, '--json'];
             if ($yes) $command[] = '--yes';
+            if ($restart) $command[] = '--restart';
             $env = array_replace(getenv(), ['PRIVATE_STORAGE_PATH' => $cliStorage,
                 'UPDATE_STATE_PATH' => $cliStorage, 'CALENDAR_CLI_TEST_LICENSE' => $licensed ? 'allowed' : 'denied']);
             $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root, $env);
@@ -1739,20 +2795,457 @@ PHPCLI;
             && (int) $cliPublished['published_revision'] === (int) $beforeCliPublish['revision']
             && $draft($cliOwner, 101) === [['resource_uid' => $cliUid, 'title' => $payload['title']]],
             'CLI не сохранил атомарный указатель на проверенную проекцию');
+        $cancelled = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Отменяемое событие CLI']));
+        $deleted = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Удаляемое событие CLI']));
         $completeDraft(102);
         $events->updateForUser($cliOwner, $cliUid, array_replace($payload, ['title' => 'Изменено после сверки CLI']));
+        $events->cancelForUser($cliOwner, $cancelled['uid']);
+        // Имитируем физическое удаление источника с действующим барьером писателей.
+        $indexDb->beginTransaction();
+        try {
+            $calendar->advanceSearchRevision($indexDb, $cliOwner);
+            Core\ORM::fromTable($indexDb, 'calendar_events', 'e', 'e.uid')
+                ->where('e.owner_user_id', '=', $cliOwner)->where('e.uid', '=', $deleted['uid'])->deleteMatchingRows();
+            $indexDb->endTransaction(true);
+        } catch (Throwable $e) {
+            $indexDb->endTransaction(false);
+            throw $e;
+        }
         $cliStale = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'different']
             && $readRevision($cliOwner) === $cliStale, 'CLI доверился старой сверке или изменил указатель при отказе');
+        // Повторная сверка не исправляет устаревший черновик. Явный перезапуск
+        // заново фиксирует диапазон и использует существующие seed/sweep.
+        $oldPublishedRows = $draft($cliOwner, 101);
+        checkUpgrade($calendarCli('calendar-draft', 101, true, true, true) === [1, 'fail']
+            && $calendarCli('calendar-publish', 102, true, true, true) === [1, 'fail']
+            && $readRevision($cliOwner) === $cliStale
+            && $draft($cliOwner, 101) === $oldPublishedRows,
+            'Перезапуск изменил опубликованное поколение или допущен при публикации');
+        $extra = $events->createForUser($cliOwner, array_replace($payload, ['title' => 'Новое событие после сверки']));
+        $beforeRestart = $readRevision($cliOwner);
+        $oldDraftRows = $draft($cliOwner, 102);
+        $oldDraftTitles = array_column($oldDraftRows, 'title', 'resource_uid');
+        checkUpgrade(count($oldDraftTitles) === 3
+            && isset($oldDraftTitles[$cancelled['uid']], $oldDraftTitles[$deleted['uid']])
+            && !isset($oldDraftTitles[$extra['uid']]), 'Не подготовлены устаревшие строки для повторного прохода');
+        checkUpgrade($calendarCli('calendar-draft', 102) === [4, 'different']
+            && $calendarCli('calendar-draft', 102, true, false, true) === [1, 'fail']
+            && $calendarCli('calendar-draft', 102, true, true, true) === [0, 'continue']
+            && $readRevision($cliOwner) === $beforeRestart
+            && $draft($cliOwner, 102) === $oldDraftRows,
+            'Явный перезапуск не должен сразу менять строки или указатель');
+        checkUpgrade($calendarCli('calendar-publish', 102) === [4, 'not_ready'],
+            'Перезапуск не сбросил контрольную точку сверки');
+        $completeDraft(102);
+        $rebuilt = array_column($draft($cliOwner, 102), 'title', 'resource_uid');
+        checkUpgrade(count($rebuilt) === 2
+            && ($rebuilt[$cliUid] ?? null) === 'Изменено после сверки CLI'
+            && ($rebuilt[$extra['uid']] ?? null) === 'Новое событие после сверки'
+            && !isset($rebuilt[$cancelled['uid']]) && !isset($rebuilt[$deleted['uid']])
+            && $draft($cliOwner, 101) === $oldPublishedRows
+            && $calendarCli('calendar-publish', 102) === [0, 'published'],
+            'Повторный проход не восстановил актуальный черновик после создания, изменения, отмены и удаления');
+        $rebuiltState = $readRevision($cliOwner);
+        checkUpgrade($calendarCli('calendar-publish', 102) === [0, 'unchanged']
+            && $readRevision($cliOwner) === $rebuiltState
+            && array_column($draft($cliOwner, 102), 'title', 'resource_uid') === $rebuilt
+            && $draft($cliOwner, 101) === $oldPublishedRows,
+            'Повтор публикации восстановленного поколения изменил состояние или строки');
+        echo "Calendar: CLI повторное перестроение после создания, изменения, отмены и удаления подтверждено\n";
         $completeDraft(103);
+        // Тот же оператор, поколение и хранилище, но отдельные Notes и Calendar.
+        if ($notesLifecycle === null) {
+            $manifest = Core\ModuleManifest::fromFile($root . '/modules/notes/module.json', 'notes');
+            $indexDb->execute("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+                VALUES ('notes',:version,:hash,'enabled','enabled')",
+                [':version' => $manifest->version(), ':hash' => $manifest->integrityHash()]);
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='notes'");
+        }
+        $notesGen = 102;
+        $firstNote = 'notes-cli-first-13';
+        $removedNote = 'notes-cli-removed-13';
+        $newNote = 'notes-cli-new-13';
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'notes', true);
+            foreach ([$firstNote => 'Первая', $removedNote => 'Удаляемая'] as $uid => $title) {
+                Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $cliOwner, 'notename' => $title]);
+            }
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $noteBefore = $noteState($cliOwner);
+        $calendarBefore = $readRevision($cliOwner);
+        $calendarRows = $draft($cliOwner, $notesGen);
+        $notesCli = static fn (bool $restart = false, bool $licensed = true): array =>
+            $calendarCli('notes-draft', $notesGen, true, $licensed, $restart);
+        $completeNotes = static function () use ($notesCli): void {
+            for ($step = 0; $step < 12; $step++) {
+                $result = $notesCli();
+                if ($result === [0, 'matched']) return;
+                checkUpgrade($result === [0, 'continue'], 'Не удалось продвинуть черновик CLI Notes');
+            }
+            checkUpgrade(false, 'Черновик CLI Notes не завершился в тестовом окне');
+        };
+        checkUpgrade($notesCli(false, false) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen, false) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen, true, false) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen, true, true, true) === [1, 'fail']
+            && $calendarCli('notes-publish', $notesGen) === [4, 'not_ready']
+            && $noteState($cliOwner) === $noteBefore, 'CLI Notes обошёл лицензию, подтверждение или готовность');
+        checkUpgrade($notesCli() === [0, 'continue'], 'CLI Notes не инициализировал черновик');
+        $checkpoints = glob($cliStorage . '/notes-draft-*.json');
+        checkUpgrade(is_array($checkpoints) && count($checkpoints) === 1, 'Нет отдельной контрольной точки Notes');
+        $checkpointPath = $checkpoints[0];
+        $initialCheckpoint = file_get_contents($checkpointPath);
+        checkUpgrade(is_string($initialCheckpoint), 'Не прочитана контрольная точка Notes');
+        checkUpgrade($notesCli() === [0, 'continue'], 'CLI Notes не записал страницу');
+        $committedRows = $noteProjection($cliOwner, $notesGen);
+        $committedState = $noteState($cliOwner);
+        checkUpgrade(count($committedRows) > 0 && (int) $committedState['revision'] > (int) $noteBefore['revision'],
+            'Страница Notes не зафиксирована');
+        // Имитируем потерю новой контрольной точки после коммита.
+        checkUpgrade(file_put_contents($checkpointPath, $initialCheckpoint) === strlen($initialCheckpoint), 'Не восстановлен курсор теста');
+        checkUpgrade($notesCli() === [0, 'continue'] && $noteProjection($cliOwner, $notesGen) === $committedRows
+            && $noteState($cliOwner) === $committedState, 'Повтор страницы создал дубли или увеличил ревизию');
+        $completeNotes();
+        $verifiedRows = $noteProjection($cliOwner, $notesGen);
+        $verifiedState = $noteState($cliOwner);
+        checkUpgrade(count($verifiedRows) === 2 && $notesCli() === [0, 'matched']
+            && $noteState($cliOwner) === $verifiedState, 'Повтор сверки Notes изменил состояние');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'notes', true);
+            $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'Изменена', ':uid' => $firstNote]);
+            $indexDb->execute('UPDATE notes SET is_deleted=1,deleted_at=CURRENT_TIMESTAMP WHERE uid=:uid', [':uid' => $removedNote]);
+            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $newNote, 'user_id' => $cliOwner, 'notename' => 'Новая']);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $changed = $noteState($cliOwner);
+        checkUpgrade($calendarCli('notes-publish', $notesGen) === [4, 'different']
+            && $noteState($cliOwner) === $changed && $notesCli() === [4, 'different'] && $notesCli(true) === [0, 'continue']
+            && $noteProjection($cliOwner, $notesGen) === $verifiedRows && $noteState($cliOwner) === $changed,
+            'Сверка пропустила изменение источника или перезапуск изменил строки');
+        $completeNotes();
+        $rebuiltNotes = array_column($noteProjection($cliOwner, $notesGen), 'title', 'resource_uid');
+        $notesState = $noteState($cliOwner);
+        checkUpgrade($rebuiltNotes === [$firstNote => 'Изменена', $newNote => 'Новая'],
+            'Перестроение Notes не восстановило источник');
+        checkUpgrade($notesState['published_generation'] === null && $notesState['published_revision'] === null
+            && $notesCli() === [0, 'matched'] && $noteState($cliOwner) === $notesState,
+            'Повтор сверки Notes изменил указатель или ревизию');
+        checkUpgrade($readRevision($cliOwner) === $calendarBefore && $draft($cliOwner, $notesGen) === $calendarRows,
+            'Перестроение Notes затронуло Calendar');
+        echo "Notes: CLI перестроение, потеря курсора, повтор и перезапуск подтверждены\n";
+        // Повторно проверяем снимок и барьер публикации на настоящей БД.
+        $notePublisher = new Modules\Notes\NotesCalendarLinkProvider($indexDb, $entitlements);
+        $entitlements->allowed = true;
+        $entitlements->before = static function () use ($revisionDb, $cliOwner): void {
+            $revisionDb->beginTransaction();
+            try {
+                Core\WorkspaceSearchDraftStorage::advanceRevision($revisionDb, $cliOwner, 'notes');
+                $revisionDb->endTransaction(true);
+            } finally {
+                $revisionDb->endTransaction(false);
+            }
+        };
+        checkUpgrade($notePublisher->publishSearchMetadataDraft($cliOwner, $notesGen) === 'stale'
+            && $noteState($cliOwner)['published_generation'] === null && !$indexDb->inTransaction(),
+            'Публикация Notes приняла изменившуюся ревизию');
+        $notesState = $noteState($cliOwner);
+        $entitlements->before = static function () use ($revisionDb, $cliOwner): void {
+            $revisionDb->execute("UPDATE users SET is_active=0, account_status='inactive' WHERE id=:id", [':id' => $cliOwner]);
+        };
+        try {
+            $notePublisher->publishSearchMetadataDraft($cliOwner, $notesGen);
+            checkUpgrade(false, 'Публикация Notes обошла деактивацию после снимка');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Неверный отказ публикации Notes');
+        } finally {
+            $indexDb->execute("UPDATE users SET is_active=1, account_status='active' WHERE id=:id", [':id' => $cliOwner]);
+        }
+        $raw->query('CREATE TRIGGER ' . chr(96) . $publicationTrigger . chr(96)
+            . ' BEFORE UPDATE ON ' . chr(96) . $prefix . 'workspace_search_generation_state' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes publication rollback probe'");
+        try {
+            try {
+                $notePublisher->publishSearchMetadataDraft($cliOwner, $notesGen);
+                checkUpgrade(false, 'Не получен отказ БД при публикации Notes');
+            } catch (PDOException $error) {
+                checkUpgrade((string) $error->getCode() === '45000', 'Не подтверждён контролируемый отказ Notes');
+            }
+            checkUpgrade($noteState($cliOwner) === $notesState && !$indexDb->inTransaction(),
+                'Отказ публикации Notes изменил состояние');
+        } finally {
+            $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
+        }
+        $liveBefore = $noteSearch->searchCandidateIds($cliOwner, 'Изменена', 50);
+        $rowsBeforePublish = $noteProjection($cliOwner, $notesGen);
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='notes'");
+        try {
+            checkUpgrade($calendarCli('notes-publish', $notesGen) === [1, 'fail']
+                && $noteState($cliOwner) === $notesState, 'CLI опубликовал отключённый Notes');
+        } finally {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='notes'");
+        }
+        checkUpgrade($calendarCli('notes-publish', $notesGen, true, false) === [1, 'fail']
+            && $noteState($cliOwner) === $notesState, 'CLI опубликовал Notes без лицензии');
+        checkUpgrade($calendarCli('notes-publish', $notesGen) === [0, 'published']
+            && $calendarCli('notes-publish', $notesGen) === [0, 'unchanged'], 'Публикация Notes или повтор не сработали');
+        $notesPublished = $noteState($cliOwner);
+        checkUpgrade((int) $notesPublished['published_generation'] === $notesGen
+            && (int) $notesPublished['published_revision'] === (int) $notesState['revision']
+            && $notesPublished['revision'] === $notesState['revision']
+            && $noteProjection($cliOwner, $notesGen) === $rowsBeforePublish
+            && $readRevision($cliOwner) === $calendarBefore && $draft($cliOwner, $notesGen) === $calendarRows
+            && $liveBefore === [$firstNote] && $noteSearch->searchCandidateIds($cliOwner, 'Изменена', 50) === $liveBefore,
+            'Публикация Notes изменила ревизию, строки, Calendar или штатный поиск');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'notes', true);
+            $indexDb->execute('UPDATE notes SET notename=:title WHERE uid=:uid', [':title' => 'После публикации', ':uid' => $firstNote]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'notes');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $notesState = $noteState($cliOwner);
+        checkUpgrade((int) $notesState['revision'] === (int) $notesPublished['revision'] + 1
+            && $notesState['published_revision'] === $notesPublished['published_revision']
+            && $calendarCli('notes-publish', $notesGen) === [4, 'different']
+            && $notesCli(true) === [1, 'fail'] && $noteState($cliOwner) === $notesState
+            && $noteProjection($cliOwner, $notesGen) === $rowsBeforePublish
+            && $noteSearch->searchCandidateIds($cliOwner, 'После публикации', 50) === [$firstNote]
+            && $noteSearch->searchCandidateIds($cliOwner, 'Изменена', 50) === [],
+            'Устаревшее опубликованное поколение Notes изменено или повлияло на прямой поиск');
+        echo "Notes: операторская публикация, повтор, откат и устаревание подтверждены\n";
+        // Tasks: отдельный непубличный проход в том же операторском хранилище.
+        if ($tasksLifecycle === null) {
+            $manifest = Core\ModuleManifest::fromFile($root . '/modules/tasks/module.json', 'tasks');
+            $indexDb->execute("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+                VALUES ('tasks',:version,:hash,'enabled','enabled')",
+                [':version' => $manifest->version(), ':hash' => $manifest->integrityHash()]);
+        }
+        $tasksGen = $notesGen;
+        $tasksCli = static fn (bool $restart = false, bool $licensed = true): array =>
+            $calendarCli('tasks-draft', $tasksGen, true, $licensed, $restart);
+        $completeTasks = static function () use ($tasksCli): void {
+            for ($step = 0; $step < 12; $step++) {
+                $result = $tasksCli();
+                if ($result === [0, 'matched']) return;
+                checkUpgrade($result === [0, 'continue'], 'Не удалось продвинуть черновик CLI Tasks');
+            }
+            checkUpgrade(false, 'Черновик CLI Tasks не завершился в тестовом окне');
+        };
+        $expectedTasks = [];
+        for ($i = 0; $i < 53; $i++) {
+            $expectedTasks[sprintf('e%031x', $i)] = 'CLI Tasks ' . $i;
+        }
+        [$firstTask, $archivedTask, $removedTask] = array_slice(array_keys($expectedTasks), 0, 3);
+        $newTask = sprintf('e%031x', 53);
+        $otherTaskBefore = [$taskState($lifecycleOwner), $taskProjection($lifecycleOwner, 33),
+            $taskState($lifecycleOther), $taskProjection($lifecycleOther, 31)];
+        $notesBeforeTasks = [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen)];
+        $calendarBeforeTasks = [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)];
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            foreach ($expectedTasks as $uid => $title) {
+                Core\ORM::insertRow($indexDb, 'tasks', ['uid' => $uid, 'user_id' => $cliOwner, 'title' => $title]);
+            }
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $tasksBefore = $taskState($cliOwner);
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='tasks'");
+        checkUpgrade($tasksCli() === [1, 'fail'] && $taskState($cliOwner) === $tasksBefore,
+            'CLI допустил отключённый Tasks');
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='tasks'");
+        checkUpgrade($tasksCli(false, false) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen, false) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen, true, false) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen, true, true, true) === [1, 'fail']
+            && $calendarCli('tasks-publish', $tasksGen) === [4, 'not_ready']
+            && $taskState($cliOwner) === $tasksBefore, 'CLI Tasks обошёл лицензию, подтверждение или готовность');
+        checkUpgrade($tasksCli() === [0, 'continue'], 'CLI Tasks не инициализировал черновик');
+        $checkpoints = glob($cliStorage . '/tasks-draft-*.json');
+        checkUpgrade(is_array($checkpoints) && count($checkpoints) === 1, 'Нет отдельной контрольной точки Tasks');
+        $tasksCheckpoint = $checkpoints[0];
+        $initialTaskCheckpoint = file_get_contents($tasksCheckpoint);
+        checkUpgrade(is_string($initialTaskCheckpoint), 'Не прочитана контрольная точка Tasks');
+        checkUpgrade($tasksCli() === [0, 'continue'], 'CLI Tasks не записал страницу');
+        $taskRows = $taskProjection($cliOwner, $tasksGen);
+        $committedTaskState = $taskState($cliOwner);
+        checkUpgrade(count($taskRows) === 50 && (int) $committedTaskState['revision'] === (int) $tasksBefore['revision'] + 1,
+            'Первая страница Tasks не зафиксирована');
+        checkUpgrade(file_put_contents($tasksCheckpoint, $initialTaskCheckpoint) === strlen($initialTaskCheckpoint),
+            'Не восстановлен старый курсор Tasks');
+        checkUpgrade($tasksCli() === [0, 'continue'] && $taskProjection($cliOwner, $tasksGen) === $taskRows
+            && $taskState($cliOwner) === $committedTaskState, 'Повтор страницы Tasks изменил данные');
+        $completeTasks();
+        $verifiedTasks = $taskProjection($cliOwner, $tasksGen);
+        $verifiedTaskState = $taskState($cliOwner);
+        checkUpgrade(array_column($verifiedTasks, 'title', 'resource_uid') === $expectedTasks
+            && $tasksCli() === [0, 'matched'] && $taskState($cliOwner) === $verifiedTaskState,
+            'Сверка Tasks или повтор не сработали');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            $indexDb->execute('UPDATE tasks SET title=:title WHERE uid=:uid',
+                [':title' => 'CLI Tasks обновлена', ':uid' => $firstTask]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $expectedTasks[$firstTask] = 'CLI Tasks обновлена';
+        checkUpgrade($tasksCli() === [4, 'different']
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50) === [$firstTask],
+            'Сверка пропустила изменение заголовка или изменилась прямая выдача');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            $indexDb->execute('UPDATE tasks SET archived_at=CURRENT_TIMESTAMP WHERE uid=:uid', [':uid' => $archivedTask]);
+            $indexDb->execute('DELETE FROM tasks WHERE uid=:uid', [':uid' => $removedTask]);
+            Core\ORM::insertRow($indexDb, 'tasks', ['uid' => $newTask, 'user_id' => $cliOwner, 'title' => 'CLI Tasks новая']);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        unset($expectedTasks[$archivedTask], $expectedTasks[$removedTask]);
+        $expectedTasks[$newTask] = 'CLI Tasks новая';
+        $changedTasks = $taskState($cliOwner);
+        checkUpgrade($tasksCli() === [4, 'different'] && $tasksCli(true) === [0, 'continue']
+            && $taskProjection($cliOwner, $tasksGen) === $verifiedTasks && $taskState($cliOwner) === $changedTasks,
+            'Перезапуск Tasks изменил строки до прохода или не обнаружил устаревание');
+        $completeTasks();
+        $rebuiltTasks = $taskProjection($cliOwner, $tasksGen);
+        $finalTaskState = $taskState($cliOwner);
+        checkUpgrade(array_column($rebuiltTasks, 'title', 'resource_uid') === $expectedTasks
+            && $finalTaskState['published_generation'] === null && $finalTaskState['published_revision'] === null
+            && $tasksCli() === [0, 'matched'] && $taskState($cliOwner) === $finalTaskState,
+            'Перестроение Tasks не восстановило источник');
+        checkUpgrade([$taskState($lifecycleOwner), $taskProjection($lifecycleOwner, 33),
+            $taskState($lifecycleOther), $taskProjection($lifecycleOther, 31)] === $otherTaskBefore
+            && [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen)] === $notesBeforeTasks
+            && [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)] === $calendarBeforeTasks,
+            'Перестроение Tasks затронуло другого владельца или модуль');
+        echo "Tasks: CLI перестроение, потеря курсора, повтор и перезапуск подтверждены\n";
+        // Публикация заново сверяет снимок, а затем атомарно фиксирует указатель.
+        $taskPublisher = new Modules\Tasks\TasksCalendarLinkProvider($indexDb, $entitlements);
+        $entitlements->allowed = true;
+        $entitlements->before = static function () use ($revisionDb, $cliOwner): void {
+            $revisionDb->beginTransaction();
+            try {
+                Core\WorkspaceSearchDraftStorage::advanceRevision($revisionDb, $cliOwner, 'tasks');
+                $revisionDb->endTransaction(true);
+            } finally {
+                $revisionDb->endTransaction(false);
+            }
+        };
+        checkUpgrade($taskPublisher->publishSearchMetadataDraft($cliOwner, $tasksGen) === 'stale'
+            && $taskState($cliOwner)['published_generation'] === null && !$indexDb->inTransaction(),
+            'Публикация Tasks приняла изменившуюся ревизию');
+        $beforeTaskPublish = $taskState($cliOwner);
+        $raw->query('CREATE TRIGGER ' . chr(96) . $publicationTrigger . chr(96)
+            . ' BEFORE UPDATE ON ' . chr(96) . $prefix . 'workspace_search_generation_state' . chr(96)
+            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='tasks publication rollback probe'");
+        try {
+            try {
+                $taskPublisher->publishSearchMetadataDraft($cliOwner, $tasksGen);
+                checkUpgrade(false, 'Не получен отказ БД при публикации Tasks');
+            } catch (PDOException $error) {
+                checkUpgrade((string) $error->getCode() === '45000', 'Не подтверждён контролируемый отказ Tasks');
+            }
+            checkUpgrade($taskState($cliOwner) === $beforeTaskPublish && !$indexDb->inTransaction(),
+                'Отказ публикации Tasks изменил состояние');
+        } finally {
+            $raw->query('DROP TRIGGER ' . chr(96) . $publicationTrigger . chr(96));
+        }
+        $indexDb->execute("UPDATE module_lifecycle SET effective_state='disabled', updated_at=updated_at WHERE module_id='tasks'");
+        try {
+            checkUpgrade($calendarCli('tasks-publish', $tasksGen) === [1, 'fail']
+                && $taskState($cliOwner) === $beforeTaskPublish, 'CLI опубликовал отключённый Tasks');
+        } finally {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='tasks'");
+        }
+        checkUpgrade($calendarCli('tasks-publish', $tasksGen, true, false) === [1, 'fail']
+            && $taskState($cliOwner) === $beforeTaskPublish, 'CLI опубликовал Tasks без лицензии');
+        $taskLiveBefore = $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50);
+        checkUpgrade($calendarCli('tasks-publish', $tasksGen) === [0, 'published']
+            && $calendarCli('tasks-publish', $tasksGen) === [0, 'unchanged'], 'Публикация Tasks или повтор не сработали');
+        $publishedTasks = $taskState($cliOwner);
+        checkUpgrade((int) $publishedTasks['published_generation'] === $tasksGen
+            && (int) $publishedTasks['published_revision'] === (int) $beforeTaskPublish['revision']
+            && $publishedTasks['revision'] === $beforeTaskPublish['revision']
+            && $taskProjection($cliOwner, $tasksGen) === $rebuiltTasks
+            && $taskLiveBefore === [$firstTask]
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50) === $taskLiveBefore,
+            'Публикация Tasks изменила ревизию, метаданные или прямой поиск');
+        $indexDb->beginTransaction();
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'tasks', true);
+            $indexDb->execute('UPDATE tasks SET title=:title WHERE uid=:uid',
+                [':title' => 'CLI Tasks после публикации', ':uid' => $firstTask]);
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'tasks');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        $finalTaskState = $taskState($cliOwner);
+        checkUpgrade((int) $finalTaskState['revision'] === (int) $publishedTasks['revision'] + 1
+            && $finalTaskState['published_generation'] === $publishedTasks['published_generation']
+            && $finalTaskState['published_revision'] === $publishedTasks['published_revision']
+            && $calendarCli('tasks-publish', $tasksGen) === [4, 'different']
+            && $tasksCli(true) === [1, 'fail'] && $taskState($cliOwner) === $finalTaskState
+            && $taskProjection($cliOwner, $tasksGen) === $rebuiltTasks
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks после публикации', 50) === [$firstTask]
+            && $taskSearch->searchCandidateIds($cliOwner, 'CLI Tasks обновлена', 50) === [],
+            'Устаревшее опубликованное поколение Tasks изменено или повлияло на прямой поиск');
+        checkUpgrade([$taskState($lifecycleOwner), $taskProjection($lifecycleOwner, 33),
+            $taskState($lifecycleOther), $taskProjection($lifecycleOther, 31)] === $otherTaskBefore
+            && [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen)] === $notesBeforeTasks
+            && [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)] === $calendarBeforeTasks,
+            'Публикация Tasks затронула другого владельца или модуль');
+        echo "Tasks: операторская публикация, повтор, откат и устаревание подтверждены\n";
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
         $cliRevoked = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
+            && $calendarCli('calendar-draft', 103, true, true, true) === [1, 'fail']
             && $readRevision($cliOwner) === $cliRevoked, 'CLI опубликовал после отзыва роли владельца');
+        checkUpgrade($calendarCli('notes-publish', $notesGen) === [1, 'fail']
+            && $notesCli() === [1, 'fail'] && $notesCli(true) === [1, 'fail']
+            && $noteState($cliOwner) === $notesState, 'CLI Notes продолжил работу после отзыва права');
+        checkUpgrade($calendarCli('tasks-publish', $tasksGen) === [1, 'fail']
+            && $tasksCli() === [1, 'fail'] && $tasksCli(true) === [1, 'fail']
+            && $taskState($cliOwner) === $finalTaskState && $taskProjection($cliOwner, $tasksGen) === $rebuiltTasks,
+            'CLI Tasks продолжил работу после отзыва права');
     } finally {
         putenv($cliDraftEnv === false ? $draftEnv : $draftEnv . '=' . $cliDraftEnv);
         $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='calendar'",
             [':state' => $lifecycleState]);
+        if ($notesLifecycle === null) {
+            $indexDb->execute("DELETE FROM module_lifecycle WHERE module_id='notes'");
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='notes'",
+                [':state' => $notesLifecycle]);
+        }
+        if ($tasksLifecycle === null) {
+            $indexDb->execute("DELETE FROM module_lifecycle WHERE module_id='tasks'");
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='tasks'",
+                [':state' => $tasksLifecycle]);
+        }
         $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
         if (is_dir($cliStorage)) {
             $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cliStorage, FilesystemIterator::SKIP_DOTS),
@@ -1766,7 +3259,31 @@ PHPCLI;
     }
     echo "Calendar: CLI публикации, повтор и отказ при устаревшем поколении/ACL подтверждены\n";
 
-    // Реальное обезличивание, а не DELETE users: аккаунт и исходное событие остаются.
+    // Реальное обезличивание, а не DELETE users: исходные данные остаются.
+    $indexDb->beginTransaction();
+    try {
+        foreach ([$lifecycleOwner => 'notes-purge-independent-13', $lifecycleOther => 'notes-purge-target-13'] as $owner => $uid) {
+            Core\ORM::insertRow($indexDb, 'notes', ['uid' => $uid, 'user_id' => $owner,
+                'notename' => 'Проверка обезличивания', 'content' => 'Закрытый текст']);
+            foreach ([7, 8] as $generation) {
+                checkUpgrade($noteSearch->saveSearchDraftPage($owner, $generation)['written'] === 1,
+                    'Не подготовлена проекция Notes для обезличивания');
+            }
+        }
+        $indexDb->endTransaction(true);
+    } finally {
+        $indexDb->endTransaction(false);
+    }
+    $notesPurgeSnapshot = static fn (int $owner): array => [
+        $noteState($owner), $noteProjection($owner, 7), $noteProjection($owner, 8),
+        Core\ORM::fromTable($indexDb, 'notes', 'n', 'n.uid', 'n.notename', 'n.content', 'n.is_deleted')
+            ->where('n.user_id', '=', $owner)->orderBy('n.id', 'ASC')->rows(),
+    ];
+    $notesOtherBeforePurge = $notesPurgeSnapshot($lifecycleOwner);
+    $notesTargetBeforePurge = $notesPurgeSnapshot($lifecycleOther);
+    checkUpgrade($notesTargetBeforePurge[0] !== null && count($notesTargetBeforePurge[1]) === 1
+        && count($notesTargetBeforePurge[2]) === 1 && count($notesTargetBeforePurge[3]) === 1,
+        'Не подготовлены данные Notes для обезличивания');
     $otherRowsBeforePurge = $draft($lifecycleOwner, 9);
     $otherStateBeforePurge = $readRevision($lifecycleOwner);
     $purgeRows = $draft($lifecycleOther, 7);
@@ -1782,13 +3299,17 @@ PHPCLI;
         $retention = new App\Services\RetentionService($indexDb, $root);
         $raw->query('CREATE TRIGGER ' . chr(96) . $purgeTrigger . chr(96)
             . ' BEFORE DELETE ON ' . chr(96) . $prefix . 'workspace_search_metadata' . chr(96)
-            . " FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='search purge rollback probe'");
+            . " FOR EACH ROW BEGIN IF OLD.module_id='notes' AND OLD.owner_user_id=" . (int) $lifecycleOther
+            . " THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='search purge rollback probe'; END IF; END");
         $purgeTriggerCreated = true;
         $failedPurge = $retention->purgeScheduledAccounts(1);
         checkUpgrade($failedPurge['accounts_failed'] === 1 && $failedPurge['accounts_purged'] === 0
             && $indexDb->fetchValue('SELECT anonymized_at FROM users WHERE id=:id', [':id' => $lifecycleOther]) === null
             && $readRevision($lifecycleOther) === $purgeState && $draft($lifecycleOther, 7) === $purgeRows,
             'Сбой удаления производных данных не откатил обезличивание и состояние индекса');
+        checkUpgrade($notesPurgeSnapshot($lifecycleOther) === $notesTargetBeforePurge
+            && $notesPurgeSnapshot($lifecycleOwner) === $notesOtherBeforePurge,
+            'Сбой удаления производных данных нарушил откат Notes');
         $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
         $purgeTriggerCreated = false;
         $purged = $retention->purgeScheduledAccounts(1);
@@ -1801,6 +3322,10 @@ PHPCLI;
         checkUpgrade($readRevision($lifecycleOwner) === $otherStateBeforePurge
             && $draft($lifecycleOwner, 9) === $otherRowsBeforePurge,
             'Обезличивание затронуло другого владельца');
+        $notesAfterPurge = [null, [], [], $notesTargetBeforePurge[3]];
+        checkUpgrade($notesPurgeSnapshot($lifecycleOther) === $notesAfterPurge
+            && $notesPurgeSnapshot($lifecycleOwner) === $notesOtherBeforePurge,
+            'Обезличивание не очистило только производные данные Notes');
         checkUpgrade($retention->purgeScheduledAccounts(1)['accounts_purged'] === 0,
             'Повтор обезличивания неидемпотентен');
         $indexDb->beginTransaction();
@@ -1813,6 +3338,34 @@ PHPCLI;
             $indexDb->endTransaction(false);
         }
         checkUpgrade($readRevision($lifecycleOther) === null, 'Отказ оставил новое состояние');
+        $indexDb->beginTransaction();
+        try {
+            foreach ([
+                fn () => Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOther, 'notes'),
+                fn () => $noteSearch->saveSearchDraftPage($lifecycleOther, 7),
+                fn () => $noteSearch->reconcileSearchMetadataDraftPage($lifecycleOther, 8),
+                fn () => $noteSearch->advanceSearchMetadataDraft($lifecycleOther, 9, []),
+            ] as $denied) {
+                try {
+                    $denied();
+                    checkUpgrade(false, 'Писатель Notes восстановил данные обезличенного владельца');
+                } catch (DomainException $error) {
+                    checkUpgrade($error->getCode() === 403, 'Неверный отказ писателя Notes');
+                }
+            }
+        } finally {
+            $indexDb->endTransaction(false);
+        }
+        try {
+            $noteSearch->verifySearchMetadataDraftSnapshotWithRevision($lifecycleOther, 7);
+            checkUpgrade(false, 'Сверка Notes допущена после обезличивания');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403 && !$indexDb->inTransaction(), 'Неверный отказ сверки Notes');
+        }
+        checkUpgrade($notesPurgeSnapshot($lifecycleOther) === $notesAfterPurge
+            && $notesPurgeSnapshot($lifecycleOwner) === $notesOtherBeforePurge,
+            'Повтор или отказ восстановил поисковое состояние Notes');
+        echo "Notes: обезличивание, откат, изоляция и запрет восстановления подтверждены\n";
     } finally {
         if ($purgeTriggerCreated) $raw->query('DROP TRIGGER ' . chr(96) . $purgeTrigger . chr(96));
         putenv($previousPrivatePath === false ? 'PRIVATE_STORAGE_PATH' : 'PRIVATE_STORAGE_PATH=' . $previousPrivatePath);
