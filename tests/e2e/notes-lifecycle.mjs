@@ -30,7 +30,7 @@ function databaseQuery(sql) {
 
 function tableName(name) {
   if (!/^[a-z0-9_]+$/.test(name)) throw new Error('Некорректное имя таблицы фикстуры Notes');
-  return `\x60${dbPrefix}${name}\x60`;
+  return '`' + dbPrefix + name + '`';
 }
 
 function quoteUid(uid) {
