@@ -103,6 +103,13 @@ notificationAdministrationCheck(
     'Push-тест должен быть доступен в AJAX-интерфейсе администратора'
 );
 
+notificationAdministrationCheck(
+    !str_contains($service, ':is_webhook')
+    && str_contains($service, "channel <> \\'webhook\\' AND owner_user_id = :actor")
+    && str_contains($service, "channel = \\'webhook\\' AND owner_user_id IS NULL"),
+    'В тесте внешнего канала параметры PDO не повторяются, права владельца и глобальный webhook разделены'
+);
+
 $categories = [];
 foreach (['email', 'browser', 'telegram', 'max', 'webhook', 'sms'] as $channel) {
     $category = NotificationChannelAdministration::testCategory($channel);
