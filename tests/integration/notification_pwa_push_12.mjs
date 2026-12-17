@@ -78,8 +78,8 @@ handlers.get('notificationclick')({
 await clicked;
 assert.deepEqual(navigations, [scope + 'messenger/12']);
 assert(focused, 'должна открыться существующая вкладка');
-assert(logs.some((entry) => entry[1] === 'notificationclick.received'));
-assert(logs.some((entry) => entry[1] === 'notificationclick.focused'));
+assert(logs.some((entry) => entry[2] === 'notificationclick.received'));
+assert(logs.some((entry) => entry[2] === 'notificationclick.focused'));
 assert(!JSON.stringify(logs).includes('Секрет'), 'журнал не должен содержать текст уведомления');
 
 focused = false;
@@ -109,7 +109,7 @@ handlers.get('notificationclick')({
 });
 await clicked;
 assert.equal(opened, scope + 'admin/notifications');
-assert(logs.some((entry) => entry[1] === 'notificationclick.window_opened'));
+assert(logs.some((entry) => entry[2] === 'notificationclick.window_opened'));
 
 // Сломанная или уже закрытая вкладка не должна блокировать открытие нового окна.
 const staleTab = {
@@ -126,7 +126,7 @@ handlers.get('notificationclick')({
 });
 await clicked;
 assert.equal(opened, scope + 'messenger/12');
-assert(logs.some((entry) => entry[1] === 'notificationclick.navigate_failed'));
+assert(logs.some((entry) => entry[2] === 'notificationclick.navigate_failed'));
 
 // Окно другой установки на том же origin нельзя переиспользовать.
 const outsideTab = {
@@ -156,7 +156,7 @@ handlers.get('notificationclick')({
 });
 await clicked;
 assert.equal(opened, scope + 'tasks');
-assert(logs.some((entry) => entry[1] === 'notificationclick.match_all_failed'));
+assert(logs.some((entry) => entry[2] === 'notificationclick.match_all_failed'));
 matchAllFailure = null;
 
 // Ошибка фокусировки после навигации также приводит к открытию отдельного окна.
@@ -174,7 +174,7 @@ handlers.get('notificationclick')({
 });
 await clicked;
 assert.equal(opened, scope + 'messenger/12');
-assert(logs.some((entry) => entry[1] === 'notificationclick.focus_failed'));
+assert(logs.some((entry) => entry[2] === 'notificationclick.focus_failed'));
 
 // Ошибка браузера при открытии окна фиксируется и не становится необработанным Promise.
 tabs = [];
@@ -185,7 +185,7 @@ handlers.get('notificationclick')({
     waitUntil(promise) { clicked = promise; },
 });
 await clicked;
-assert(logs.some((entry) => entry[1] === 'notificationclick.open_window_failed'
+assert(logs.some((entry) => entry[2] === 'notificationclick.open_window_failed'
     && entry[0] === 'error'));
 openWindowFailure = null;
 
