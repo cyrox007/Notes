@@ -201,13 +201,17 @@ versionedTasksAssert(
 
 $backup = $read('modules/admin/services/AdminBackupService.php');
 $tasksPublicationMigration = $read('database/migrations/20261217_workspace_search_tasks_publication.sql');
+$tasksRuntimeProvider = $read('modules/tasks/TasksRuntimeProvider.php');
 versionedTasksAssert(
     str_contains($backup, "module_id IN ('calendar','notes','tasks')")
     && str_contains($tasksPublicationMigration, 'ck_workspace_search_state_module_v5')
     && str_contains($tasksPublicationMigration, "''calendar'', ''notes'', ''tasks''")
     && str_contains($source, 'WorkspaceSearchDraftStorage::publishDraft(')
-    && !str_contains($source, 'WorkspaceSearchDraftStorage::indexedCandidates('),
-    'публикация Tasks должна иметь безопасное восстановление и не переключать прямой поиск'
+    && str_contains($source, 'private bool $usePublishedSearchIndex = false')
+    && str_contains($source, '$this->usePublishedSearchIndex ? $this->indexedSearchCandidates(')
+    && str_contains($tasksRuntimeProvider, '$this->calendarLinks = new TasksCalendarLinkProvider();')
+    && !str_contains($tasksRuntimeProvider, 'usePublishedSearchIndex: true'),
+    'публикация Tasks должна иметь безопасное восстановление; индексный поиск остаётся изолированным и выключенным в runtime'
 );
 
 fwrite(STDOUT, "[OK] Tasks использует version + expected_version + command_id на HTTP/AJAX границе\n");
