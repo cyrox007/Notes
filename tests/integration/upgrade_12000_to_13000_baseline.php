@@ -1858,6 +1858,147 @@ try {
     echo "Tasks: непубличная запись страниц, изоляция, повтор и откат подтверждены\n";
     echo "Tasks: обратный проход, удаление, курсор и повтор подтверждены\n";
 
+    // Tasks: изолированный индексный поиск, безопасные границы и прямой резервный путь.
+    $taskIndexDirect = new Modules\Tasks\TasksCalendarLinkProvider($indexDb);
+    $taskIndexEnabled = new Modules\Tasks\TasksCalendarLinkProvider($indexDb, usePublishedSearchIndex: true);
+    $taskIndexProbe = new ReflectionMethod(Modules\Tasks\TasksCalendarLinkProvider::class, 'indexedSearchCandidates');
+    $taskIndexGeneration = 41;
+    $taskIndexUids = [];
+    $indexDb->beginTransaction();
+    try {
+        for ($i = 1; $i <= 51; $i++) {
+            $uid = sprintf('c%031x', $i);
+            $title = $i <= 2
+                ? sprintf('Широкий запрос %02d · Узкий индекс %%_', $i)
+                : sprintf('Широкий запрос %02d', $i);
+            Core\ORM::insertRow($indexDb, 'tasks', [
+                'uid' => $uid, 'user_id' => $lifecycleOwner, 'title' => $title,
+                'description' => 'Не индексировать описание',
+            ]);
+            $taskIndexUids[] = $uid;
+        }
+        $after = 0;
+        do {
+            $page = $taskIndexDirect->saveSearchDraftPage($lifecycleOwner, $taskIndexGeneration, $after);
+            $after = $page['next'] ?? null;
+        } while ($after !== null);
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    $taskIndexVerification = $taskIndexDirect->verifySearchMetadataDraftSnapshotWithRevision(
+        $lifecycleOwner, $taskIndexGeneration
+    );
+    checkUpgrade($taskIndexVerification['status'] === 'matched' && $taskIndexVerification['revision'] !== null,
+        'Изолированный черновик Tasks не прошёл полную сверку');
+    checkUpgrade($taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, 'Узкий индекс', 50) === null
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Узкий индекс', 50)
+            === $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Узкий индекс', 50),
+        'Неопубликованный индекс Tasks использован вместо прямого поиска');
+    $indexDb->beginTransaction();
+    try {
+        Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'tasks', true);
+        checkUpgrade(Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
+            ->updateMatchingRows([
+                'published_generation' => $taskIndexGeneration,
+                'published_revision' => $taskIndexVerification['revision'],
+            ]) === 1, 'Не установлен изолированный указатель Tasks');
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    foreach (['Узкий индекс', 'узкий индекс', '%_', '%', '_', 'несуществующий маркер'] as $term) {
+        foreach ([1, 50] as $limit) {
+            $expected = $taskIndexDirect->searchCandidateIds($lifecycleOwner, $term, $limit);
+            $indexedRows = $taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, $term, $limit);
+            checkUpgrade(is_array($indexedRows) && array_column($indexedRows, 'uid') === $expected
+                && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, $term, $limit) === $expected
+                && $taskIndexEnabled->resolveSearchResults($lifecycleOwner, $expected)
+                    === $taskIndexDirect->resolveSearchResults($lifecycleOwner, $expected)
+                && !$indexDb->inTransaction(),
+                'Индекс Tasks расходится с прямым поиском: ' . $term . '/' . $limit);
+        }
+    }
+    checkUpgrade($taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Узкий индекс', 50)
+        === [$taskIndexUids[1], $taskIndexUids[0]],
+        'Индекс Tasks нарушил точный порядок id DESC');
+    $wideExpected = $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50);
+    checkUpgrade($taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, 'Широкий запрос', 50) === null
+        && count($wideExpected) === 50
+        && $wideExpected === array_slice(array_reverse($taskIndexUids), 0, 50)
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50) === $wideExpected
+        && $taskIndexEnabled->resolveSearchResults($lifecycleOwner, $wideExpected)
+            === $taskIndexDirect->resolveSearchResults($lifecycleOwner, $wideExpected),
+        'Широкий индекс Tasks не перешёл на полный прямой поиск');
+    $publishedTaskState = $taskState($lifecycleOwner);
+    $publishedTaskProjection = $taskProjection($lifecycleOwner, $taskIndexGeneration);
+    $staleTaskUid = $taskIndexUids[50];
+    $indexDb->beginTransaction();
+    try {
+        Core\WorkspaceSearchDraftStorage::lockState($indexDb, $lifecycleOwner, 'tasks', true);
+        checkUpgrade(Core\ORM::fromTable($indexDb, 'tasks', 't')->where('t.user_id', '=', $lifecycleOwner)
+            ->where('t.uid', '=', $staleTaskUid)->updateMatchingRows(['title' => 'Уникальный после публикации']) === 1,
+            'Не изменён источник для проверки устаревшего указателя Tasks');
+        Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $lifecycleOwner, 'tasks');
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    $staleTaskState = $taskState($lifecycleOwner);
+    checkUpgrade((int) $staleTaskState['revision'] === (int) $publishedTaskState['revision'] + 1
+        && $staleTaskState['published_generation'] === $publishedTaskState['published_generation']
+        && $staleTaskState['published_revision'] === $publishedTaskState['published_revision']
+        && $taskIndexProbe->invoke($taskIndexEnabled, $lifecycleOwner, 'Широкий запрос', 50) === null
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50)
+            === $taskIndexDirect->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50)
+        && $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Уникальный после публикации', 50) === [$staleTaskUid]
+        && $taskIndexEnabled->resolveSearchResults($lifecycleOwner, [$staleTaskUid]) ===
+            $taskIndexDirect->resolveSearchResults($lifecycleOwner, [$staleTaskUid])
+        && $taskProjection($lifecycleOwner, $taskIndexGeneration) === $publishedTaskProjection,
+        'Устаревший индекс Tasks не вернул прямую актуальную выдачу');
+    $taskIndexRevoked = $revokeTaskGrant() === 1;
+    checkUpgrade($taskIndexRevoked, 'Не удалось отозвать tasks.use для проверки индексной ACL');
+    try {
+        foreach ([
+            fn () => $taskIndexEnabled->searchCandidateIds($lifecycleOwner, 'Широкий запрос', 50),
+            fn () => $taskIndexEnabled->resolveSearchResults($lifecycleOwner, [$staleTaskUid]),
+        ] as $denied) {
+            try {
+                $denied();
+                checkUpgrade(false, 'Индекс Tasks обошёл отзыв доступа');
+            } catch (DomainException $error) {
+                checkUpgrade($error->getCode() === 403, 'Неверный отказ индексного поиска Tasks');
+            }
+        }
+    } finally {
+        $noteAclDb->execute('INSERT INTO role_permissions (role_id,permission_id,granted_at)
+            VALUES (:role,:permission,:granted_at)', $taskGrantParams + [':granted_at' => $taskGrant['granted_at']]);
+    }
+    $indexDb->beginTransaction();
+    try {
+        $deletedTasks = Core\ORM::fromTable($indexDb, 'tasks', 't')->where('t.user_id', '=', $lifecycleOwner)
+            ->whereGroup(static function (Core\ORM $uids) use ($taskIndexUids): void {
+                foreach ($taskIndexUids as $uid) $uids->whereOR('t.uid', '=', $uid);
+            })->deleteMatchingRows();
+        $deletedMetadata = Core\ORM::fromTable($indexDb, 'workspace_search_metadata', 'i')
+            ->where('i.owner_user_id', '=', $lifecycleOwner)->where('i.module_id', '=', 'tasks')
+            ->where('i.generation', '=', $taskIndexGeneration)->deleteMatchingRows();
+        $deletedState = Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $lifecycleOwner, 'tasks')
+            ->deleteMatchingRows();
+        checkUpgrade($deletedTasks === 51 && $deletedMetadata === 51 && $deletedState === 1,
+            'Не удалены тестовые данные индексного поиска Tasks');
+        $indexDb->endTransaction(true);
+    } catch (Throwable $error) {
+        $indexDb->endTransaction(false);
+        throw $error;
+    }
+    checkUpgrade($taskState($lifecycleOwner) === null && $taskProjection($lifecycleOwner, $taskIndexGeneration) === [],
+        'Изолированный тест оставил состояние или метаданные Tasks');
+    echo "Tasks: изолированный индексный поиск, порядок, широкий запрос, устаревание и ACL подтверждены\n";
+
     // Files: недоступный предок должен скрыть даже сохранившуюся активную запись файла.
     require_once $root . '/modules/files/services/FileShareService.php';
     $fileSearch = new App\Services\FileShareService($indexDb);

@@ -17,7 +17,8 @@ use InvalidArgumentException;
 
 final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
-    public function __construct(private ?DatabaseManager $db = null, private ?ModuleEntitlementResolver $searchEntitlements = null)
+    public function __construct(private ?DatabaseManager $db = null, private ?ModuleEntitlementResolver $searchEntitlements = null,
+        private bool $usePublishedSearchIndex = false)
     {
     }
 
@@ -89,9 +90,37 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             throw new InvalidArgumentException('Некорректный запрос поиска задач');
         }
         $this->requireAccess($actor);
-        $uids = array_column($this->searchMetadata($actor, 't.uid')
-            ->whereContainsLiteral('t.title', $query)->orderBy('t.id', 'DESC')->limit($limit)->rows(), 'uid');
-        return array_values(array_filter($uids, self::isFocusedUid(...)));
+        $rows = $this->usePublishedSearchIndex ? $this->indexedSearchCandidates($actor, $query, $limit) : null;
+        $rows ??= $this->searchMetadata($actor, 't.uid')->whereContainsLiteral('t.title', $query)
+            ->orderBy('t.id', 'DESC')->limit($limit)->rows();
+        if ($this->usePublishedSearchIndex) {
+            $this->requireAccess($actor);
+        }
+        return array_values(array_filter(array_column($rows, 'uid'), self::isFocusedUid(...)));
+    }
+
+    private function indexedSearchCandidates(int $actor, string $query, int $limit): ?array
+    {
+        $db = $this->database();
+        return WorkspaceSearchDraftStorage::indexedCandidates($db, $actor, 'tasks', $query, self::MAX_CANDIDATES,
+            self::isFocusedUid(...),
+            function (array $uids) use ($actor, $query, $limit): ?array {
+                $rows = $this->searchMetadata($actor, 't.uid')->whereContainsLiteral('t.title', $query)
+                    ->whereGroup(static function (ORM $matches) use ($uids): void {
+                        foreach ($uids as $uid) $matches->whereOR('t.uid', '=', $uid);
+                    })->orderBy('t.id', 'DESC')->limit(count($uids))->rows();
+                // UID источника сравнивается без учёта регистра; индекс допустим только при точном совпадении.
+                if (count($rows) !== count($uids)) {
+                    return null;
+                }
+                foreach ($rows as $row) {
+                    if (!in_array($row['uid'], $uids, true)) return null;
+                }
+                return array_slice($rows, 0, $limit);
+            }, static fn (): bool => (int) $db->fetchValue("SELECT COUNT(*) FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA=DATABASE() AND COLLATION_NAME='utf8mb4_unicode_ci'
+                AND ((TABLE_NAME='tasks' AND COLUMN_NAME='title')
+                    OR (TABLE_NAME='workspace_search_metadata' AND COLUMN_NAME='title'))") === 2);
     }
 
     public function resolveSearchResults(int $actor, array $uids): array
