@@ -28,6 +28,7 @@ final class DatabaseOwnership
     private const SEARCH_NOTES_PUBLICATION_MIGRATION = '20261216_workspace_search_notes_publication.sql';
     private const SEARCH_TASKS_MIGRATION = '20261216_workspace_search_tasks_draft.sql';
     private const SEARCH_TASKS_PUBLICATION_MIGRATION = '20261217_workspace_search_tasks_publication.sql';
+    private const SEARCH_FILES_MIGRATION = '20261217_workspace_search_files_draft.sql';
 
     /** @var list<string> */
     private const CORE_TABLES = [
@@ -103,6 +104,7 @@ final class DatabaseOwnership
         self::SEARCH_NOTES_PUBLICATION_MIGRATION,
         self::SEARCH_TASKS_MIGRATION,
         self::SEARCH_TASKS_PUBLICATION_MIGRATION,
+        self::SEARCH_FILES_MIGRATION,
     ];
 
     /**
@@ -249,6 +251,8 @@ final class DatabaseOwnership
                 ? ['database/migrations/' . self::SEARCH_TASKS_MIGRATION] : []),
             ...(in_array('database/migrations/' . self::SEARCH_TASKS_PUBLICATION_MIGRATION, $this->packageCoreMigrations, true)
                 ? ['database/migrations/' . self::SEARCH_TASKS_PUBLICATION_MIGRATION] : []),
+            ...(in_array('database/migrations/' . self::SEARCH_FILES_MIGRATION, $this->packageCoreMigrations, true)
+                ? ['database/migrations/' . self::SEARCH_FILES_MIGRATION] : []),
         ], 'schema', static fn (ModuleManifest $m): array => $m->databaseSchemas());
     }
 

@@ -18,6 +18,7 @@ final class WorkspaceSearchDraftStorage
             'calendar' => 'Calendar',
             'notes' => 'Notes',
             'tasks' => 'Tasks',
+            'files' => 'Files',
             default => throw new InvalidArgumentException('Неподдерживаемая поисковая проекция'),
         };
     }
@@ -149,6 +150,9 @@ final class WorkspaceSearchDraftStorage
         callable $verify, ?ModuleEntitlementResolver $entitlements = null): string
     {
         $label = self::moduleLabel($module);
+        if ($module === 'files') {
+            throw new DomainException('Публикация поколения Files пока запрещена', 409);
+        }
         $verified = self::verifySnapshotWithRevision($db, $actor, $module, $generation, $verify);
         if ($verified['status'] !== 'matched') {
             return $verified['status'];
@@ -338,13 +342,15 @@ final class WorkspaceSearchDraftStorage
     /**
      * Запись одной страницы черновика после общего барьера владельца и ACL.
      * Поставщик читает и проверяет страницу под блокировкой в той же транзакции.
+     * Для источника с фильтрацией после чтения явный курсор относится к исходной странице.
      * @return array{written:int,unchanged:int,next:?int}
      */
     public static function savePage(DatabaseManager $db, int $actor, string $module, int $generation,
-        int $limit, callable $readPage, string $titleColumn): array
+        int $limit, callable $readPage, string $titleColumn, bool $explicitCursor = false): array
     {
         self::lockDraftGeneration($db, $actor, $module, $generation);
-        $rows = $readPage();
+        $page = $readPage();
+        $rows = $explicitCursor ? $page['items'] : $page;
         $result = ['written' => 0, 'unchanged' => 0, 'next' => null];
         foreach ($rows as $row) {
             $result[self::writeMetadata($db, $actor, $module, $generation, $row['uid'], $row[$titleColumn])]++;
@@ -352,7 +358,9 @@ final class WorkspaceSearchDraftStorage
         if ($result['written'] > 0) {
             self::advanceRevision($db, $actor, $module);
         }
-        if (count($rows) === $limit) {
+        if ($explicitCursor) {
+            $result['next'] = $page['next'];
+        } elseif (count($rows) === $limit) {
             $result['next'] = (int) $rows[array_key_last($rows)]['id'];
         }
         return $result;

@@ -158,6 +158,11 @@
                 method: 'GET', cache: 'no-store', credentials: 'same-origin', redirect: 'error',
                 headers: { Accept: 'application/json' }, signal: controller.signal
             });
+        } catch (cause) {
+            if (controller.signal.aborted) {
+                throw error('session_timeout', 'Сервер не подтвердил сессию вовремя. Повторите попытку.');
+            }
+            throw error('session_transport', 'Не удалось подтвердить сессию. Проверьте подключение к сети.');
         } finally { global.clearTimeout(timeout); }
         if (response.status === 401) {
             if (previous?.scope) await purge(previous, true);
@@ -316,13 +321,26 @@
         checkEpoch(marker);
         arm(verified); key = secret; scope = head.scope; generation = head.generation; notify('unlocked');
     }
+    async function confirmUnlockSession(head, marker) {
+        try { return await session(head); }
+        catch (cause) {
+            // Повторяем только чтение после краткого обрыва, не отказ в авторизации.
+            if (!['session_timeout', 'session_transport'].includes(cause.code) || navigator.onLine === false) {
+                throw cause;
+            }
+            await new Promise(resolve => global.setTimeout(resolve, 250));
+            checkEpoch(marker);
+            if (navigator.onLine === false) throw cause;
+            return session(head);
+        }
+    }
     async function unlock(passphrase) {
         lock();
         const marker = epoch, head = await readHead();
         if (!head?.scope) throw error('empty', 'Локальное хранилище не включено');
         if (await recoverCleanup(head)) throw error('cleanup_required', 'Карантин локального хранилища очищен');
         checkEpoch(marker);
-        const verified = await session(head);
+        const verified = await confirmUnlockSession(head, marker);
         checkEpoch(marker);
         const secret = await derive(passphrase, head.salt);
         const data = await unseal(head, secret);
@@ -733,13 +751,19 @@
     }
     async function clear() { lock(); await purge(await readHead()); }
     async function verifySession() {
+        const marker = epoch, wasUnlocked = Boolean(key);
         const head = await readHead();
-        if (!head?.scope) { if (key) lock(); return false; }
+        if (!head?.scope) { if (key && marker === epoch) lock(); return false; }
         if (await recoverCleanup(head)) return false;
         try { await session(head); return true; }
         catch (cause) {
+            // Подтверждённый отказ сессии важен даже после новой разблокировки.
+            if (cause.code === 'session') { lock(); return false; }
+            // Сетевой сбой фоновой проверки относится только к тому открытому
+            // состоянию, из которого она началась, и не разрешает синхронизацию.
+            if (['session_timeout', 'session_transport', 'network'].includes(cause.code)
+                && (!wasUnlocked || marker !== epoch)) return false;
             lock();
-            if (cause.code === 'session') return false;
             throw cause;
         }
     }

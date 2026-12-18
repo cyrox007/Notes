@@ -8,6 +8,7 @@ use Core\DatabaseManager;
 use Core\ModuleRuntimeLoader;
 use Core\MutationCommandStore;
 use Core\ORM;
+use Core\WorkspaceSearchDraftStorage;
 use App\Services\Notifications\DatabaseNotificationStore;
 use App\Services\Notifications\NotificationEvent;
 use App\Services\Notifications\NotificationService;
@@ -43,9 +44,7 @@ final class FileLifecycleService
         }
 
         return (new AccountStateTransaction($this->db))->run([$actor], function () use ($file, $actor, $commandId, $commands, $fingerprint): array {
-            $permissions = new PermissionService($this->db);
-            $permissions->lockGrantsForUser($actor);
-            $permissions->requirePermission($actor, 'files.use');
+            WorkspaceSearchDraftStorage::lockState($this->db, $actor, 'files', requireIndexAccess: true);
             $folder = $file['parent_id'] === null ? null : $this->ownedUploadFolder($actor, (int) $file['parent_id'], true);
             $receipt = null;
             if ($commandId !== null) {
@@ -61,6 +60,7 @@ final class FileLifecycleService
             ORM::insertRow($this->db, 'user_files', $file);
             $id = (int) $this->db->lastInsertId();
             if ($id < 1) throw new \RuntimeException('Созданному файлу не назначен идентификатор');
+            WorkspaceSearchDraftStorage::advanceRevision($this->db, $actor, 'files');
             if ($folder !== null) $this->publishUpload($actor, (string) $folder['uid'], (string) $file['uid']);
             $result = ['id' => $id, 'uid' => (string) $file['uid'], 'replayed' => false];
             if ($receipt !== null) {
@@ -68,6 +68,32 @@ final class FileLifecycleService
                     MutationCommandStore::STATUS_APPLIED, $result, null);
             }
             return $result;
+        });
+    }
+
+    /** Переименование личного объекта под тем же барьером, что и перестроение поиска. */
+    public function renamePersonalItem(int $actor, int $fileId, string $name): void
+    {
+        if ($actor <= 0 || $fileId <= 0 || trim($name) === '' || mb_strlen($name) > 190) {
+            throw new InvalidArgumentException('Неверные данные');
+        }
+        (new AccountStateTransaction($this->db))->run([$actor], function () use ($actor, $fileId, $name): void {
+            WorkspaceSearchDraftStorage::lockState($this->db, $actor, 'files', requireIndexAccess: true);
+            $query = ORM::fromTable($this->db, 'user_files', 'f', 'f.id', 'f.uid', 'f.name', 'f.type', 'f.is_deleted')
+                ->where('f.id', '=', $fileId)->where('f.user_id', '=', $actor);
+            $row = $query->firstRowForUpdate();
+            if ($row === null) {
+                throw new DomainException('Файл не найден', 404);
+            }
+            if ($row['name'] === $name) {
+                return;
+            }
+            if ($query->updateMatchingRows(['name' => $name]) !== 1) {
+                throw new \RuntimeException('Не удалось переименовать файл');
+            }
+            if ((int) $row['is_deleted'] === 0 && $row['type'] !== 'folder' && $row['uid'] !== null) {
+                WorkspaceSearchDraftStorage::advanceRevision($this->db, $actor, 'files');
+            }
         });
     }
 
@@ -153,20 +179,17 @@ final class FileLifecycleService
             throw new InvalidArgumentException('Некорректный идентификатор');
         }
 
-        $root = $this->db->fetchOne(
-            'SELECT id,parent_id,type,path FROM user_files '
-            . 'WHERE id = :id AND user_id = :user_id AND is_deleted = 0 LIMIT 1',
-            [':id' => $rootId, ':user_id' => $userId]
-        );
-        if (!$root) {
-            throw new DomainException('Файл не найден', 404);
-        }
-
-        $rows = $this->collectSubtree($userId, $root);
-        $ids = array_map(static fn (array $row): int => (int) $row['id'], $rows);
-
         $this->db->beginTransaction();
         try {
+            WorkspaceSearchDraftStorage::lockState($this->db, $userId, 'files', requireIndexAccess: true);
+            $root = ORM::fromTable($this->db, 'user_files', 'f', 'f.id', 'f.parent_id', 'f.type', 'f.path')
+                ->where('f.id', '=', $rootId)->where('f.user_id', '=', $userId)
+                ->where('f.is_deleted', '=', 0)->firstRowForUpdate();
+            if ($root === null) {
+                throw new DomainException('Файл не найден', 404);
+            }
+            $rows = $this->collectSubtree($userId, $root);
+            $ids = array_map(static fn (array $row): int => (int) $row['id'], $rows);
             foreach (array_chunk($ids, 200) as $chunk) {
                 $params = [':user_id' => $userId];
                 $placeholders = [];
@@ -181,6 +204,10 @@ final class FileLifecycleService
                     . 'WHERE user_id = :user_id AND is_deleted = 0 AND id IN (' . implode(',', $placeholders) . ')',
                     $params
                 );
+            }
+            // Папки не индексируются, но удаление дерева скрывает его файлы.
+            if (array_filter($rows, static fn (array $row): bool => $row['type'] !== 'folder') !== []) {
+                WorkspaceSearchDraftStorage::advanceRevision($this->db, $userId, 'files');
             }
             $this->db->endTransaction(true);
         } catch (Throwable $e) {
