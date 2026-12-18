@@ -2277,10 +2277,55 @@ try {
             && $fileProjection($lifecycleOwner, 42) === [$savedFile]
             && (int) $fileState($lifecycleOwner)['revision'] === 3,
             'Восстановление папки не обновило только выбранный черновик Files');
+
+        // Сверка уже сохранённых UID, включая исчезнувшие из источника.
+        $goneUid = 'acl-search-gone-file-13';
+        $goneId = $insertFile(['uid' => $goneUid, 'name' => 'Удаляемый файл', 'type' => 'file']);
+        $staleUids = [strtoupper($controlUid), 'acl-search-foreign-file-13', 'acl-search-root-13', 'bad uid', $goneUid];
+        for ($i = 0; $i < 51; $i++) {
+            $staleUids[] = sprintf('zz-files-stale-%02d', $i);
+        }
+        foreach ($staleUids as $uid) {
+            Core\WorkspaceSearchDraftStorage::writeMetadata($indexDb, $lifecycleOwner, 'files', 41, $uid, 'Старая запись');
+        }
+        Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.id', '=', $goneId)->deleteMatchingRows();
+        $rootRow->updateMatchingRows(['is_deleted' => 1]);
+        $draftControl['name'] = 'ACL поиск переименованный';
+        Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.id', '=', $controlId)
+            ->updateMatchingRows(['name' => $draftControl['name']]);
+        $oldOther = $fileProjection($lifecycleOther, 41);
+        $oldNeighbor = $fileProjection($lifecycleOwner, 42);
+        $cursor = $fileProjection($lifecycleOwner, 41)[49]['resource_uid'];
+        $sweep = $fileSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 41);
+        checkUpgrade($sweep === ['written' => 1, 'removed' => 49, 'unchanged' => 0, 'next' => $cursor]
+            && (int) $fileState($lifecycleOwner)['revision'] === 4,
+            'Обратный проход Files неверно обновил страницу или курсор');
+        checkUpgrade($fileSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 41, $cursor)
+                === ['written' => 0, 'removed' => 8, 'unchanged' => 0, 'next' => null]
+            && (int) $fileState($lifecycleOwner)['revision'] === 5,
+            'Обратный проход Files потерял остаток после удаления курсорной строки');
+        $renamedFile = ['resource_uid' => $controlUid, 'title' => $draftControl['name']];
+        checkUpgrade($fileProjection($lifecycleOwner, 41) === [$renamedFile]
+            && $fileProjection($lifecycleOwner, 42) === $oldNeighbor
+            && $fileProjection($lifecycleOther, 41) === $oldOther,
+            'Обратный проход Files нарушил ACL или изоляцию поколения');
+        checkUpgrade($fileSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 41)
+                === ['written' => 0, 'removed' => 0, 'unchanged' => 1, 'next' => null]
+            && (int) $fileState($lifecycleOwner)['revision'] === 5,
+            'Повтор обратного прохода Files изменил неизменную ревизию');
+        $rootRow->updateMatchingRows(['is_deleted' => 0]);
+        checkUpgrade($fileSearch->saveSearchDraftPage($lifecycleOwner, 41)['written'] === 1
+            && (int) $fileState($lifecycleOwner)['revision'] === 6,
+            'Восстановление предка не вернуло файл в черновик');
         Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.id', '=', $hiddenId)
             ->updateMatchingRows(['is_deleted' => 1]);
         checkUpgrade($fileSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $foreignId)
             === ['items' => [$draftControl], 'next' => null], 'Черновик Files выдал удалённый файл');
+        checkUpgrade($fileSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 41)
+                === ['written' => 0, 'removed' => 1, 'unchanged' => 1, 'next' => null]
+            && $fileProjection($lifecycleOwner, 41) === [$renamedFile]
+            && (int) $fileState($lifecycleOwner)['revision'] === 7,
+            'Обратный проход Files оставил мягко удалённый файл');
         Core\ORM::fromTable($indexDb, 'user_roles', 'ur')->where('ur.user_id', '=', $lifecycleOwner)->deleteMatchingRows();
         try {
             $fileSearch->readSearchDraftPage($lifecycleOwner, 0, 50, $foreignId);
@@ -2288,6 +2333,15 @@ try {
         } catch (DomainException $error) {
             checkUpgrade($error->getCode() === 403, 'Черновик Files неверно отклонил отзыв права');
         }
+        try {
+            $fileSearch->reconcileSearchMetadataDraftPage($lifecycleOwner, 41);
+            checkUpgrade(false, 'Обратный проход Files принял отозванное право');
+        } catch (DomainException $error) {
+            checkUpgrade($error->getCode() === 403, 'Обратный проход Files неверно отклонил отзыв права');
+        }
+        checkUpgrade($fileProjection($lifecycleOwner, 41) === [$renamedFile]
+            && (int) $fileState($lifecycleOwner)['revision'] === 7,
+            'Отказ обратного прохода Files изменил черновик');
     } finally {
         $indexDb->endTransaction(false);
     }
@@ -2300,7 +2354,7 @@ try {
     checkUpgrade($fileState($lifecycleOwner) === null && $fileState($lifecycleOther) === null
         && $fileProjection($lifecycleOwner, 41) === [] && $fileProjection($lifecycleOwner, 42) === []
         && $fileProjection($lifecycleOther, 41) === [], 'Откат оставил проекцию или ревизию Files');
-    echo "Files: источник, запись черновика, курсор, ACL, изоляция и откат подтверждены\n";
+    echo "Files: источник, запись и обратный проход черновика, курсор, ACL, изоляция и откат подтверждены\n";
 
     $events = new Modules\Calendar\Services\CalendarEventService($indexDb);
     $payload = ['title' => 'Исходный заголовок', 'description' => 'Не копировать', 'location' => 'Не копировать',

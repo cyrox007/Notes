@@ -361,6 +361,28 @@ final class FileShareService
             fn (): array => $this->readSearchDraftPage($actor, $after, $limit, $through), 'name', explicitCursor: true);
     }
 
+    /** Сверка только существующих UID выбранного черновика, под общим барьером владельца. */
+    public function reconcileSearchMetadataDraftPage(int $actor, int $generation, ?string $after = null): array
+    {
+        $db = $this->db();
+        return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'files', $generation,
+            fn (string $uid): string => WorkspaceSearchDraftStorage::writeMetadata(
+                $db, $actor, 'files', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
+    }
+
+    private function searchDraftTitle(int $actor, string $uid): ?string
+    {
+        if (!self::isSearchUid($uid)) {
+            return null;
+        }
+        $row = $this->activePersonalFiles($actor, 'f.id', 'f.uid', 'f.user_id', 'f.parent_id', 'f.name')
+            ->where('f.uid', '=', $uid)->firstRowForUpdate();
+        if ($row === null || $row['uid'] !== $uid) {
+            return null;
+        }
+        return $this->authorizedSearchItems($actor, [$row], lock: true) === [] ? null : $row['name'];
+    }
+
     public function searchCandidateIds(int $userId, string $query, int $limit): array
     {
         $query = trim($query);
