@@ -642,6 +642,22 @@ jobs:
           E2E_BASE_PATH: /workspace
         run: |
           set -euo pipefail
+          # Как в браузерной матрице выше: вне искусственного офлайна работает
+          # штатный WebSocket. Иначе фоновые long-poll занимают процессы php -S
+          # и мешают проверить именно переход офлайн → онлайн, а не ёмкость стенда.
+          php ws_server/server.php run >"$RUNNER_TEMP/workspace-offline-ws.log" 2>&1 &
+          WS_PID=$!
+          trap 'status=$?; kill "$WS_PID" 2>/dev/null || true; if (( status != 0 )); then tail -n 80 "$RUNNER_TEMP/workspace-offline-ws.log"; fi' EXIT
+          READY=0
+          for i in {1..80}; do
+            kill -0 "$WS_PID"
+            if php ws_server/server.php status >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 0.25
+          done
+          test "$READY" = '1'
           for profile in desktop mobile; do
             E2E_OFFLINE_FOCUSED="$profile" node tests/e2e/workspace-ajax-lifecycle.mjs
           done
