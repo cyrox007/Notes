@@ -128,6 +128,14 @@ try {
         } finally { await context.setOffline(false); }
 
         const resumed=await context.newPage();
+        const sessionResponses=[];
+        const isSessionRequest=request=>new URL(request.url()).pathname.endsWith('/api/offline/session');
+        resumed.on('response',response=>{
+            if(isSessionRequest(response.request())) sessionResponses.push(response.status());
+        });
+        resumed.on('requestfailed',request=>{
+            if(isSessionRequest(request)) sessionResponses.push(request.failure()?.errorText || 'failed');
+        });
         resumed.on('pageerror',error=>errors.push(error.message));
         await resumed.goto(base+'/');
         await resumed.waitForFunction(()=>!!window.wspace?.offlineUI);
@@ -144,7 +152,18 @@ try {
         await resumed.waitForFunction(()=>!document.querySelector('[data-offline-key-submit]').disabled);
         await dialog.locator('input[name="passphrase"]').fill(phrase);
         await dialog.locator('[data-offline-key-submit]').click();
-        await queueCount(resumed,2); await idle(resumed);
+        try { await queueCount(resumed,2); } catch (error) {
+            const vaultState = await resumed.evaluate(async()=>{
+                const vault=wspace.offlineVault;
+                const status=await vault.status();
+                let pending=null;
+                try { pending=(await vault.listCommands()).length; } catch (_) { /* Только число, без данных. */ }
+                return { ...status, pending, online:navigator.onLine };
+            });
+            console.error('Offline reopen:', JSON.stringify({profile:offlineProfile,vaultState,sessionResponses}));
+            throw error;
+        }
+        await idle(resumed);
         const frozen=await resumed.evaluate(()=>wspace.offlineVault.listCommands());
         assert.equal(frozen[0].local.description,taskText);assert.equal(frozen[1].local.content,noteText);
         await dialog.locator('[data-offline-close]').click();

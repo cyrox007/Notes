@@ -162,7 +162,7 @@
             if (controller.signal.aborted) {
                 throw error('session_timeout', 'Сервер не подтвердил сессию вовремя. Повторите попытку.');
             }
-            throw cause;
+            throw error('session_transport', 'Не удалось подтвердить сессию. Проверьте подключение к сети.');
         } finally { global.clearTimeout(timeout); }
         if (response.status === 401) {
             if (previous?.scope) await purge(previous, true);
@@ -738,18 +738,19 @@
     }
     async function clear() { lock(); await purge(await readHead()); }
     async function verifySession() {
+        const marker = epoch, wasUnlocked = Boolean(key);
         const head = await readHead();
-        if (!head?.scope) { if (key) lock(); return false; }
+        if (!head?.scope) { if (key && marker === epoch) lock(); return false; }
         if (await recoverCleanup(head)) return false;
-        const marker = epoch;
         try { await session(head); return true; }
         catch (cause) {
-            // Старый тайм-аут не отменяет более новое подтверждённое открытие.
-            // Это не подтверждение сессии для вызывающего кода: синхронизация не начнётся.
-            if (cause.code === 'session_timeout' && marker !== epoch
-                && key && scope === head.scope && generation === head.generation) return false;
+            // Подтверждённый отказ сессии важен даже после новой разблокировки.
+            if (cause.code === 'session') { lock(); return false; }
+            // Сетевой сбой фоновой проверки относится только к тому открытому
+            // состоянию, из которого она началась, и не разрешает синхронизацию.
+            if (['session_timeout', 'session_transport', 'network'].includes(cause.code)
+                && (!wasUnlocked || marker !== epoch)) return false;
             lock();
-            if (cause.code === 'session') return false;
             throw cause;
         }
     }

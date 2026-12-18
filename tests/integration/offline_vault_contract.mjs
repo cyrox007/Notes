@@ -318,7 +318,8 @@ async function startDelayedVerification() {
     const result=raceTab.verifySession().catch(cause=>({code:cause.code,message:cause.message}));
     await start;
     captureSessionTimeout=null;
-    return {result, expire:()=>captureTimeout(), deny:()=>complete({status:401,ok:false})};
+    return {result, expire:()=>captureTimeout(), deny:()=>complete({status:401,ok:false}),
+        unavailable:()=>complete({status:503,ok:false})};
 }
 const oldRequest=await startDelayedVerification();
 await raceTab.unlock(pass);
@@ -328,6 +329,31 @@ const oldResult=await oldRequest.result;
 same(await raceTab.status(),{enabled:true,unlocked:true});
 same(oldResult,false);
 same(await raceTab.get('tasks',uid),task);
+
+// Старая фоновая проверка не должна прерывать ещё идущее ручное открытие.
+raceTab.lock();
+const preReconnect=await startDelayedVerification();
+let allowUnlock, startedUnlock;
+const unlockStarted=new Promise(resolve=>startedUnlock=resolve);
+sessionOverride=()=>new Promise(resolve=>{
+    allowUnlock=()=>resolve({status:200,ok:true,json:async()=>({status:'ok',scope})});
+    startedUnlock();
+});
+const manual=raceTab.unlock(pass).catch(cause=>cause.code);
+await unlockStarted;
+preReconnect.expire();
+await preReconnect.result;
+allowUnlock();
+same(await manual,undefined);
+same(await raceTab.status(),{enabled:true,unlocked:true});
+same(await raceTab.get('tasks',uid),task);
+
+// Не только тайм-аут: устаревший HTTP 503 также не отменяет свежий ответ.
+const staleFailure=await startDelayedVerification();
+await raceTab.unlock(pass);
+staleFailure.unavailable();
+same(await staleFailure.result,false);
+same(await raceTab.status(),{enabled:true,unlocked:true});
 
 const currentRequest=await startDelayedVerification();
 currentRequest.expire();
