@@ -363,18 +363,12 @@ class FileController extends Controller
             return;
         }
 
-        $file = FileModel::select()->where('id', '=', $fileId)->where('user_id', '=', $user->id)->first();
-        if (!$file) {
-            $this->jsonError('Файл не найден', 404);
-            return;
-        }
-
         try {
-            $dbManager = DatabaseManager::getInstance();
-            $dbManager->queueUpdate(['name' => $newName], 'user_files', $fileId);
-            $dbManager->commit();
+            (new FileLifecycleService())->renamePersonalItem((int) $user->id, $fileId, $newName);
             $this->jsonSuccess(['message' => 'Переименовано успешно']);
-        } catch (Exception $e) {
+        } catch (\DomainException $e) {
+            $this->jsonError($e->getMessage(), $e->getCode());
+        } catch (\Throwable $e) {
             error_log('Error renaming file: ' . $e->getMessage());
             $this->jsonError('Ошибка при переименовании', 500);
         }
