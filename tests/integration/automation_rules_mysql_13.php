@@ -1044,10 +1044,16 @@ $readUploads = static fn (): array => $pdo->query("SELECT id,idempotency_key,pay
     WHERE event_name='files.personal_uploaded' ORDER BY id")->fetchAll();
 $readFileTasks = static fn (): array => $pdo->query("SELECT user_id,status,version FROM tasks
     WHERE title='Проверить новый документ' ORDER BY id")->fetchAll();
+$fileRevision = static fn (int $actor): int => (int) $db->fetchValue(
+    "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=:owner AND module_id='files'",
+    [':owner' => $actor]);
+$revisionBeforeFiles = $fileRevision($peer);
+$otherFilesRevision = $fileRevision($other);
 try {
     $files->registerUploadedFile($makeUpload(str_repeat('8', 64), $otherFolderId));
     $files->registerUploadedFile($makeUpload(str_repeat('9', 64), null));
     ruleAssert($readUploads() === [], 'Другая папка и корень не публикуют событие правила');
+    ruleAssert($fileRevision($peer) === $revisionBeforeFiles + 2, 'Две загрузки без правила увеличивают ревизию Files');
     $fileUid = str_repeat('a', 64);
     $file = $makeUpload($fileUid, $folderId);
     $fileCommand = 'file-upload:' . str_repeat('a', 32);
@@ -1071,7 +1077,8 @@ try {
         }
         $fileExists = $pdo->prepare('SELECT COUNT(*) FROM user_files WHERE uid=?');
         $fileExists->execute([$fileUid]);
-        ruleAssert((int) $fileExists->fetchColumn() === 0 && $readUploads() === [], 'Событие, файл и квитанция откатились');
+        ruleAssert((int) $fileExists->fetchColumn() === 0 && $readUploads() === []
+            && $fileRevision($peer) === $revisionBeforeFiles + 2, 'Событие, файл, квитанция и ревизия откатились');
     } finally {
         $pdo->exec("DROP TRIGGER `{$trigger}`");
     }
@@ -1082,6 +1089,7 @@ try {
     $repeated = $files->registerUploadedFile($makeUpload(str_repeat('b', 64), $folderId), $fileCommand);
     ruleAssert($repeated['replayed'] && $repeated['id'] === $registered['id'] && $repeated['uid'] === $fileUid && $readUploads() === $uploads,
         'Повтор команды возвращает исходный файл без нового события');
+    ruleAssert($fileRevision($peer) === $revisionBeforeFiles + 3, 'Повтор загрузки не увеличил ревизию Files');
     ruleReject(fn () => $files->registerUploadedFile($makeUpload(str_repeat('c', 64), $folderId, 'different'), $fileCommand), 422);
     ruleAssert($service->preview($peer, $fileRule['id'])['would_execute'], 'Прогноз проверяет загруженный файл и выбранную папку');
     $queue->run(20, $boardAt);
@@ -1110,6 +1118,52 @@ try {
         $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
     }
     $service->disable($peer, $fileRule['id']);
+
+    // Штатные переименование и удаление, включая атомарный отказ ревизии.
+    $storedFile = $db->fetchOne('SELECT id,path FROM user_files WHERE uid=:uid AND user_id=:owner',
+        [':uid' => str_repeat('8', 64), ':owner' => $peer]);
+    $renameId = (int) $storedFile['id'];
+    $beforeRename = $fileRevision($peer);
+    $files->renamePersonalItem($peer, $renameId, 'Новое имя');
+    $files->renamePersonalItem($peer, $renameId, 'Новое имя');
+    $files->renamePersonalItem($peer, $otherFolderId, 'Новое имя папки');
+    ruleReject(fn () => $files->renamePersonalItem($other, $renameId, 'Чужое имя'), 404);
+    ruleAssert($fileRevision($peer) === $beforeRename + 1
+        && $db->fetchValue('SELECT name FROM user_files WHERE id=:id', [':id' => $renameId]) === 'Новое имя',
+        'Имя файла и ревизия изменяются один раз; повтор и имя папки не влияют на поиск');
+    $another = $files->registerUploadedFile($makeUpload(bin2hex(random_bytes(32)), $otherFolderId));
+    $beforeDelete = $fileRevision($peer);
+    $revisionTrigger = $pdo->namespace->name('files_revision_rollback_probe');
+    $stateTable = $pdo->namespace->name('workspace_search_generation_state');
+    $pdo->exec("CREATE TRIGGER `{$revisionTrigger}` BEFORE UPDATE ON `{$stateTable}` FOR EACH ROW
+        BEGIN IF NEW.module_id='files' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='files revision rollback'; END IF; END");
+    try {
+        foreach ([fn () => $files->renamePersonalItem($peer, $renameId, 'Не сохранять'),
+            fn () => $files->softDeleteTree($peer, $otherFolderId)] as $mutation) {
+            try {
+                $mutation();
+                throw new RuntimeException('Изменение без ревизии не должно фиксироваться');
+            } catch (PDOException $error) {
+                ruleAssert($error->getCode() === '45000', 'Отказ вызван изменением ревизии Files');
+            }
+        }
+        ruleAssert($fileRevision($peer) === $beforeDelete && !$db->inTransaction()
+            && $db->fetchValue('SELECT name FROM user_files WHERE id=:id', [':id' => $renameId]) === 'Новое имя'
+            && (int) $db->fetchValue('SELECT is_deleted FROM user_files WHERE id=:id', [':id' => $otherFolderId]) === 0
+            && (int) $db->fetchValue('SELECT is_deleted FROM user_files WHERE id=:id', [':id' => $another['id']]) === 0
+            && is_file($storedFile['path']), 'Отказ ревизии откатывает имя, дерево и сохраняет физический файл');
+    } finally {
+        $pdo->exec("DROP TRIGGER `{$revisionTrigger}`");
+    }
+    $deletedTree = $files->softDeleteTree($peer, $otherFolderId);
+    ruleAssert($deletedTree['deleted_records'] === 3 && $fileRevision($peer) === $beforeDelete + 1
+        && !is_file($storedFile['path']), 'Удаление двух файлов дерева повышает ревизию один раз после барьера');
+    ruleReject(fn () => $files->softDeleteTree($peer, $otherFolderId), 404);
+    $folderInsert->execute([bin2hex(random_bytes(32)), $peer]);
+    $emptyFolder = (int) $pdo->lastInsertId();
+    $files->softDeleteTree($peer, $emptyFolder);
+    ruleAssert($fileRevision($peer) === $beforeDelete + 1 && $fileRevision($other) === $otherFilesRevision,
+        'Повтор удаления и пустая папка не изменяют ревизию, чужой владелец изолирован');
 } finally {
     foreach (glob($privateRoot . '/*') ?: [] as $path) unlink($path);
     rmdir($privateRoot);
