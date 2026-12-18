@@ -340,6 +340,17 @@ PHP;
     $definitions = sourceRuntimeDefinitions($definitions, $inputs);
     $bytes = "<?php\n// Подготовленный реестр опубликованной r2 для перехода на 1.3.\nreturn "
         . var_export($definitions, true) . ";\n";
+    if (PHP_OS_FAMILY === 'Windows') {
+        // The frozen executor loads the source mutator, not the candidate's.
+        // Use only the pinned r2 input and the implementation shipped with this tool,
+        // never a PHP file supplied by --target-root.
+        sourceRuntimePinnedBytes($source, 'core/UpdateFileMutator.php', '98ca19172ccbf6fc98c48a5ed6d48e1b5a1e6e61');
+        $mutator = file_get_contents($target . '/core/UpdateFileMutator.php');
+        if (!is_string($mutator) || $mutator === '') {
+            throw new RuntimeException('Cannot read the Windows updater mutator');
+        }
+        $files['UpdateFileMutator.php'] = $mutator;
+    }
     $files = ['DatabaseIdentifiers.php' => $bytes] + $files;
     $written = [];
     try {

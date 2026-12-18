@@ -153,6 +153,42 @@ try {
     fileRollbackAssert(!str_contains($restorerSource, 'failed-release'), 'Rollback всё ещё содержит quarantine целого release-каталога');
     fileRollbackAssert(!str_contains($restorerSource, '@rename($live'), 'Rollback всё ещё переименовывает live entry верхнего уровня');
 
+    if (PHP_OS_FAMILY === 'Windows') {
+        $lockLive = $temp . '/locked-live';
+        $lockedFile = $lockLive . '/index.php';
+        $input = $temp . '/replacement';
+        $untouched = $lockLive . '/.index.php.update-old-deadbeefcafe-aabbccdd';
+        $replacement = "<?php echo 'restored bytes';\n";
+        fileRollbackWrite($lockedFile, 'held bytes');
+        fileRollbackWrite($input, $replacement);
+        fileRollbackWrite($untouched, 'unrelated file');
+        $handle = fopen($lockedFile, 'rb');
+        fileRollbackAssert(is_resource($handle), 'Cannot hold the Windows file open');
+        try {
+            $mutator = new Core\UpdateFileMutator($lockLive, []);
+            $mutator->replaceVerified($input, 'index.php', strlen($replacement), hash_file('sha256', $input), 0644, $transactionId);
+            $files = $mutator->releaseFiles();
+            fileRollbackAssert(array_keys($files) === [basename($untouched), 'index.php'], 'Windows pending delete polluted live verification');
+            fileRollbackAssert($files['index.php']['sha256'] === hash('sha256', $replacement), 'Restored file hash mismatch');
+            fileRollbackAssert(file_get_contents($untouched) === 'unrelated file', 'Unrelated update-old-like file was changed');
+            fileRollbackAssert(stream_get_contents($handle) === 'held bytes', 'Open reader lost its original bytes');
+
+            $deleted = $lockLive . '/obsolete.php';
+            fileRollbackWrite($deleted, 'still readable after removal');
+            $deletedHandle = fopen($deleted, 'rb');
+            fileRollbackAssert(is_resource($deletedHandle), 'Cannot hold the Windows deletion target open');
+            try {
+                $mutator->delete('obsolete.php', $transactionId);
+                fileRollbackAssert($mutator->releaseFiles() === $files, 'Pending deletion polluted live verification');
+                fileRollbackAssert(stream_get_contents($deletedHandle) === 'still readable after removal', 'Open deleted file was truncated');
+            } finally {
+                fclose($deletedHandle);
+            }
+        } finally {
+            fclose($handle);
+        }
+    }
+
     echo "[OK] Пофайловый rollback: восстановление, удаление target-only файлов и сохранение mutable-путей\n";
 } finally {
     fileRollbackRemove($temp);
