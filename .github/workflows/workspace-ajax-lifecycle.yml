@@ -621,6 +621,7 @@ jobs:
         if: env.E2E_BACKUP_FOCUSED != '1'
         env:
           E2E_NOTES_REQUIRE_EMPTY: '1'
+          E2E_USER: admin-target-user
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
           DBHOST: 127.0.0.1
@@ -628,7 +629,10 @@ jobs:
           DBUSER: root
           DBPASS: root
           DBNAME: ajax_browser_lifecycle
-        run: node tests/e2e/notes-lifecycle.mjs
+        run: |
+          # Сначала изолированно проверяем удаление, затем запускаем полный жизненный цикл.
+          E2E_NOTES_DELETE_FOCUSED=1 node tests/e2e/notes-lifecycle.mjs
+          node tests/e2e/notes-lifecycle.mjs
 
       - name: Сквозной автономный цикл Tasks и Notes (настольный и мобильный размер)
         if: env.E2E_BACKUP_FOCUSED != '1'
@@ -638,6 +642,22 @@ jobs:
           E2E_BASE_PATH: /workspace
         run: |
           set -euo pipefail
+          # Как в браузерной матрице выше: вне искусственного офлайна работает
+          # штатный WebSocket. Иначе фоновые long-poll занимают процессы php -S
+          # и мешают проверить именно переход офлайн → онлайн, а не ёмкость стенда.
+          php ws_server/server.php run >"$RUNNER_TEMP/workspace-offline-ws.log" 2>&1 &
+          WS_PID=$!
+          trap 'status=$?; kill "$WS_PID" 2>/dev/null || true; if (( status != 0 )); then tail -n 80 "$RUNNER_TEMP/workspace-offline-ws.log"; fi' EXIT
+          READY=0
+          for i in {1..80}; do
+            kill -0 "$WS_PID"
+            if php ws_server/server.php status >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 0.25
+          done
+          test "$READY" = '1'
           for profile in desktop mobile; do
             E2E_OFFLINE_FOCUSED="$profile" node tests/e2e/workspace-ajax-lifecycle.mjs
           done
