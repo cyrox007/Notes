@@ -17,7 +17,7 @@ const db={createObjectStore(){},close(){},transaction(){
 const idb={open(){const req={result:db};setImmediate(()=>req.onsuccess());return req;}};
 const channels=new Set();
 class Channel{constructor(){channels.add(this);}postMessage(data){for(const c of channels)if(c!==this)c.onmessage?.({data});}}
-let clockOffset=0, transport=null, lockHeld=false, sessionOverride=null;
+let clockOffset=0, transport=null, lockHeld=false, sessionOverride=null, captureSessionTimeout=null;
 const localFlags=new Map(), events=[];
 const locks={async request(_name,options,callback){
     assert.equal(options.ifAvailable,true);assert.equal(options.mode,'exclusive');
@@ -27,9 +27,9 @@ const locks={async request(_name,options,callback){
 function tab(withLocks=true){
     class LocalDate extends Date {static now(){return Date.now()+clockOffset;}}
     const handlers=new Map(), listeners=new Map();
-    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{onLine:false,locks:withLocks?locks:undefined},wspace:{security:{getCSRFToken:()=> 'test-csrf'}},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>ms===250?setTimeout(fn,0):setTimeout(fn,ms).unref(),clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(event){events.push(event.detail.state);},localStorage:{getItem:k=>localFlags.get(k)??null,setItem:(k,v)=>localFlags.set(k,v),removeItem:k=>localFlags.delete(k)},fetch:async(url,options)=>{assert.equal(options.cache,'no-store');if(!network)throw Error('offline');
+    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{onLine:false,locks:withLocks?locks:undefined},wspace:{security:{getCSRFToken:()=> 'test-csrf'}},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>{if(ms===10000)captureSessionTimeout?.(fn);return ms===250?setTimeout(fn,0):setTimeout(fn,ms).unref();},clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(event){events.push(event.detail.state);},localStorage:{getItem:k=>localFlags.get(k)??null,setItem:(k,v)=>localFlags.set(k,v),removeItem:k=>localFlags.delete(k)},fetch:async(url,options)=>{assert.equal(options.cache,'no-store');if(!network)throw Error('offline');
         if(url!=='/app/api/offline/session'){if(transport)return transport(url,options);return {status:200,ok:true,json:async()=>({success:true,scope,current:url.includes('/tasks/')?task:note})};}
-        if(sessionOverride){const override=sessionOverride;sessionOverride=null;return override();}
+        if(sessionOverride){const override=sessionOverride;sessionOverride=null;return override(options.signal);}
         return{status:http,ok:http===200,json:async()=>({status:http===200?'ok':'error',scope})};}};
     context.window=context;vm.runInNewContext(source,context);return context.wspace.offlineVault;
 }
@@ -300,4 +300,46 @@ same(panelReceived,pass);same(panelSelected,1);
 same(panelEditor.hidden,false);same(panelEditor.children.length>0,true);
 panelUnlocked=false;panelEvent('locked');await settlePanel();
 same(panelEditor.hidden,true);same(panelEditor.children.length,0);
+// С08: ручное открытие и уже начатая фоновая проверка могут получить ответы в разном порядке.
+const raceTab=tab();
+await raceTab.clear();
+await raceTab.enable(pass);
+await raceTab.put('tasks',uid,task);
+raceTab.lock();
+async function startDelayedVerification() {
+    let captureTimeout, complete, started;
+    const start=new Promise(resolve=>started=resolve);
+    captureSessionTimeout=fn=>{captureTimeout=fn;};
+    sessionOverride=signal=>new Promise((resolve,reject)=>{
+        complete=resolve;
+        signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+        started();
+    });
+    const result=raceTab.verifySession().catch(cause=>({code:cause.code,message:cause.message}));
+    await start;
+    captureSessionTimeout=null;
+    return {result, expire:()=>captureTimeout(), deny:()=>complete({status:401,ok:false})};
+}
+const oldRequest=await startDelayedVerification();
+await raceTab.unlock(pass);
+same(await raceTab.status(),{enabled:true,unlocked:true});
+oldRequest.expire();
+const oldResult=await oldRequest.result;
+same(await raceTab.status(),{enabled:true,unlocked:true});
+same(oldResult,false);
+same(await raceTab.get('tasks',uid),task);
+
+const currentRequest=await startDelayedVerification();
+currentRequest.expire();
+same(await currentRequest.result,{code:'session_timeout',message:'Сервер не подтвердил сессию вовремя. Повторите попытку.'});
+same(await raceTab.status(),{enabled:true,unlocked:false});
+await raceTab.unlock(pass);
+same(await raceTab.get('tasks',uid),task);
+
+raceTab.lock();
+const denial=await startDelayedVerification();
+await raceTab.unlock(pass);
+denial.deny();
+same(await denial.result,false);
+same(await raceTab.status(),{enabled:false,unlocked:false});
 console.log(n+'/'+n+' проверок: настоящий Web Crypto, модель IndexedDB и HTTP');

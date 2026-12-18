@@ -158,6 +158,11 @@
                 method: 'GET', cache: 'no-store', credentials: 'same-origin', redirect: 'error',
                 headers: { Accept: 'application/json' }, signal: controller.signal
             });
+        } catch (cause) {
+            if (controller.signal.aborted) {
+                throw error('session_timeout', 'Сервер не подтвердил сессию вовремя. Повторите попытку.');
+            }
+            throw cause;
         } finally { global.clearTimeout(timeout); }
         if (response.status === 401) {
             if (previous?.scope) await purge(previous, true);
@@ -736,8 +741,13 @@
         const head = await readHead();
         if (!head?.scope) { if (key) lock(); return false; }
         if (await recoverCleanup(head)) return false;
+        const marker = epoch;
         try { await session(head); return true; }
         catch (cause) {
+            // Старый тайм-аут не отменяет более новое подтверждённое открытие.
+            // Это не подтверждение сессии для вызывающего кода: синхронизация не начнётся.
+            if (cause.code === 'session_timeout' && marker !== epoch
+                && key && scope === head.scope && generation === head.generation) return false;
             lock();
             if (cause.code === 'session') return false;
             throw cause;

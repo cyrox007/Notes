@@ -621,6 +621,7 @@ jobs:
         if: env.E2E_BACKUP_FOCUSED != '1'
         env:
           E2E_NOTES_REQUIRE_EMPTY: '1'
+          E2E_USER: admin-target-user
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
           DBHOST: 127.0.0.1
@@ -628,7 +629,10 @@ jobs:
           DBUSER: root
           DBPASS: root
           DBNAME: ajax_browser_lifecycle
-        run: node tests/e2e/notes-lifecycle.mjs
+        run: |
+          # Сначала изолированно проверяем удаление, затем запускаем полный жизненный цикл.
+          E2E_NOTES_DELETE_FOCUSED=1 node tests/e2e/notes-lifecycle.mjs
+          node tests/e2e/notes-lifecycle.mjs
 
       - name: Сквозной автономный цикл Tasks и Notes (настольный и мобильный размер)
         if: env.E2E_BACKUP_FOCUSED != '1'

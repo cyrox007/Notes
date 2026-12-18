@@ -14,6 +14,8 @@ const dbPort = requiredEnv('DBPORT');
 const dbUser = requiredEnv('DBUSER');
 const dbPass = requiredEnv('DBPASS');
 const dbName = requiredEnv('DBNAME');
+const dbPrefix = process.env.DBPREFIX ?? '';
+if (!/^[A-Za-z0-9_]*$/.test(dbPrefix)) throw new Error('Некорректный DBPREFIX для фикстуры Notes');
 
 function databaseQuery(sql) {
   return execFileSync('mysql', [
@@ -26,6 +28,11 @@ function databaseQuery(sql) {
   }).trim();
 }
 
+function tableName(name) {
+  if (!/^[a-z0-9_]+$/.test(name)) throw new Error('Некорректное имя таблицы фикстуры Notes');
+  return '`' + dbPrefix + name + '`';
+}
+
 function quoteUid(uid) {
   if (!/^[A-Za-z0-9-]{1,64}$/.test(uid)) throw new Error('Некорректный UID фикстуры Notes');
   return "'" + uid + "'";
@@ -33,38 +40,41 @@ function quoteUid(uid) {
 
 function noteSnapshotQuery(uid) {
   const literal = quoteUid(uid);
-  return "SELECT CONCAT(n.is_deleted, '|', "
-    + "COALESCE(DATE_FORMAT(n.deleted_at, '%Y-%m-%d %H:%i:%s'), 'NULL'), '|', "
-    + "(SELECT COUNT(*) FROM note_attachments WHERE note_id=n.id), '|', "
-    + "(SELECT COALESCE(SUM(is_deleted=0), 0) FROM note_attachments WHERE note_id=n.id), '|', "
-    + "(SELECT COUNT(*) FROM shared_notes WHERE note_id=n.id), '|', "
-    + "(SELECT COALESCE(SUM(is_active=1), 0) FROM shared_notes WHERE note_id=n.id)) "
-    + "FROM notes n WHERE n.uid=" + literal;
+  return `SELECT CONCAT(n.is_deleted, '|', `
+    + `COALESCE(DATE_FORMAT(n.deleted_at, '%Y-%m-%d %H:%i:%s'), 'NULL'), '|', `
+    + `(SELECT COUNT(*) FROM ${tableName('note_attachments')} WHERE note_id=n.id), '|', `
+    + `(SELECT COALESCE(SUM(is_deleted=0), 0) FROM ${tableName('note_attachments')} WHERE note_id=n.id), '|', `
+    + `(SELECT COUNT(*) FROM ${tableName('shared_notes')} WHERE note_id=n.id), '|', `
+    + `(SELECT COALESCE(SUM(is_active=1), 0) FROM ${tableName('shared_notes')} WHERE note_id=n.id)) `
+    + `FROM ${tableName('notes')} n WHERE n.uid=${literal}`;
 }
 
 function noteRevisionQuery(ownerId) {
-  return "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id="
-    + Number(ownerId) + " AND module_id='notes'";
+  return `SELECT revision FROM ${tableName('workspace_search_generation_state')} WHERE owner_user_id=${Number(ownerId)} AND module_id='notes'`;
 }
 
 const foreignUserUid = 'ba5e0000-0000-4000-8000-000000000015';
 const foreignNoteUid = 'ba5e0000000040008000000000000015';
+const usersTable = tableName('users');
+const notesTable = tableName('notes');
 databaseQuery(
-  "INSERT IGNORE INTO users "
+  `INSERT IGNORE INTO ${usersTable} `
   + "(uid,username,email,password_hash,firstname,lastname,role,is_active,created_at,updated_at) "
   + "VALUES ('" + foreignUserUid + "','notes-lifecycle-foreign','notes-lifecycle-foreign@example.test',"
   + "'unused','Notes','Foreign',888,1,NOW(),NOW()); "
-  + "INSERT IGNORE INTO notes (uid,user_id,notename,content,content_type,is_encrypted,is_deleted) "
+  + `INSERT IGNORE INTO ${notesTable} (uid,user_id,notename,content,content_type,is_encrypted,is_deleted) `
   + "SELECT '" + foreignNoteUid + "',id,'Notes lifecycle foreign ownership probe',NULL,'text',1,0 "
-  + "FROM users WHERE username='notes-lifecycle-foreign';"
+  + `FROM ${usersTable} WHERE username='notes-lifecycle-foreign';`
 );
-const ownerId = Number(databaseQuery("SELECT id FROM users WHERE username='notes-lifecycle-user'"));
-const foreignOwnerId = Number(databaseQuery("SELECT id FROM users WHERE username='notes-lifecycle-foreign'"));
+const ownerUsername = requiredEnv('E2E_USER');
+if (!/^[A-Za-z0-9_.-]{1,64}$/.test(ownerUsername)) throw new Error('Некорректное имя владельца фикстуры Notes');
+const ownerId = Number(databaseQuery(`SELECT id FROM ${usersTable} WHERE username='${ownerUsername}'`));
+const foreignOwnerId = Number(databaseQuery(`SELECT id FROM ${usersTable} WHERE username='notes-lifecycle-foreign'`));
 if (!Number.isSafeInteger(ownerId) || ownerId <= 0
   || !Number.isSafeInteger(foreignOwnerId) || foreignOwnerId <= 0) {
   throw new Error('Не удалось получить владельцев фикстур Notes');
 }
-if (databaseQuery("SELECT CONCAT(user_id,'|',is_deleted) FROM notes WHERE uid=" + quoteUid(foreignNoteUid))
+if (databaseQuery(`SELECT CONCAT(user_id,'|',is_deleted) FROM ${notesTable} WHERE uid=` + quoteUid(foreignNoteUid))
   !== foreignOwnerId + '|0') {
   throw new Error('Не подготовлена чужая заметка для проверки ACL удаления');
 }
@@ -75,6 +85,7 @@ const username = requiredEnv('E2E_USER');
 const password = requiredEnv('E2E_PASSWORD');
 const basePath = '/' + basePathRaw.replace(/^\/+|\/+$/g, '');
 const baseUrl = origin + basePath;
+const deleteFocused = process.env.E2E_NOTES_DELETE_FOCUSED === '1';
 
 const browser = await chromium.launch({
   headless: true,
@@ -205,6 +216,7 @@ try {
     throw new Error(`AJAX-сохранение изменило URL редактора: ${ownerPage.url()}`);
   }
 
+  if (!deleteFocused) {
   // Две независимые сессии того же владельца, без подмены ответа сервера.
   const secondContext = await browser.newContext();
   const secondPage = await secondContext.newPage();
@@ -314,6 +326,9 @@ try {
   }
   console.log('Notes lost save response: matching snapshot confirms saved text; real conflicts still require user choice.');
   await secondContext.close();
+  } else {
+    console.log('Notes focused delete: сценарии конфликтов и потери ответа пропущены для изолированной проверки удаления.');
+  }
   await ownerPage.setViewportSize({ width: 1280, height: 720 });
 
   await ownerPage.reload({ waitUntil: 'domcontentloaded' });
@@ -498,7 +513,7 @@ try {
   const revisionTrigger = 'notes_lifecycle_revision_rollback_probe';
   databaseQuery('DROP TRIGGER IF EXISTS ' + revisionTrigger + ';');
   databaseQuery('CREATE TRIGGER ' + revisionTrigger
-    + " BEFORE UPDATE ON workspace_search_generation_state FOR EACH ROW"
+    + ' BEFORE UPDATE ON ' + tableName('workspace_search_generation_state') + ' FOR EACH ROW'
     + " SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes revision rollback probe';");
   expectedDeleteFailurePath = deletePath;
   try {
@@ -627,7 +642,7 @@ try {
     },
   );
   const foreignNoteState = databaseQuery(
-    "SELECT CONCAT(user_id,'|',is_deleted) FROM notes WHERE uid=" + quoteUid(foreignNoteUid),
+    `SELECT CONCAT(user_id,'|',is_deleted) FROM ${notesTable} WHERE uid=` + quoteUid(foreignNoteUid),
   );
   if (foreignDelete.status() !== 302 || foreignNoteState !== foreignOwnerId + '|0'
       || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionAfterDelete) {
