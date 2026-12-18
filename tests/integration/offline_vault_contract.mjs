@@ -24,10 +24,10 @@ const locks={async request(_name,options,callback){
     if(lockHeld)return callback(null);
     lockHeld=true;try{return await callback({name:_name});}finally{lockHeld=false;}
 }};
-function tab(withLocks=true){
+function tab(withLocks=true,browserNet={onLine:false}){
     class LocalDate extends Date {static now(){return Date.now()+clockOffset;}}
     const handlers=new Map(), listeners=new Map();
-    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{onLine:false,locks:withLocks?locks:undefined},wspace:{security:{getCSRFToken:()=> 'test-csrf'}},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>{if(ms===10000)captureSessionTimeout?.(fn);return ms===250?setTimeout(fn,0):setTimeout(fn,ms).unref();},clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(event){events.push(event.detail.state);},localStorage:{getItem:k=>localFlags.get(k)??null,setItem:(k,v)=>localFlags.set(k,v),removeItem:k=>localFlags.delete(k)},fetch:async(url,options)=>{assert.equal(options.cache,'no-store');if(!network)throw Error('offline');
+    const context={TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,AbortController,Date:LocalDate,performance,crypto:webcrypto,indexedDB:idb,isSecureContext:true,navigator:{get onLine(){return browserNet.onLine;},locks:withLocks?locks:undefined},wspace:{security:{getCSRFToken:()=> 'test-csrf'}},BroadcastChannel:Channel,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},setTimeout:(fn,ms)=>{if(ms===10000)captureSessionTimeout?.(fn);return ms===250?setTimeout(fn,0):setTimeout(fn,ms).unref();},clearTimeout,document:{currentScript:{dataset:{offlineBase:'/app'}},addEventListener(k,f){handlers.set(k,f);}},addEventListener(k,f){listeners.set(k,f);},dispatchEvent(event){events.push(event.detail.state);},localStorage:{getItem:k=>localFlags.get(k)??null,setItem:(k,v)=>localFlags.set(k,v),removeItem:k=>localFlags.delete(k)},fetch:async(url,options)=>{assert.equal(options.cache,'no-store');if(!network)throw Error('offline');
         if(url!=='/app/api/offline/session'){if(transport)return transport(url,options);return {status:200,ok:true,json:async()=>({success:true,scope,current:url.includes('/tasks/')?task:note})};}
         if(sessionOverride){const override=sessionOverride;sessionOverride=null;return override(options.signal);}
         return{status:http,ok:http===200,json:async()=>({status:http===200?'ok':'error',scope})};}};
@@ -368,4 +368,39 @@ await raceTab.unlock(pass);
 denial.deny();
 same(await denial.result,false);
 same(await raceTab.status(),{enabled:false,unlocked:false});
+// После возврата сети первый ручной GET может оборваться, второй обязан заново подтвердить сессию.
+const browserNet={onLine:false};
+const retryTab=tab(true,browserNet);
+await retryTab.clear();
+await retryTab.enable(pass);
+await retryTab.put('tasks',uid,task);
+retryTab.lock();
+browserNet.onLine=true;
+let attempt=0;
+function failTransport() {
+    attempt++;
+    throw new TypeError('Failed to fetch');
+}
+sessionOverride=failTransport;
+await retryTab.unlock(pass);
+same(attempt,1);
+same(await retryTab.get('tasks',uid),task);
+
+retryTab.lock(); attempt=0;
+sessionOverride=()=>{sessionOverride=failTransport;return failTransport();};
+await fails(()=>retryTab.unlock(pass),'session_transport');
+same(attempt,2);
+same(await retryTab.status(),{enabled:true,unlocked:false});
+
+browserNet.onLine=false; attempt=0;
+sessionOverride=failTransport;
+await fails(()=>retryTab.unlock(pass),'session_transport');
+same(attempt,1);
+
+browserNet.onLine=true; attempt=0;
+sessionOverride=()=>{attempt++;return response(401,{code:'authentication_required'});};
+await fails(()=>retryTab.unlock(pass),'session');
+same(attempt,1);
+same(await retryTab.status(),{enabled:false,unlocked:false});
+
 console.log(n+'/'+n+' проверок: настоящий Web Crypto, модель IndexedDB и HTTP');

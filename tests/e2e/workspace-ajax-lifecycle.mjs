@@ -128,14 +128,22 @@ try {
         } finally { await context.setOffline(false); }
 
         const resumed=await context.newPage();
-        const sessionResponses=[];
-        const isSessionRequest=request=>new URL(request.url()).pathname.endsWith('/api/offline/session');
-        resumed.on('response',response=>{
-            if(isSessionRequest(response.request())) sessionResponses.push(response.status());
+        const offlineRequests = new WeakMap(), offlineEndpoints = [];
+        let reopenPhase = 'page';
+        resumed.on('request', request => {
+            const match = new URL(request.url()).pathname.match(/\/api\/offline\/(session|tasks|notes)(?:\/|$)/);
+            if (match && request.method() === 'GET' && offlineEndpoints.length < 20) {
+                const entry = { phase:reopenPhase, endpoint:match[1], start:Date.now() };
+                offlineRequests.set(request, entry);
+                offlineEndpoints.push(entry);
+            }
         });
-        resumed.on('requestfailed',request=>{
-            if(isSessionRequest(request)) sessionResponses.push(request.failure()?.errorText || 'failed');
-        });
+        const finish = (request, result) => {
+            const entry = offlineRequests.get(request);
+            if (entry) Object.assign(entry, { result, ms:Date.now() - entry.start });
+        };
+        resumed.on('response',response=>finish(response.request(),response.status()));
+        resumed.on('requestfailed',request=>finish(request,request.failure()?.errorText || 'failed'));
         resumed.on('pageerror',error=>errors.push(error.message));
         await resumed.goto(base+'/');
         await resumed.waitForFunction(()=>!!window.wspace?.offlineUI);
@@ -151,6 +159,7 @@ try {
         } finally {await context.setOffline(false);}
         await resumed.waitForFunction(()=>!document.querySelector('[data-offline-key-submit]').disabled);
         await dialog.locator('input[name="passphrase"]').fill(phrase);
+        reopenPhase = 'submit';
         await dialog.locator('[data-offline-key-submit]').click();
         try { await queueCount(resumed,2); } catch (error) {
             const vaultState = await resumed.evaluate(async()=>{
@@ -160,7 +169,8 @@ try {
                 try { pending=(await vault.listCommands()).length; } catch (_) { /* Только число, без данных. */ }
                 return { ...status, pending, online:navigator.onLine };
             });
-            console.error('Offline reopen:', JSON.stringify({profile:offlineProfile,vaultState,sessionResponses}));
+            const endpoints=offlineEndpoints.map(({phase,endpoint,result,ms})=>({phase,endpoint,result,ms}));
+            console.error('Offline reopen:', JSON.stringify({profile:offlineProfile,vaultState,endpoints}));
             throw error;
         }
         await idle(resumed);

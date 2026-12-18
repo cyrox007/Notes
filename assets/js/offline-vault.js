@@ -321,13 +321,26 @@
         checkEpoch(marker);
         arm(verified); key = secret; scope = head.scope; generation = head.generation; notify('unlocked');
     }
+    async function confirmUnlockSession(head, marker) {
+        try { return await session(head); }
+        catch (cause) {
+            // Повторяем только чтение после краткого обрыва, не отказ в авторизации.
+            if (!['session_timeout', 'session_transport'].includes(cause.code) || navigator.onLine === false) {
+                throw cause;
+            }
+            await new Promise(resolve => global.setTimeout(resolve, 250));
+            checkEpoch(marker);
+            if (navigator.onLine === false) throw cause;
+            return session(head);
+        }
+    }
     async function unlock(passphrase) {
         lock();
         const marker = epoch, head = await readHead();
         if (!head?.scope) throw error('empty', 'Локальное хранилище не включено');
         if (await recoverCleanup(head)) throw error('cleanup_required', 'Карантин локального хранилища очищен');
         checkEpoch(marker);
-        const verified = await session(head);
+        const verified = await confirmUnlockSession(head, marker);
         checkEpoch(marker);
         const secret = await derive(passphrase, head.salt);
         const data = await unseal(head, secret);
