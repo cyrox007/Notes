@@ -114,27 +114,36 @@ final class UpdateFileMutator
             // Windows-среда не разрешает замену существующего файла, используем
             // короткий file-level quarantine, но никогда не двигаем каталог.
             if (!@rename($temporary, $target)) {
-                $old = $parent
-                    . DIRECTORY_SEPARATOR
-                    . '.'
-                    . basename($target)
-                    . '.update-old-'
-                    . substr(hash('sha256', $transactionId . ':' . $relative), 0, 12)
-                    . '-'
-                    . bin2hex(random_bytes(4));
+                $quarantineDir = null;
+                $old = $parent . DIRECTORY_SEPARATOR . '.' . basename($target)
+                    . '.update-old-' . substr(hash('sha256', $transactionId . ':' . $relative), 0, 12)
+                    . '-' . bin2hex(random_bytes(4));
+
+                if (PHP_OS_FAMILY === 'Windows') {
+                    try {
+                        $quarantineDir = $this->createWindowsQuarantine($transactionId);
+                        $old = $quarantineDir . DIRECTORY_SEPARATOR . 'previous';
+                    } catch (RuntimeException $error) {
+                        @unlink($temporary);
+                        throw $error;
+                    }
+                }
 
                 if (!@rename($target, $old)) {
+                    if ($quarantineDir !== null) @rmdir($quarantineDir);
                     @unlink($temporary);
                     throw new RuntimeException('Не удалось освободить live updater-файл: ' . $relative);
                 }
 
                 if (!@rename($temporary, $target)) {
-                    @rename($old, $target);
+                    // If restoration fails, keep the previous bytes outside the live tree.
+                    if (@rename($old, $target) && $quarantineDir !== null) @rmdir($quarantineDir);
                     @unlink($temporary);
                     throw new RuntimeException('Не удалось активировать новый updater-файл: ' . $relative);
                 }
 
                 @unlink($old);
+                $this->removeEmptyQuarantine($quarantineDir);
             }
         } elseif (!@rename($temporary, $target)) {
             @unlink($temporary);
@@ -179,15 +188,55 @@ final class UpdateFileMutator
             . '-'
             . bin2hex(random_bytes(4));
 
+        $quarantineDir = null;
+        if (PHP_OS_FAMILY === 'Windows') {
+            $quarantineDir = $this->createWindowsQuarantine($transactionId);
+            $quarantine = $quarantineDir . DIRECTORY_SEPARATOR . 'previous';
+        }
+
         $this->invalidateRuntimeCache($target);
         if (!@rename($target, $quarantine)) {
+            if ($quarantineDir !== null) @rmdir($quarantineDir);
             throw new RuntimeException('Не удалось изолировать удаляемый updater-файл: ' . $relative);
         }
         if (!@unlink($quarantine)) {
             throw new RuntimeException('Не удалось удалить изолированный updater-файл: ' . $relative);
         }
 
+        $this->removeEmptyQuarantine($quarantineDir);
+
         $this->pruneParents($relative);
+    }
+
+    private function createWindowsQuarantine(string $transactionId): string
+    {
+        // Keep NTFS delete-pending entries out of every live-tree enumeration.
+        // Prefer the already isolated, same-volume switch workspace when it exists.
+        $parent = dirname($this->appRoot);
+        $scratch = $parent . '/.' . basename($this->appRoot) . '.update-plan-' . $transactionId;
+        if (is_dir($scratch) || file_exists($scratch) || is_link($scratch)) {
+            $resolved = realpath($scratch);
+            if (!is_string($resolved) || !is_dir($scratch) || is_link($scratch)
+                || UpdatePath::normalize($resolved) !== UpdatePath::normalize($scratch)) {
+                throw new RuntimeException('Unsafe Windows updater quarantine workspace');
+            }
+            $parent = $resolved;
+        }
+
+        $directory = $parent . '/.' . basename($this->appRoot)
+            . '.update-quarantine-' . bin2hex(random_bytes(12));
+        if (!@mkdir($directory, 0700, false)) {
+            throw new RuntimeException('Cannot create Windows updater quarantine directory');
+        }
+        return $directory;
+    }
+
+    private function removeEmptyQuarantine(?string $directory): void
+    {
+        if ($directory !== null && !@rmdir($directory)) {
+            // Pending deletion may clear only after the request releases its old handle.
+            register_shutdown_function(static fn () => @rmdir($directory));
+        }
     }
 
     private function invalidateRuntimeCache(string $path): void
