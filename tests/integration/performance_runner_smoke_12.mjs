@@ -9,8 +9,67 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+// Условия итогового отчёта проверяются без HTTP и без ускорения настоящего нагрузочного таймера.
+function testSteadyAcceptance() {
+  const runner = fs.readFileSync(path.join(root, 'tools/performance/load-runner.mjs'), 'utf8');
+  const profile = JSON.parse(fs.readFileSync(path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'));
+  const start = runner.indexOf('class Histogram');
+  const end = runner.indexOf('function chooseOperation');
+  assert.ok(start >= 0 && end > start, 'Не найден блок расчёта метрик runner');
+  const context = {
+    currentPhase: 'ramp',
+    performance: { now: () => 0 },
+    profile,
+    process: { version: process.version, platform: process.platform, arch: process.arch, env: {} },
+  };
+  const Metrics = vm.runInNewContext(runner.slice(start, end) + '\nMetrics', context);
+  const settings = { nominalUsers: 1000, peakUsers: 1200, rampSeconds: 600, steadySeconds: 1800,
+    soakSeconds: 7200, peakSeconds: 300, recoverySeconds: 300 };
+  function syntheticReport(readP95, writeP95) {
+    let now = 0;
+    context.performance.now = () => now;
+    context.currentPhase = 'ramp';
+    const metrics = new Metrics(settings, 'http://127.0.0.1/', 'profile-1.3.json', 'full');
+    function recordPhase(phase, count) {
+      context.currentPhase = phase;
+      metrics.sampleActive(phase);
+      for (const { name, kind } of profile.operations) {
+        const slow = phase === 'steady' ? { read: readP95, write: writeP95 }[kind] : undefined;
+        if (slow === null) continue;
+        for (let i = 0; i < count; i++) metrics.record(name, kind, phase,
+          i % 10 === 0 ? (slow ?? 100) : 100, 200, true);
+      }
+    }
+    for (let i = 0; i < 1000; i++) metrics.recordSessionReady();
+    recordPhase('steady', 100);
+    recordPhase('soak', 400);
+    context.currentPhase = 'peak';
+    for (let i = 0; i < 200; i++) metrics.recordSessionReady();
+    recordPhase('peak', 20);
+    for (let i = 0; i < 200; i++) metrics.recordSessionInactive();
+    recordPhase('recovery', 20);
+    now = 10200000;
+    return metrics.report();
+  }
+  for (const [readP95, writeP95, expected] of [
+    [900, 1500, false], [701, 1200, false], [700, 1201, false],
+    [700, 1200, true], [700, null, false],
+  ]) {
+    const report = syntheticReport(readP95, writeP95);
+    assert.equal(report.by_kind.read.latency.p95_ms, 100);
+    assert.equal(report.by_kind.write.latency.p95_ms, 100);
+    assert.equal(report.acceptance.requirements.phase_requirements.steady.passed, true);
+    assert.equal(report.acceptance.passed, expected, 'Порог p95 устойчивой фазы нельзя скрыть общим p95');
+    assert.equal(report.acceptance.requirements.steady_read_p95_ms_le_700.actual, readP95);
+    assert.equal(report.acceptance.requirements.steady_write_p95_ms_le_1200.actual, writeP95);
+  }
+  console.log('p95 устойчивой фазы: 5/5 синтетических сценариев.');
+}
+testSteadyAcceptance();
+
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'notes-capacity-'));
 const credentialsFile = path.join(temporary, 'credentials.ndjson');
 const reportFile = path.join(temporary, 'report.json');
