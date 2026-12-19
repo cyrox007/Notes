@@ -190,6 +190,32 @@ checkPdfWithPoppler($printed, [
     'Подтвердить положение аппаратов',
     'Продление не зарегистрировано.',
 ], 2);
+// Печатный бланк, а не только общий отчёт, сохраняет обе записи о напряжении.
+$stateFile = tempnam(sys_get_temp_dir(), 'naryad-remaining-live-');
+if ($stateFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    $missing = $read;
+    unset($missing['lifecycle']['measures'][0]['remaining_live']);
+    foreach ([$read, $missing] as $variant) {
+        file_put_contents($stateFile, $renderer->renderForm($variant));
+        $stateLines = [];
+        exec('pdftotext -raw -enc UTF-8 ' . escapeshellarg($stateFile) . ' - 2>&1', $stateLines, $stateStatus);
+        wpAssert($stateStatus === 0, 'Сведения из записи выдачи читаются в PDF');
+        $normalized = preg_replace('/\s+/u', ' ', implode("\n", $stateLines)) ?? '';
+        [$frontState, $backState] = array_pad(explode('ОБОРОТНАЯ СТОРОНА', $normalized, 2), 2, '');
+        $heading = 'Оставшееся под напряжением по записи выдачи';
+        $tableState = explode('Целевые инструктажи', explode($heading, $backState, 2)[1] ?? '', 2)[0];
+        $first = $variant['lifecycle']['measures'][0]['remaining_live'] ?? 'Не указано в записи выдачи';
+        wpAssert(str_contains($tableState, 'КРУН-10 кВ, ячейка №4 ' . $first)
+            && str_contains($tableState, 'ОПУ, панель РЗА Не выполняются переключения в первичных цепях.')
+            && !str_contains($frontState, $heading)
+            && !str_contains($tableState, 'Оградить соседнюю ячейку')
+            && !str_contains($tableState, 'Рабочее место подготовить'),
+            'Оборот печатает только сохранённые сведения о напряжении для каждой ячейки, без догадок о допуске');
+    }
+} finally {
+    @unlink($stateFile);
+}
 checkPdfWithPoppler($renderer->render($read), [
     'Подготовка рабочего места',
     'Соседние ячейки', 'под напряжением',
