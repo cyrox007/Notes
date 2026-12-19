@@ -147,23 +147,22 @@ final class WorkPermitPdfRenderer
                 'resume' => 'После перерыва',
                 default => 'Допуск',
             };
-            $end = $period['ended_at'] ?? null;
+            $end = $this->text($period['ended_at'] ?? null);
+            $place = $this->text($period['workplace'] ?? null);
             $periods[] = [
-                $kind . "\n" . $this->localTime($period['started_at'] ?? null, $zone)
-                    . "\nМесто: " . ($this->text($period['workplace'] ?? null) ?: 'Не указано в исходной записи')
-                    . "\nОкончание: " . ($end !== null
-                        ? $this->localTime($end, $zone) : 'Не зарегистрировано'),
-                $this->text($period['admitter_name'] ?? null),
-                '__________',
-                $this->text($period['recipient_name'] ?? null),
+                $place !== '' ? $place : 'Не указано',
+                $this->text($period['admitter_name'] ?? null) . "\n__________",
+                $this->text($period['recipient_name'] ?? null) . "\n__________",
+                $this->localTime($period['started_at'] ?? null, $zone) . "\n" . $kind,
+                $end !== '' ? $this->localTime($end, $zone) : '',
                 '__________',
             ];
         }
         $pdf->section('Ежедневные допуски и окончание работ');
         $pdf->table(
-            ['Допуск / окончание', 'Допускающий', 'Подпись',
-                'Производитель работ', 'Подпись'],
-            $periods, [1.6, 1.2, 1.0, 1.25, 1.0]
+            ['Рабочее место', 'Допускающий / подпись', 'Производитель или наблюдающий / подпись',
+                'Начало работ', 'Окончание работ', 'Подпись при окончании'],
+            $periods, [1.35, 1.1, 1.3, 1.4, 1.4, 0.9]
         );
         $revisions = [];
         foreach ($lifecycle['crew_revisions'] ?? [] as $revision) {

@@ -140,6 +140,66 @@ checkPdfWithPoppler($renderer->render($read), [
     'Соседние ячейки', 'под напряжением',
 ], 2);
 
+// Раздельные графы начала и окончания используют факты, а не план выдачи.
+$admissionForm = $read;
+$admissionForm['lifecycle']['issuance']['time_zone'] = 'Europe/Amsterdam';
+$admissionForm['lifecycle']['periods'] = [
+    [
+        'start_kind' => 'daily_admission',
+        'workplace' => 'Участок № 17',
+        'started_at' => '2026-10-25 00:30:00',
+        'ended_at' => '2026-10-25 01:30:00',
+        'admitter_name' => 'Тестов А.В.',
+        'recipient_name' => 'Сменов И.К.',
+    ],
+    [
+        'start_kind' => 'resume',
+        'workplace' => 'Участок № 28',
+        'started_at' => '2026-10-25 01:45:00',
+        'ended_at' => null,
+        'admitter_name' => 'Тестов А.В.',
+        'recipient_name' => 'Сменов И.К.',
+    ],
+];
+$originalAdmissionForm = $admissionForm;
+$dailyPdf = $renderer->renderForm($admissionForm);
+wpAssert($admissionForm === $originalAdmissionForm
+    && $dailyPdf === $renderer->renderForm($admissionForm),
+    'Печать не меняет снимок, повтор даёт тот же PDF');
+wpAssert(str_contains($dailyPdf, '/MediaBox [0 0 595.28 841.89]'), 'Формат печати A4');
+checkPdfWithPoppler($dailyPdf, [
+    'Рабочее место', 'Начало работ', 'Окончание работ', 'Подпись при',
+    'Участок № 17', 'Участок № 28', '25.10.2026 02:30',
+    '(UTC+02:00)', '(UTC+01:00)', '25.10.2026 02:45', 'После перерыва',
+], 2);
+$admissionFile = tempnam(sys_get_temp_dir(), 'naryad-admissions-');
+if ($admissionFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($admissionFile, $dailyPdf);
+    $lines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($admissionFile) . ' - 2>&1', $lines, $status);
+    wpAssert($status === 0, 'Не удалось прочитать графы допуска');
+    $plain = implode("\n", $lines);
+    wpAssert(preg_match('/\(UTC\+02:00\) +\(UTC\+01:00\)/u', $plain) === 1,
+        'Одинаковое местное время начала и окончания находится в соседних колонках с разными смещениями');
+    $startOfOpenRow = strpos($plain, 'Участок № 28');
+    $endOfOpenRow = strpos($plain, 'Изменения состава бригады', $startOfOpenRow ?: 0);
+    wpAssert($startOfOpenRow !== false && $endOfOpenRow !== false
+        && substr_count(substr($plain, $startOfOpenRow, $endOfOpenRow - $startOfOpenRow), '25.10.2026') === 1,
+        'Незаконченная строка не печатает плановое или вымышленное окончание');
+} finally {
+    @unlink($admissionFile);
+}
+$longAdmissions = $admissionForm;
+$longAdmissions['lifecycle']['periods'] = array_fill(0, 30, [
+    ...$admissionForm['lifecycle']['periods'][0],
+    'workplace' => str_repeat('Длинное обозначение учебного рабочего места. ', 6) . 'Конец описания.',
+]);
+checkPdfWithPoppler($renderer->renderForm($longAdmissions), [
+    'Начало работ', 'Окончание работ', 'Конец', 'описания.',
+    'Оформление полного окончания и закрытия',
+], 4);
+
 // Оборотная сторона должна начинаться с отдельного листа, без подмены лицевой.
 $file = tempnam(sys_get_temp_dir(), 'naryad-side-');
 if (!is_string($file)) throw new RuntimeException('Не удалось подготовить временный PDF');
