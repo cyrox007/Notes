@@ -7,6 +7,7 @@ $root = \Core\CliRuntime::loadEnvironment();
 \Core\CliRuntime::registerAutoloader($root);
 require_once $root . '/core/Config.php';
 
+use App\Services\FileShareService;
 use App\Services\LicenseModuleEntitlementService;
 use App\Services\LicenseService;
 use Core\CliRuntime;
@@ -105,6 +106,7 @@ function controlUsage(): void
     echo "  php bin/control.php search calendar-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  php bin/control.php search notes-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  php bin/control.php search tasks-draft --owner=N --generation=N [--restart] [--json]\n";
+    echo "  php bin/control.php search files-draft --owner=N --generation=N [--restart] [--json]\n";
     echo "  Команда выполняет один шаг непубличного черновика; повторяйте её с теми же параметрами до сверки.\n";
     echo "  php bin/control.php search calendar-publish --owner=N --generation=N --yes [--json]\n";
     echo "  php bin/control.php search notes-publish --owner=N --generation=N --yes [--json]\n";
@@ -205,7 +207,7 @@ try {
         exit(0);
     }
 
-    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish', 'tasks-draft', 'tasks-publish'], true)) {
+    if ($area === 'search' && in_array($action, ['calendar-draft', 'calendar-publish', 'notes-draft', 'notes-publish', 'tasks-draft', 'tasks-publish', 'files-draft'], true)) {
         $module = explode('-', $action, 2)[0];
         $label = ucfirst($module);
         $draftAction = $module . '-draft';
@@ -247,6 +249,10 @@ try {
             $advance = fn (array $state, bool $restart): array => $tasks->advanceSearchMetadataDraft($owner, $generation, $state, $restart);
             $verify = fn (): string => $tasks->verifySearchMetadataDraftSnapshotWithRevision($owner, $generation)['status'];
             $publish = fn (): string => $tasks->publishSearchMetadataDraft($owner, $generation);
+        } elseif ($module === 'files') {
+            $files = new FileShareService($db);
+            $advance = fn (array $state, bool $restart): array => $files->advanceSearchMetadataDraft($owner, $generation, $state, $restart);
+            $verify = fn (): string => $files->verifySearchMetadataDraftSnapshotWithRevision($owner, $generation)['status'];
         } else {
             $notes = $provider->capabilities()['workspace.search.notes'] ?? null;
             if (!$notes instanceof NotesCalendarLinkProvider) {

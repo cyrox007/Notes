@@ -2862,6 +2862,7 @@ try {
     $cliDraftEnv = getenv($draftEnv);
     $notesLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='notes'");
     $tasksLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='tasks'");
+    $filesLifecycle = $indexDb->fetchValue("SELECT effective_state FROM module_lifecycle WHERE module_id='files'");
     try {
         checkUpgrade(mkdir($cliStorage, 0700), 'Не удалось создать хранилище тестового CLI');
         putenv($draftEnv);
@@ -3358,7 +3359,67 @@ PHPCLI;
             && [$readRevision($cliOwner), $draft($cliOwner, $tasksGen)] === $calendarBeforeTasks,
             'Публикация Tasks затронула другого владельца или модуль');
         echo "Tasks: операторская публикация, повтор, откат и устаревание подтверждены\n";
+        // Files: полностью скрытое окно наполнения не должно остановить курсор.
+        if ($filesLifecycle === null) {
+            $manifest = Core\ModuleManifest::fromFile($root . '/modules/files/module.json', 'files');
+            $indexDb->execute("INSERT INTO module_lifecycle (module_id,installed_version,manifest_hash,configured_state,effective_state)
+                VALUES ('files',:version,:hash,'enabled','enabled')",
+                [':version' => $manifest->version(), ':hash' => $manifest->integrityHash()]);
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state='enabled', updated_at=updated_at WHERE module_id='files'");
+        }
+        $fileGen = 102; // То же поколение и хранилище, что у Notes.
+        $filesCli = static fn (bool $restart = false, bool $licensed = true): array =>
+            $calendarCli('files-draft', $fileGen, false, $licensed, $restart);
+        $completeFiles = static function () use ($filesCli): void {
+            for ($step = 0; $step < 12; $step++) {
+                $result = $filesCli();
+                if ($result === [0, 'matched']) return;
+                checkUpgrade($result === [0, 'continue'], 'Не удалось продвинуть черновик CLI Files');
+            }
+            checkUpgrade(false, 'Черновик CLI Files не завершился в тестовом окне');
+        };
+        Core\ORM::insertRow($indexDb, 'user_files', ['uid' => 'files-cli-parent-13', 'user_id' => $cliOwner,
+            'name' => 'Скрытый предок', 'type' => 'folder', 'is_deleted' => 1]);
+        $hiddenParent = (int) $indexDb->lastInsertId();
+        for ($i = 0; $i < 50; $i++) {
+            Core\ORM::insertRow($indexDb, 'user_files', ['uid' => 'files-cli-hidden-' . $i, 'user_id' => $cliOwner,
+                'name' => 'Скрытая запись', 'type' => 'file', 'parent_id' => $hiddenParent]);
+        }
+        $visibleUid = 'files-cli-visible-13';
+        Core\ORM::insertRow($indexDb, 'user_files', ['uid' => $visibleUid, 'user_id' => $cliOwner,
+            'name' => 'Открытый файл', 'type' => 'file']);
+        $visibleRow = Core\ORM::fromTable($indexDb, 'user_files', 'f')
+            ->where('f.user_id', '=', $cliOwner)->where('f.uid', '=', $visibleUid);
+        $otherBeforeFiles = [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen),
+            $taskState($cliOwner), $taskProjection($cliOwner, $tasksGen), $fileState($lifecycleOther)];
+        checkUpgrade($filesCli(false, false) === [1, 'fail'] && $fileState($cliOwner) === null
+            && $calendarCli('files-publish', $fileGen) === [1, 'fail'], 'CLI Files обошёл лицензию или разрешил публикацию');
+        checkUpgrade($filesCli() === [0, 'continue'] && $filesCli() === [0, 'continue']
+            && $fileProjection($cliOwner, $fileGen) === [], 'Скрытое окно CLI Files выдало метаданные');
+        $completeFiles();
+        $filesBefore = $fileState($cliOwner);
+        checkUpgrade($fileProjection($cliOwner, $fileGen) === [['resource_uid' => $visibleUid, 'title' => 'Открытый файл']]
+            && $filesBefore['published_generation'] === null && $filesBefore['published_revision'] === null
+            && $filesCli() === [0, 'matched'] && $fileState($cliOwner) === $filesBefore,
+            'Сверка Files пропустила разрешённый файл, изменила ревизию или опубликовала черновик');
+        $visibleRow->updateMatchingRows(['name' => 'Переименованный файл']);
+        checkUpgrade($filesCli() === [4, 'different'] && $filesCli(true) === [0, 'continue'],
+            'CLI Files не увидел изменение источника или не начал перестроение');
+        $completeFiles();
+        $filesFinal = $fileState($cliOwner);
+        $filesRows = $fileProjection($cliOwner, $fileGen);
+        checkUpgrade($filesRows === [['resource_uid' => $visibleUid, 'title' => 'Переименованный файл']]
+            && $fileSearch->searchCandidateIds($cliOwner, 'Переименованный файл', 50) === [$visibleUid]
+            && $otherBeforeFiles === [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen),
+                $taskState($cliOwner), $taskProjection($cliOwner, $tasksGen), $fileState($lifecycleOther)],
+            'CLI Files изменил чужую проекцию, другой модуль или прямую выдачу');
+        echo "Files: CLI черновик, скрытое окно, сверка, повтор и перезапуск подтверждены\n";
+
         $indexDb->execute('DELETE FROM user_roles WHERE user_id=:id', [':id' => $cliOwner]);
+        checkUpgrade($filesCli() === [1, 'fail'] && $filesCli(true) === [1, 'fail']
+            && $fileState($cliOwner) === $filesFinal && $fileProjection($cliOwner, $fileGen) === $filesRows,
+            'CLI Files продолжил работу после отзыва права');
         $cliRevoked = $readRevision($cliOwner);
         checkUpgrade($calendarCli('calendar-publish', 103) === [1, 'fail']
             && $calendarCli('calendar-draft', 103, true, true, true) === [1, 'fail']
@@ -3385,6 +3446,12 @@ PHPCLI;
         } else {
             $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='tasks'",
                 [':state' => $tasksLifecycle]);
+        }
+        if ($filesLifecycle === null) {
+            $indexDb->execute("DELETE FROM module_lifecycle WHERE module_id='files'");
+        } else {
+            $indexDb->execute("UPDATE module_lifecycle SET effective_state=:state, updated_at=updated_at WHERE module_id='files'",
+                [':state' => $filesLifecycle]);
         }
         $indexDb->execute('DELETE FROM users WHERE id=:id', [':id' => $cliOwner]);
         if (is_dir($cliStorage)) {
