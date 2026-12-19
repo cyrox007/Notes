@@ -232,7 +232,7 @@ final class WorkPermitPdfRenderer
                 $this->localTime($closure['closed_at'] ?? null, $zone),
                 $this->text($closure['closer_name'] ?? null), '________________'],
         ]);
-        $pdf->paragraph('', 'Все линии подписей оставлены пустыми. Электронные отметки Notes не являются подписями.');
+        // Предупреждение о подписях уже напечатано на лицевой стороне и в колонтитуле каждого листа.
         return $pdf->build();
     }
 
