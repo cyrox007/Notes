@@ -300,6 +300,34 @@ checkPdfWithPoppler($renderer->renderForm($longAdmissions), [
     'Оформление полного окончания и закрытия',
 ], 4);
 
+// Длинный оборотный инструктаж оставляет место для заголовка допуска, но не для таблицы.
+$boundaryForm = $admissionForm;
+$boundaryForm['lifecycle']['measures'] = [];
+$boundaryForm['lifecycle']['target_briefings'] = array_fill(0, 27, [
+    'stage' => 'producer',
+    'topic' => 'Тема инструктажа на объекте',
+    'instructor_name' => 'Сотрудник Стенда',
+    'recipient_name' => 'Сотрудник Бригады',
+    'briefed_at' => '2026-10-25 00:10:00',
+]);
+$boundaryForm['lifecycle']['periods'][0]['workplace'] = 'МЕТКАПЕРВОГОУЧАСТКА';
+$boundaryFile = tempnam(sys_get_temp_dir(), 'naryad-admissions-boundary-');
+if ($boundaryFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($boundaryFile, $renderer->renderForm($boundaryForm));
+    $lines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($boundaryFile) . ' - 2>&1', $lines, $status);
+    wpAssert($status === 0, 'Не удалось прочитать страницу на границе таблицы допуска');
+    $pages = explode("\f", implode("\n", $lines));
+    $dailyPages = array_values(array_filter($pages,
+        fn (string $page): bool => str_contains($page, 'Ежедневные допуски и окончание работ')));
+    wpAssert(count($dailyPages) === 1
+        && preg_match('/Ежедневные допуски и окончание работ.*Рабочее место.*МЕТКАПЕРВОГО/su', $dailyPages[0]) === 1,
+        'Заголовок ежедневных допусков, шапка и начало первой строки находятся на одной странице');
+} finally {
+    @unlink($boundaryFile);
+}
+
 // Разрешения печатаются на лицевой стороне, включая продолжение длинной таблицы.
 $permissionFixture = [
     'granted_at' => '2026-10-25 01:45:00',
