@@ -358,6 +358,45 @@ foreach ([[$finishForm, false], [$completeForm, true]] as [$form, $closed]) {
     }
 }
 
+// Сквозной путь: читаем факты, которые штатные сервисы записали в MySQL,
+// не подставляя события или имена в печатный снимок.
+$closedId = (int) $filled['id'];
+$closedFromDb = $drafts->detail($closedId, $userA);
+wpAssert($closedFromDb['state'] === 'closed'
+    && $closedFromDb['lifecycle']['completion']['completed_at'] === '2026-11-01 16:10:00'
+    && $closedFromDb['lifecycle']['closure']['closed_at'] === '2026-11-01 16:30:00',
+    'События окончания и закрытия читаются из закрытого наряда');
+$closedForm = $renderer->renderForm($closedFromDb);
+wpAssert(str_contains($closedForm, '/MediaBox [0 0 595.28 841.89]'),
+    'Печатная форма закрытого наряда сохраняет формат A4');
+$closedSample = tempnam(sys_get_temp_dir(), 'naryad-persisted-completion-');
+if ($closedSample === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($closedSample, $closedForm);
+    $lines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($closedSample) . ' - 2>&1', $lines, $status);
+    wpAssert($status === 0, 'Печатная форма закрытого наряда читается');
+    $ending = explode('Оформление полного окончания и закрытия', implode("\n", $lines), 2)[1] ?? '';
+    $ending = preg_replace('/\s+/u', ' ', $ending) ?? '';
+    $zone = $closedFromDb['lifecycle']['issuance']['time_zone'];
+    $finishTime = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint('2026-11-01 16:10:00', $zone);
+    $closeTime = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint('2026-11-01 16:30:00', $zone);
+    wpAssert(str_contains($ending, 'Работа закончена ' . $finishTime)
+        && str_contains($ending, 'Наряд закрыт ' . explode(' (UTC', $closeTime, 2)[0])
+        && str_contains($ending, 'Вывод бригады Подтверждён'),
+        'Печатная форма показывает два сохранённых факта и вывод бригады');
+    $manual = explode('Наряд закрыт', explode('Рукописные графы окончания', $ending, 2)[1] ?? '', 2)[0];
+    wpAssert(substr_count($manual, '________________________________') === 5
+        && !str_contains($manual, $closedFromDb['lifecycle']['closure']['closer_name'])
+        && !str_contains($manual, $finishTime) && !str_contains($manual, $closeTime),
+        'Рукописные графы не заполняются сведениями из учётной записи');
+    wpAssert($closedFromDb === $drafts->detail($closedId, $userA)
+        && $closedForm === $renderer->renderForm($closedFromDb),
+        'Печать не меняет закрытый наряд и даёт тот же документ при повторе');
+} finally {
+    @unlink($closedSample);
+}
+
 // Оборотная сторона должна начинаться с отдельного листа, без подмены лицевой.
 $file = tempnam(sys_get_temp_dir(), 'naryad-side-');
 if (!is_string($file)) throw new RuntimeException('Не удалось подготовить временный PDF');
