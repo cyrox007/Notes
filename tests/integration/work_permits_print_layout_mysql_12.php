@@ -200,6 +200,68 @@ checkPdfWithPoppler($renderer->renderForm($longAdmissions), [
     'Оформление полного окончания и закрытия',
 ], 4);
 
+// Разрешения печатаются на лицевой стороне, включая продолжение длинной таблицы.
+$permissionFixture = [
+    'granted_at' => '2026-10-25 01:45:00',
+    'workplace' => 'Участок ПЕРВОЕРАЗРЕШЕНИЕ',
+    'grantor_name' => 'Тестов А.В.',
+    'receiver_name' => 'Сменов И.К.',
+    'communication_method' => 'radio',
+];
+$shortPermissions = $read;
+$shortPermissions['lifecycle']['preparation_permissions'] = [$permissionFixture];
+$longPermissions = $shortPermissions;
+$longPermissions['lifecycle']['preparation_permissions'] = [
+    $permissionFixture,
+    ...array_fill(0, 29, [
+        ...$permissionFixture,
+        'workplace' => str_repeat('Длинное обозначение учебного рабочего места. ', 6),
+    ]),
+    [...$permissionFixture, 'workplace' => 'УЧАСТОК31'],
+];
+foreach ([[$shortPermissions, false], [$longPermissions, true]] as [$form, $long]) {
+    $bytes = $renderer->renderForm($form);
+    wpAssert($bytes === $renderer->renderForm($form)
+        && str_contains($bytes, '/MediaBox [0 0 595.28 841.89]'),
+        'Повторная печать того же снимка идентична, формат страницы A4');
+    $sample = tempnam(sys_get_temp_dir(), 'naryad-permissions-side-');
+    if ($sample === false) throw new RuntimeException('Не удалось создать временный PDF');
+    try {
+        file_put_contents($sample, $bytes);
+        $lines = [];
+        exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($sample) . ' - 2>&1', $lines, $status);
+        wpAssert($status === 0, 'Не удалось прочитать расположение таблицы разрешений');
+        $pages = explode("\f", implode("\n", $lines));
+        $reverseIndex = null;
+        foreach ($pages as $index => $page) {
+            if (str_contains($page, 'ОБОРОТНАЯ СТОРОНА')) {
+                $reverseIndex = $index;
+                break;
+            }
+        }
+        wpAssert($reverseIndex !== null && $reverseIndex >= ($long ? 2 : 1)
+            && str_contains($pages[0], 'ЛИЦЕВАЯ СТОРОНА'),
+            'Оборот идёт отдельным листом после лицевой части');
+        $frontText = implode("\n", array_slice($pages, 0, $reverseIndex));
+        $backText = implode("\n", array_slice($pages, $reverseIndex));
+        $frontWords = preg_replace('/\s+/u', ' ', $frontText);
+        wpAssert(str_contains($frontWords, 'Разрешения на подготовку рабочего места и допуск')
+            && str_contains($frontWords, 'ПЕРВОЕРАЗРЕШЕНИЕ')
+            && substr_count($frontText, '__________') >= 2
+            && !str_contains($backText, 'ПЕРВОЕРАЗРЕШЕНИЕ')
+            && str_contains($backText, 'Целевые инструктажи'),
+            'Разрешение и пустые подписи на лицевой стороне, инструктажи на обороте');
+        if ($long) {
+            wpAssert(str_contains($frontWords, 'УЧАСТОК31')
+                && !str_contains($backText, 'УЧАСТОК31')
+                && substr_count($frontWords, 'Место / связь') >= 2,
+                'Последнее разрешение остаётся на лицевой стороне, заголовок повторяется на продолжениях');
+        }
+    } finally {
+        @unlink($sample);
+    }
+}
+
 // Оборотная сторона должна начинаться с отдельного листа, без подмены лицевой.
 $file = tempnam(sys_get_temp_dir(), 'naryad-side-');
 if (!is_string($file)) throw new RuntimeException('Не удалось подготовить временный PDF');
