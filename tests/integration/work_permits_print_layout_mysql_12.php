@@ -304,6 +304,60 @@ try {
     @unlink($crewFile);
 }
 
+// Фактическое окончание, ручные сведения и закрытие печатаются раздельно.
+$finishForm = $read;
+$finishForm['lifecycle']['issuance']['time_zone'] = 'Europe/Amsterdam';
+$finishForm['lifecycle']['issuance']['planned_finish'] = '2026-10-25 16:00:00';
+$finishForm['lifecycle']['completion'] = null;
+$finishForm['lifecycle']['closure'] = null;
+$completeForm = $finishForm;
+$completeForm['state'] = 'closed';
+$completeForm['lifecycle']['completion'] = [
+    'completed_at' => '2026-10-25 13:15:00',
+    'producer_name' => 'ПРОИЗВОДИТЕЛЬ331',
+    'crew_withdrawn' => true,
+    'workplace_safe' => true,
+];
+$completeForm['lifecycle']['closure'] = [
+    'closed_at' => '2026-10-25 15:30:00',
+    'closer_name' => 'ЗАКРЫВАЮЩИЙ332',
+];
+foreach ([[$finishForm, false], [$completeForm, true]] as [$form, $closed]) {
+    $finishedPdf = $renderer->renderForm($form);
+    wpAssert($finishedPdf === $renderer->renderForm($form)
+        && str_contains($finishedPdf, '/MediaBox [0 0 595.28 841.89]'), 'Окончание печатается повторяемо в A4');
+    $sample = tempnam(sys_get_temp_dir(), 'naryad-completion-');
+    if ($sample === false) throw new RuntimeException('Не удалось создать временный PDF');
+    try {
+        file_put_contents($sample, $finishedPdf);
+        $lines = [];
+        exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($sample) . ' - 2>&1', $lines, $status);
+        wpAssert($status === 0, 'Заключительный блок извлекается из PDF');
+        $ending = explode('Оформление полного окончания и закрытия', implode("\n", $lines), 2)[1] ?? '';
+        $manual = explode('Наряд закрыт', explode('Рукописные графы окончания', $ending, 2)[1] ?? '', 2)[0];
+        wpAssert(str_contains($manual, 'Снятие заземлений')
+            && str_contains($manual, 'Кому сообщено: должность') && str_contains($manual, 'Кому сообщено: ФИО')
+            && str_contains($manual, 'Производитель или наблюдающий:') && str_contains($manual, 'Ответственный руководитель')
+            && substr_count($manual, '________________________________') === 5
+            && !str_contains($manual, 'ПРОИЗВОДИТЕЛЬ331') && !str_contains($manual, 'ЗАКРЫВАЮЩИЙ332')
+            && !str_contains($manual, '25.10.2026'),
+            'Ручные графы остаются пустыми, снятие заземлений и адресат не выводятся из других фактов');
+        if ($closed) {
+            wpAssert(str_contains($ending, '25.10.2026 14:15') && str_contains($ending, 'ПРОИЗВОДИТЕЛЬ331')
+                && preg_match('/Вывод бригады +Подтверждён/u', $ending) === 1
+                && preg_match('/Наряд закрыт +25.10.2026 16:30 +ЗАКРЫВАЮЩИЙ332/u', $ending) === 1,
+                'Фактическое окончание и отдельное закрытие печатаются в местном времени');
+        } else {
+            wpAssert(preg_match('/Вывод бригады +Не подтверждён/u', $ending) === 1
+                && !str_contains($ending, '25.10.2026') && !str_contains($ending, 'ЗАКРЫВАЮЩИЙ332'),
+                'Незаполненное окончание не печатает даты и имена плана');
+        }
+        wpAssert(!str_contains($ending, '25.10.2026 17:00'), 'Плановый срок не становится фактическим окончанием');
+    } finally {
+        @unlink($sample);
+    }
+}
+
 // Оборотная сторона должна начинаться с отдельного листа, без подмены лицевой.
 $file = tempnam(sys_get_temp_dir(), 'naryad-side-');
 if (!is_string($file)) throw new RuntimeException('Не удалось подготовить временный PDF');
