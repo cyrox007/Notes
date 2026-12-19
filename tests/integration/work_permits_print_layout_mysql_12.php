@@ -64,22 +64,28 @@ try {
         wpAssert(str_contains($titlePage, $column),
             'Заголовок не отрывается от таблицы на границе листа: ' . $title);
     }
-    $issueText = substr($front, $issuerStart, $permissionsStart - $issuerStart);
+    // -layout подтверждает стороны и положение заголовков. Для содержимого строки нужен
+    // порядок рисования: при переносе ФИО -layout вставляет текст из соседних колонок.
+    $rawLines = [];
+    exec('pdftotext -raw -enc UTF-8 ' . escapeshellarg($sample)
+        . ' - 2>&1', $rawLines, $rawStatus);
+    wpAssert($rawStatus === 0, 'Содержимое лицевой графы доступно в порядке рисования PDF');
+    $rawText = preg_replace('/\s+/u', ' ', implode("\n", $rawLines)) ?? '';
+    $issueText = explode('Разрешения на подготовку рабочего места и допуск',
+        explode('Целевой инструктаж при выдаче', $rawText, 2)[1] ?? '', 2)[0];
     $issuerEntry = $legacy['lifecycle']['target_briefings'][0];
     $zone = $legacy['lifecycle']['issuance']['time_zone'];
-    $briefedAt = explode(' ', \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($issuerEntry['briefed_at'], $zone));
-    // Время перенесено в первой колонке; соседние ячейки между его частями текст не меняют.
-    $issueLines = explode('Разрешения на подготовку рабочего места и допуск',
-        explode('Целевой инструктаж при выдаче', $sides[0], 2)[1] ?? '', 2)[0];
-    preg_match_all('/^\h*(\d{2}\.\d{2}\.\d{4}|\d{2}:\d{2}|\(UTC[+-]\d{2}:\d{2}\))(?=\h|$)/mu',
-        $issueLines, $timeCells);
-    wpAssert($issuerEntry['stage'] === 'issuer' && str_contains($issueText, 'При выдаче')
-        && $timeCells[1] === $briefedAt
-        && str_contains($issueText, $issuerEntry['instructor_name'])
-        && str_contains($issueText, $issuerEntry['recipient_name'])
+    $briefedAt = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($issuerEntry['briefed_at'], $zone);
+    $recipientGroup = trim((string) $issuerEntry['recipient_group']);
+    $expectedIssuerRow = $briefedAt . ' При выдаче ' . $issuerEntry['topic'] . ' '
+        . $issuerEntry['instructor_name'] . ' __________ ' . $issuerEntry['recipient_name']
+        . ($recipientGroup !== '' ? ' (гр. ' . $recipientGroup . ')' : '') . ' __________';
+    wpAssert($issuerEntry['stage'] === 'issuer' && str_contains($issueText, $expectedIssuerRow)
         && substr_count($issueText, '__________') === 2,
         'В лицевой графе только сохранённый инструктаж с двумя отдельными бумажными подписями');
-    wpAssert(!str_contains($back, 'При выдаче') && !str_contains($back, $briefedAt[1])
+    $rawBack = explode('ОБОРОТНАЯ СТОРОНА', $rawText, 2)[1] ?? '';
+    wpAssert(!str_contains($rawBack, $briefedAt)
+        && !str_contains($back, 'При выдаче')
         && !str_contains($front, 'Ответственным')
         && str_contains($back, 'Ответственным') && str_contains($back, 'руководителем')
         && str_contains($back, 'Производителем') && str_contains($back, 'Допускающим'),
