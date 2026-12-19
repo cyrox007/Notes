@@ -176,6 +176,15 @@ try {
         && substr_count($emptySection, '__________') === 4
         && !str_contains($emptySection, 'Не заполнено') && !str_contains($emptySection, 'Нет записей'),
         'Без факта сохранены бумажные места для двух ФИО и двух подписей, дата не придумана');
+    $emptyPermissions = explode('ОБОРОТНАЯ СТОРОНА',
+        explode('Разрешения на подготовку рабочего места и допуск', $blankText, 2)[1] ?? '', 2)[0];
+    wpAssert(($read['lifecycle']['preparation_permissions'] ?? []) === []
+        && str_contains($emptyPermissions, 'Передал') && str_contains($emptyPermissions, 'Получил')
+        && substr_count($emptyPermissions, '__________') === 2
+        && !str_contains($emptyPermissions, 'Нет записей')
+        && !str_contains($emptyPermissions, 'Место не указано')
+        && !str_contains($emptyPermissions, 'Способ связи:'),
+        'Без электронной записи лицевой бланк сохраняет пустые графы сведений и две бумажные подписи');
 } finally {
     @unlink($blankBriefingFile);
 }
