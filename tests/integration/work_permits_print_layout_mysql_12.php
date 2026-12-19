@@ -249,6 +249,15 @@ try {
             && !str_contains($tableState, 'Оградить соседнюю ячейку')
             && !str_contains($tableState, 'Рабочее место подготовить'),
             'Оборот печатает только сохранённые сведения о напряжении для каждой ячейки, без догадок о допуске');
+        $paperHeading = 'Подписи о подготовке рабочих мест при первичном допуске';
+        $paperState = explode($paperHeading, $tableState, 2)[1] ?? '';
+        wpAssert(!str_contains($frontState, $paperHeading)
+            && str_contains($paperState, 'Допускающий')
+            && str_contains($paperState, 'Ответственный руководитель')
+            && str_contains($paperState, 'производитель или наблюдающий')
+            && substr_count($paperState, '______________________') === 2
+            && !str_contains($paperState, 'Подтверждён') && !str_contains($paperState, 'UTC'),
+            'Оборот содержит две пустые рукописные подписи подготовки, без автоматического подтверждения');
     }
 } finally {
     @unlink($stateFile);
