@@ -185,6 +185,16 @@ try {
         && !str_contains($emptyPermissions, 'Место не указано')
         && !str_contains($emptyPermissions, 'Способ связи:'),
         'Без электронной записи лицевой бланк сохраняет пустые графы сведений и две бумажные подписи');
+    $emptyAdmissions = explode('Изменения состава бригады',
+        explode('Ежедневные допуски и окончание работ', $blankText, 2)[1] ?? '', 2)[0];
+    wpAssert(($read['lifecycle']['periods'] ?? []) === []
+        && str_contains($emptyAdmissions, 'Рабочее место')
+        && str_contains($emptyAdmissions, 'Начало работ') && str_contains($emptyAdmissions, 'Окончание работ')
+        && substr_count($emptyAdmissions, '__________') === 3
+        && !str_contains($emptyAdmissions, 'Нет записей')
+        && !str_contains($emptyAdmissions, 'Первичный допуск')
+        && !str_contains($emptyAdmissions, 'UTC'),
+        'До первого допуска доступны три бумажные подписи, даты и факты не подставляются');
 } finally {
     @unlink($blankBriefingFile);
 }
