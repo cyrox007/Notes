@@ -165,6 +165,16 @@ final class WorkPermitPdfRenderer
         $pdf->table(['Электроустановка', 'Сведения при выдаче'], $remainingLive, [1.2, 2.8]);
         $pdf->section('Целевые инструктажи');
         $this->formBriefingTable($pdf, $briefings);
+        // У первичного допуска собственная запись участников, без отдельного времени инструктажа.
+        $primaryBriefing = $lifecycle['first_admission'] ?? null;
+        $hasPrimaryBriefing = is_array($primaryBriefing) && !empty($primaryBriefing['briefing_confirmed']);
+        $pdf->section('Целевой инструктаж при первичном допуске', beforeTable: true);
+        $pdf->table(['Кто провёл', 'Подпись', 'Кто получил', 'Подпись'], [[
+            $hasPrimaryBriefing ? $this->text($primaryBriefing['briefed_by_name'] ?? null) : "\n",
+            '__________',
+            $hasPrimaryBriefing ? $this->text($primaryBriefing['briefing_recipient_name'] ?? null) : '',
+            '__________',
+        ]], [1.65, 0.85, 1.65, 0.85]);
         $periods = [];
         foreach ($lifecycle['periods'] ?? [] as $period) {
             $kind = match ($period['start_kind'] ?? '') {

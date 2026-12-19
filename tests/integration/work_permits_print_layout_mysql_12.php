@@ -84,6 +84,17 @@ try {
         && substr_count($issueText, '__________') === 2,
         'В лицевой графе только сохранённый инструктаж с двумя отдельными бумажными подписями');
     $rawBack = explode('ОБОРОТНАЯ СТОРОНА', $rawText, 2)[1] ?? '';
+    $primaryFact = $legacy['lifecycle']['first_admission'] ?? [];
+    $primaryBlock = explode('Ежедневные допуски и окончание работ',
+        explode('Целевой инструктаж при первичном допуске', $rawBack, 2)[1] ?? '', 2)[0];
+    $primaryRow = ($primaryFact['briefed_by_name'] ?? '') . ' __________ '
+        . ($primaryFact['briefing_recipient_name'] ?? '') . ' __________';
+    wpAssert(!empty($primaryFact['briefing_confirmed'])
+        && str_contains($primaryBlock, $primaryRow)
+        && substr_count($primaryBlock, '__________') === 2
+        && !str_contains($primaryBlock, 'UTC')
+        && !str_contains($primaryBlock, 'Границы рабочего места'),
+        'Сохранённые участники первичного инструктажа печатаются без подмены отдельной записью, датой допуска или подписью');
     wpAssert(!str_contains($rawBack, $briefedAt)
         && !str_contains($back, 'При выдаче')
         && !str_contains($front, 'Ответственным')
@@ -185,6 +196,13 @@ try {
         && !str_contains($emptyPermissions, 'Место не указано')
         && !str_contains($emptyPermissions, 'Способ связи:'),
         'Без электронной записи лицевой бланк сохраняет пустые графы сведений и две бумажные подписи');
+    $emptyFirstBriefing = explode('Ежедневные допуски и окончание работ',
+        explode('Целевой инструктаж при первичном допуске', $blankText, 2)[1] ?? '', 2)[0];
+    wpAssert(empty($read['lifecycle']['first_admission'])
+        && str_contains($emptyFirstBriefing, 'Кто провёл') && str_contains($emptyFirstBriefing, 'Кто получил')
+        && substr_count($emptyFirstBriefing, '__________') === 2
+        && !str_contains($emptyFirstBriefing, 'Нет записей') && !str_contains($emptyFirstBriefing, 'UTC'),
+        'Без записи первичного инструктажа остаются две бумажные подписи');
     $emptyAdmissions = explode('Изменения состава бригады',
         explode('Ежедневные допуски и окончание работ', $blankText, 2)[1] ?? '', 2)[0];
     wpAssert(($read['lifecycle']['periods'] ?? []) === []
