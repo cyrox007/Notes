@@ -81,6 +81,7 @@ final class WorkPermitPdfRenderer
         foreach ($lifecycle['extensions'] ?? [] as $extension) {
             $extensions[] = [
                 $this->localTime($extension['new_finish'] ?? null, $zone),
+                $this->localTime($extension['extended_at'] ?? null, $zone),
                 $this->text($extension['issuer_name'] ?? null),
                 '________________',
             ];
@@ -88,7 +89,10 @@ final class WorkPermitPdfRenderer
         if ($extensions === []) {
             $pdf->paragraph('', 'Продление не зарегистрировано.');
         } else {
-            $pdf->table(['Наряд продлён по', 'Продлил', 'Подпись на бумаге'], $extensions);
+            $pdf->table(
+                ['Наряд продлён по', 'Продление записано', 'Продлил', 'Подпись на бумаге'],
+                $extensions, [1.45, 1.45, 1.15, 0.9]
+            );
         }
         $permissions = [];
         foreach ($lifecycle['preparation_permissions'] ?? [] as $entry) {

@@ -126,15 +126,6 @@ checkPdfWithPoppler($printed, [
     'Подтвердить положение аппаратов',
     'Продление не зарегистрировано.',
 ], 2);
-$withExtension = $read;
-$withExtension['lifecycle']['extensions'] = [[
-    'new_finish' => '2026-12-17 18:00:00',
-    'issuer_name' => 'Проверка продления наряда',
-]];
-checkPdfWithPoppler($renderer->renderForm($withExtension), [
-    'Наряд продлён по', 'Проверка продления наряда', 'Подпись на бумаге',
-], 2);
-
 checkPdfWithPoppler($renderer->render($read), [
     'Подготовка рабочего места',
     'Соседние ячейки', 'под напряжением',
@@ -376,9 +367,25 @@ try {
     $lines = [];
     exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($closedSample) . ' - 2>&1', $lines, $status);
     wpAssert($status === 0, 'Печатная форма закрытого наряда читается');
-    $ending = explode('Оформление полного окончания и закрытия', implode("\n", $lines), 2)[1] ?? '';
-    $ending = preg_replace('/\s+/u', ' ', $ending) ?? '';
+    $plain = implode("\n", $lines);
     $zone = $closedFromDb['lifecycle']['issuance']['time_zone'];
+    $ext = $closedFromDb['lifecycle']['extensions'][0] ?? [];
+    wpAssert(($ext['extended_at'] ?? null) === '2026-10-31 16:20:00'
+        && ($ext['new_finish'] ?? null) === '2026-11-02 17:00:00',
+        'Основание сравнения: два разных сохранённых момента продления');
+    $extensionBlock = explode('Наряд продлён по', $plain, 2)[1] ?? '';
+    $extensionBlock = explode('Разрешения на подготовку', $extensionBlock, 2)[0];
+    $extensionBlock = preg_replace('/\s+/u', ' ', $extensionBlock) ?? '';
+    $deadline = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($ext['new_finish'], $zone);
+    $registered = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($ext['extended_at'], $zone);
+    wpAssert(str_contains($extensionBlock, 'Продление записано')
+        && str_contains($extensionBlock, $deadline . ' ' . $registered)
+        && str_contains($extensionBlock, explode(' ', $ext['issuer_name'], 2)[0])
+        && substr_count($extensionBlock, '________________') === 1,
+        'Срок и время записи продления разнесены; подпись остаётся пустой');
+
+    $ending = explode('Оформление полного окончания и закрытия', $plain, 2)[1] ?? '';
+    $ending = preg_replace('/\s+/u', ' ', $ending) ?? '';
     $finishTime = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint('2026-11-01 16:10:00', $zone);
     $closeTime = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint('2026-11-01 16:30:00', $zone);
     wpAssert(str_contains($ending, 'Работа закончена ' . $finishTime)
