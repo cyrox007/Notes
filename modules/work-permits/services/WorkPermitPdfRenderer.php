@@ -90,9 +90,6 @@ final class WorkPermitPdfRenderer
         } else {
             $pdf->table(['Наряд продлён по', 'Продлил', 'Подпись на бумаге'], $extensions);
         }
-        // Оборотная сторона не должна начинаться ниже лицевых реквизитов.
-        $pdf->pageBreak();
-        $pdf->section('ОБОРОТНАЯ СТОРОНА — учётные сведения');
         $permissions = [];
         foreach ($lifecycle['preparation_permissions'] ?? [] as $entry) {
             $method = $this->text($entry['communication_method'] ?? null);
@@ -113,6 +110,10 @@ final class WorkPermitPdfRenderer
                 'Получил', 'Подпись'],
             $permissions, [1.15, 1.55, 1.15, 0.9, 1.15, 0.9]
         );
+
+        // Оборотная сторона не должна начинаться ниже лицевых реквизитов.
+        $pdf->pageBreak();
+        $pdf->section('ОБОРОТНАЯ СТОРОНА — учётные сведения');
         $briefings = [];
         foreach ($lifecycle['target_briefings'] ?? [] as $entry) {
             $stage = match ($entry['stage'] ?? '') {
