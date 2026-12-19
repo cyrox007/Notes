@@ -27,11 +27,12 @@ final class WorkPermitPdfDocument
         $this->newPage();
     }
 
-    public function section(string $heading): void
+    public function section(string $heading, bool $beforeTable = false): void
     {
         $lines = $this->wrap($heading, $this->contentWidth() - 14, 10.5);
         $height = max(22.0, 8.0 + count($lines) * 13.0);
-        $this->ensure($height + 7);
+        // Keep a following table header and the start of its first row on this page.
+        $this->ensure($height + 7 + ($beforeTable ? 60 : 0));
         $this->rect(self::MARGIN, $this->y, $this->contentWidth(), $height, true);
         foreach ($lines as $index => $line) {
             $this->write(self::MARGIN + 7, $this->y + 14.5 + $index * 13, $line, 10.5);

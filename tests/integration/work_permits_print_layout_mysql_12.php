@@ -43,6 +43,53 @@ try {
     $plain = implode("\n", $extracted);
     wpAssert(substr_count($plain, '__________') >= 12,
         'Участники разрешений, инструктажей и допусков имеют отдельные пустые графы');
+    $sides = explode('ОБОРОТНАЯ СТОРОНА', $plain, 2);
+    $front = preg_replace('/\s+/u', ' ', $sides[0]) ?? '';
+    $back = preg_replace('/\s+/u', ' ', $sides[1] ?? '') ?? '';
+    $issuerStart = strpos($front, 'Целевой инструктаж при выдаче');
+    $permissionsStart = strpos($front, 'Разрешения на подготовку рабочего места и допуск');
+    wpAssert($issuerStart !== false && $permissionsStart !== false && $issuerStart < $permissionsStart,
+        'Инструктаж выдающего печатается на лицевой стороне перед разрешениями');
+    foreach ([
+        'Целевой инструктаж при выдаче' => 'Этап / тема',
+        'Разрешения на подготовку рабочего места и допуск' => 'Место / связь',
+    ] as $title => $column) {
+        $titlePage = '';
+        foreach (explode("\f", $sides[0]) as $page) {
+            if (str_contains($page, $title)) {
+                $titlePage = $page;
+                break;
+            }
+        }
+        wpAssert(str_contains($titlePage, $column),
+            'Заголовок не отрывается от таблицы на границе листа: ' . $title);
+    }
+    // -layout подтверждает стороны и положение заголовков. Для содержимого строки нужен
+    // порядок рисования: при переносе ФИО -layout вставляет текст из соседних колонок.
+    $rawLines = [];
+    exec('pdftotext -raw -enc UTF-8 ' . escapeshellarg($sample)
+        . ' - 2>&1', $rawLines, $rawStatus);
+    wpAssert($rawStatus === 0, 'Содержимое лицевой графы доступно в порядке рисования PDF');
+    $rawText = preg_replace('/\s+/u', ' ', implode("\n", $rawLines)) ?? '';
+    $issueText = explode('Разрешения на подготовку рабочего места и допуск',
+        explode('Целевой инструктаж при выдаче', $rawText, 2)[1] ?? '', 2)[0];
+    $issuerEntry = $legacy['lifecycle']['target_briefings'][0];
+    $zone = $legacy['lifecycle']['issuance']['time_zone'];
+    $briefedAt = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($issuerEntry['briefed_at'], $zone);
+    $recipientGroup = trim((string) $issuerEntry['recipient_group']);
+    $expectedIssuerRow = $briefedAt . ' При выдаче ' . $issuerEntry['topic'] . ' '
+        . $issuerEntry['instructor_name'] . ' __________ ' . $issuerEntry['recipient_name']
+        . ($recipientGroup !== '' ? ' (гр. ' . $recipientGroup . ')' : '') . ' __________';
+    wpAssert($issuerEntry['stage'] === 'issuer' && str_contains($issueText, $expectedIssuerRow)
+        && substr_count($issueText, '__________') === 2,
+        'В лицевой графе только сохранённый инструктаж с двумя отдельными бумажными подписями');
+    $rawBack = explode('ОБОРОТНАЯ СТОРОНА', $rawText, 2)[1] ?? '';
+    wpAssert(!str_contains($rawBack, $briefedAt)
+        && !str_contains($back, 'При выдаче')
+        && !str_contains($front, 'Ответственным')
+        && str_contains($back, 'Ответственным') && str_contains($back, 'руководителем')
+        && str_contains($back, 'Производителем') && str_contains($back, 'Допускающим'),
+        'Инструктаж не дублируется, остальные этапы остаются на обороте');
 } finally {
     @unlink($sample);
 }
@@ -115,6 +162,23 @@ wpAssert(($read['lifecycle']['measures'][0]['remaining_live'] ?? null)
     'Ранее существовавшая графа осталась самостоятельной');
 
 $printed = $renderer->renderForm($read);
+$blankBriefingFile = tempnam(sys_get_temp_dir(), 'naryad-blank-briefing-');
+if ($blankBriefingFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($blankBriefingFile, $printed);
+    $blankLines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($blankBriefingFile) . ' - 2>&1', $blankLines, $status);
+    wpAssert($status === 0, 'Лицевая графа без учётного инструктажа извлекается из PDF');
+    $blankText = preg_replace('/\s+/u', ' ', implode("\n", $blankLines)) ?? '';
+    $emptySection = explode('Разрешения на подготовку рабочего места и допуск',
+        explode('Целевой инструктаж при выдаче', $blankText, 2)[1] ?? '', 2)[0];
+    wpAssert(($read['lifecycle']['target_briefings'] ?? []) === []
+        && substr_count($emptySection, '__________') === 4
+        && !str_contains($emptySection, 'Не заполнено') && !str_contains($emptySection, 'Нет записей'),
+        'Без факта сохранены бумажные места для двух ФИО и двух подписей, дата не придумана');
+} finally {
+    @unlink($blankBriefingFile);
+}
 checkPdfWithPoppler($printed, [
     'ЛИЦЕВАЯ СТОРОНА',
     'Мероприятия по подготовке рабочих мест',
