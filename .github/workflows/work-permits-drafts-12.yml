@@ -43,6 +43,7 @@ on:
       - 'tests/integration/work_permits_references_mysql_12.php'
       - 'tests/integration/work_permits_edit_crew_mysql_12.php'
       - 'tests/integration/work_permits_issue_admission_mysql_12.php'
+      - 'tests/integration/work_permits_print_layout_mysql_12.php'
       - 'database/migrations/20261024_work_permits_issue_admission.sql'
       - 'tests/integration/work_permits_issue_admission_mysql_12.php'
       - 'database/migrations/20261024_work_permits_issue_admission.sql'
