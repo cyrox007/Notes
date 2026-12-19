@@ -43,6 +43,47 @@ try {
     $plain = implode("\n", $extracted);
     wpAssert(substr_count($plain, '__________') >= 12,
         'Участники разрешений, инструктажей и допусков имеют отдельные пустые графы');
+    $sides = explode('ОБОРОТНАЯ СТОРОНА', $plain, 2);
+    $front = preg_replace('/\s+/u', ' ', $sides[0]) ?? '';
+    $back = preg_replace('/\s+/u', ' ', $sides[1] ?? '') ?? '';
+    $issuerStart = strpos($front, 'Целевой инструктаж при выдаче');
+    $permissionsStart = strpos($front, 'Разрешения на подготовку рабочего места и допуск');
+    wpAssert($issuerStart !== false && $permissionsStart !== false && $issuerStart < $permissionsStart,
+        'Инструктаж выдающего печатается на лицевой стороне перед разрешениями');
+    foreach ([
+        'Целевой инструктаж при выдаче' => 'Этап / тема',
+        'Разрешения на подготовку рабочего места и допуск' => 'Место / связь',
+    ] as $title => $column) {
+        $titlePage = '';
+        foreach (explode("\f", $sides[0]) as $page) {
+            if (str_contains($page, $title)) {
+                $titlePage = $page;
+                break;
+            }
+        }
+        wpAssert(str_contains($titlePage, $column),
+            'Заголовок не отрывается от таблицы на границе листа: ' . $title);
+    }
+    $issueText = substr($front, $issuerStart, $permissionsStart - $issuerStart);
+    $issuerEntry = $legacy['lifecycle']['target_briefings'][0];
+    $zone = $legacy['lifecycle']['issuance']['time_zone'];
+    $briefedAt = explode(' ', \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($issuerEntry['briefed_at'], $zone));
+    // Время перенесено в первой колонке; соседние ячейки между его частями текст не меняют.
+    $issueLines = explode('Разрешения на подготовку рабочего места и допуск',
+        explode('Целевой инструктаж при выдаче', $sides[0], 2)[1] ?? '', 2)[0];
+    preg_match_all('/^\h*(\d{2}\.\d{2}\.\d{4}|\d{2}:\d{2}|\(UTC[+-]\d{2}:\d{2}\))(?=\h|$)/mu',
+        $issueLines, $timeCells);
+    wpAssert($issuerEntry['stage'] === 'issuer' && str_contains($issueText, 'При выдаче')
+        && $timeCells[1] === $briefedAt
+        && str_contains($issueText, $issuerEntry['instructor_name'])
+        && str_contains($issueText, $issuerEntry['recipient_name'])
+        && substr_count($issueText, '__________') === 2,
+        'В лицевой графе только сохранённый инструктаж с двумя отдельными бумажными подписями');
+    wpAssert(!str_contains($back, 'При выдаче') && !str_contains($back, $briefedAt[1])
+        && !str_contains($front, 'Ответственным')
+        && str_contains($back, 'Ответственным') && str_contains($back, 'руководителем')
+        && str_contains($back, 'Производителем') && str_contains($back, 'Допускающим'),
+        'Инструктаж не дублируется, остальные этапы остаются на обороте');
 } finally {
     @unlink($sample);
 }
@@ -115,6 +156,23 @@ wpAssert(($read['lifecycle']['measures'][0]['remaining_live'] ?? null)
     'Ранее существовавшая графа осталась самостоятельной');
 
 $printed = $renderer->renderForm($read);
+$blankBriefingFile = tempnam(sys_get_temp_dir(), 'naryad-blank-briefing-');
+if ($blankBriefingFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($blankBriefingFile, $printed);
+    $blankLines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($blankBriefingFile) . ' - 2>&1', $blankLines, $status);
+    wpAssert($status === 0, 'Лицевая графа без учётного инструктажа извлекается из PDF');
+    $blankText = preg_replace('/\s+/u', ' ', implode("\n", $blankLines)) ?? '';
+    $emptySection = explode('Разрешения на подготовку рабочего места и допуск',
+        explode('Целевой инструктаж при выдаче', $blankText, 2)[1] ?? '', 2)[0];
+    wpAssert(($read['lifecycle']['target_briefings'] ?? []) === []
+        && substr_count($emptySection, '__________') === 4
+        && !str_contains($emptySection, 'Не заполнено') && !str_contains($emptySection, 'Нет записей'),
+        'Без факта сохранены бумажные места для двух ФИО и двух подписей, дата не придумана');
+} finally {
+    @unlink($blankBriefingFile);
+}
 checkPdfWithPoppler($printed, [
     'ЛИЦЕВАЯ СТОРОНА',
     'Мероприятия по подготовке рабочих мест',

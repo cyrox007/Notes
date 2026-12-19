@@ -94,6 +94,37 @@ final class WorkPermitPdfRenderer
                 $extensions, [1.45, 1.45, 1.15, 0.9]
             );
         }
+        $issueBriefings = [];
+        $briefings = [];
+        foreach ($lifecycle['target_briefings'] ?? [] as $entry) {
+            $stageCode = $entry['stage'] ?? '';
+            $stage = match ($stageCode) {
+                'issuer' => 'При выдаче',
+                'manager' => 'Ответственным руководителем',
+                'producer' => 'Производителем',
+                'admitter' => 'Допускающим',
+                default => 'Этап не указан',
+            };
+            $group = $this->text($entry['recipient_group'] ?? null);
+            $row = [
+                $this->localTime($entry['briefed_at'] ?? null, $zone),
+                $stage . "\n" . $this->text($entry['topic'] ?? null),
+                $this->text($entry['instructor_name'] ?? null),
+                '__________',
+                $this->text($entry['recipient_name'] ?? null)
+                    . ($group !== '' ? ' (гр. ' . $group . ')' : ''),
+                '__________',
+            ];
+            if ($stageCode === 'issuer') {
+                $issueBriefings[] = $row;
+            } else {
+                $briefings[] = $row;
+            }
+        }
+        $pdf->section('Целевой инструктаж при выдаче', beforeTable: true);
+        $this->formBriefingTable($pdf, $issueBriefings !== [] ? $issueBriefings : [
+            ['', '', '__________', '__________', '__________', '__________'],
+        ]);
         $permissions = [];
         foreach ($lifecycle['preparation_permissions'] ?? [] as $entry) {
             $method = $this->text($entry['communication_method'] ?? null);
@@ -108,7 +139,7 @@ final class WorkPermitPdfRenderer
                 '__________',
             ];
         }
-        $pdf->section('Разрешения на подготовку рабочего места и допуск');
+        $pdf->section('Разрешения на подготовку рабочего места и допуск', beforeTable: true);
         $pdf->table(
             ['Разрешено', 'Место / связь', 'Передал', 'Подпись',
                 'Получил', 'Подпись'],
@@ -118,32 +149,8 @@ final class WorkPermitPdfRenderer
         // Оборотная сторона не должна начинаться ниже лицевых реквизитов.
         $pdf->pageBreak();
         $pdf->section('ОБОРОТНАЯ СТОРОНА — учётные сведения');
-        $briefings = [];
-        foreach ($lifecycle['target_briefings'] ?? [] as $entry) {
-            $stage = match ($entry['stage'] ?? '') {
-                'issuer' => 'При выдаче',
-                'manager' => 'Ответственным руководителем',
-                'producer' => 'Производителем',
-                'admitter' => 'Допускающим',
-                default => 'Этап не указан',
-            };
-            $group = $this->text($entry['recipient_group'] ?? null);
-            $briefings[] = [
-                $this->localTime($entry['briefed_at'] ?? null, $zone),
-                $stage . "\n" . $this->text($entry['topic'] ?? null),
-                $this->text($entry['instructor_name'] ?? null),
-                '__________',
-                $this->text($entry['recipient_name'] ?? null)
-                    . ($group !== '' ? ' (гр. ' . $group . ')' : ''),
-                '__________',
-            ];
-        }
         $pdf->section('Целевые инструктажи');
-        $pdf->table(
-            ['Время', 'Этап / тема', 'Провёл', 'Подпись',
-                'Получил', 'Подпись'],
-            $briefings, [1.15, 1.65, 1.15, 0.9, 1.15, 0.9]
-        );
+        $this->formBriefingTable($pdf, $briefings);
         $periods = [];
         foreach ($lifecycle['periods'] ?? [] as $period) {
             $kind = match ($period['start_kind'] ?? '') {
@@ -476,6 +483,15 @@ final class WorkPermitPdfRenderer
             'member' => 'Члены бригады',
             default => 'Назначение',
         };
+    }
+
+    /** @param list<list<string>> $rows */
+    private function formBriefingTable(WorkPermitPdfDocument $pdf, array $rows): void
+    {
+        $pdf->table(
+            ['Время', 'Этап / тема', 'Провёл', 'Подпись', 'Получил', 'Подпись'],
+            $rows, [1.15, 1.65, 1.15, 0.9, 1.15, 0.9]
+        );
     }
 
     private function localTime(mixed $value, string $zone): string
