@@ -59,9 +59,13 @@ final class WorkspaceSearchDraftStorage
         return ['status' => $status, 'revision' => $status === 'matched' ? $revision : null];
     }
 
-    /** Сверка метаданных по ID-курсору внутри общего согласованного снимка. */
+    /**
+     * Сверка метаданных по ID-курсору внутри общего согласованного снимка.
+     * Фильтр может только исключать недоступные строки исходной страницы.
+     * @param null|callable(array):array $filterPage
+     */
     public static function verifyMetadataPages(DatabaseManager $db, int $actor, string $module, int $generation,
-        ORM $source, string $sourceAlias, string $titleColumn, callable $validUid): string
+        ORM $source, string $sourceAlias, string $titleColumn, callable $validUid, ?callable $filterPage = null): string
     {
         $draft = ORM::fromTable($db, 'workspace_search_metadata', 'i',
             'i.resource_uid', 'i.title', 'i.source_fingerprint')
@@ -72,16 +76,24 @@ final class WorkspaceSearchDraftStorage
         if (max($sourceCount, $draftCount) > self::VERIFY_SNAPSHOT_LIMIT) {
             return 'too_large';
         }
-        if ($sourceCount !== $draftCount) {
+        if (($filterPage === null && $sourceCount !== $draftCount) || $sourceCount < $draftCount) {
             return 'different';
         }
         // ID-курсор не зависит от различий collation UID источника и индекса.
         $after = 0;
+        $scanned = 0;
         $checked = 0;
-        while ($checked < $sourceCount) {
+        while ($scanned < $sourceCount) {
             $rows = (clone $source)->where($sourceAlias . '.id', '>', $after)->orderBy($sourceAlias . '.id', 'ASC')
                 ->limit(self::VERIFY_PAGE_LIMIT)->rows();
             if ($rows === []) return 'different';
+            // Курсор идёт по исходным строкам, даже если доступных на странице нет.
+            $scanned += count($rows);
+            $after = (int) $rows[array_key_last($rows)]['id'];
+            if ($filterPage !== null) {
+                $rows = $filterPage($rows);
+                if ($rows === []) continue;
+            }
             $uids = array_column($rows, 'uid');
             foreach ($uids as $uid) {
                 if (!$validUid($uid)) return 'different';
@@ -98,10 +110,9 @@ final class WorkspaceSearchDraftStorage
                 }
             }
             $checked += count($rows);
-            $after = (int) $rows[array_key_last($rows)]['id'];
         }
         // Равные количества и точное соответствие каждого уникального UID исключают лишние строки.
-        return $checked === $sourceCount ? 'matched' : 'different';
+        return $scanned === $sourceCount && $checked === $draftCount ? 'matched' : 'different';
     }
 
     /** NULL — прямой поиск; [] — подтверждённое отсутствие совпадений. */
@@ -202,7 +213,7 @@ final class WorkspaceSearchDraftStorage
     /** Один транзакционный шаг общего перестроения; сверка полного снимка выполняется отдельно. */
     public static function advanceDraft(
         DatabaseManager $db, int $actor, string $module, int $generation, array $state,
-        ORM $source, callable $seed, callable $sweep, bool $restart = false, ?callable $verify = null
+        ORM $source, callable $seed, callable $sweep, bool $restart = false, ?callable $verify = null, string $sourceAlias = 's'
     ): array {
         $label = self::moduleLabel($module);
         if ($generation < 1) {
@@ -223,7 +234,7 @@ final class WorkspaceSearchDraftStorage
             if ($draft !== null && !$restart) {
                 throw new \RuntimeException('Для начала нужна новая пустая проекция ' . $label);
             }
-            $last = (clone $source)->orderBy('s.id', 'DESC')->firstRow();
+            $last = (clone $source)->orderBy($sourceAlias . '.id', 'DESC')->firstRow();
             return ['state' => ['phase' => 'seed', 'through' => (int) ($last['id'] ?? 0), 'after' => 0],
                 'verification' => null];
         }
@@ -234,8 +245,8 @@ final class WorkspaceSearchDraftStorage
             if (count($state) !== 3 || !is_int($through) || !is_int($after) || $after < 0 || $through < $after) {
                 throw new InvalidArgumentException('Некорректный диапазон восстановления ' . $label);
             }
-            $next = (clone $source)->where('s.id', '>', $after)->where('s.id', '<=', $through)
-                ->orderBy('s.id', 'ASC')->firstRow();
+            $next = (clone $source)->where($sourceAlias . '.id', '>', $after)->where($sourceAlias . '.id', '<=', $through)
+                ->orderBy($sourceAlias . '.id', 'ASC')->firstRow();
             if ($next === null) {
                 return ['state' => ['phase' => 'sweep', 'after' => null], 'verification' => null];
             }

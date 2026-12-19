@@ -370,6 +370,28 @@ final class FileShareService
                 $db, $actor, 'files', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
     }
 
+    /** Один транзакционный шаг непубличного перестроения Files. */
+    public function advanceSearchMetadataDraft(int $actor, int $generation, array $state, bool $restart = false): array
+    {
+        $db = $this->db();
+        return WorkspaceSearchDraftStorage::advanceDraft($db, $actor, 'files', $generation, $state,
+            $this->activePersonalFiles($actor, 'f.id'),
+            fn (int $after, int $through): array => $this->saveSearchDraftPage($actor, $generation, $after, through: $through),
+            fn (?string $after): array => $this->reconcileSearchMetadataDraftPage($actor, $generation, $after),
+            $restart, sourceAlias: 'f');
+    }
+
+    /** Сверяет черновик с доступными файлами, не публикуя его. */
+    public function verifySearchMetadataDraftSnapshotWithRevision(int $actor, int $generation): array
+    {
+        $db = $this->db();
+        return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'files', $generation,
+            fn (): string => WorkspaceSearchDraftStorage::verifyMetadataPages($db, $actor, 'files', $generation,
+                $this->activePersonalFiles($actor, 'f.id', 'f.uid', 'f.parent_id', 'f.user_id', 'f.name'),
+                'f', 'name', self::isSearchUid(...),
+                fn (array $rows): array => $this->authorizedSearchItems($actor, $rows)));
+    }
+
     private function searchDraftTitle(int $actor, string $uid): ?string
     {
         if (!self::isSearchUid($uid)) {
