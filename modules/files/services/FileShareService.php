@@ -15,8 +15,6 @@ use RuntimeException;
 
 final class FileShareService
 {
-    private const MAX_SEARCH_SOURCE_ROWS = 4 * WorkspaceSearchProvider::MAX_CANDIDATES;
-
     public function __construct(private ?DatabaseManager $database = null)
     {
     }
@@ -419,7 +417,7 @@ final class FileShareService
         $this->requireFilesUse($userId);
         $uids = [];
         $before = null;
-        $remaining = self::MAX_SEARCH_SOURCE_ROWS;
+        $remaining = 4 * WorkspaceSearchProvider::MAX_CANDIDATES;
         while ($remaining > 0) {
             // Обычный поиск без скрытых строк по-прежнему читает только один небольшой пакет.
             $pageSize = min($remaining, $before === null ? $limit : WorkspaceSearchProvider::MAX_CANDIDATES);
