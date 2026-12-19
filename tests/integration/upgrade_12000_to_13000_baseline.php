@@ -3379,16 +3379,22 @@ PHPCLI;
             }
             checkUpgrade(false, 'Черновик CLI Files не завершился в тестовом окне');
         };
-        Core\ORM::insertRow($indexDb, 'user_files', ['uid' => 'files-cli-parent-13', 'user_id' => $cliOwner,
-            'name' => 'Скрытый предок', 'type' => 'folder', 'is_deleted' => 1]);
-        $hiddenParent = (int) $indexDb->lastInsertId();
-        for ($i = 0; $i < 50; $i++) {
-            Core\ORM::insertRow($indexDb, 'user_files', ['uid' => 'files-cli-hidden-' . $i, 'user_id' => $cliOwner,
-                'name' => 'Скрытая запись', 'type' => 'file', 'parent_id' => $hiddenParent]);
+        checkUpgrade($indexDb->beginTransaction(), 'Не началась транзакция фикстуры CLI Files');
+        try {
+            Core\ORM::insertRow($indexDb, 'user_files', ['uid' => 'files-cli-parent-13', 'user_id' => $cliOwner,
+                'name' => 'Скрытый предок', 'type' => 'folder', 'is_deleted' => 1]);
+            $hiddenParent = (int) $indexDb->lastInsertId();
+            for ($i = 0; $i < 50; $i++) {
+                Core\ORM::insertRow($indexDb, 'user_files', ['uid' => 'files-cli-hidden-' . $i, 'user_id' => $cliOwner,
+                    'name' => 'Скрытая запись', 'type' => 'file', 'parent_id' => $hiddenParent]);
+            }
+            $visibleUid = 'files-cli-visible-13';
+            Core\ORM::insertRow($indexDb, 'user_files', ['uid' => $visibleUid, 'user_id' => $cliOwner,
+                'name' => 'Открытый файл', 'type' => 'file']);
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
         }
-        $visibleUid = 'files-cli-visible-13';
-        Core\ORM::insertRow($indexDb, 'user_files', ['uid' => $visibleUid, 'user_id' => $cliOwner,
-            'name' => 'Открытый файл', 'type' => 'file']);
         $visibleRow = Core\ORM::fromTable($indexDb, 'user_files', 'f')
             ->where('f.user_id', '=', $cliOwner)->where('f.uid', '=', $visibleUid);
         $otherBeforeFiles = [$noteState($cliOwner), $noteProjection($cliOwner, $notesGen),
@@ -3403,7 +3409,16 @@ PHPCLI;
             && $filesBefore['published_generation'] === null && $filesBefore['published_revision'] === null
             && $filesCli() === [0, 'matched'] && $fileState($cliOwner) === $filesBefore,
             'Сверка Files пропустила разрешённый файл, изменила ревизию или опубликовала черновик');
-        $visibleRow->updateMatchingRows(['name' => 'Переименованный файл']);
+        checkUpgrade($indexDb->beginTransaction(), 'Не началась транзакция переименования CLI Files');
+        try {
+            Core\WorkspaceSearchDraftStorage::lockState($indexDb, $cliOwner, 'files', true);
+            checkUpgrade($visibleRow->updateMatchingRows(['name' => 'Переименованный файл']) === 1,
+                'Не изменено имя доступного файла в фикстуре CLI Files');
+            Core\WorkspaceSearchDraftStorage::advanceRevision($indexDb, $cliOwner, 'files');
+            $indexDb->endTransaction(true);
+        } finally {
+            $indexDb->endTransaction(false);
+        }
         checkUpgrade($filesCli() === [4, 'different'] && $filesCli(true) === [0, 'continue'],
             'CLI Files не увидел изменение источника или не начал перестроение');
         $completeFiles();
