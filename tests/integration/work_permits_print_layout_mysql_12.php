@@ -262,6 +262,48 @@ foreach ([[$shortPermissions, false], [$longPermissions, true]] as [$form, $long
     }
 }
 
+// Разницу выводим только между соседними полными архивными снимками, по ID работника.
+$crewForm = $read;
+$crewRoles = [
+    ['role' => 'issuer', 'employee_id' => 101, 'employee_name' => 'ВЫДАЮЩИЙ101'],
+    ['role' => 'producer', 'employee_id' => 102, 'employee_name' => 'ПРОИЗВОДИТЕЛЬ102'],
+];
+$oldMember = ['role' => 'member', 'employee_id' => '201', 'employee_name' => 'ВЫВЕДЕН201', 'electrical_group' => 'III'];
+$retained = ['role' => 'member', 'employee_id' => 202, 'employee_name' => 'СОХРАНЕН202', 'electrical_group' => 'IV'];
+$newMember = ['role' => 'member', 'employee_id' => 203, 'employee_name' => 'ВВЕДЕН203', 'electrical_group' => 'II'];
+$unknownMember = ['role' => 'member', 'employee_id' => 204, 'employee_name' => 'ПОСЛЕПРОБЕЛА204'];
+$revision = static fn (string $reason, array $members): array =>
+    ['reason' => $reason, 'changed_at' => '2026-10-25 01:45:00', 'actor_user_id' => 909, 'members' => $members];
+$crewForm['lifecycle']['crew_revisions'] = [
+    $revision('ПЕРВАЯЗАПИСЬ', [...$crewRoles, $oldMember, $retained]),
+    $revision('ЗАМЕНАБРИГАДЫ', [...$crewRoles, [...$retained, 'employee_id' => '202', 'employee_name' => 'ПЕРЕИМЕНОВАН202'], $newMember]),
+    $revision('ТОЛЬКОИМЯ', [...$crewRoles, $retained, [...$newMember, 'employee_name' => 'НОВОЕИМЯ203']]),
+    $revision('ПРОБЕЛ', []),
+    $revision('ПОСЛЕПРОБЕЛА', [...$crewRoles, $unknownMember]),
+];
+$crewPdf = $renderer->renderForm($crewForm);
+wpAssert($crewPdf === $renderer->renderForm($crewForm), 'Повторная печать снимков состава идентична');
+$crewFile = tempnam(sys_get_temp_dir(), 'naryad-crew-');
+if ($crewFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($crewFile, $crewPdf);
+    $lines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($crewFile) . ' - 2>&1', $lines, $status);
+    wpAssert($status === 0, 'Таблица состава извлекается из PDF');
+    $crewText = explode('Оформление полного окончания', explode('Изменения состава бригады', implode("\n", $lines), 2)[1] ?? '', 2)[0];
+    wpAssert(preg_match('/ВВЕДЕН203 \(гр\. II\) +ВЫВЕДЕН201 \(гр\. III\)[^\n]*ЗАМЕНАБРИГАДЫ/u', $crewText) === 1,
+        'Новый и выведенный работники находятся в разных колонках с историческими группами');
+    wpAssert(preg_match('/— +— +[^\n]*ТОЛЬКОИМЯ/u', $crewText) === 1
+        && !str_contains($crewText, 'СОХРАНЕН202') && !str_contains($crewText, 'ПЕРЕИМЕНОВАН202')
+        && !str_contains($crewText, 'НОВОЕИМЯ203'), 'Переименование не является заменой работника');
+    wpAssert(substr_count($crewText, 'Нет снимка для') === 6 && !str_contains($crewText, 'ПОСЛЕПРОБЕЛА204')
+        && !str_contains($crewText, 'ВЫДАЮЩИЙ101') && !str_contains($crewText, '909')
+        && substr_count($crewText, '____________') === 5,
+        'Первое изменение и пробелы не домысливаются; оператор и выдающий не подставляются в подпись');
+} finally {
+    @unlink($crewFile);
+}
+
 // Оборотная сторона должна начинаться с отдельного листа, без подмены лицевой.
 $file = tempnam(sys_get_temp_dir(), 'naryad-side-');
 if (!is_string($file)) throw new RuntimeException('Не удалось подготовить временный PDF');

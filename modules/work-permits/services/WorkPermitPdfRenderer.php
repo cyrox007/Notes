@@ -166,15 +166,29 @@ final class WorkPermitPdfRenderer
             $periods, [1.35, 1.1, 1.3, 1.4, 1.4, 0.9]
         );
         $revisions = [];
+        $previousMembers = null;
         foreach ($lifecycle['crew_revisions'] ?? [] as $revision) {
+            $members = $this->crewRevisionMembers($revision['members'] ?? []);
+            $added = $removed = 'Нет снимка для сравнения';
+            if ($previousMembers !== null && $members !== null) {
+                $added = $this->roles(array_values(array_diff_key($members, $previousMembers)))['member'] ?? '—';
+                $removed = $this->roles(array_values(array_diff_key($previousMembers, $members)))['member'] ?? '—';
+            }
             $revisions[] = [
+                $added,
+                $removed,
                 $this->localTime($revision['changed_at'] ?? null, $zone),
                 $this->text($revision['reason'] ?? null),
-                '________________',
+                '____________',
             ];
+            // Каждая запись хранит состав после изменения. Нельзя сравнивать через пробел в истории.
+            $previousMembers = $members;
         }
         $pdf->section('Изменения состава бригады');
-        $pdf->table(['Время изменения', 'Основание', 'Подпись на бумаге'], $revisions);
+        $pdf->table(
+            ['Введены в состав', 'Выведены из состава', 'Дата и время', 'Основание', 'Разрешил: ФИО, подпись'],
+            $revisions, [1.2, 1.2, 1.11, 1.4, 0.9]
+        );
         $completion = $lifecycle['completion'] ?? null;
         $closure = $lifecycle['closure'] ?? null;
         $pdf->section('Оформление полного окончания и закрытия');
@@ -412,6 +426,28 @@ final class WorkPermitPdfRenderer
             $roles[$role][] = $group === '' ? $name : $name . ' (гр. ' . $group . ')';
         }
         return array_map(static fn (array $names): string => implode(', ', $names), $roles);
+    }
+
+    /** @param list<array<string,mixed>> $snapshot @return array<int|string,array<string,mixed>>|null */
+    private function crewRevisionMembers(array $snapshot): ?array
+    {
+        $members = [];
+        $requiredRoles = ['issuer' => 0, 'producer' => 0];
+        foreach ($snapshot as $row) {
+            $role = $row['role'] ?? '';
+            if (isset($requiredRoles[$role])) {
+                ++$requiredRoles[$role];
+            }
+            if ($role !== 'member') continue;
+            $id = $row['employee_id'] ?? null;
+            if ((!is_int($id) && !is_string($id)) || !preg_match('/^[1-9][0-9]*$/D', (string) $id)
+                || isset($members[$id]) || $this->text($row['employee_name'] ?? null) === '') {
+                return null;
+            }
+            $members[$id] = $row;
+        }
+        // Штатная операция требует обе ответственные роли и хотя бы одного члена бригады.
+        return $members !== [] && $requiredRoles === ['issuer' => 1, 'producer' => 1] ? $members : null;
     }
 
     private function roleName(string $role): string
