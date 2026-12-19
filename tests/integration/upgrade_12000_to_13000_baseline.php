@@ -2229,6 +2229,29 @@ try {
                 === ['items' => [$draftControl], 'next' => null],
             'Скрытая страница Files остановила курсор или раскрыла метаданные');
 
+        // Совпадения в недоступной папке новее видимых файлов и заполняют целый пакет.
+        $searchWindowIds = [];
+        foreach (['first', 'second'] as $label) {
+            $searchWindowIds[] = $insertFile(['uid' => 'files-window-' . $label . '-13',
+                'name' => 'Окно поиска %_ ' . $label, 'type' => 'file']);
+        }
+        $searchWindowIds[] = $insertFile(['uid' => 'files-window-control-13',
+            'name' => 'Окно поиска ab без буквальных знаков', 'type' => 'file']);
+        for ($i = 0; $i < 52; $i++) {
+            $searchWindowIds[] = $insertFile(['uid' => 'files-window-hidden-' . $i,
+                'name' => 'Окно поиска %_ скрыто', 'type' => 'file', 'parent_id' => $nestedFolder]);
+        }
+        checkUpgrade($fileSearch->searchCandidateIds($lifecycleOwner, 'Окно поиска %_', 1)
+                === ['files-window-second-13']
+            && $fileSearch->searchCandidateIds($lifecycleOwner, 'Окно поиска %_', 50)
+                === ['files-window-second-13', 'files-window-first-13'],
+            'Скрытые более новые совпадения не должны вытеснять видимые результаты прямого поиска');
+        foreach ($searchWindowIds as $rowId) {
+            checkUpgrade(Core\ORM::fromTable($indexDb, 'user_files', 'f')->where('f.id', '=', $rowId)
+                ->where('f.user_id', '=', $lifecycleOwner)->deleteMatchingRows() === 1,
+                'Не удалена временная фикстура узкого окна поиска Files');
+        }
+
         $fileState = static fn (int $owner): ?array => Core\WorkspaceSearchDraftStorage::revisionRow($indexDb, $owner, 'files')->firstRow();
         $fileProjection = static fn (int $owner, int $generation): array => Core\ORM::fromTable(
             $indexDb, 'workspace_search_metadata', 'i', 'i.resource_uid', 'i.title')
