@@ -415,9 +415,28 @@ final class FileShareService
             throw new InvalidArgumentException('Некорректный запрос поиска файлов');
         }
         $this->requireFilesUse($userId);
-        $rows = $this->activePersonalFiles($userId, 'f.uid', 'f.id', 'f.parent_id', 'f.user_id')
-            ->whereContainsLiteral('f.name', $query)->orderBy('f.id', 'DESC')->limit($limit)->rows();
-        return array_column($this->authorizedSearchItems($userId, $rows), 'uid');
+        $uids = [];
+        $before = null;
+        $remaining = 4 * WorkspaceSearchProvider::MAX_CANDIDATES;
+        while ($remaining > 0) {
+            // Обычный поиск без скрытых строк по-прежнему читает только один небольшой пакет.
+            $pageSize = min($remaining, $before === null ? $limit : WorkspaceSearchProvider::MAX_CANDIDATES);
+            $page = $this->activePersonalFiles($userId, 'f.uid', 'f.id', 'f.parent_id', 'f.user_id')
+                ->whereContainsLiteral('f.name', $query);
+            if ($before !== null) {
+                $page->where('f.id', '<', $before);
+            }
+            $rows = $page->orderBy('f.id', 'DESC')->limit($pageSize)->rows();
+            $remaining -= count($rows);
+            foreach ($this->authorizedSearchItems($userId, $rows) as $row) {
+                $uids[] = $row['uid'];
+                if (count($uids) === $limit) return $uids;
+            }
+            if (count($rows) < $pageSize) break;
+            // Курсор идёт по исходным совпадениям, даже если весь пакет скрыт ACL.
+            $before = (int) $rows[array_key_last($rows)]['id'];
+        }
+        return $uids;
     }
 
     public function resolveSearchResults(int $userId, array $uids): array
