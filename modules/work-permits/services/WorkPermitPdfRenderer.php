@@ -60,12 +60,19 @@ final class WorkPermitPdfRenderer
         }
         $pdf->table(['Назначение', 'ФИО, группа'], $roleRows);
         $rows = [];
+        $remainingLive = [];
         foreach ($lifecycle['measures'] ?? [] as $measure) {
+            $equipment = $this->text($measure['equipment'] ?? null);
             $isolated = $this->text($measure['isolated_parts'] ?? null);
+            $live = $this->text($measure['remaining_live'] ?? null);
             $rows[] = [
-                $this->text($measure['equipment'] ?? null),
+                $equipment,
                 $this->text($measure['isolation'] ?? null),
                 $isolated !== '' ? $isolated : 'Не указано в исходной записи',
+            ];
+            $remainingLive[] = [
+                $equipment,
+                $live !== '' ? $live : 'Не указано в записи выдачи',
             ];
         }
         $pdf->section('Мероприятия по подготовке рабочих мест');
@@ -149,6 +156,9 @@ final class WorkPermitPdfRenderer
         // Оборотная сторона не должна начинаться ниже лицевых реквизитов.
         $pdf->pageBreak();
         $pdf->section('ОБОРОТНАЯ СТОРОНА — учётные сведения');
+        // Меры из записи выдачи не подтверждают фактическое состояние при допуске.
+        $pdf->section('Оставшееся под напряжением по записи выдачи', beforeTable: true);
+        $pdf->table(['Электроустановка', 'Сведения при выдаче'], $remainingLive, [1.2, 2.8]);
         $pdf->section('Целевые инструктажи');
         $this->formBriefingTable($pdf, $briefings);
         $periods = [];
@@ -222,7 +232,7 @@ final class WorkPermitPdfRenderer
                 $this->localTime($closure['closed_at'] ?? null, $zone),
                 $this->text($closure['closer_name'] ?? null), '________________'],
         ]);
-        $pdf->paragraph('', 'Все линии подписей оставлены пустыми. Электронные отметки Notes не являются подписями.');
+        // Предупреждение о подписях уже напечатано на лицевой стороне и в колонтитуле каждого листа.
         return $pdf->build();
     }
 
