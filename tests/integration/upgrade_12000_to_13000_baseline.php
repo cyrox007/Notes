@@ -881,6 +881,156 @@ try {
     }
     echo "Прямой поиск Notes, Tasks, Calendar и Files: актуальность, ACL и изоляция подтверждены\n";
 
+    // Реальные писатели после отзыва права в другом соединении, без проекций.
+    // Files открывает свою транзакцию: одноразовый hook снимает RR-снимок сразу
+    // после BEGIN и проверяет блокировку непосредственно перед фиксацией.
+    $writerPdo = new class(
+        "mysql:host={$host};port={$port};dbname={$dbName};charset=utf8mb4",
+        $user, $password, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false,
+            PDO::ATTR_STATEMENT_CLASS => [Core\PrefixPDOStatement::class, [new Core\DatabasePrefix()]]],
+    ) extends PDO {
+        public ?Closure $afterBegin = null;
+        public ?Closure $beforeCommit = null;
+
+        public function prepare(string $query, array $options = []): PDOStatement|false
+        {
+            return parent::prepare((new Core\DatabasePrefix())->sql($query), $options);
+        }
+
+        public function beginTransaction(): bool
+        {
+            $started = parent::beginTransaction();
+            if ($started && $this->afterBegin !== null) {
+                $callback = $this->afterBegin;
+                $this->afterBegin = null;
+                $callback();
+            }
+            return $started;
+        }
+
+        public function commit(): bool
+        {
+            if ($this->beforeCommit !== null) {
+                $callback = $this->beforeCommit;
+                $this->beforeCommit = null;
+                $callback();
+            }
+            return parent::commit();
+        }
+    };
+    $writerDb = Core\DatabaseManager::forConnection($writerPdo);
+    $permissions = new App\Services\PermissionService($writerDb);
+    // Вторая сессия использует уже открытое штатное соединение с тем же DBPREFIX.
+    $lockTimeout = (int) $pdo->query('SELECT @@SESSION.innodb_lock_wait_timeout')->fetchColumn();
+    $oldKey = getenv('UNIQUE_KEY');
+    $oldEnvKey = $_ENV['UNIQUE_KEY'] ?? null;
+    $temporaryKey = bin2hex(random_bytes(32));
+    putenv('UNIQUE_KEY=' . $temporaryKey);
+    $_ENV['UNIQUE_KEY'] = $temporaryKey;
+    $instance = new ReflectionProperty(Core\DatabaseManager::class, 'instance');
+    $previousInstance = $instance->getValue();
+    $instance->setValue(null, $writerDb);
+    $actor = $roleId = 0;
+    try {
+        $pdo->exec('SET SESSION innodb_lock_wait_timeout = 1');
+        $actor = $makeOwner('3');
+        $searchDb->execute("INSERT INTO roles(code,name) VALUES ('direct_search_writer_fixture','Writer fixture')");
+        $roleId = (int) $searchDb->lastInsertId();
+        $searchDb->execute('DELETE FROM user_roles WHERE user_id=:actor', [':actor' => $actor]);
+        $searchDb->execute('INSERT INTO user_roles(user_id,role_id) VALUES (:actor,:role)',
+            [':actor' => $actor, ':role' => $roleId]);
+        $searchDb->execute("INSERT INTO user_files(uid,user_id,name,type) VALUES ('rr-files-write-13',:actor,'Исходный файл','file')",
+            [':actor' => $actor]);
+        $fileId = (int) $searchDb->lastInsertId();
+        require_once $root . '/modules/notes/NotesCapability.php';
+        require_once $root . '/modules/tasks/TasksCapability.php';
+        require_once $root . '/modules/files/services/FileLifecycleService.php';
+        $notesWrite = new Modules\Notes\NotesCapability();
+        $tasksWrite = new Modules\Tasks\TasksCapability($writerDb);
+        $filesWrite = new App\Services\FileLifecycleService($writerDb);
+        foreach ([
+            ['notes.use', 'notes', fn () => $notesWrite->createWorkspaceNote($actor, 'Контроль Notes', 'Фикстура'), 'notename'],
+            ['tasks.use', 'tasks', fn () => $tasksWrite->createWorkspaceTask($actor, 'Контроль Tasks', 'Фикстура'), 'title'],
+            ['files.use', 'user_files', fn () => $filesWrite->renamePersonalItem($actor, $fileId, 'Контроль Files'), 'name'],
+        ] as [$permission, $table, $operation, $titleField]) {
+            $id = (int) $searchDb->fetchValue('SELECT id FROM permissions WHERE code=:code', [':code' => $permission]);
+            checkUpgrade($id > 0, 'Нет зарегистрированного права: ' . $permission);
+            $params = [':role' => $roleId, ':permission' => $id];
+            $grant = static fn () => $searchDb->execute(
+                'INSERT INTO role_permissions(role_id,permission_id) VALUES (:role,:permission)', $params);
+            $revoke = static fn () => $searchDb->execute(
+                'DELETE FROM role_permissions WHERE role_id=:role AND permission_id=:permission', $params);
+            $rows = static fn () => $searchDb->fetchAll("SELECT * FROM {$table} WHERE user_id=:actor ORDER BY id",
+                [':actor' => $actor]);
+            checkUpgrade($grant() === 1, 'Не выдано право: ' . $permission);
+            $before = $rows();
+            $runWriter = static function () use ($writerPdo, $writerDb, $table, $operation): void {
+                $writerPdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+                if ($table === 'user_files') {
+                    $operation(); // FileLifecycleService управляет BEGIN/COMMIT сам.
+                    return;
+                }
+                checkUpgrade($writerDb->beginTransaction(), 'Не открыта транзакция писателя');
+                try {
+                    $operation();
+                    $writerDb->endTransaction(true);
+                } finally {
+                    $writerDb->endTransaction(false);
+                }
+            };
+            $writerPdo->afterBegin = static function () use ($permissions, $actor, $permission, $searchDb, $revoke): void {
+                checkUpgrade($permissions->hasPermission($actor, $permission), 'В исходном снимке нет права: ' . $permission);
+                checkUpgrade($searchDb->beginTransaction(), 'Не начата транзакция отзыва');
+                try {
+                    checkUpgrade($revoke() === 1, 'Не отозвано право: ' . $permission);
+                    $searchDb->endTransaction(true);
+                } finally {
+                    $searchDb->endTransaction(false);
+                }
+                checkUpgrade($permissions->hasPermission($actor, $permission), 'Прежний RR-снимок не воспроизведён: ' . $permission);
+            };
+            $assertRevoked($runWriter);
+            checkUpgrade($writerPdo->afterBegin === null && !$writerPdo->inTransaction()
+                && !$pdo->inTransaction() && $rows() === $before && !$permissions->hasPermission($actor, $permission),
+                'Отказ изменил источник или оставил незакрытую транзакцию: ' . $permission);
+            checkUpgrade($grant() === 1, 'После отказа осталась блокировка права: ' . $permission);
+
+            $writerPdo->beforeCommit = static function () use ($searchDb, $revoke, $rows, $before, $permission): void {
+                checkUpgrade($rows() === $before, 'Изменение видимо до COMMIT: ' . $permission);
+                checkUpgrade($searchDb->beginTransaction(), 'Не начата попытка отзыва');
+                try {
+                    $revoke();
+                    checkUpgrade(false, 'Отзыв обошёл блокировку записи: ' . $permission);
+                } catch (PDOException $error) {
+                    checkUpgrade((int) ($error->errorInfo[1] ?? 0) === 1205,
+                        'Ожидался таймаут блокировки второго соединения: ' . $permission);
+                } finally {
+                    $searchDb->endTransaction(false);
+                }
+            };
+            $runWriter();
+            $after = $rows();
+            $expectedCount = count($before) + ($table === 'user_files' ? 0 : 1);
+            checkUpgrade($writerPdo->beforeCommit === null && !$writerPdo->inTransaction()
+                && !$pdo->inTransaction() && count($after) === $expectedCount
+                && str_starts_with((string) ($after[array_key_last($after)][$titleField] ?? ''), 'Контроль')
+                && $revoke() === 1 && !$permissions->hasPermission($actor, $permission),
+                'Запись не зафиксирована или отзыв не освободился после COMMIT: ' . $permission);
+            echo "Конкурентный отзыв {$permission}: RR, 403, атомарность, блокировка до COMMIT и освобождение — OK\n";
+        }
+    } finally {
+        if ($writerPdo->inTransaction()) $writerPdo->rollBack();
+        $searchDb->endTransaction(false);
+        $instance->setValue(null, $previousInstance);
+        if ($actor > 0) $searchDb->execute('DELETE FROM users WHERE id=:id', [':id' => $actor]);
+        if ($roleId > 0) $searchDb->execute('DELETE FROM roles WHERE id=:id', [':id' => $roleId]);
+        $pdo->exec('SET SESSION innodb_lock_wait_timeout = ' . $lockTimeout);
+        putenv($oldKey === false ? 'UNIQUE_KEY' : 'UNIQUE_KEY=' . $oldKey);
+        if ($oldEnvKey === null) unset($_ENV['UNIQUE_KEY']);
+        else $_ENV['UNIQUE_KEY'] = $oldEnvKey;
+    }
+
     // Поддерживаем прежние установки: старые производные строки не входят в поиск,
     // но при обезличивании владельца обязаны исчезнуть, включая откат при отказе.
     checkUpgrade($searchDb->beginTransaction(), 'Не началась транзакция фикстуры старых таблиц поиска');
