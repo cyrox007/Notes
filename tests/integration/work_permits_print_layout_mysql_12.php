@@ -228,6 +228,17 @@ try {
         && !str_contains($emptyAdmissions, 'Первичный допуск')
         && !str_contains($emptyAdmissions, 'UTC'),
         'До первого допуска доступны три бумажные подписи, даты и факты не подставляются');
+    $emptyCrewChange = explode('Оформление полного окончания',
+        explode('Изменения состава бригады', $blankText, 2)[1] ?? '', 2)[0];
+    wpAssert(($read['lifecycle']['crew_revisions'] ?? []) === []
+        && str_contains($emptyCrewChange, 'Введены в состав')
+        && str_contains($emptyCrewChange, 'Выведены из состава')
+        && str_contains($emptyCrewChange, 'Дата и время')
+        && substr_count($emptyCrewChange, '__________') === 2
+        && !str_contains($emptyCrewChange, 'Нет записей')
+        && !str_contains($emptyCrewChange, 'Нет снимка для сравнения')
+        && !str_contains($emptyCrewChange, 'UTC'),
+        'Без записей об изменении состава остаются бумажная строка и места для ФИО и подписи разрешившего');
 } finally {
     @unlink($blankBriefingFile);
 }
