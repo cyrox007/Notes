@@ -106,4 +106,54 @@ foreach ([
         // Rejected before a provider can see the request.
     }
 }
+// Проверяем тот же Request и контроллер, которые принимает GET /search/,
+// не поднимая production-сессию и не создавая данные модулей.
+Core\ModuleRuntimeLoader::boot(Core\ModuleRegistry::discover($root . '/modules', '1.3.0'), []);
+session_start();
+$_SESSION['user_id'] = 7;
+$controller = new class extends App\Controllers\MainController {
+    public array $view = [];
+
+    public function __construct() {}
+    public function __destruct() {}
+
+    protected function render_template(string $template, ?array $data = null): void
+    {
+        searchAssert($template === 'core/search', 'Неожиданное представление поиска');
+        $this->view = $data ?? [];
+    }
+};
+foreach ([
+    ['q' => 'Запись', 'sort' => 'title order'],
+    ['q' => '', 'module' => 'bad module'],
+    ['q' => '', 'page' => '21'],
+    ['q' => '', 'sort' => 'unknown'],
+    ['q' => "\xFF"],
+    ['q' => "Файл\t"],
+    ['q' => "Файл\x00"],
+    ['q' => ['Запись']],
+] as $input) {
+    $_GET = $input;
+    http_response_code(200);
+    $controller->search(new Core\Request());
+    searchAssert(http_response_code() === 422 && $controller->view['search_error']
+        && $controller->view['search_result'] === null && $controller->view['search_query'] === '',
+        'Неверные параметры поиска скрыты или заменены значениями по умолчанию');
+}
+foreach ([[], ['q' => '   ', 'module' => 'notes', 'sort' => 'title']] as $initial) {
+    $_GET = $initial;
+    http_response_code(200);
+    $controller->search(new Core\Request());
+    searchAssert(http_response_code() === 200 && !$controller->view['search_error']
+        && $controller->view['search_result'] === null && $controller->view['search_query'] === '',
+        'Пустая форма не должна запускать поиск или показывать ошибку');
+}
+$literal = 'Запись «Осень» & "Копия" <часть> %_ &amp;';
+$_GET = ['q' => ' ' . $literal . ' ', 'module' => 'notes', 'sort' => 'title', 'page' => '2'];
+http_response_code(200);
+$controller->search(new Core\Request());
+searchAssert(http_response_code() === 200 && !$controller->view['search_error']
+    && $controller->view['search_query'] === $literal && $controller->view['search_module'] === 'notes'
+    && $controller->view['search_sort'] === 'title' && $controller->view['search_page'] === 2,
+    'Буквальный запрос или состояние формы изменились при разборе GET');
 echo "Workspace search: filtered, fresh, bounded, stable and resilient\n";
