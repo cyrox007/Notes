@@ -230,8 +230,14 @@ try {
         && substr_count($emptyTeamBriefing, '__________') === 8
         && !str_contains($emptyTeamBriefing, 'Нет записей') && !str_contains($emptyTeamBriefing, 'UTC'),
         'Для инструктажей бригады без электронной записи остаются отдельные строки для ФИО и подписей');
+    // Как и у заполненного бланка, проверяем строки в порядке рисования:
+    // -layout вставляет подпись соседней колонки внутрь перенесённого названия роли.
+    $blankRawLines = [];
+    exec('pdftotext -raw -enc UTF-8 ' . escapeshellarg($blankBriefingFile) . ' - 2>&1', $blankRawLines, $blankRawStatus);
+    wpAssert($blankRawStatus === 0, 'Пустые графы инструктажа извлекаются в порядке рисования PDF');
+    $blankRawText = preg_replace('/\s+/u', ' ', implode("\n", $blankRawLines)) ?? '';
     $emptyFirstBriefing = explode('Ежедневные допуски и окончание работ',
-        explode('Целевой инструктаж при первичном допуске', $blankText, 2)[1] ?? '', 2)[0];
+        explode('Целевой инструктаж при первичном допуске', $blankRawText, 2)[1] ?? '', 2)[0];
     wpAssert(empty($read['lifecycle']['first_admission'])
         && str_contains($emptyFirstBriefing, 'Кто провёл') && str_contains($emptyFirstBriefing, 'Кто получил')
         && substr_count($emptyFirstBriefing, '__________') === 8
