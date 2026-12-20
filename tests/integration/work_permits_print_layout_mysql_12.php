@@ -250,6 +250,11 @@ try {
             && !str_contains($tableState, 'Рабочее место подготовить'),
             'Оборот печатает только сохранённые сведения о напряжении для каждой ячейки, без догадок о допуске');
         $paperHeading = 'Подписи о подготовке рабочих мест при первичном допуске';
+        $observedHeading = 'Под напряжением при первичном допуске (вписать от руки)';
+        $observed = explode($paperHeading, explode($observedHeading, $tableState, 2)[1] ?? '', 2)[0];
+        wpAssert(!str_contains($frontState, $observedHeading)
+            && preg_match('/^\s*_{54}\s+_{54}\s*$/D', $observed) === 1,
+            'Состояние при первичном допуске заполняется от руки, не копируется из записи выдачи');
         $paperState = explode($paperHeading, $tableState, 2)[1] ?? '';
         wpAssert(!str_contains($frontState, $paperHeading)
             && str_contains($paperState, 'Допускающий')
