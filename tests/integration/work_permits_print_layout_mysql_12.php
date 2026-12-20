@@ -95,6 +95,12 @@ try {
         && !str_contains($primaryBlock, 'UTC')
         && !str_contains($primaryBlock, 'Границы рабочего места'),
         'Сохранённые участники первичного инструктажа печатаются без подмены отдельной записью, датой допуска или подписью');
+    $filledTeamBriefing = explode('Целевой инструктаж при первичном допуске',
+        explode('Целевые инструктажи', $rawBack, 2)[1] ?? '', 2)[0];
+    wpAssert(!str_contains($filledTeamBriefing, 'Руководитель работ __________')
+        && !str_contains($filledTeamBriefing, 'Производитель или наблюдающий __________')
+        && substr_count($filledTeamBriefing, '__________') === 6,
+        'Сохранённые отдельные записи инструктажа не дополняются пустыми дубликатами');
     wpAssert(!str_contains($rawBack, $briefedAt)
         && !str_contains($back, 'При выдаче')
         && !str_contains($front, 'Ответственным')
@@ -196,6 +202,15 @@ try {
         && !str_contains($emptyPermissions, 'Место не указано')
         && !str_contains($emptyPermissions, 'Способ связи:'),
         'Без электронной записи лицевой бланк сохраняет пустые графы сведений и две бумажные подписи');
+    $teamBack = explode('ОБОРОТНАЯ СТОРОНА', $blankText, 2)[1] ?? '';
+    $emptyTeamBriefing = explode('Целевой инструктаж при первичном допуске',
+        explode('Целевые инструктажи', $teamBack, 2)[1] ?? '', 2)[0];
+    wpAssert(str_contains($emptyTeamBriefing, 'Руководитель работ')
+        && str_contains($emptyTeamBriefing, 'Производитель или')
+        && str_contains($emptyTeamBriefing, 'наблюдающий')
+        && substr_count($emptyTeamBriefing, '__________') === 8
+        && !str_contains($emptyTeamBriefing, 'Нет записей') && !str_contains($emptyTeamBriefing, 'UTC'),
+        'Для инструктажей бригады без электронной записи остаются отдельные строки для ФИО и подписей');
     $emptyFirstBriefing = explode('Ежедневные допуски и окончание работ',
         explode('Целевой инструктаж при первичном допуске', $blankText, 2)[1] ?? '', 2)[0];
     wpAssert(empty($read['lifecycle']['first_admission'])
