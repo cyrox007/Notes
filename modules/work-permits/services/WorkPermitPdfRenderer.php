@@ -50,7 +50,15 @@ final class WorkPermitPdfRenderer
             ['Начать работу', $this->localTime($issue['planned_start'] ?? null, $zone)],
             ['Закончить работу', $this->localTime($issuedFinish, $zone)],
         ]);
-        $roles = $this->roles($document['crew'] ?? []);
+        $crewHistory = $lifecycle['crew_revisions'] ?? [];
+        $issuedCrew = $lifecycle['issued_crew'] ?? null;
+        $issuedMembers = is_array($issuedCrew) && array_is_list($issuedCrew)
+            ? $this->crewRevisionMembers($issuedCrew) : null;
+        $roles = $this->roles($issuedMembers !== null ? $issuedCrew : ($document['crew'] ?? []));
+        // Без снимка текущий состав можно взять только если электронных замен не было.
+        if ($issuedMembers === null && ($issuedCrew !== null || $crewHistory !== [])) {
+            $roles['member'] = 'Состав при выдаче не сохранён';
+        }
         $roleLabels = [
             'issuer' => 'Выдающий',
             'responsible_manager' => 'Ответственный руководитель',
@@ -235,8 +243,8 @@ final class WorkPermitPdfRenderer
             $periods, [1.35, 1.1, 1.3, 1.4, 1.4, 0.9]
         );
         $revisions = [];
-        $previousMembers = null;
-        foreach ($lifecycle['crew_revisions'] ?? [] as $revision) {
+        $previousMembers = $issuedMembers;
+        foreach ($crewHistory as $revision) {
             $members = $this->crewRevisionMembers($revision['members'] ?? []);
             $added = $removed = 'Нет снимка для сравнения';
             if ($previousMembers !== null && $members !== null) {
@@ -519,7 +527,8 @@ final class WorkPermitPdfRenderer
         $members = [];
         $requiredRoles = ['issuer' => 0, 'producer' => 0];
         foreach ($snapshot as $row) {
-            $role = $row['role'] ?? '';
+            if (!is_array($row) || !is_string($row['role'] ?? null)) return null;
+            $role = $row['role'];
             if (isset($requiredRoles[$role])) {
                 ++$requiredRoles[$role];
             }

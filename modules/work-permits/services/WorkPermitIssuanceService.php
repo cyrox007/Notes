@@ -126,14 +126,17 @@ final class WorkPermitIssuanceService
             $this->db->execute(
                 'INSERT INTO work_permit_issuances
                     (document_id,issuer_employee_id,issuer_name,producer_employee_id,producer_name,
-                     planned_start,planned_finish,time_zone,special_instructions,work_conditions,issued_by_user_id)
-                 VALUES (:doc,:issuer,:issuer_name,:producer,:producer_name,:start,:finish,:zone,:instructions,:conditions,:actor)',
+                     planned_start,planned_finish,time_zone,special_instructions,work_conditions,issued_crew_json,issued_by_user_id)
+                 VALUES (:doc,:issuer,:issuer_name,:producer,:producer_name,:start,:finish,:zone,:instructions,:conditions,:crew,:actor)',
                 [
                     ':doc' => $documentId,
                     ':issuer' => $issuer['employee_id'], ':issuer_name' => $issuer['employee_name'],
                     ':producer' => $producer['employee_id'], ':producer_name' => $producer['employee_name'],
                     ':start' => $start, ':finish' => $finish, ':zone' => $timeZone,
                     ':instructions' => $instructions, ':conditions' => $conditions, ':actor' => $actor,
+                    ':crew' => $document['kind'] === 'permit'
+                        ? json_encode($crew, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)
+                        : null,
                 ]
             );
             foreach ($measures as $index => $measure) {
@@ -244,16 +247,27 @@ final class WorkPermitIssuanceService
         }
     }
 
-    /** @return array{issuance:?array<string,mixed>,measures:list<array<string,mixed>>,first_admission:?array<string,mixed>} */
+    /** @return array{issuance:?array<string,mixed>,issued_crew?:array,measures:list<array<string,mixed>>,first_admission:?array<string,mixed>,periods:array} */
     public function details(int $documentId): array
     {
+        $issuance = $this->db->fetchOne(
+            'SELECT issuer_employee_id,issuer_name,producer_employee_id,producer_name,
+                    planned_start,planned_finish,time_zone,special_instructions,work_conditions,issued_at,issued_crew_json
+             FROM work_permit_issuances WHERE document_id=:id LIMIT 1',
+            [':id' => $documentId]
+        );
+        $rawCrew = $issuance['issued_crew_json'] ?? null;
+        $issuedCrew = null;
+        if ($rawCrew !== null) {
+            $decoded = json_decode((string) $rawCrew, true, 32);
+            // Не подменяем повреждённый или неполный снимок текущими сведениями.
+            $issuedCrew = is_array($decoded) && array_is_list($decoded) ? $decoded : [];
+        }
+        if ($issuance !== null) unset($issuance['issued_crew_json']);
+
         return [
-            'issuance' => $this->db->fetchOne(
-                'SELECT issuer_employee_id,issuer_name,producer_employee_id,producer_name,
-                        planned_start,planned_finish,time_zone,special_instructions,work_conditions,issued_at
-                 FROM work_permit_issuances WHERE document_id=:id LIMIT 1',
-                [':id' => $documentId]
-            ),
+            'issuance' => $issuance,
+            ...($issuedCrew === null ? [] : ['issued_crew' => $issuedCrew]),
             'measures' => $this->db->fetchAll(
                 'SELECT sequence_no,equipment,isolation,isolated_parts,remaining_live
                  FROM work_permit_safety_measures WHERE document_id=:id ORDER BY sequence_no',
