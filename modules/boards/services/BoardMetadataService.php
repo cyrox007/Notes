@@ -115,7 +115,7 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
         return array_column($this->listCalendarLinkTargets($actor, $query, $limit), 'uid');
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
         if (count($uids) > self::MAX_CANDIDATES) {
             throw new InvalidArgumentException('Слишком много кандидатов поиска');
@@ -123,7 +123,7 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
 
         return array_map(static fn (array $board): array => [
             'uid' => $board['uid'], 'title' => $board['title'], 'href' => $board['href'],
-        ], $this->resolveLinkTargets($actor, $uids, activeOnly: true));
+        ], $this->resolveLinkTargets($actor, $uids, activeOnly: true, searchQuery: $searchQuery));
     }
 
     public function resolveCalendarLinkTargets(int $userId, array $uids): array
@@ -131,7 +131,7 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
         return $this->resolveLinkTargets($userId, $uids);
     }
 
-    private function resolveLinkTargets(int $userId, array $uids, bool $activeOnly = false): array
+    private function resolveLinkTargets(int $userId, array $uids, bool $activeOnly = false, ?string $searchQuery = null): array
     {
         $this->authorize($userId);
         if (!array_is_list($uids) || count($uids) > 100) throw new InvalidArgumentException('Некорректный набор ссылок на доски');
@@ -144,6 +144,7 @@ final class BoardMetadataService implements WorkspaceCalendarLinkTargetProvider,
         $query = ORM::fromTable($this->db(),'visual_boards','b','b.uid','b.title','b.lifecycle_state AS state');
         BoardAccessService::constrainToReadableBoards($query,$userId);
         if ($activeOnly) $query->where('b.lifecycle_state', '=', 'active');
+        if ($searchQuery !== null) $query->whereContainsLiteral('b.title', $searchQuery, matchLike: true);
         $rows = $query->whereGroup(static function (ORM $matches) use ($uids): void {
                 foreach ($uids as $uid) $matches->whereOR('b.uid','=',$uid);
             })->rows();

@@ -51,6 +51,7 @@ ob_start();
         <?php if ($search_error): ?>
             <p role="alert">Некорректные параметры поиска. Введите название заново.</p>
         <?php elseif ($search_result !== null): ?>
+            <p data-search-scope>Сортировка и страницы охватывают до <?= \Core\WorkspaceSearchProvider::MAX_CANDIDATES ?> результатов из каждого раздела. Если нужного результата нет, уточните запрос.</p>
             <?php if ($search_result['partial']): ?>
                 <p role="status">Не все разделы ответили. Попробуйте повторить поиск позже.</p>
             <?php endif; ?>

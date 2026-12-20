@@ -124,7 +124,7 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
                     OR (TABLE_NAME='workspace_search_metadata' AND COLUMN_NAME='title'))") === 2);
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
         if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
             throw new InvalidArgumentException('Некорректный пакет поиска заметок');
@@ -136,7 +136,9 @@ final class NotesCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             $this->normalizeUid($uid);
         }
         $uids = array_fill_keys($uids, true);
-        $rows = $this->searchMetadata($actor, 'n.uid', 'n.notename')->whereGroup(
+        $scope = $this->searchMetadata($actor, 'n.uid', 'n.notename');
+        if ($searchQuery !== null) $scope->whereContainsLiteral('n.notename', $searchQuery);
+        $rows = $scope->whereGroup(
             static function (ORM $matches) use ($uids): void {
                 foreach (array_keys($uids) as $uid) $matches->whereOR('n.uid', '=', (string) $uid);
             }

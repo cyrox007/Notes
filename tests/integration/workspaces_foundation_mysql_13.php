@@ -1709,6 +1709,9 @@ foreach (['', 'test_'] as $prefix) {
             $searchOwned => ['uid'=>$searchOwned,'title'=>'Новое название','href'=>'/workspaces/?workspace='.$searchOwned],
         ], 'Берётся текущее название');
         $service->changeMember(2,$searchMember,1,null,2,'search-member-revoke');
+        wsAssert($service->resolveSearchResults(1,[$searchOwned],'Поиск %_') === []
+            && isset($service->resolveSearchResults(1,[$searchOwned],'новое название')[$searchOwned]),
+            'Старый запрос исключает уже переименованное пространство');
         wsAssert($service->resolveSearchResults(1,[$searchMember]) === []
             && $service->searchCandidateIds(1,'Поиск %_',50) === [], 'Повторная проверка не выдаёт отозванное членство');
         $pdo->exec('UPDATE users SET is_active=0 WHERE id=1');
@@ -1884,6 +1887,10 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert($noteSearch->resolveSearchResults(1, [$literal, $foreign, $deleted]) === [
             $literal => ['uid' => $literal, 'title' => 'Поиск %_ личное', 'href' => '/notes/' . $literal . '/edit'],
         ], 'Свежая проекция должна содержать только разрешённый заголовок и ссылку');
+        $pdo->exec("UPDATE notes SET notename='Обновлено' WHERE uid='{$literal}'");
+        wsAssert($noteSearch->resolveSearchResults(1, [$literal], '%_') === []
+            && isset($noteSearch->resolveSearchResults(1, [$literal], 'обновлено')[$literal]),
+            'Старый запрос исключает уже переименованную заметку');
         $pdo->exec("UPDATE notes SET is_deleted=1 WHERE uid='{$literal}'");
         wsAssert($noteSearch->resolveSearchResults(1, [$literal]) === [], 'Удалённый кандидат не возвращается');
         $pdo->exec("DELETE FROM notes WHERE id BETWEEN 92 AND 95");
@@ -1901,6 +1908,10 @@ foreach (['', 'test_'] as $prefix) {
         wsAssert($taskSearch->resolveSearchResults(1, [$literal, $foreign, $deleted, $wildcard]) === [
             $literal => ['uid' => $literal, 'title' => 'Задача %_ моя', 'href' => '/tasks/?task=' . $literal],
         ], 'Свежая проекция личной задачи должна содержать только заголовок и прямой переход');
+        $pdo->exec("UPDATE tasks SET title='Обновлена' WHERE uid='{$literal}'");
+        wsAssert($taskSearch->resolveSearchResults(1, [$literal], '%_') === []
+            && isset($taskSearch->resolveSearchResults(1, [$literal], 'обновлена')[$literal]),
+            'Старый запрос исключает уже переименованную задачу');
         $pdo->exec("UPDATE tasks SET archived_at=NOW() WHERE uid='{$literal}'");
         wsAssert($taskSearch->resolveSearchResults(1, [$literal]) === [], 'Архивированный кандидат не выдаётся');
         $pdo->exec("DELETE FROM tasks WHERE id BETWEEN 92 AND 96");

@@ -106,6 +106,9 @@ foreach (['', 'auto_'] as $prefix) {
     checkAuto($run(1,'assign',2,['user_id'=>3,'role'=>'manager','can_view_finance'=>true])['version'] === 3,
         'Управляющий назначен отдельно от водителя');
     checkAuto($run(3,'rename',3,['title'=>'Автопарк обновлён %_'])['version'] === 4, 'Управляющий правит карточку');
+    checkAuto($service->resolveSearchResults(2,$driverCandidates,'Автопарк №1') === []
+        && isset($service->resolveSearchResults(2,$driverCandidates,'%_')[$uid]),
+        'Разрешение UID машины применяет тот же буквальный запрос');
     checkAuto($service->searchCandidateIds(2,'%_',50) === [$uid]
         && $service->searchCandidateIds(1,'%A',50) === []
         && $service->resolveSearchResults(2,$driverCandidates)[$uid]['title'] === 'Автопарк обновлён %_',

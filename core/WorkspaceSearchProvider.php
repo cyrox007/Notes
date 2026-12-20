@@ -27,8 +27,10 @@ interface WorkspaceSearchProvider
     /**
      * Повторная проверка текущих прав на пакет до 50 кандидатов.
      * Закрытые, удалённые и не участвующие в поиске UID отсутствуют.
+     * Для запроса из общей выдачи актуальное название должно по-прежнему совпадать;
+     * null сохраняет чтение метаданных по UID без поискового фильтра.
      * @param list<string> $uids
      * @return array<string,array{uid:string,title:string,href:string}>
      */
-    public function resolveSearchResults(int $actor, array $uids): array;
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array;
 }

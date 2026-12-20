@@ -50,9 +50,9 @@ final class AutoRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSearc
         return (new VehicleService(DatabaseManager::getInstance()))->searchCandidateIds($actor, $query, $limit);
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
-        return (new VehicleService(DatabaseManager::getInstance()))->resolveSearchResults($actor, $uids);
+        return (new VehicleService(DatabaseManager::getInstance()))->resolveSearchResults($actor, $uids, $searchQuery);
     }
 
     public function registerRoutes(Router $router): void

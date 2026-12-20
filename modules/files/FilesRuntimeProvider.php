@@ -64,9 +64,9 @@ final class FilesRuntimeProvider implements ModuleRuntimeProvider, WorkspaceSear
         return (new FileShareService())->searchCandidateIds($actor, $query, $limit);
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
-        return (new FileShareService())->resolveSearchResults($actor, $uids);
+        return (new FileShareService())->resolveSearchResults($actor, $uids, $searchQuery);
     }
 
     public function registerRoutes(Router $router): void

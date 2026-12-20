@@ -62,7 +62,7 @@ final class WorkspaceSearchService
                     continue;
                 }
 
-                $resolved = $provider->resolveSearchResults($actor, array_values($ids));
+                $resolved = $provider->resolveSearchResults($actor, array_values($ids), $query);
                 foreach ($ids as $uid) {
                     $row = $resolved[$uid] ?? null;
                     if (!is_array($row) || ($row['uid'] ?? null) !== $uid

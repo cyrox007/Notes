@@ -439,7 +439,7 @@ final class FileShareService
         return $uids;
     }
 
-    public function resolveSearchResults(int $userId, array $uids): array
+    public function resolveSearchResults(int $userId, array $uids, ?string $searchQuery = null): array
     {
         if (!array_is_list($uids) || count($uids) > WorkspaceSearchProvider::MAX_CANDIDATES
             || array_filter($uids, static fn (mixed $uid): bool => !self::isSearchUid($uid)) !== []) {
@@ -448,7 +448,9 @@ final class FileShareService
         $this->requireFilesUse($userId);
         if ($uids === []) return [];
         $wanted = array_fill_keys($uids, true);
-        $rows = $this->activePersonalFiles($userId, 'f.uid', 'f.id', 'f.parent_id', 'f.user_id', 'f.name', 'f.extension')
+        $scope = $this->activePersonalFiles($userId, 'f.uid', 'f.id', 'f.parent_id', 'f.user_id', 'f.name', 'f.extension');
+        if ($searchQuery !== null) $scope->whereContainsLiteral('f.name', $searchQuery);
+        $rows = $scope
             ->whereGroup(static function (ORM $matches) use ($wanted): void {
                 foreach (array_keys($wanted) as $uid) $matches->whereOR('f.uid', '=', (string) $uid);
             })->limit(WorkspaceSearchProvider::MAX_CANDIDATES)->rows();
