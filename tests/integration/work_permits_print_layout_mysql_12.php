@@ -91,7 +91,9 @@ try {
         . ($primaryFact['briefing_recipient_name'] ?? '') . ' __________';
     wpAssert(!empty($primaryFact['briefing_confirmed'])
         && str_contains($primaryBlock, $primaryRow)
-        && substr_count($primaryBlock, '__________') === 2
+        && substr_count($primaryBlock, '__________') === 6
+        && preg_match('/Ответственный руководитель работ\s+__________\s+__________/u', $primaryBlock) === 1
+        && preg_match('/Члены бригады\s+__________\s+__________/u', $primaryBlock) === 1
         && !str_contains($primaryBlock, 'UTC')
         && !str_contains($primaryBlock, 'Границы рабочего места'),
         'Сохранённые участники первичного инструктажа печатаются без подмены отдельной записью, датой допуска или подписью');
@@ -232,9 +234,11 @@ try {
         explode('Целевой инструктаж при первичном допуске', $blankText, 2)[1] ?? '', 2)[0];
     wpAssert(empty($read['lifecycle']['first_admission'])
         && str_contains($emptyFirstBriefing, 'Кто провёл') && str_contains($emptyFirstBriefing, 'Кто получил')
-        && substr_count($emptyFirstBriefing, '__________') === 2
+        && substr_count($emptyFirstBriefing, '__________') === 8
+        && preg_match('/Ответственный руководитель работ\s+__________\s+__________/u', $emptyFirstBriefing) === 1
+        && preg_match('/Члены бригады\s+__________\s+__________/u', $emptyFirstBriefing) === 1
         && !str_contains($emptyFirstBriefing, 'Нет записей') && !str_contains($emptyFirstBriefing, 'UTC'),
-        'Без записи первичного инструктажа остаются две бумажные подписи');
+        'Без электронной записи сохраняются отдельные рукописные графы участников и подписей');
     $emptyAdmissions = explode('Изменения состава бригады',
         explode('Ежедневные допуски и окончание работ', $blankText, 2)[1] ?? '', 2)[0];
     wpAssert(($read['lifecycle']['periods'] ?? []) === []

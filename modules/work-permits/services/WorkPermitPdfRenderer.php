@@ -212,16 +212,24 @@ final class WorkPermitPdfRenderer
         }
         $pdf->section('Целевые инструктажи', beforeTable: true);
         $this->formBriefingTable($pdf, $briefings);
-        // У первичного допуска собственная запись участников, без отдельного времени инструктажа.
+        // Первичный допуск хранит только производителя, а не инструктаж всех получателей.
         $primaryBriefing = $lifecycle['first_admission'] ?? null;
         $hasPrimaryBriefing = is_array($primaryBriefing) && !empty($primaryBriefing['briefing_confirmed']);
+        $primaryInstructor = $hasPrimaryBriefing ? $this->text($primaryBriefing['briefed_by_name'] ?? null) : '';
+        $primaryRecipient = $hasPrimaryBriefing ? $this->text($primaryBriefing['briefing_recipient_name'] ?? null) : '';
+        $paperSignature = '__________';
         $pdf->section('Целевой инструктаж при первичном допуске', beforeTable: true);
-        $pdf->table(['Кто провёл', 'Подпись', 'Кто получил', 'Подпись'], [[
-            $hasPrimaryBriefing ? $this->text($primaryBriefing['briefed_by_name'] ?? null) : "\n",
-            '__________',
-            $hasPrimaryBriefing ? $this->text($primaryBriefing['briefing_recipient_name'] ?? null) : '',
-            '__________',
-        ]], [1.65, 0.85, 1.65, 0.85]);
+        $pdf->table(['Кто провёл', 'Подпись', 'Кто получил', 'Подпись'], [
+            [
+                $primaryInstructor !== '' ? $primaryInstructor : "Допускающий\n" . $paperSignature,
+                $paperSignature,
+                $primaryRecipient !== '' ? $primaryRecipient : "Производитель или наблюдающий\n" . $paperSignature,
+                $paperSignature,
+            ],
+            // Наличие участников в составе бригады не означает получения инструктажа.
+            ['', '', "Ответственный руководитель работ\n" . $paperSignature, $paperSignature],
+            ['', '', "Члены бригады\n" . $paperSignature, $paperSignature],
+        ], [1.65, 0.85, 1.65, 0.85]);
         $periods = [];
         foreach ($lifecycle['periods'] ?? [] as $period) {
             $kind = match ($period['start_kind'] ?? '') {
