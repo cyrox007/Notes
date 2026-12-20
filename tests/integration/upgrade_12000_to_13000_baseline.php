@@ -883,16 +883,22 @@ try {
 
     // Поддерживаем прежние установки: старые производные строки не входят в поиск,
     // но при обезличивании владельца обязаны исчезнуть, включая откат при отказе.
-    foreach ([$lifecycleOwner => $uid, $lifecycleOther => $foreignEvent['uid']] as $ownerId => $resourceUid) {
-        Core\ORM::insertRow($searchDb, 'workspace_search_generation_state', [
-            'owner_user_id' => $ownerId, 'module_id' => 'calendar', 'revision' => 1,
-            'published_generation' => 7, 'published_revision' => 1,
-        ]);
-        Core\ORM::insertRow($searchDb, 'workspace_search_metadata', [
-            'owner_user_id' => $ownerId, 'module_id' => 'calendar', 'generation' => 7,
-            'resource_uid' => $resourceUid, 'title' => 'Устаревшая служебная копия',
-            'source_fingerprint' => str_repeat('0', 32),
-        ]);
+    checkUpgrade($searchDb->beginTransaction(), 'Не началась транзакция фикстуры старых таблиц поиска');
+    try {
+        foreach ([$lifecycleOwner => $uid, $lifecycleOther => $foreignEvent['uid']] as $ownerId => $resourceUid) {
+            Core\ORM::insertRow($searchDb, 'workspace_search_generation_state', [
+                'owner_user_id' => $ownerId, 'module_id' => 'calendar', 'revision' => 1,
+                'published_generation' => 7, 'published_revision' => 1,
+            ]);
+            Core\ORM::insertRow($searchDb, 'workspace_search_metadata', [
+                'owner_user_id' => $ownerId, 'module_id' => 'calendar', 'generation' => 7,
+                'resource_uid' => $resourceUid, 'title' => 'Устаревшая служебная копия',
+                'source_fingerprint' => str_repeat('0', 32),
+            ]);
+        }
+        $searchDb->endTransaction(true);
+    } finally {
+        $searchDb->endTransaction(false);
     }
     $legacy = static fn (int $ownerId): array => array_map(
         static fn (string $table): array => Core\ORM::fromTable($searchDb, $table, 'legacy')

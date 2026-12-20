@@ -506,10 +506,10 @@ try {
 
   const sourceTrigger = 'notes_lifecycle_source_rollback_probe';
   databaseQuery('DROP TRIGGER IF EXISTS ' + sourceTrigger + ';');
-  databaseQuery('CREATE TRIGGER ' + sourceTrigger
+  databaseQuery('DELIMITER $$\nCREATE TRIGGER ' + sourceTrigger
     + ' BEFORE UPDATE ON ' + notesTable + ' FOR EACH ROW'
     + ' BEGIN IF OLD.uid=' + quoteUid(noteUid) + ' AND NEW.is_deleted=1'
-    + " THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes source rollback probe'; END IF; END;");
+    + " THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes source rollback probe'; END IF; END$$\nDELIMITER ;\n");
   expectedDeleteFailurePath = deletePath;
   try {
     const rollbackResponsePromise = ownerPage.waitForResponse((response) => {
