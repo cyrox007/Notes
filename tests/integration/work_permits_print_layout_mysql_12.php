@@ -192,6 +192,18 @@ try {
     );
     wpAssert(str_contains($blankText, 'Закончить работу ' . $initialFinish),
         'Без продления лицевая графа содержит срок выданного наряда');
+    $front = explode('ОБОРОТНАЯ СТОРОНА', $blankText, 2)[0];
+    $emptyExtension = explode('Целевой инструктаж при выдаче',
+        explode('Наряд продлён по', $front, 2)[1] ?? '', 2)[0];
+    wpAssert(($read['lifecycle']['extensions'] ?? []) === []
+        && str_contains($emptyExtension, 'Дата и время подписания')
+        && str_contains($emptyExtension, 'Фамилия и инициалы') && str_contains($emptyExtension, 'Подпись на бумаге')
+        && preg_match_all('/Дата _{10,}/u', $emptyExtension) === 2
+        && preg_match_all('/Время _{10,}/u', $emptyExtension) === 2
+        && preg_match_all('/_{10,}/u', $emptyExtension) === 6
+        && !str_contains($emptyExtension, 'UTC') && !str_contains($emptyExtension, 'Не заполнено')
+        && !str_contains($blankText, 'Продление не зарегистрировано.'),
+        'На лицевой стороне остаются ручные графы нового срока, времени подписания, имени и подписи');
     $emptySection = explode('Разрешения на подготовку рабочего места и допуск',
         explode('Целевой инструктаж при выдаче', $blankText, 2)[1] ?? '', 2)[0];
     wpAssert(($read['lifecycle']['target_briefings'] ?? []) === []
@@ -256,7 +268,7 @@ checkPdfWithPoppler($printed, [
     'ОБОРОТНАЯ СТОРОНА',
     'Подпись', 'Передал', 'Получил',
     'Подтвердить положение аппаратов',
-    'Продление не зарегистрировано.',
+    'Наряд продлён по',
 ], 2);
 // Печатный бланк, а не только общий отчёт, сохраняет обе записи о напряжении.
 $stateFile = tempnam(sys_get_temp_dir(), 'naryad-remaining-live-');
