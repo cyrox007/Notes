@@ -187,6 +187,11 @@ try {
     exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($blankBriefingFile) . ' - 2>&1', $blankLines, $status);
     wpAssert($status === 0, 'Лицевая графа без учётного инструктажа извлекается из PDF');
     $blankText = preg_replace('/\s+/u', ' ', implode("\n", $blankLines)) ?? '';
+    $initialFinish = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint(
+        $issue['planned_finish'], $read['lifecycle']['issuance']['time_zone']
+    );
+    wpAssert(str_contains($blankText, 'Закончить работу ' . $initialFinish),
+        'Без продления лицевая графа содержит срок выданного наряда');
     $emptySection = explode('Разрешения на подготовку рабочего места и допуск',
         explode('Целевой инструктаж при выдаче', $blankText, 2)[1] ?? '', 2)[0];
     wpAssert(($read['lifecycle']['target_briefings'] ?? []) === []
@@ -566,13 +571,20 @@ try {
     $zone = $closedFromDb['lifecycle']['issuance']['time_zone'];
     $ext = $closedFromDb['lifecycle']['extensions'][0] ?? [];
     wpAssert(($ext['extended_at'] ?? null) === '2026-10-31 16:20:00'
-        && ($ext['new_finish'] ?? null) === '2026-11-02 17:00:00',
+        && ($ext['previous_finish'] ?? null) === '2026-10-31 17:00:00'
+        && ($ext['new_finish'] ?? null) === '2026-11-02 17:00:00'
+        && $closedFromDb['lifecycle']['issuance']['planned_finish'] === $ext['new_finish'],
         'Основание сравнения: два разных сохранённых момента продления');
     $extensionBlock = explode('Наряд продлён по', $plain, 2)[1] ?? '';
     $extensionBlock = explode('Разрешения на подготовку', $extensionBlock, 2)[0];
     $extensionBlock = preg_replace('/\s+/u', ' ', $extensionBlock) ?? '';
     $deadline = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($ext['new_finish'], $zone);
     $registered = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($ext['extended_at'], $zone);
+    $originalDeadline = \Modules\WorkPermits\Services\WorkPermitLocalDay::forPrint($ext['previous_finish'], $zone);
+    $frontDetails = preg_replace('/\s+/u', ' ', explode('Мероприятия по подготовке рабочих мест', $plain, 2)[0]) ?? '';
+    wpAssert(str_contains($frontDetails, 'Закончить работу ' . $originalDeadline)
+        && !str_contains($frontDetails, 'Закончить работу ' . $deadline),
+        'Лицевая графа хранит исходный срок, продлённый срок показывается отдельно');
     wpAssert(str_contains($extensionBlock, 'Продление записано')
         && str_contains($extensionBlock, $deadline . ' ' . $registered)
         && str_contains($extensionBlock, explode(' ', $ext['issuer_name'], 2)[0])

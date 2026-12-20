@@ -34,6 +34,11 @@ final class WorkPermitPdfRenderer
             throw new DomainException('Нет сведений о выдаче', 409);
         }
         $zone = WorkPermitLocalDay::validate($issue['time_zone'] ?? 'UTC');
+        // Действующий срок изменяется командой продления. Лицевая графа показывает срок при выдаче.
+        $extensionHistory = $lifecycle['extensions'] ?? [];
+        $issuedFinish = $extensionHistory === []
+            ? ($issue['planned_finish'] ?? null)
+            : ($extensionHistory[0]['previous_finish'] ?? null);
         $pdf = new WorkPermitPdfDocument($this->font ?? new WorkPermitPdfFont());
         $pdf->section('НАРЯД-ДОПУСК № ' . $this->text($document['id'] ?? null) . ' — ЛИЦЕВАЯ СТОРОНА');
         $pdf->paragraph('', 'ПЕЧАТНЫЙ МАКЕТ — не заменяет утверждённый бланк и подписи работников.');
@@ -43,7 +48,7 @@ final class WorkPermitPdfRenderer
             ['Электроустановка', $this->text($document['facility'] ?? null)],
             ['Поручается', $this->text($document['work_description'] ?? null)],
             ['Начать работу', $this->localTime($issue['planned_start'] ?? null, $zone)],
-            ['Закончить работу', $this->localTime($issue['planned_finish'] ?? null, $zone)],
+            ['Закончить работу', $this->localTime($issuedFinish, $zone)],
         ]);
         $roles = $this->roles($document['crew'] ?? []);
         $roleLabels = [
@@ -85,7 +90,7 @@ final class WorkPermitPdfRenderer
                 . ' / ' . $this->localTime($issue['issued_at'] ?? null, $zone), '________________'],
         ]);
         $extensions = [];
-        foreach ($lifecycle['extensions'] ?? [] as $extension) {
+        foreach ($extensionHistory as $extension) {
             $extensions[] = [
                 $this->localTime($extension['new_finish'] ?? null, $zone),
                 $this->localTime($extension['extended_at'] ?? null, $zone),
