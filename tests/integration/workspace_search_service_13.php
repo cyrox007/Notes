@@ -36,9 +36,9 @@ final class FixtureSearchProvider implements WorkspaceSearchProvider
         return $this->candidates;
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
-        $this->calls[] = [$actor, $uids];
+        $this->calls[] = [$actor, $uids, $searchQuery];
         return $this->results;
     }
 }
@@ -71,7 +71,7 @@ $items = $service->search(7, '  запрос  ', page: 1, size: 1);
 searchAssert($items === ['items' => [['module' => 'boards', 'uid' => 'x', 'title' => 'Янтарь',
     'href' => '/boards/?board=x']], 'has_more' => true, 'partial' => true],
     'Первая страница не изолировала поставщиков или непроверенные результаты');
-searchAssert($boards->calls === [[7, 'запрос', 50], [7, ['x','stale','external','bad','spaces','slash']]]
+searchAssert($boards->calls === [[7, 'запрос', 50], [7, ['x','stale','external','bad','spaces','slash'], 'запрос']]
     && $unregistered->calls === [], 'Повторный UID, неявное подключение или дополнительные обращения');
 $sorted = $service->search(7,'запрос',size:1,sort:'title');
 searchAssert($sorted['items'][0]['module'] === 'tasks' && $sorted['has_more'], 'Нет стабильной сортировки названий');
@@ -82,6 +82,29 @@ searchAssert($service->search(7,'запрос','boards',size:1) === ['items'=>[]
     'Старые кандидаты вернулись в выдачу или индикатор следующей страницы');
 searchAssert($service->search(7,'запрос','denied') === ['items'=>[],'has_more'=>false,'partial'=>false],
     'Отказ в праве раскрыл наличие закрытого модуля');
+
+// The store now has a different title after the candidate query.
+$renamed = new class implements WorkspaceSearchProvider {
+    public function searchCandidateIds(int $actor, string $query, int $limit): array
+    {
+        return ['n1'];
+    }
+
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
+    {
+        $currentTitle = 'Новое название %_';
+        if ($searchQuery !== null && !str_contains($currentTitle, $searchQuery)) return [];
+        return ['n1' => result('n1', $currentTitle)];
+    }
+};
+$renameRegistry = new ModuleCapabilityRegistry();
+$renameRegistry->register('notes', 'workspace.search.notes', $renamed);
+$renameRegistry->seal();
+$renameService = new WorkspaceSearchService($renameRegistry);
+searchAssert($renameService->search(7, 'Старое название') === ['items'=>[],'has_more'=>false,'partial'=>false],
+    'После переименования в выдачу попал результат, не соответствующий запросу');
+searchAssert($renameService->search(7, ' %_ ')['items'][0]['title'] === 'Новое название %_',
+    'Повторное разрешение должно учитывать тот же буквальный запрос');
 
 $oversized = new FixtureSearchProvider(array_map('strval', range(1, 60)), []);
 $limitRegistry = new ModuleCapabilityRegistry();

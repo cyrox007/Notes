@@ -177,7 +177,7 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
                 })->orderBy('e.id', 'DESC')->limit($limit)->rows());
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
         if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
             throw new InvalidArgumentException('Некорректный пакет поиска событий');
@@ -188,7 +188,9 @@ final class CalendarCapability implements WorkspaceCalendarLinkTargetProvider, W
             if (!self::isEventUid($uid)) throw new InvalidArgumentException('Некорректный идентификатор события');
         }
         $wanted = array_fill_keys($uids, true);
-        $rows = $this->searchMetadata($actor, 'e.uid', 'e.title')->whereGroup(
+        $scope = $this->searchMetadata($actor, 'e.uid', 'e.title');
+        if ($searchQuery !== null) $scope->whereContainsLiteral('e.title', $searchQuery);
+        $rows = $scope->whereGroup(
             static function (ORM $matches) use ($wanted): void {
                 foreach (array_keys($wanted) as $uid) $matches->whereOR('e.uid', '=', $uid);
             }

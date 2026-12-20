@@ -123,7 +123,7 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
                     OR (TABLE_NAME='workspace_search_metadata' AND COLUMN_NAME='title'))") === 2);
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
         if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
             throw new InvalidArgumentException('Некорректный пакет поиска задач');
@@ -134,7 +134,9 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             if (!self::isFocusedUid($uid)) throw new InvalidArgumentException('Некорректный идентификатор задачи');
         }
         $uids = array_fill_keys($uids, true);
-        $rows = $this->searchMetadata($actor, 't.uid', 't.title')->whereGroup(
+        $scope = $this->searchMetadata($actor, 't.uid', 't.title');
+        if ($searchQuery !== null) $scope->whereContainsLiteral('t.title', $searchQuery);
+        $rows = $scope->whereGroup(
             static function (ORM $matches) use ($uids): void {
                 foreach (array_keys($uids) as $uid) $matches->whereOR('t.uid', '=', (string) $uid);
             }

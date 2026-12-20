@@ -2852,6 +2852,9 @@ try {
     checkUpgrade($readRevision($lifecycleOther) === $protectedState
         && $draft($lifecycleOther, 7) === $protectedRows, 'Отказ изменил указатель или проекцию');
     $events->updateForUser($lifecycleOther, $protectedUid, $new);
+    checkUpgrade($directSearch->resolveSearchResults($lifecycleOther, [$protectedUid], $payload['title']) === []
+        && isset($directSearch->resolveSearchResults($lifecycleOther, [$protectedUid], $new['title'])[$protectedUid]),
+        'Старый запрос исключает уже переименованное событие');
     checkUpgrade($events->detailForUser($lifecycleOther, $protectedUid)['title'] === $new['title']
         && $revision($lifecycleOther) === $publishedRevision + 1
         && $draft($lifecycleOther, 7) === $protectedRows, 'CRUD не инвалидировал опубликованный индекс без его изменения');
@@ -3451,6 +3454,9 @@ PHPCLI;
         } finally {
             $indexDb->endTransaction(false);
         }
+        checkUpgrade($fileSearch->resolveSearchResults($cliOwner, [$visibleUid], 'Открытый файл') === []
+            && isset($fileSearch->resolveSearchResults($cliOwner, [$visibleUid], 'Переименованный файл')[$visibleUid]),
+            'Старый запрос исключает уже переименованный файл');
         checkUpgrade($filesCli() === [4, 'different'] && $filesCli(true) === [0, 'continue'],
             'CLI Files не увидел изменение источника или не начал перестроение');
         $completeFiles();

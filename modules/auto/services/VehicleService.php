@@ -70,7 +70,7 @@ final class VehicleService
         return array_values(array_filter(array_column($rows, 'uid'), self::isVehicleUid(...)));
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
         if (!array_is_list($uids) || count($uids) > WorkspaceSearchProvider::MAX_CANDIDATES
             || array_filter($uids, static fn (mixed $uid): bool => !self::isVehicleUid($uid)) !== []) {
@@ -79,7 +79,9 @@ final class VehicleService
         $this->permissions->requirePermission($actor, 'auto.use');
         if ($uids === []) return [];
         $wanted = array_fill_keys($uids, true);
-        $rows = $this->readable($actor, 'v.uid', 'v.title')->where('v.archived', '=', 0)
+        $scope = $this->readable($actor, 'v.uid', 'v.title')->where('v.archived', '=', 0);
+        if ($searchQuery !== null) $scope->whereContainsLiteral('v.title', $searchQuery);
+        $rows = $scope
             ->whereGroup(static function (ORM $matches) use ($wanted): void {
                 foreach (array_keys($wanted) as $uid) $matches->whereOR('v.uid', '=', (string) $uid);
             })->limit(WorkspaceSearchProvider::MAX_CANDIDATES)->rows();

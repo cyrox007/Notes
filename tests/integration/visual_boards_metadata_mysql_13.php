@@ -114,6 +114,9 @@ foreach (['', 'boards_'] as $prefix) {
 
         $rename = $service->change(1,$uid,'rename','boards-rename-001',1,'Новый план');
         checkBoard($rename['version'] === 2, 'Переименование не повышает версию');
+        checkBoard($service->resolveSearchResults(1, [$uid], '%') === []
+            && $service->resolveSearchResults(1, [$uid], 'новый план')[$uid]['title'] === 'Новый план',
+            'Разрешение UID должно исключить старое буквальное совпадение после переименования');
         $conflict = fn() => $service->change(1,$uid,'archive','boards-stale-001',1);
         checkBoard($conflict()['current_version'] === 2 && $conflict()['replayed'], 'Потерян конфликт или его повтор');
         $duplicate = fn() => $service->change(1,$uid,'duplicate','boards-copy-001',2,copyUid:$copy);

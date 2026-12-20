@@ -346,6 +346,7 @@ try {
                 partial:!!root.querySelector('p[role="status"]'),pages:!!root.querySelector('.list-pagination'),
                 filters:[...root.querySelectorAll('[name="module"] option')].map(option=>option.value).filter(Boolean)};
             }, html);
+            assert.match(html, /data-search-scope[^>]*>[^<]*до 50 результатов/, 'Не показана граница выдачи');
             assert.equal(result.partial,false,'Частичный отказ поставщика: ' + module);
             assert.equal(result.pages,hasPagination,'Неверная пагинация поиска');
             for (const uid of fixture.hidden) assert.ok(!html.includes(uid),'Раскрыт скрытый UID');

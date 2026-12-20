@@ -136,12 +136,14 @@ abstract class ORM {
     }
 
     /** Буквальная подстрока с collation колонки; пользовательские % и _ не являются шаблоном. */
-    public function whereContainsLiteral(string $column, string $value): static {
+    public function whereContainsLiteral(string $column, string $value, bool $matchLike = false): static {
         $this->structuredDatabase();
         $quoted = self::quoteColumn($column);
         $placeholder = ':orm_' . count($this->params);
-        $this->params[$placeholder] = $value;
-        return $this->appendPredicate('LOCATE(' . $placeholder . ', ' . $quoted . ') > 0', false);
+        // Для существующих источников с LIKE сохраняем тот же тип сравнения при повторной проверке.
+        $this->params[$placeholder] = $matchLike ? '%' . strtr($value, ['=' => '==', '%' => '=%', '_' => '=_']) . '%' : $value;
+        return $this->appendPredicate($matchLike ? "$quoted LIKE $placeholder ESCAPE '='"
+            : 'LOCATE(' . $placeholder . ', ' . $quoted . ') > 0', false);
     }
 
     /** @param callable(self):void $conditions */

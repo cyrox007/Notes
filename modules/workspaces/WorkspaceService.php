@@ -76,12 +76,13 @@ final class WorkspaceService implements WorkspaceAccessProvider, WorkspaceSearch
             ->orderBy('w.uid', 'DESC')->limit($limit)->rows(), 'uid');
     }
 
-    public function resolveSearchResults(int $actor, array $uids): array
+    public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
     {
         if (!array_is_list($uids) || count($uids) > self::MAX_CANDIDATES) {
             throw new InvalidArgumentException('Некорректный пакет поиска пространств');
         }
         $query = $this->activeSearchScope($actor, 'w.uid', 'w.name');
+        if ($searchQuery !== null) $query->whereContainsLiteral('w.name', $searchQuery);
         if ($uids === []) return [];
         foreach ($uids as $uid) {
             if (!is_string($uid)) throw new InvalidArgumentException('Некорректный идентификатор пространства');
