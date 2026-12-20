@@ -103,6 +103,7 @@ final class WorkPermitPdfRenderer
         }
         $issueBriefings = [];
         $briefings = [];
+        $recordedBriefingStages = [];
         foreach ($lifecycle['target_briefings'] ?? [] as $entry) {
             $stageCode = $entry['stage'] ?? '';
             $stage = match ($stageCode) {
@@ -126,6 +127,9 @@ final class WorkPermitPdfRenderer
                 $issueBriefings[] = $row;
             } else {
                 $briefings[] = $row;
+                if (is_string($stageCode)) {
+                    $recordedBriefingStages[$stageCode] = true;
+                }
             }
         }
         $pdf->section('Целевой инструктаж при выдаче', beforeTable: true);
@@ -174,7 +178,17 @@ final class WorkPermitPdfRenderer
             'Допускающий',
             'Ответственный руководитель (если не назначен — производитель или наблюдающий)',
         ], [['______________________', '______________________']], [1, 2]);
-        $pdf->section('Целевые инструктажи');
+        // Отсутствие электронной записи не заменяет место для ручного инструктажа бригады.
+        foreach ([
+            ['manager', 'Руководитель работ', 'Производитель и члены бригады'],
+            ['producer', 'Производитель или наблюдающий', 'Члены бригады'],
+        ] as [$stage, $instructor, $recipients]) {
+            if (!isset($recordedBriefingStages[$stage])) {
+                $briefings[] = ['', $instructor, '__________', '__________',
+                    $recipients . "\n__________", '__________'];
+            }
+        }
+        $pdf->section('Целевые инструктажи', beforeTable: true);
         $this->formBriefingTable($pdf, $briefings);
         // У первичного допуска собственная запись участников, без отдельного времени инструктажа.
         $primaryBriefing = $lifecycle['first_admission'] ?? null;
