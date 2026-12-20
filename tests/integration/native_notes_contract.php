@@ -127,14 +127,11 @@ $noteController = (string) file_get_contents($moduleRoot . '/controllers/NoteCon
 $createMethod = nativeNotesMethodBody($noteController, 'public function create(', 'public function edit(', 'NoteController create method is missing');
 nativeNotesAssertOrder($createMethod, [
     '$db->beginTransaction()',
-    "WorkspaceSearchDraftStorage::lockState(\$db, \$actor, 'notes');",
+    "(new AccountStateTransaction(\$db))->lockActiveAccount(\$actor);",
     "ORM::insertRow(\$db, 'notes', [",
-    "WorkspaceSearchDraftStorage::advanceRevision(\$db, \$actor, 'notes');",
     '$db->endTransaction();',
     '$db->endTransaction(false);',
-], 'NoteController create must lock the owner before inserting and advance revision in the same transaction');
-nativeNotesAssert(substr_count($createMethod, 'WorkspaceSearchDraftStorage::advanceRevision(') === 1,
-    'NoteController create must advance the Notes revision exactly once');
+], 'NoteController create must lock the owner before inserting in the same transaction');
 
 $offlineUpdateMethod = nativeNotesMethodBody($noteController, 'public function offlineUpdate(', 'private function applyOfflineNote(', 'NoteController offline update method is missing');
 nativeNotesAssert(str_contains($offlineUpdateMethod, 'new OfflineAccess($db))->run(')
@@ -142,57 +139,47 @@ nativeNotesAssert(str_contains($offlineUpdateMethod, 'new OfflineAccess($db))->r
     'Offline Notes update must use the shared exclusive account transaction');
 $applyOfflineMethod = nativeNotesMethodBody($noteController, 'private function applyOfflineNote(', 'public function update(', 'Offline Notes mutation method is missing');
 nativeNotesAssertOrder($applyOfflineMethod, [
-    "WorkspaceSearchDraftStorage::lockState(\$db, \$actor, 'notes');",
+    "(new AccountStateTransaction(\$db))->lockActiveAccount(\$actor);",
     '$this->admittedOfflineNote(',
     '$store->acquire(',
     '$query->updateMatchingRows($updated)',
-    "if (\$name !== \$current['notename']) {",
-    "WorkspaceSearchDraftStorage::advanceRevision(\$db, \$actor, 'notes');",
     '$store->complete(',
-], 'Offline Notes update must serialize the owner, source row and command receipt before conditional revision advance');
-nativeNotesAssert(substr_count($applyOfflineMethod, 'WorkspaceSearchDraftStorage::advanceRevision(') === 1,
-    'Offline Notes update must have one conditional revision advance');
+], 'Offline Notes update must serialize the owner, source row and command receipt before completing the mutation');
 
 $updateMethod = nativeNotesMethodBody($noteController, 'public function update(', 'public function delete(', 'NoteController update method is missing');
 nativeNotesAssertOrder($updateMethod, [
     '$db->beginTransaction()',
-    "WorkspaceSearchDraftStorage::lockState(\$db, (int) \$user->id, 'notes');",
+    "(new AccountStateTransaction(\$db))->lockActiveAccount((int) \$user->id);",
     '$noteQuery->firstRowForUpdate()',
     '$noteQuery->updateMatchingRows($updated)',
-    "if (\$name !== (string) \$note['notename']) {",
-    "WorkspaceSearchDraftStorage::advanceRevision(\$db, (int) \$user->id, 'notes');",
     '$db->endTransaction();',
-], 'NoteController update must lock the owner before the source row and advance only after a successful write');
+], 'NoteController update must lock the owner before the source row and commit after a successful write');
 nativeNotesAssert(
     strpos($updateMethod, 'finally {') !== false
     && strrpos($updateMethod, '$db->endTransaction(false);') > strpos($updateMethod, 'finally {'),
     'NoteController update must retain rollback in its transaction finally block'
 );
-nativeNotesAssert(substr_count($updateMethod, 'WorkspaceSearchDraftStorage::advanceRevision(') === 1,
-    'NoteController update must have one conditional revision advance');
 
 $deleteMethod = nativeNotesMethodBody($noteController, 'public function delete(', 'private function currentUser(', 'NoteController delete method is missing');
 nativeNotesAssertOrder($deleteMethod, [
     '$db->beginTransaction()',
-    "WorkspaceSearchDraftStorage::lockState(\$db, \$userId, 'notes');",
+    "(new AccountStateTransaction(\$db))->lockActiveAccount(\$userId);",
     '$query->firstRowForUpdate()',
     'UPDATE note_attachments',
     'UPDATE shared_notes',
     "'is_deleted' => 1",
-    "WorkspaceSearchDraftStorage::advanceRevision(\$db, \$userId, 'notes');",
     '$db->endTransaction();',
     '$db->endTransaction(false);',
-], 'NoteController delete lost transaction, owner barrier, related updates, revision or rollback order');
+], 'NoteController delete lost transaction, owner barrier, related updates or rollback order');
 $deleteBranchStart = strpos($deleteMethod, 'if ($note !== null) {');
 $deleteBranchEnd = strpos($deleteMethod, "\n            }\n            \$db->endTransaction();", $deleteBranchStart === false ? 0 : $deleteBranchStart);
-$revisionPosition = strpos($deleteMethod, "WorkspaceSearchDraftStorage::advanceRevision(\$db, \$userId, 'notes');");
+$writePosition = strpos($deleteMethod, "'is_deleted' => 1");
 nativeNotesAssert(
     str_contains($deleteMethod, "->where('n.user_id', '=', \$userId)")
     && str_contains($deleteMethod, "->where('n.is_deleted', '=', 0)")
     && $deleteBranchStart !== false && $deleteBranchEnd !== false
-    && $revisionPosition !== false && $revisionPosition > $deleteBranchStart && $revisionPosition < $deleteBranchEnd
-    && substr_count($deleteMethod, 'WorkspaceSearchDraftStorage::advanceRevision(') === 1,
-    'NoteController delete must be owner-scoped, active-only and advance revision only for a real deletion'
+    && $writePosition !== false && $writePosition > $deleteBranchStart && $writePosition < $deleteBranchEnd,
+    'NoteController delete must be owner-scoped, active-only and mark a note deleted only when it exists'
 );
 
 foreach (["'offline_notes_update'", "'note_create'", "'update_note'", "'delete_note'"] as $route) {
@@ -257,14 +244,11 @@ nativeNotesAssert(str_contains($capability, 'CryptMethods::encrypt'), 'cross-mod
 $workspaceCreate = nativeNotesMethodBody($capability, 'public function createWorkspaceNote(', 'private function db(', 'Notes workspace creation method is missing');
 nativeNotesAssertOrder($workspaceCreate, [
     '$db->beginTransaction()',
-    "WorkspaceSearchDraftStorage::lockState(\$db, \$userId, 'notes', requireIndexAccess: true);",
+    "(new AccountStateTransaction(\$db))->lockActiveAccount(\$userId, 'notes.use');",
     "ORM::insertRow(\$db, 'notes', [",
-    "WorkspaceSearchDraftStorage::advanceRevision(\$db, \$userId, 'notes');",
     '$db->endTransaction();',
     '$db->endTransaction(false);',
 ], 'Cross-module Notes creation must use the owner barrier and the same transaction as the source write');
-nativeNotesAssert(substr_count($workspaceCreate, 'WorkspaceSearchDraftStorage::advanceRevision(') === 1,
-    'Cross-module Notes creation must advance the revision exactly once');
 
 $messengerController = (string) file_get_contents($root . '/modules/messenger/controllers/MessengerWorkspaceController.php');
 $messengerCreate = nativeNotesMethodBody($messengerController, 'public function createNote(', 'public function createTask(', 'Messenger Notes creation route is missing');
@@ -282,25 +266,23 @@ nativeNotesAssert(str_contains($searchSource, "->where('n.user_id', '=', \$actor
     && str_contains($searchSource, "->where('n.is_deleted', '=', 0)")
     && !str_contains($searchSource, 'is_profile_public'),
     'Notes search source must remain owner-scoped and include only active notes, independent of profile visibility');
-$draftRead = nativeNotesMethodBody($searchProvider, 'public function readSearchDraftPage(', 'public function saveSearchDraftPage(', 'Notes draft source reader is missing');
-nativeNotesAssertOrder($draftRead, [
-    "lockGrantsForUser(\$actor, 'notes.use')",
-    "searchMetadata(\$actor, 'n.id', 'n.uid', 'n.notename')",
-    '->rowsForUpdate()',
-], 'Notes draft source must lock current ACL before reading locked source rows');
+nativeNotesAssert(!str_contains($searchProvider, 'WorkspaceSearchDraftStorage')
+    && !str_contains($searchProvider, 'indexedSearchCandidates')
+    && str_contains($searchProvider, "whereContainsLiteral('n.notename', \$searchQuery)"),
+    'Notes must resolve current title directly, without experimental projections');
 
 $visibilityMethod = nativeNotesMethodBody($capability, 'public function setProfileVisibility(', 'public function resolvePublishedNote(', 'Notes profile visibility method is missing');
 nativeNotesAssert(str_contains($visibilityMethod, 'UPDATE notes SET is_profile_public')
-    && !str_contains($visibilityMethod, 'advanceRevision'),
-    'Profile visibility is outside the Notes search source and must not advance its revision');
+    && !str_contains($visibilityMethod, 'workspace_search_generation_state'),
+    'Profile visibility is outside the Notes search source and must not update legacy search state');
 
 $attachmentController = (string) file_get_contents($moduleRoot . '/controllers/NoteAttachmentController.php');
 $attachmentUpload = nativeNotesMethodBody($attachmentController, 'public function upload(', 'public function delete(', 'Notes attachment upload method is missing');
 $attachmentDelete = nativeNotesMethodBody($attachmentController, 'public function delete(', 'public function download(', 'Notes attachment delete method is missing');
 nativeNotesAssert(str_contains($attachmentUpload, 'INSERT INTO note_attachments')
-    && !str_contains($attachmentUpload, 'advanceRevision')
+    && !str_contains($attachmentUpload, 'workspace_search_generation_state')
     && str_contains($attachmentDelete, 'UPDATE note_attachments')
-    && !str_contains($attachmentDelete, 'advanceRevision'),
+    && !str_contains($attachmentDelete, 'workspace_search_generation_state'),
     'Attachment mutations must remain outside the title-only Notes search source');
 
 $shareController = (string) file_get_contents($moduleRoot . '/controllers/NoteShareController.php');
@@ -308,14 +290,14 @@ $shareCreate = nativeNotesMethodBody($shareController, 'public function create('
 $shareUnshare = nativeNotesMethodBody($shareController, 'public function unshare(', 'public function view(', 'Notes unshare method is missing');
 nativeNotesAssert(str_contains($shareCreate, 'INSERT INTO shared_notes')
     && str_contains($shareCreate, 'UPDATE shared_notes')
-    && !str_contains($shareCreate, 'advanceRevision')
+    && !str_contains($shareCreate, 'workspace_search_generation_state')
     && str_contains($shareUnshare, 'UPDATE shared_notes')
-    && !str_contains($shareUnshare, 'advanceRevision'),
+    && !str_contains($shareUnshare, 'workspace_search_generation_state'),
     'Share-link mutations must remain outside the Notes search source');
 
 $retention = (string) file_get_contents($moduleRoot . '/services/NotesRetentionService.php');
 nativeNotesAssert(str_contains($retention, 'DELETE FROM notes WHERE id = :id AND is_deleted = 1 AND deleted_at < :cutoff')
-    && !str_contains($retention, 'advanceRevision'),
+    && !str_contains($retention, 'workspace_search_generation_state'),
     'Notes retention may physically purge only rows already excluded by soft deletion');
 
 

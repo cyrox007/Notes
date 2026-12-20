@@ -674,7 +674,7 @@ jobs:
           DBNAME: ajax_browser_lifecycle
         run: |
           set -euo pipefail
-          E2E_NOTE_REVISION_PROBE=1 node tests/e2e/workspace-ajax-lifecycle.mjs
+          E2E_NOTE_WRITE_PROBE=1 node tests/e2e/workspace-ajax-lifecycle.mjs
           for channel in chrome msedge; do
             E2E_BROWSER_CHANNEL="$channel" node tests/e2e/workspace-ajax-lifecycle.mjs
           done

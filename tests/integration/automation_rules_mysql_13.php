@@ -754,18 +754,13 @@ ruleAssert($createdRows->fetchAll() === [], 'Подготовка не созд�
 $receiptCount = $pdo->prepare("SELECT COUNT(*) FROM mutation_commands WHERE actor_key=? AND action='task.automation.create'");
 $receiptCount->execute(['automation:user:' . $peer]);
 ruleAssert((int) $receiptCount->fetchColumn() === 0, 'До исполнения нет квитанции создания');
-$taskSearchRevision = static fn (): int => (int) $db->fetchValue(
-    "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=:owner AND module_id='tasks'",
-    [':owner' => $peer]);
-$beforeTaskCreateRevision = $taskSearchRevision();
 $pdo->exec("CREATE TRIGGER `{$trigger}` BEFORE UPDATE ON `{$table}` FOR EACH ROW
     BEGIN IF NEW.state='completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='create rollback fixture'; END IF; END");
 try {
     ruleAssert($queue->runConfigured(20, $nextAt)['retry'] === 1, 'Отказ завершения откатывает создание задачи');
     $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
     $receiptCount->execute(['automation:user:' . $peer]);
-    ruleAssert($createdRows->fetchAll() === [] && (int) $receiptCount->fetchColumn() === 0
-        && $taskSearchRevision() === $beforeTaskCreateRevision, 'Задача, квитанция и поисковая ревизия откатились вместе');
+    ruleAssert($createdRows->fetchAll() === [] && (int) $receiptCount->fetchColumn() === 0, 'Задача и квитанция откатились вместе');
 } finally {
     $pdo->exec("DROP TRIGGER `{$trigger}`");
 }
@@ -779,14 +774,13 @@ ruleAssert(count($created) === 1 && (int) $created[0]['user_id'] === $peer
     && $created[0]['status'] === 'pending' && (int) $created[0]['version'] === 1, 'Создана личная незавершённая задача по шаблону');
 $receiptCount->execute(['automation:user:' . $peer]);
 ruleAssert((int) $receiptCount->fetchColumn() === 1, 'Одна квитанция новой команды');
-ruleAssert($taskSearchRevision() === $beforeTaskCreateRevision + 1, 'Создание автоматизацией повышает поисковую ревизию один раз');
 $publisher->publish($createEvent);
 $queue->run(20, $createAt);
 ruleAssert($queue->runConfigured(20, $createAt)['completed'] === 0
     && $operationFor($createRule['id'], $createEvent)['state'] === 'completed', 'Повтор публикации не создаёт новую задачу');
 $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
-ruleAssert($createdRows->fetchAll() === $created && $taskSearchRevision() === $beforeTaskCreateRevision + 1,
-    'Повтор автоматизации не создаёт дубликаты и не повышает ревизию');
+ruleAssert($createdRows->fetchAll() === $created,
+    'Повтор автоматизации не создаёт дубликаты');
 $service->disable($peer, $createRule['id']);
 
 $createRevoked = $publishReminder(410, $peer, false);
@@ -800,8 +794,8 @@ try {
     ruleAssert($queue->runConfigured(20, $createAt)['cancelled'] === 1
         && $operationFor($createRevokedRule['id'], $createRevoked)['reason_code'] === 'access_revoked', 'Отзыв после подготовки останавливает создание');
     $createdRows->execute([$createDefinition['scenario']['task_template']['title']]);
-    ruleAssert($createdRows->fetchAll() === $created && $taskSearchRevision() === $beforeTaskCreateRevision + 1,
-        'Отозванное право не создаёт задачу и не повышает ревизию');
+    ruleAssert($createdRows->fetchAll() === $created,
+        'Отозванное право не создаёт задачу');
 } finally {
     $admin->assignRoles($other, $peer, [(int) $ownerRole['id']]);
 }
@@ -1044,16 +1038,10 @@ $readUploads = static fn (): array => $pdo->query("SELECT id,idempotency_key,pay
     WHERE event_name='files.personal_uploaded' ORDER BY id")->fetchAll();
 $readFileTasks = static fn (): array => $pdo->query("SELECT user_id,status,version FROM tasks
     WHERE title='Проверить новый документ' ORDER BY id")->fetchAll();
-$fileRevision = static fn (int $actor): int => (int) $db->fetchValue(
-    "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=:owner AND module_id='files'",
-    [':owner' => $actor]);
-$revisionBeforeFiles = $fileRevision($peer);
-$otherFilesRevision = $fileRevision($other);
 try {
     $files->registerUploadedFile($makeUpload(str_repeat('8', 64), $otherFolderId));
     $files->registerUploadedFile($makeUpload(str_repeat('9', 64), null));
     ruleAssert($readUploads() === [], 'Другая папка и корень не публикуют событие правила');
-    ruleAssert($fileRevision($peer) === $revisionBeforeFiles + 2, 'Две загрузки без правила увеличивают ревизию Files');
     $fileUid = str_repeat('a', 64);
     $file = $makeUpload($fileUid, $folderId);
     $fileCommand = 'file-upload:' . str_repeat('a', 32);
@@ -1077,8 +1065,11 @@ try {
         }
         $fileExists = $pdo->prepare('SELECT COUNT(*) FROM user_files WHERE uid=?');
         $fileExists->execute([$fileUid]);
+        $uploadReceipt = $pdo->prepare("SELECT COUNT(*) FROM mutation_commands
+            WHERE actor_key=? AND command_id=? AND action='files.upload'");
+        $uploadReceipt->execute(['user:' . $peer, $fileCommand]);
         ruleAssert((int) $fileExists->fetchColumn() === 0 && $readUploads() === []
-            && $fileRevision($peer) === $revisionBeforeFiles + 2, 'Событие, файл, квитанция и ревизия откатились');
+            && (int) $uploadReceipt->fetchColumn() === 0, 'Событие, файл и квитанция откатились');
     } finally {
         $pdo->exec("DROP TRIGGER `{$trigger}`");
     }
@@ -1089,7 +1080,6 @@ try {
     $repeated = $files->registerUploadedFile($makeUpload(str_repeat('b', 64), $folderId), $fileCommand);
     ruleAssert($repeated['replayed'] && $repeated['id'] === $registered['id'] && $repeated['uid'] === $fileUid && $readUploads() === $uploads,
         'Повтор команды возвращает исходный файл без нового события');
-    ruleAssert($fileRevision($peer) === $revisionBeforeFiles + 3, 'Повтор загрузки не увеличил ревизию Files');
     ruleReject(fn () => $files->registerUploadedFile($makeUpload(str_repeat('c', 64), $folderId, 'different'), $fileCommand), 422);
     ruleAssert($service->preview($peer, $fileRule['id'])['would_execute'], 'Прогноз проверяет загруженный файл и выбранную папку');
     $queue->run(20, $boardAt);
@@ -1119,51 +1109,51 @@ try {
     }
     $service->disable($peer, $fileRule['id']);
 
-    // Штатные переименование и удаление, включая атомарный отказ ревизии.
+    // Штатные переименование и удаление, включая атомарный отказ записи.
     $storedFile = $db->fetchOne('SELECT id,path FROM user_files WHERE uid=:uid AND user_id=:owner',
         [':uid' => str_repeat('8', 64), ':owner' => $peer]);
     $renameId = (int) $storedFile['id'];
-    $beforeRename = $fileRevision($peer);
     $files->renamePersonalItem($peer, $renameId, 'Новое имя');
     $files->renamePersonalItem($peer, $renameId, 'Новое имя');
     $files->renamePersonalItem($peer, $otherFolderId, 'Новое имя папки');
     ruleReject(fn () => $files->renamePersonalItem($other, $renameId, 'Чужое имя'), 404);
-    ruleAssert($fileRevision($peer) === $beforeRename + 1
-        && $db->fetchValue('SELECT name FROM user_files WHERE id=:id', [':id' => $renameId]) === 'Новое имя',
-        'Имя файла и ревизия изменяются один раз; повтор и имя папки не влияют на поиск');
+    ruleAssert($db->fetchValue('SELECT name FROM user_files WHERE id=:id', [':id' => $renameId]) === 'Новое имя',
+        'Только файл своего владельца сохраняет новое имя');
     $another = $files->registerUploadedFile($makeUpload(bin2hex(random_bytes(32)), $otherFolderId));
-    $beforeDelete = $fileRevision($peer);
-    $revisionTrigger = $pdo->namespace->name('files_revision_rollback_probe');
-    $stateTable = $pdo->namespace->name('workspace_search_generation_state');
-    $pdo->exec("CREATE TRIGGER `{$revisionTrigger}` BEFORE UPDATE ON `{$stateTable}` FOR EACH ROW
-        BEGIN IF NEW.module_id='files' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='files revision rollback'; END IF; END");
+    $writeTrigger = $pdo->namespace->name('files_source_rollback_probe');
+    $fileTable = $pdo->namespace->name('user_files');
+    $blockedChild = (int) $another['id'];
+    $pdo->exec("CREATE TRIGGER `{$writeTrigger}` BEFORE UPDATE ON `{$fileTable}` FOR EACH ROW
+        BEGIN IF NEW.name='Не сохранять' OR (OLD.id={$blockedChild} AND NEW.is_deleted=1) THEN
+          SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='files source rollback'; END IF; END");
     try {
         foreach ([fn () => $files->renamePersonalItem($peer, $renameId, 'Не сохранять'),
             fn () => $files->softDeleteTree($peer, $otherFolderId)] as $mutation) {
             try {
                 $mutation();
-                throw new RuntimeException('Изменение без ревизии не должно фиксироваться');
+                throw new RuntimeException('Изменение при отказе в таблице Files не должно фиксироваться');
             } catch (PDOException $error) {
-                ruleAssert($error->getCode() === '45000', 'Отказ вызван изменением ревизии Files');
+                ruleAssert($error->getCode() === '45000' && str_contains($error->getMessage(), 'files source rollback'), 'Отказ вызван записью источника Files');
             }
         }
-        ruleAssert($fileRevision($peer) === $beforeDelete && !$db->inTransaction()
+        ruleAssert(!$db->inTransaction()
             && $db->fetchValue('SELECT name FROM user_files WHERE id=:id', [':id' => $renameId]) === 'Новое имя'
             && (int) $db->fetchValue('SELECT is_deleted FROM user_files WHERE id=:id', [':id' => $otherFolderId]) === 0
             && (int) $db->fetchValue('SELECT is_deleted FROM user_files WHERE id=:id', [':id' => $another['id']]) === 0
-            && is_file($storedFile['path']), 'Отказ ревизии откатывает имя, дерево и сохраняет физический файл');
+            && (int) $db->fetchValue('SELECT is_deleted FROM user_files WHERE id=:id', [':id' => $renameId]) === 0
+            && is_file($storedFile['path']), 'Отказ записи откатывает имя, дерево и сохраняет физический файл');
     } finally {
-        $pdo->exec("DROP TRIGGER `{$revisionTrigger}`");
+        $pdo->exec("DROP TRIGGER `{$writeTrigger}`");
     }
     $deletedTree = $files->softDeleteTree($peer, $otherFolderId);
-    ruleAssert($deletedTree['deleted_records'] === 3 && $fileRevision($peer) === $beforeDelete + 1
-        && !is_file($storedFile['path']), 'Удаление двух файлов дерева повышает ревизию один раз после барьера');
+    ruleAssert($deletedTree['deleted_records'] === 3
+        && !is_file($storedFile['path']), 'Удаление двух файлов и корня дерева очищает физический файл');
     ruleReject(fn () => $files->softDeleteTree($peer, $otherFolderId), 404);
     $folderInsert->execute([bin2hex(random_bytes(32)), $peer]);
     $emptyFolder = (int) $pdo->lastInsertId();
-    $files->softDeleteTree($peer, $emptyFolder);
-    ruleAssert($fileRevision($peer) === $beforeDelete + 1 && $fileRevision($other) === $otherFilesRevision,
-        'Повтор удаления и пустая папка не изменяют ревизию, чужой владелец изолирован');
+    $emptyDeleted = $files->softDeleteTree($peer, $emptyFolder);
+    ruleAssert($emptyDeleted['deleted_records'] === 1 && $emptyDeleted['deleted_files'] === 0,
+        'Удаление пустой папки не затрагивает другие объекты');
 } finally {
     foreach (glob($privateRoot . '/*') ?: [] as $path) unlink($path);
     rmdir($privateRoot);

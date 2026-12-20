@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace Modules\Calendar\Services;
 
+use App\Services\AccountStateTransaction;
 use Core\DatabaseManager;
 use Core\Uuid;
 use DateTimeImmutable;
 use DateTimeZone;
 use DomainException;
 use InvalidArgumentException;
-use Modules\Calendar\CalendarCapability;
 use Throwable;
 
 final class CalendarEventService
@@ -20,7 +20,6 @@ final class CalendarEventService
     private const MAX_LOCATION = 255;
     private const MAX_RANGE_DAYS = 370;
     private const MAX_OCCURRENCES = 1000;
-    private const SEARCH_DRAFT_ENV = 'WORKSPACE_CALENDAR_INDEX_DRAFT_GENERATION';
 
     public function __construct(
         private ?DatabaseManager $db = null,
@@ -91,8 +90,7 @@ final class CalendarEventService
 
         $this->db->beginTransaction();
         try {
-            // Состояние поиска блокируется до записей событий и напоминаний.
-            (new CalendarCapability())->advanceSearchRevision($this->db, $userId);
+            (new AccountStateTransaction($this->db))->lockActiveAccount($userId);
             $this->db->execute(
                 'INSERT INTO calendar_events ('
                 . 'uid, owner_user_id, title, description, location, is_all_day, timezone, starts_at_utc, ends_at_utc, recurrence_rule, status'
@@ -112,7 +110,6 @@ final class CalendarEventService
             );
             $eventId = (int) $this->db->lastInsertId();
             $this->replaceOffsets($eventId, $data['reminder_offsets']);
-            $this->refreshSearchDraft($userId, $uid);
             $this->db->endTransaction(true);
         } catch (Throwable $e) {
             $this->db->endTransaction(false);
@@ -132,8 +129,7 @@ final class CalendarEventService
 
         $this->db->beginTransaction();
         try {
-            // Состояние поиска блокируется до записей событий и напоминаний.
-            (new CalendarCapability())->advanceSearchRevision($this->db, $userId);
+            (new AccountStateTransaction($this->db))->lockActiveAccount($userId);
             $row = $this->db->fetchOne(
                 "SELECT id, starts_at_utc, timezone, recurrence_rule FROM calendar_events WHERE owner_user_id = :user_id AND uid = :uid AND status = 'active' FOR UPDATE",
                 [':user_id' => $userId, ':uid' => $uid]
@@ -162,7 +158,6 @@ final class CalendarEventService
             );
             $this->replaceOffsets($eventId, $data['reminder_offsets']);
             $this->pruneReminderSchedule($eventId, $row, $data);
-            $this->refreshSearchDraft($userId, $uid);
             $this->db->endTransaction(true);
         } catch (Throwable $e) {
             $this->db->endTransaction(false);
@@ -181,8 +176,7 @@ final class CalendarEventService
 
         $this->db->beginTransaction();
         try {
-            // Состояние поиска блокируется до записей событий и напоминаний.
-            (new CalendarCapability())->advanceSearchRevision($this->db, $userId);
+            (new AccountStateTransaction($this->db))->lockActiveAccount($userId);
             $row = $this->db->fetchOne(
                 "SELECT id FROM calendar_events WHERE owner_user_id = :user_id AND uid = :uid AND status = 'active' FOR UPDATE",
                 [':user_id' => $userId, ':uid' => $uid]
@@ -200,22 +194,11 @@ final class CalendarEventService
                 . "WHERE event_id = :event_id AND state IN ('pending','published')",
                 [':expired_at' => $now, ':event_id' => $eventId]
             );
-            $this->refreshSearchDraft($userId, $uid);
             $this->db->endTransaction(true);
         } catch (Throwable $e) {
             $this->db->endTransaction(false);
             throw $e;
         }
-    }
-
-    /** Изолированный пилот: без явного номера черновика штатные записи не индексируются. */
-    private function refreshSearchDraft(int $userId, string $uid): void
-    {
-        $raw = getenv(self::SEARCH_DRAFT_ENV);
-        if (!is_string($raw) || preg_match('/^[1-9][0-9]*$/D', $raw) !== 1) return;
-        $generation = filter_var($raw, FILTER_VALIDATE_INT);
-        if ($generation === false) return;
-        (new CalendarCapability())->refreshSearchMetadata($this->db, $userId, $uid, $generation, skipPublished: true);
     }
 
     /** Удаляет только отозванные записи; неизменившиеся экземпляры серии сохраняют ID. */

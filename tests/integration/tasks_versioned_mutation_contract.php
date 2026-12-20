@@ -117,35 +117,24 @@ foreach ([
     'modules/tasks/services/TaskVersionMutationService.php',
 ] as $writerPath) {
     $writer = $read($writerPath);
-    $barrier = strpos($writer, 'WorkspaceSearchDraftStorage::lockState(');
-    $revision = strpos($writer, 'WorkspaceSearchDraftStorage::advanceRevision(');
     versionedTasksAssert(
-        $barrier !== false && $revision !== false && $barrier < $revision,
-        'писатель Tasks потерял барьер или ревизию: ' . $writerPath
+        str_contains($writer, '->lockActiveAccount(') && !str_contains($writer, 'WorkspaceSearchDraftStorage'),
+        'писатель Tasks потерял блокировку владельца или зависит от проекции: ' . $writerPath
     );
 }
 
 $mutationService = $read('modules/tasks/services/TaskVersionMutationService.php');
 $ownedMutationStart = strpos($mutationService, 'private function mutateOwnedAttempt(');
 $ownedMutation = $ownedMutationStart === false ? '' : substr($mutationService, $ownedMutationStart);
-$searchBarrier = strpos($ownedMutation, 'WorkspaceSearchDraftStorage::lockState($this->db, $userId, \'tasks\');');
+$ownerBarrier = strpos($ownedMutation, '->lockActiveAccount($userId);');
 $commandAcquire = strpos($ownedMutation, '$this->commands->acquire(');
 $taskLock = strpos($ownedMutation, '$task = $this->lockTask($userId, $taskUid);');
-$revisionGuard = strpos($ownedMutation,
-    'if ($touchesSearch && self::searchSourceTitle($task) !== self::searchSourceTitle($current))');
-$advanceRevision = strpos($ownedMutation,
-    'WorkspaceSearchDraftStorage::advanceRevision($this->db, $userId, \'tasks\');');
 versionedTasksAssert(
-    $searchBarrier !== false && $commandAcquire !== false && $taskLock !== false
-    && $revisionGuard !== false && $advanceRevision !== false
-    && $searchBarrier < $commandAcquire && $commandAcquire < $taskLock
-    && $taskLock < $revisionGuard && $revisionGuard < $advanceRevision
-    && str_contains($mutationService, "array_key_exists('title', \$changes)")
-    && str_contains($mutationService, "array_key_exists('archived_at', \$changes)")
-    && str_contains($mutationService, "array_key_exists('is_deleted', \$changes)")
-    && str_contains($mutationService, "(int) \$task['is_deleted'] === 0 && \$task['archived_at'] === null"),
-    'версионная мутация должна блокировать владельца до чтения задачи и менять ревизию только при изменении видимого источника'
+    $ownerBarrier !== false && $commandAcquire !== false && $taskLock !== false
+    && $ownerBarrier < $commandAcquire && $commandAcquire < $taskLock,
+    'версионная мутация должна блокировать владельца до квитанции и чтения задачи'
 );
+
 versionedTasksAssert(
     str_contains($controller, "'task.archive'") && str_contains($controller, "'task.restore'")
     && str_contains($controller, "'task.delete'")
@@ -224,22 +213,16 @@ versionedTasksAssert(
     !str_contains($operationalWrites, 'INSERT INTO tasks')
     && !str_contains($operationalWrites, 'UPDATE tasks')
     && !str_contains($operationalWrites, 'DELETE FROM tasks'),
-    'операторские напоминания и сводки не должны обходить ревизию прямой записью в tasks'
+    'операторские напоминания и сводки не должны обходить штатную версионную запись в tasks'
 );
 
-$backup = $read('modules/admin/services/AdminBackupService.php');
-$tasksPublicationMigration = $read('database/migrations/20261217_workspace_search_tasks_publication.sql');
 $tasksRuntimeProvider = $read('modules/tasks/TasksRuntimeProvider.php');
 versionedTasksAssert(
-    str_contains($backup, "module_id IN ('calendar','notes','tasks')")
-    && str_contains($tasksPublicationMigration, 'ck_workspace_search_state_module_v5')
-    && str_contains($tasksPublicationMigration, "''calendar'', ''notes'', ''tasks''")
-    && str_contains($source, 'WorkspaceSearchDraftStorage::publishDraft(')
-    && str_contains($source, 'private bool $usePublishedSearchIndex = false')
-    && str_contains($source, '$this->usePublishedSearchIndex ? $this->indexedSearchCandidates(')
-    && str_contains($tasksRuntimeProvider, '$this->calendarLinks = new TasksCalendarLinkProvider();')
-    && !str_contains($tasksRuntimeProvider, 'usePublishedSearchIndex: true'),
-    'публикация Tasks должна иметь безопасное восстановление; индексный поиск остаётся изолированным и выключенным в runtime'
+    !str_contains($source, 'WorkspaceSearchDraftStorage')
+    && !str_contains($source, 'indexedSearchCandidates')
+    && str_contains($source, "whereContainsLiteral('t.title', \$searchQuery)")
+    && str_contains($tasksRuntimeProvider, '$this->calendarLinks = new TasksCalendarLinkProvider();'),
+    'Tasks должны повторно проверять текущий заголовок прямым поиском без сохранённых проекций'
 );
 
 fwrite(STDOUT, "[OK] Tasks использует version + expected_version + command_id на HTTP/AJAX границе\n");

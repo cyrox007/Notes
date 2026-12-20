@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Tasks;
 
+use App\Services\AccountStateTransaction;
 use Core\MutationCommandStore;
 use Core\ModuleRuntimeLoader;
 use App\Services\AutomationRuleService;
@@ -15,7 +16,6 @@ use DomainException;
 use InvalidArgumentException;
 use PDO;
 use Core\DatabaseManager;
-use Core\WorkspaceSearchDraftStorage;
 use RuntimeException;
 use Throwable;
 
@@ -109,8 +109,8 @@ final class TaskVersionMutationService
     public function mutateOffline(int $actor, string $uid, int $version, string $commandId, array $changes): array
     {
         // Барьер должен предшествовать первому блокирующему чтению задачи.
-        if (self::touchesSearchSource($changes)) {
-            WorkspaceSearchDraftStorage::lockState($this->db, $actor, 'tasks');
+        if (self::requiresOwnerLock($changes)) {
+            (new AccountStateTransaction($this->db))->lockActiveAccount($actor);
         }
         $this->offlineSnapshot($actor, $uid);
         $normalized = $this->normalizeChanges(self::normalizeApiChanges($changes));
@@ -220,10 +220,9 @@ final class TaskVersionMutationService
     ): array {
         if ($ownsTransaction) $this->db->beginTransaction();
         try {
-            $touchesSearch = self::touchesSearchSource($normalized);
-            if ($touchesSearch) {
-                // Не создаём ревизию для повтора, конфликта или неизменной задачи.
-                WorkspaceSearchDraftStorage::lockState($this->db, $userId, 'tasks');
+            if (self::requiresOwnerLock($normalized)) {
+                // Сохраняем порядок блокировок: владелец, затем квитанция и ресурс.
+                (new AccountStateTransaction($this->db))->lockActiveAccount($userId);
             }
             $receipt = $this->commands->acquire(
                 $this->db,
@@ -312,9 +311,6 @@ final class TaskVersionMutationService
                 throw new RuntimeException('Задача исчезла после изменяющей команды');
             }
             $resultVersion = (int) $current['version'];
-            if ($touchesSearch && self::searchSourceTitle($task) !== self::searchSourceTitle($current)) {
-                WorkspaceSearchDraftStorage::advanceRevision($this->db, $userId, 'tasks');
-            }
             $this->publishCompletion($userId, $task, $current);
             $response = [
                 'success' => true,
@@ -365,16 +361,10 @@ final class TaskVersionMutationService
         (new NotificationService(new DatabaseNotificationStore($this->db)))->publish($event);
     }
 
-    private static function touchesSearchSource(array $changes): bool
+    private static function requiresOwnerLock(array $changes): bool
     {
         return array_key_exists('title', $changes) || array_key_exists('archived_at', $changes)
             || array_key_exists('is_deleted', $changes);
-    }
-
-    private static function searchSourceTitle(array $task): ?string
-    {
-        return (int) $task['is_deleted'] === 0 && $task['archived_at'] === null
-            && preg_match('/^[a-f0-9]{32}$/D', $task['uid']) === 1 ? (string) $task['title'] : null;
     }
 
     /** @param array<string,mixed> $changes @return array<string,mixed> */

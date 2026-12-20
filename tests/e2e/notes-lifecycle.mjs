@@ -49,10 +49,6 @@ function noteSnapshotQuery(uid) {
     + `FROM ${tableName('notes')} n WHERE n.uid=${literal}`;
 }
 
-function noteRevisionQuery(ownerId) {
-  return `SELECT revision FROM ${tableName('workspace_search_generation_state')} WHERE owner_user_id=${Number(ownerId)} AND module_id='notes'`;
-}
-
 const foreignUserUid = 'ba5e0000-0000-4000-8000-000000000015';
 const foreignNoteUid = 'ba5e0000000040008000000000000015';
 const usersTable = tableName('users');
@@ -501,20 +497,19 @@ try {
   await ownerPage.unroute(matchesDelete, injectOutage);
 
   const noteSnapshotBeforeDelete = databaseQuery(noteSnapshotQuery(noteUid));
-  const noteRevisionBeforeDelete = Number(databaseQuery(noteRevisionQuery(ownerId)));
   const beforeDeleteParts = noteSnapshotBeforeDelete.split('|');
   if (beforeDeleteParts.length !== 6 || beforeDeleteParts[0] !== '0' || beforeDeleteParts[1] !== 'NULL'
       || beforeDeleteParts[2] !== '1' || beforeDeleteParts[3] !== '1'
-      || beforeDeleteParts[4] !== '2' || beforeDeleteParts[5] !== '1'
-      || !Number.isSafeInteger(noteRevisionBeforeDelete) || noteRevisionBeforeDelete < 0) {
-    throw new Error('Перед удалением не подтверждено активное состояние заметки, вложения, ссылки и ревизии');
+      || beforeDeleteParts[4] !== '2' || beforeDeleteParts[5] !== '1') {
+    throw new Error('Перед удалением не подтверждено активное состояние заметки, вложения и ссылки');
   }
 
-  const revisionTrigger = 'notes_lifecycle_revision_rollback_probe';
-  databaseQuery('DROP TRIGGER IF EXISTS ' + revisionTrigger + ';');
-  databaseQuery('CREATE TRIGGER ' + revisionTrigger
-    + ' BEFORE UPDATE ON ' + tableName('workspace_search_generation_state') + ' FOR EACH ROW'
-    + " SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes revision rollback probe';");
+  const sourceTrigger = 'notes_lifecycle_source_rollback_probe';
+  databaseQuery('DROP TRIGGER IF EXISTS ' + sourceTrigger + ';');
+  databaseQuery('CREATE TRIGGER ' + sourceTrigger
+    + ' BEFORE UPDATE ON ' + notesTable + ' FOR EACH ROW'
+    + ' BEGIN IF OLD.uid=' + quoteUid(noteUid) + ' AND NEW.is_deleted=1'
+    + " THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='notes source rollback probe'; END IF; END;");
   expectedDeleteFailurePath = deletePath;
   try {
     const rollbackResponsePromise = ownerPage.waitForResponse((response) => {
@@ -527,19 +522,18 @@ try {
     await rollbackDialogPromise;
     const rollbackResponse = await rollbackResponsePromise;
     if (rollbackResponse.status() !== 500) {
-      throw new Error('Принудительный отказ ревизии должен вернуть HTTP 500');
+      throw new Error('Принудительный отказ записи должен вернуть HTTP 500');
     }
     await failureMessage.waitFor({ state: 'visible', timeout: 5000 });
     if (await deleteButton.isDisabled() || !(await deleteRow.isVisible())) {
-      throw new Error('После отказа ревизии кнопка повтора или исходная заметка не восстановились');
+      throw new Error('После отказа записи кнопка повтора или исходная заметка не восстановились');
     }
-    if (databaseQuery(noteSnapshotQuery(noteUid)) !== noteSnapshotBeforeDelete
-        || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionBeforeDelete) {
-      throw new Error('Отказ ревизии не откатил заметку, вложения, общую ссылку и состояние поиска');
+    if (databaseQuery(noteSnapshotQuery(noteUid)) !== noteSnapshotBeforeDelete) {
+      throw new Error('Отказ записи не откатил заметку, вложения, общую ссылку');
     }
   } finally {
     expectedDeleteFailurePath = '';
-    databaseQuery('DROP TRIGGER IF EXISTS ' + revisionTrigger + ';');
+    databaseQuery('DROP TRIGGER IF EXISTS ' + sourceTrigger + ';');
   }
 
   let refreshResponse = null;
@@ -597,7 +591,7 @@ try {
   }
 
   if (deleteRequests.length !== 3) {
-    throw new Error(`Ожидались сетевая ошибка, отказ ревизии и успешный повтор; получено POST: ${deleteRequests.length}`);
+    throw new Error(`Ожидались сетевая ошибка, отказ записи и успешный повтор; получено POST: ${deleteRequests.length}`);
   }
   if (deleteResponse.status() !== 302 || refreshResponse?.status() !== 200 || refreshFailure) {
     throw new Error('Вторая попытка не получила штатный переход POST → список 200');
@@ -606,12 +600,10 @@ try {
 
   const noteSnapshotAfterDelete = databaseQuery(noteSnapshotQuery(noteUid));
   const afterDeleteParts = noteSnapshotAfterDelete.split('|');
-  const noteRevisionAfterDelete = Number(databaseQuery(noteRevisionQuery(ownerId)));
   if (afterDeleteParts.length !== 6 || afterDeleteParts[0] !== '1' || afterDeleteParts[1] === 'NULL'
       || afterDeleteParts[2] !== '1' || afterDeleteParts[3] !== '0'
-      || afterDeleteParts[4] !== '2' || afterDeleteParts[5] !== '0'
-      || noteRevisionAfterDelete !== noteRevisionBeforeDelete + 1) {
-    throw new Error('Удаление не зафиксировало заметку, вложение, отзыв всех ссылок и ровно одну ревизию');
+      || afterDeleteParts[4] !== '2' || afterDeleteParts[5] !== '0') {
+    throw new Error('Удаление не зафиксировало заметку, вложение, отзыв всех ссылок');
   }
 
   revokedShareUrls.add(deletionShareUrl);
@@ -626,9 +618,8 @@ try {
     maxRedirects: 0,
   });
   if (repeatedDelete.status() !== 302
-      || databaseQuery(noteSnapshotQuery(noteUid)) !== noteSnapshotAfterDelete
-      || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionAfterDelete) {
-    throw new Error('Повторное удаление изменило связанные данные или увеличило ревизию');
+      || databaseQuery(noteSnapshotQuery(noteUid)) !== noteSnapshotAfterDelete) {
+    throw new Error('Повторное удаление изменило связанные данные');
   }
 
   const foreignDeletePath = deletePath.replace(noteUid, foreignNoteUid);
@@ -644,11 +635,10 @@ try {
   const foreignNoteState = databaseQuery(
     `SELECT CONCAT(user_id,'|',is_deleted) FROM ${notesTable} WHERE uid=` + quoteUid(foreignNoteUid),
   );
-  if (foreignDelete.status() !== 302 || foreignNoteState !== foreignOwnerId + '|0'
-      || Number(databaseQuery(noteRevisionQuery(ownerId))) !== noteRevisionAfterDelete) {
-    throw new Error('Удаление по чужому UID изменило чужую заметку или ревизию владельца');
+  if (foreignDelete.status() !== 302 || foreignNoteState !== foreignOwnerId + '|0') {
+    throw new Error('Удаление по чужому UID изменило чужую заметку');
   }
-  console.log('Мягкое удаление: откат, атомарность вложений/ссылок, повтор, чужой UID и ревизия подтверждены.');
+  console.log('Мягкое удаление: откат, атомарность вложений/ссылок, повтор, чужой UID подтверждены.');
 
   if (otherNotes === 0) {
     await ownerPage.locator('#personal').getByText('Здесь ничего нет', { exact: true })

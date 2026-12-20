@@ -62,24 +62,24 @@ $db->query("CREATE TABLE {$calendarState} (owner_user_id INT NOT NULL, module_id
     PRIMARY KEY(owner_user_id,module_id)) ENGINE=InnoDB");
 $db->query("INSERT INTO {$calendarSource} VALUES(1,'Исходное событие')");
 $db->query("INSERT INTO {$calendarProjection} VALUES(1,'Исходное событие')");
-// Изолированная схема намеренно допускает будущий опубликованный Tasks.
+// Копия старой схемы включает остаточные метаданные эксперимента.
 $db->query("INSERT INTO {$taskSource} VALUES(1,'Исходная задача')");
 $db->query("INSERT INTO {$calendarProjection} VALUES(2,'Исходная задача')");
 $db->query("INSERT INTO {$calendarState} VALUES(1,'calendar',5,7,5),(2,'calendar',3,NULL,NULL),(1,'notes',8,9,7),
     (1,'tasks',11,12,11),(2,'tasks',4,NULL,NULL),(1,'files',9,10,9)");
-$assertSearchRestore = static function (string $title, int $revision, string $taskTitle, int $taskRevision)
+$assertLegacyTablesRestore = static function (string $title, int $revision, string $taskTitle, int $taskRevision)
     use ($db, $calendarSource, $calendarProjection, $calendarState, $taskSource): void {
     $rows = $db->query("SELECT owner_user_id,revision,published_generation,published_revision FROM {$calendarState}
         WHERE module_id='calendar' ORDER BY owner_user_id")->fetch_all(MYSQLI_ASSOC);
     $notes = $db->query("SELECT revision,published_generation,published_revision FROM {$calendarState}
         WHERE owner_user_id=1 AND module_id='notes'")->fetch_assoc();
-    if (!$notes || (int) $notes['revision'] !== 8 || $notes['published_generation'] !== null || $notes['published_revision'] !== null
+    if (!$notes || (int) $notes['revision'] !== 8 || (int) $notes['published_generation'] !== 9 || (int) $notes['published_revision'] !== 7
         || count($rows) !== 2 || (int) $rows[0]['revision'] !== $revision || (int) $rows[1]['revision'] !== 3
-        || $rows[0]['published_generation'] !== null || $rows[0]['published_revision'] !== null
+        || (int) $rows[0]['published_generation'] !== 7 || (int) $rows[0]['published_revision'] !== 5
         || $rows[1]['published_generation'] !== null || $rows[1]['published_revision'] !== null
         || $db->query("SELECT title FROM {$calendarSource} WHERE id=1")->fetch_row()[0] !== $title
         || $db->query("SELECT title FROM {$calendarProjection} WHERE id=1")->fetch_row()[0] !== 'Исходное событие') {
-        throw new RuntimeException('Восстановление сохранило указатель Calendar/Notes или изменило исходные/производные данные');
+        throw new RuntimeException('Восстановление изменило исторические строки Calendar/Notes или исходные данные');
     }
     $tasks = $db->query("SELECT owner_user_id,revision,published_generation,published_revision FROM {$calendarState}
         WHERE module_id='tasks' ORDER BY owner_user_id")->fetch_all(MYSQLI_ASSOC);
@@ -87,13 +87,13 @@ $assertSearchRestore = static function (string $title, int $revision, string $ta
         WHERE owner_user_id=1 AND module_id='files'")->fetch_assoc();
     if (count($tasks) !== 2 || (int) $tasks[0]['owner_user_id'] !== 1 || (int) $tasks[1]['owner_user_id'] !== 2
         || (int) $tasks[0]['revision'] !== $taskRevision || (int) $tasks[1]['revision'] !== 4
-        || $tasks[0]['published_generation'] !== null || $tasks[0]['published_revision'] !== null
+        || (int) $tasks[0]['published_generation'] !== 12 || (int) $tasks[0]['published_revision'] !== 11
         || $tasks[1]['published_generation'] !== null || $tasks[1]['published_revision'] !== null
         || $db->query("SELECT title FROM {$taskSource} WHERE id=1")->fetch_row()[0] !== $taskTitle
         || $db->query("SELECT title FROM {$calendarProjection} WHERE id=2")->fetch_row()[0] !== 'Исходная задача'
         || !$other || (int) $other['revision'] !== 9 || (int) $other['published_generation'] !== 10
         || (int) $other['published_revision'] !== 9) {
-        throw new RuntimeException('Восстановление не сбросило указатель Tasks или изменило источник/ревизию/чужой модуль');
+        throw new RuntimeException('Восстановление изменило источник или исторические строки Tasks/Files');
     }
 };
 
@@ -230,7 +230,7 @@ try {
 
     $result = $service->restore($backup['id']);
     if ($result['id'] !== $backup['id']) throw new RuntimeException('Восстановлена не та копия');
-    $assertSearchRestore('Исходное событие', 5, 'Исходная задача', 11);
+    $assertLegacyTablesRestore('Исходное событие', 5, 'Исходная задача', 11);
     $row = $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_assoc();
     if (($row['value_text'] ?? '') !== 'исходное состояние') {
         throw new RuntimeException('Строка в MySQL не восстановлена');
@@ -258,7 +258,7 @@ try {
     // Защитная копия должна не просто существовать, а возвращать состояние
     // непосредственно перед восстановлением, включая ранее удалённый файл.
     $service->restore($result['safety_id']);
-    $assertSearchRestore('Изменённое событие', 6, 'Изменённая задача', 12);
+    $assertLegacyTablesRestore('Изменённое событие', 6, 'Изменённая задача', 12);
     if ($db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
         || file_get_contents($private . '/user-data/document.txt') !== $beforeFile
         || file_get_contents($private . '/user-data/extra.txt') !== 'Лишний файл'
@@ -266,7 +266,7 @@ try {
         throw new RuntimeException('Защитный снимок не восстановил предыдущее состояние');
     }
     $service->restore($backup['id']);
-    $assertSearchRestore('Исходное событие', 5, 'Исходная задача', 11);
+    $assertLegacyTablesRestore('Исходное событие', 5, 'Исходная задача', 11);
     if ($db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== 'исходное состояние'
         || file_get_contents($private . '/user-data/document.txt') !== "Содержимое вложения №1\n"
         || file_exists($private . '/user-data/extra.txt')
@@ -289,7 +289,7 @@ try {
     $db->query("DROP TABLE {$quoted}");
     file_put_contents($private . '/user-data/document.txt', 'Неполное восстановление');
     $recovered = $service->recoverInterrupted($transaction);
-    $assertSearchRestore('Изменённое событие', 6, 'Изменённая задача', 12);
+    $assertLegacyTablesRestore('Изменённое событие', 6, 'Изменённая задача', 12);
     if ($recovered['safety_id'] !== $result['safety_id']
         || $db->query("SELECT value_text FROM {$quoted} WHERE id=1")->fetch_row()[0] !== $beforeRow
         || file_get_contents($private . '/user-data/document.txt') !== $beforeFile

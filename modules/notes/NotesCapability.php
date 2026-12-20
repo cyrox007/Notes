@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Modules\Notes;
 
+use App\Services\AccountStateTransaction;
 use App\Helpers\CryptMethods;
 use App\Services\PermissionService;
 use App\Services\RolePolicyService;
@@ -12,7 +13,6 @@ use Core\ORM;
 use Core\ProfileContentProvider;
 use Core\ServiceLog;
 use Core\WorkspaceNoteCreator;
-use Core\WorkspaceSearchDraftStorage;
 use DomainException;
 use InvalidArgumentException;
 use RuntimeException;
@@ -161,7 +161,7 @@ final class NotesCapability implements ProfileContentProvider, WorkspaceNoteCrea
         }
         try {
             // Внешний владелец транзакции отвечает за её фиксацию или откат.
-            WorkspaceSearchDraftStorage::lockState($db, $userId, 'notes', requireIndexAccess: true);
+            (new AccountStateTransaction($db))->lockActiveAccount($userId, 'notes.use');
             $limit = (int) (new RolePolicyService($db))->effectiveValue($userId, 'notes', 'max_notes');
             if ($limit > 0) {
                 $count = (int) $db->fetchValue(
@@ -201,7 +201,6 @@ final class NotesCapability implements ProfileContentProvider, WorkspaceNoteCrea
             ]) !== 1) {
                 throw new RuntimeException('Не удалось создать заметку');
             }
-            WorkspaceSearchDraftStorage::advanceRevision($db, $userId, 'notes');
             if ($ownsTransaction) {
                 $db->endTransaction();
             }
