@@ -2139,8 +2139,13 @@ try {
         assert.ok([302,303].includes(privateSearch.status()));
         assert.ok(!(await privateSearch.text()).includes(boardUid));
         await anon.close();
-        const invalidSearch = await guest.request.get(base+'/search/?q%5B%5D=bad');
-        assert.equal(invalidSearch.status(),422);
+        for (const suffix of ['q%5B%5D=bad', 'q=sample&sort=title%20order', 'page=21', 'q=%FF']) {
+            const invalidSearch = await guest.request.get(base+'/search/?'+suffix);
+            assert.equal(invalidSearch.status(),422, 'Поиск должен отклонить неверные параметры');
+            assert.match(invalidSearch.headers()['cache-control'] || '', /\bno-store\b/i);
+            assert.ok((await invalidSearch.text()).includes('Некорректные параметры поиска'));
+            await invalidSearch.dispose();
+        }
         await page.setViewportSize({width:390,height:844});
         await page.waitForFunction(() => document.querySelector('.navbar__menu-button')?.getAttribute('aria-expanded') === 'false');
         await searchForBoard(page,true);

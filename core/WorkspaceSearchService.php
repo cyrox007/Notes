@@ -35,15 +35,7 @@ final class WorkspaceSearchService
         if ($actor <= 0) {
             throw new DomainException('Требуется авторизация', 401);
         }
-        $query = trim($query);
-        if ($query === '' || !mb_check_encoding($query, 'UTF-8')
-            || mb_strlen($query, 'UTF-8') > WorkspaceSearchProvider::MAX_QUERY_LENGTH
-            || preg_match('/[\x00-\x1f\x7f]/', $query) === 1
-            || ($module !== null && preg_match('/^[a-z][a-z0-9_.-]{1,95}$/D', $module) !== 1)
-            || $page < 1 || $page > self::MAX_PAGE || $size < 1 || $size > self::MAX_PAGE_SIZE
-            || !in_array($sort, ['module', 'title'], true)) {
-            throw new InvalidArgumentException('Некорректные параметры поиска');
-        }
+        $query = self::validateCriteria($query, $module, $page, $size, $sort);
 
         $items = [];
         $partial = false;
@@ -102,6 +94,23 @@ final class WorkspaceSearchService
         return ['items' => array_slice($items, $offset, $size),
             'has_more' => $page < self::MAX_PAGE && count($items) > $offset + $size,
             'partial' => $partial];
+    }
+
+    /** Одна проверка критериев для пустой формы и запуска поиска. */
+    public static function validateCriteria(
+        string $query, ?string $module, int $page, int $size = 20, string $sort = 'module', bool $allowEmpty = false,
+    ): string {
+        if (!mb_check_encoding($query, 'UTF-8') || preg_match('/[\x00-\x1f\x7f]/', $query) === 1) {
+            throw new InvalidArgumentException('Некорректные параметры поиска');
+        }
+        $query = trim($query);
+        if ((!$allowEmpty && $query === '') || mb_strlen($query, 'UTF-8') > WorkspaceSearchProvider::MAX_QUERY_LENGTH
+            || ($module !== null && preg_match('/^[a-z][a-z0-9_.-]{1,95}$/D', $module) !== 1)
+            || $page < 1 || $page > self::MAX_PAGE || $size < 1 || $size > self::MAX_PAGE_SIZE
+            || !in_array($sort, ['module', 'title'], true)) {
+            throw new InvalidArgumentException('Некорректные параметры поиска');
+        }
+        return $query;
     }
 
     private static function isLocalHref(mixed $href): bool
