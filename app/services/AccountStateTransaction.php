@@ -6,6 +6,8 @@ namespace App\Services;
 
 use Core\BackgroundAccountRetention;
 use Core\DatabaseManager;
+use Core\ORM;
+use DomainException;
 use PDO;
 use Throwable;
 
@@ -42,6 +44,35 @@ final class AccountStateTransaction
                 $lock = $exclusive ? 'FOR UPDATE' : 'LOCK IN SHARE MODE';
                 $this->db->fetchOne('SELECT id FROM users WHERE id=:id ' . $lock, [':id' => $userId]);
             }
+        }
+    }
+
+    /** Блокирует и проверяет владельца перед записью данных в уже открытой транзакции. */
+    public function lockActiveAccount(int $actor, ?string $requiredPermission = null): void
+    {
+        if ($requiredPermission !== null && $actor <= 0) {
+            throw new DomainException('Требуется авторизация', 401);
+        }
+        $accounts = ORM::fromTable($this->db, 'users', 'u', 'u.is_active', 'u.account_status', 'u.anonymized_at')
+            ->where('u.id', '=', $actor);
+        if ($this->db->getPdo()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
+            $this->lockAccounts([$actor], true);
+            $owner = $accounts->firstRow();
+        } else {
+            $owner = $accounts->firstRowForUpdate();
+        }
+        if ($owner === null) {
+            if ($requiredPermission !== null) {
+                throw new DomainException('Недостаточно прав для операции', 403);
+            }
+            throw new DomainException('Владелец не найден', 404);
+        }
+        if ((int) $owner['is_active'] !== 1 || $owner['account_status'] !== 'active'
+            || $owner['anonymized_at'] !== null) {
+            throw new DomainException('Владелец неактивен', 403);
+        }
+        if ($requiredPermission !== null) {
+            (new PermissionService($this->db))->lockGrantsForUser($actor, $requiredPermission);
         }
     }
 

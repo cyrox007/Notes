@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
+use App\Services\AccountStateTransaction;
 use App\Services\ListQuery;
 use Core\Controller;
 use Core\DatabaseManager;
 use Core\ORM;
-use Core\WorkspaceSearchDraftStorage;
 use Core\Request;
 use Core\Router;
 use Modules\Tasks\TaskDayOrderService;
@@ -242,7 +242,7 @@ final class TaskController extends Controller
                 throw new RuntimeException('Не удалось начать создание задачи');
             }
             try {
-                WorkspaceSearchDraftStorage::lockState($db, $actor, 'tasks');
+                (new AccountStateTransaction($db))->lockActiveAccount($actor);
                 if (ORM::insertRow($db, 'tasks', [
                     'uid' => $uid,
                     'user_id' => $actor,
@@ -259,7 +259,6 @@ final class TaskController extends Controller
                 ]) !== 1) {
                     throw new RuntimeException('Не удалось создать задачу');
                 }
-                WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'tasks');
                 $db->endTransaction();
             } finally {
                 $db->endTransaction(false);

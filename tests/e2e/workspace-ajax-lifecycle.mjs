@@ -2304,7 +2304,7 @@ try {
     await page.waitForFunction(()=>[...document.querySelectorAll('[data-offline-editor-status]')].some(node=>node.textContent.includes('Подтверждено сервером')));
     await clearVaultUI();
     await visit('notes');
-    const noteCreationForm = process.env.E2E_NOTE_REVISION_PROBE === '1'
+    const noteCreationForm = process.env.E2E_NOTE_WRITE_PROBE === '1'
         ? await page.locator('form.notes__create').evaluate(form=>({url:form.action,form:Object.fromEntries(new FormData(form))})) : null;
     await page.locator('.notes__create input[name="notename"]').fill(`AJAX note ${stamp}`);
     await action(() => page.locator('.notes__create button[type="submit"]').click());
@@ -2318,8 +2318,8 @@ try {
     await editor.getByRole('button', { name: 'Сохранить текст', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.note-draft-status')?.textContent === 'Все изменения сохранены на сервере');
     assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker);
-    let noteRevisionProbe = null;
-    if (process.env.E2E_NOTE_REVISION_PROBE === '1') {
+    let noteWriteProbe = null;
+    if (process.env.E2E_NOTE_WRITE_PROBE === '1') {
         assert.equal(process.env.CI, 'true');
         assert.equal(process.env.DBHOST, '127.0.0.1');
         assert.equal(process.env.DBNAME, 'ajax_browser_lifecycle');
@@ -2331,7 +2331,7 @@ try {
             + '$db = new PDO("mysql:host=127.0.0.1;dbname=" . getenv("DBNAME") . ";charset=utf8mb4", getenv("DBUSER"), getenv("DBPASS"), [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);'
             + code, ...args], {encoding:'utf8',timeout:30000}).trim();
         const snapshot = () => JSON.parse(sql(
-            '$q=$db->prepare("SELECT n.user_id,n.notename,n.content,n.updated_note,n.content_type,n.is_encrypted,s.revision,s.published_generation,s.published_revision,c.revision AS calendar_revision FROM `{$p}notes` n LEFT JOIN `{$p}workspace_search_generation_state` s ON s.owner_user_id=n.user_id AND s.module_id=\'notes\' LEFT JOIN `{$p}workspace_search_generation_state` c ON c.owner_user_id=n.user_id AND c.module_id=\'calendar\' WHERE n.uid=?");'
+            '$q=$db->prepare("SELECT n.user_id,n.notename,n.content,n.updated_note,n.content_type,n.is_encrypted FROM `{$p}notes` n WHERE n.uid=?");'
             + '$q->execute([$argv[1]]); $r=$q->fetch(PDO::FETCH_ASSOC); if (!$r) throw new RuntimeException("Notes fixture missing"); $r["note_digest"]=hash("sha256",serialize(array_intersect_key($r,array_flip(["notename","content","updated_note","content_type","is_encrypted"])))); unset($r["content"]); echo json_encode($r,JSON_THROW_ON_ERROR);', noteUid));
         const revisionInput = editor.locator('input[name="revision"]');
         const save = async (name, body) => {
@@ -2346,45 +2346,42 @@ try {
         const body = 'Проверка изменения текста ' + stamp;
         await save(original.notename, body);
         const bodyOnly = snapshot();
-        assert.equal(bodyOnly.revision, original.revision, 'Текст не входит в поисковую проекцию');
         assert.notEqual(bodyOnly.note_digest, original.note_digest);
         const oldForm = await editor.evaluate(form=>Object.fromEntries(new FormData(form)));
         const renamed = 'Search revision ' + stamp;
         await save(renamed, body);
         const committed = snapshot();
         assert.equal(committed.notename, renamed);
-        assert.equal(Number(committed.revision), Number(original.revision ?? 0) + 1);
-        assert.equal(committed.published_generation, null);
-        assert.equal(committed.published_revision, null);
-        assert.equal(committed.calendar_revision, original.calendar_revision);
         const headers = {Accept:'application/json','X-Requested-With':'XMLHttpRequest','X-CSRF-Token':await page.evaluate(()=>wspace.security.getCSRFToken())};
         const conflict = await page.request.post(noteUrl,{headers,form:{...oldForm,notename:'Устаревшая версия'}});
         assert.equal(conflict.status(),409);
         assert.equal((await conflict.json()).code,'version_conflict');
         assert.deepEqual(snapshot(),committed);
-        const trigger = 'note_revision_rollback_' + stamp;
+        const trigger = 'note_source_rollback_' + stamp;
         const owner = Number(committed.user_id);
         assert.ok(Number.isSafeInteger(owner) && owner > 0);
-        const withRevisionFailure = async (operation) => {
-            sql('$db->exec("CREATE TRIGGER `".$argv[1]."` BEFORE UPDATE ON `{$p}workspace_search_generation_state` FOR EACH ROW BEGIN IF NEW.owner_user_id=".(int)$argv[2]." AND NEW.module_id=\'notes\' THEN SIGNAL SQLSTATE \'45000\' SET MESSAGE_TEXT=\'note revision rollback probe\'; END IF; END");',trigger,String(owner));
+        const withSourceFailure = async (operation, mode = 'UPDATE') => {
+            assert.ok(['INSERT', 'UPDATE'].includes(mode));
+            sql('$mode=$argv[3]; if (!in_array($mode,["INSERT","UPDATE"],true)) throw new RuntimeException("trigger mode");'
+                + '$db->exec("CREATE TRIGGER `".$argv[1]."` BEFORE ".$mode." ON `{$p}notes` FOR EACH ROW BEGIN IF NEW.user_id=".(int)$argv[2]." THEN SIGNAL SQLSTATE \'45000\' SET MESSAGE_TEXT=\'note source rollback probe\'; END IF; END");',trigger,String(owner),mode);
             try {
                 await operation();
             } finally {
                 sql('$db->exec("DROP TRIGGER `".$argv[1]."`");',trigger);
             }
         };
-        await withRevisionFailure(async () => {
+        await withSourceFailure(async () => {
             const form = await editor.evaluate(form=>Object.fromEntries(new FormData(form)));
             const failure = await page.request.post(noteUrl,{headers,form:{...form,notename:'Не должно сохраниться',content:'Не должно сохраниться'}});
             assert.equal(failure.status(),500);
             assert.equal((await failure.json()).success,false);
-            assert.deepEqual(snapshot(),committed,'Откат должен восстановить источник и ревизию');
+            assert.deepEqual(snapshot(),committed,'Откат должен сохранить заметку');
         });
-        noteRevisionProbe = {snapshot, sql, withRevisionFailure};
+        noteWriteProbe = {snapshot, sql, withSourceFailure};
         const search = await page.request.get(base+'/search/?'+new URLSearchParams({q:renamed,module:'notes'}));
         assert.equal(search.status(),200);
         assert.ok((await search.text()).includes(renamed),'Штатный поиск не увидел новый заголовок');
-        console.log('Notes: штатное сохранение, ревизия, конфликт и откат подтверждены');
+        console.log('Notes: штатное сохранение, конфликт и откат подтверждены');
         const creationTitle = 'Search create revision ' + stamp;
         const creationBody = 'Закрытый текст новой заметки ' + stamp;
         const createdRows = (title = creationTitle, body = creationBody) => JSON.parse(sql(
@@ -2392,12 +2389,12 @@ try {
             + '$q->execute([$argv[1],(int)$argv[2],$argv[3]]); echo json_encode($q->fetchAll(PDO::FETCH_ASSOC),JSON_THROW_ON_ERROR);',body,String(owner),title));
         const create = () => page.request.post(noteCreationForm.url,{form:{...noteCreationForm.form,notename:creationTitle,content:creationBody},maxRedirects:0});
         assert.deepEqual(createdRows(),[]);
-        await withRevisionFailure(async () => {
+        await withSourceFailure(async () => {
             const failure = await create();
             assert.equal(failure.status(),500);
             assert.deepEqual(createdRows(),[],'Неудачное создание не должно оставлять заметку');
-            assert.deepEqual(snapshot(),committed,'Неудачное создание не должно менять ревизию');
-        });
+            assert.deepEqual(snapshot(),committed,'Неудачное создание не должно менять исходную заметку');
+        }, 'INSERT');
         const created = await create();
         assert.equal(created.status(),302);
         const rows = createdRows();
@@ -2410,25 +2407,24 @@ try {
         assert.equal(Number(rows[0].is_deleted),0);
         assert.equal(rows[0].deleted_at,null);
         const afterCreate = snapshot();
-        assert.equal(Number(afterCreate.revision),Number(committed.revision)+1);
-        assert.deepEqual({...afterCreate,revision:committed.revision},committed);
+        assert.deepEqual(afterCreate,committed);
         const createdSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:creationTitle,module:'notes'}));
         assert.equal(createdSearch.status(),200);
         assert.ok((await createdSearch.text()).includes(creationTitle));
-        console.log('Notes: создание, ревизия, шифрование и откат подтверждены');
+        console.log('Notes: создание, шифрование и откат подтверждены');
         const workspaceTitle = 'Workspace search revision ' + stamp;
         const workspaceBody = 'Закрытый текст межмодульной заметки ' + stamp;
         const workspaceRows = () => createdRows(workspaceTitle, workspaceBody);
         const createWorkspace = () => page.request.post(base+'/messenger/workspace/note',{
             headers,form:{csrf_token:noteCreationForm.form.csrf_token,title:workspaceTitle,content:workspaceBody}});
         assert.deepEqual(workspaceRows(),[]);
-        await withRevisionFailure(async () => {
+        await withSourceFailure(async () => {
             const failure = await createWorkspace();
             assert.equal(failure.status(),500);
             assert.equal((await failure.json()).success,false);
             assert.deepEqual(workspaceRows(),[]);
             assert.deepEqual(snapshot(),afterCreate);
-        });
+        }, 'INSERT');
         const workspaceCreated = await createWorkspace();
         assert.equal(workspaceCreated.status(),200);
         const workspaceResult = await workspaceCreated.json();
@@ -2445,12 +2441,11 @@ try {
         assert.equal(Number(workspaceSaved[0].is_deleted),0);
         assert.equal(workspaceSaved[0].deleted_at,null);
         const afterWorkspace = snapshot();
-        assert.equal(Number(afterWorkspace.revision),Number(afterCreate.revision)+1);
-        assert.deepEqual({...afterWorkspace,revision:afterCreate.revision},afterCreate);
+        assert.deepEqual(afterWorkspace,afterCreate);
         const workspaceSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:workspaceTitle,module:'notes'}));
         assert.equal(workspaceSearch.status(),200);
         assert.ok((await workspaceSearch.text()).includes(workspaceTitle));
-        console.log('Notes: межмодульное создание, ревизия и откат подтверждены');
+        console.log('Notes: межмодульное создание и откат подтверждены');
         const deleteUid = workspaceSaved[0].uid;
         const deleteNote = uid => page.request.post(base+'/notes/'+uid+'/delete',{
             headers,form:{csrf_token:noteCreationForm.form.csrf_token},maxRedirects:0});
@@ -2472,10 +2467,10 @@ try {
         assert.equal(Number(active[0].attachment_deleted),0);
         assert.equal(Number(active[0].share_active),1);
         const beforeDelete = snapshot();
-        await withRevisionFailure(async () => {
+        await withSourceFailure(async () => {
             assert.equal((await deleteNote(deleteUid)).status(),500);
             assert.deepEqual(deletionSnapshot(),active,'Откат заметки, вложения и ссылки');
-            assert.deepEqual(snapshot(),beforeDelete,'Откат ревизии удаления');
+            assert.deepEqual(snapshot(),beforeDelete,'Откат удаления не должен менять другую заметку');
         });
         assert.equal((await deleteNote(deleteUid)).status(),302);
         const deleted = deletionSnapshot();
@@ -2486,8 +2481,7 @@ try {
         assert.ok(deleted[0].attachment_deleted_at);
         assert.equal(Number(deleted[0].share_active),0);
         const afterDelete = snapshot();
-        assert.equal(Number(afterDelete.revision),Number(beforeDelete.revision)+1);
-        assert.deepEqual({...afterDelete,revision:beforeDelete.revision},beforeDelete);
+        assert.deepEqual(afterDelete,beforeDelete);
         assert.equal((await deleteNote(deleteUid)).status(),302);
         assert.deepEqual(deletionSnapshot(),deleted);
         assert.deepEqual(snapshot(),afterDelete);
@@ -2506,7 +2500,7 @@ try {
         const deletedSearch = await page.request.get(base+'/search/?'+new URLSearchParams({q:workspaceTitle,module:'notes'}));
         assert.equal(deletedSearch.status(),200);
         assert.ok(!(await deletedSearch.text()).includes('/notes/'+deleteUid+'/edit'));
-        console.log('Notes: мягкое удаление, ревизия, повтор, чужой UID и откат подтверждены');
+        console.log('Notes: мягкое удаление, повтор, чужой UID и откат подтверждены');
     }
     // Штатный редактор Notes отличает локальное сохранение от серверного.
     await enableFromEditor(editor.locator('[data-offline-select]'));
@@ -2627,13 +2621,13 @@ try {
         await closeVault();
         console.log('Offline sync and UI: session, CSRF, explicit merge, local editors, offline save, lock and key rotation OK.');
     } finally { await page.evaluate(()=>wspace.offlineVault.clear()); }
-    if (noteRevisionProbe) {
-        const {snapshot, sql, withRevisionFailure} = noteRevisionProbe;
+    if (noteWriteProbe) {
+        const {snapshot, sql, withSourceFailure} = noteWriteProbe;
         const before = snapshot();
         const get = await page.request.get(offlineNoteUrl,{headers:offlineHeaders});
         assert.equal(get.status(),200);
         const initial = (await get.json()).current;
-        assert.deepEqual(snapshot(),before,'Чтение не изменяет ревизию');
+        assert.deepEqual(snapshot(),before,'Чтение не изменяет заметку');
         const command = (suffix,revision,changes) => ({schema_version:1,module:'notes',entity_type:'note',
             uid:offlineNoteUid,command_id:'offline:search-revision:'+stamp+':'+suffix,revision,changes});
         const send = async (data,status) => {
@@ -2647,10 +2641,6 @@ try {
         assert.equal(applied.current.notename,rename.changes.notename);
         assert.equal(applied.applied_revision,applied.current.revision);
         assert.equal(renamed.notename,rename.changes.notename);
-        assert.equal(Number(renamed.revision),Number(before.revision)+1);
-        assert.equal(renamed.published_generation,null);
-        assert.equal(renamed.published_revision,null);
-        assert.equal(renamed.calendar_revision,before.calendar_revision);
         const replay = await send(rename,200);
         assert.equal(replay.replayed,true);
         assert.equal(replay.applied_revision,applied.applied_revision);
@@ -2661,30 +2651,25 @@ try {
         assert.deepEqual(snapshot(),renamed);
         const body = await send(command('body',applied.applied_revision,{content:'Автономная правка текста '+stamp}),200);
         const bodyOnly = snapshot();
-        assert.equal(bodyOnly.revision,renamed.revision);
         assert.notEqual(bodyOnly.note_digest,renamed.note_digest);
         const retry = command('retry',body.applied_revision,{notename:'Offline retry '+stamp});
         const receiptCount = () => Number(sql('$q=$db->prepare("SELECT COUNT(*) FROM `{$p}mutation_commands` WHERE actor_key=? AND command_id=?"); $q->execute([$argv[1],$argv[2]]); echo $q->fetchColumn();','user:'+before.user_id,retry.command_id));
-        await withRevisionFailure(async () => {
+        await withSourceFailure(async () => {
             assert.equal((await send(retry,500)).code,'temporary_failure');
-            assert.deepEqual(snapshot(),bodyOnly,'Откат автономного источника и ревизии');
+            assert.deepEqual(snapshot(),bodyOnly,'Откат автономной заметки');
             assert.equal(receiptCount(),0,'Квитанция должна откатиться вместе с заметкой');
         });
         const retried = await send(retry,200);
         const committed = snapshot();
         assert.equal(retried.current.notename,retry.changes.notename);
         assert.equal(committed.notename,retry.changes.notename);
-        assert.equal(Number(committed.revision),Number(bodyOnly.revision)+1);
         assert.equal(receiptCount(),1);
         assert.equal((await send(retry,200)).replayed,true);
         assert.deepEqual(snapshot(),committed);
-        assert.equal(committed.calendar_revision,before.calendar_revision);
-        assert.equal(committed.published_generation,null);
-        assert.equal(committed.published_revision,null);
         const search = await page.request.get(base+'/search/?'+new URLSearchParams({q:retry.changes.notename,module:'notes'}));
         assert.equal(search.status(),200);
         assert.ok((await search.text()).includes(retry.changes.notename));
-        console.log('Notes: автономная ревизия, повтор, конфликт и откат квитанции подтверждены');
+        console.log('Notes: автономная правка, повтор, конфликт и откат квитанции подтверждены');
     }
     await visit('calendar');
     await page.locator('[data-calendar-create]').click();

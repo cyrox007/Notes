@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
+use App\Services\AccountStateTransaction;
 use App\Helpers\CryptMethods;
 use App\Models\UserModel;
 use App\Services\ListQuery;
@@ -18,7 +19,6 @@ use Core\Request;
 use Core\Router;
 use Core\ScopedApiRead;
 use Core\ScopedApiTokenProvider;
-use Core\WorkspaceSearchDraftStorage;
 use InvalidArgumentException;
 use Modules\Notes\NotesCalendarLinkProvider;
 use RuntimeException;
@@ -135,7 +135,7 @@ final class NoteController extends Controller
             throw new RuntimeException('Не удалось начать создание заметки');
         }
         try {
-            WorkspaceSearchDraftStorage::lockState($db, $actor, 'notes');
+            (new AccountStateTransaction($db))->lockActiveAccount($actor);
             if (ORM::insertRow($db, 'notes', [
                 'uid' => $uid,
                 'user_id' => $actor,
@@ -150,7 +150,6 @@ final class NoteController extends Controller
             ]) !== 1) {
                 throw new RuntimeException('Не удалось создать заметку');
             }
-            WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'notes');
             $db->endTransaction();
         } finally {
             $db->endTransaction(false);
@@ -305,8 +304,8 @@ final class NoteController extends Controller
 
     private function applyOfflineNote(DatabaseManager $db, int $actor, string $uid, array $command, array $changes): array
     {
-        // Барьер поисковой проекции берётся до блокировки исходной заметки.
-        WorkspaceSearchDraftStorage::lockState($db, $actor, 'notes');
+        // Проверяем состояние владельца до блокировки исходной заметки.
+        (new AccountStateTransaction($db))->lockActiveAccount($actor);
         $query = $this->offlineNoteQuery($db, $actor, $uid);
         $note = $this->admittedOfflineNote($db, $query, $uid);
         $current = $this->offlineSnapshotOf($note);
@@ -325,9 +324,6 @@ final class NoteController extends Controller
             $content = $changes['content'] ?? $current['content'];
             $updated = $this->textUpdateFields($name, $content, $uid);
             if ($query->updateMatchingRows($updated) !== 1) throw new RuntimeException('Не удалось обновить заметку');
-            if ($name !== $current['notename']) {
-                WorkspaceSearchDraftStorage::advanceRevision($db, $actor, 'notes');
-            }
             $current = $this->offlineSnapshotOf(array_replace($note, $updated));
             $result = ['success' => true, 'code' => 'applied', 'applied_revision' => $current['revision']];
         }
@@ -360,7 +356,7 @@ final class NoteController extends Controller
 
             try {
                 // Барьер владельца должен предшествовать блокировке исходной заметки.
-                WorkspaceSearchDraftStorage::lockState($db, (int) $user->id, 'notes');
+                (new AccountStateTransaction($db))->lockActiveAccount((int) $user->id);
                 $note = $noteQuery->firstRowForUpdate();
                 if ($note === null) {
                     $db->endTransaction(false);
@@ -402,9 +398,6 @@ final class NoteController extends Controller
                 $newRevision = $this->textRevision(array_replace($note, $updated));
                 if ($noteQuery->updateMatchingRows($updated) !== 1) {
                     throw new RuntimeException('Не удалось обновить заметку');
-                }
-                if ($name !== (string) $note['notename']) {
-                    WorkspaceSearchDraftStorage::advanceRevision($db, (int) $user->id, 'notes');
                 }
                 $db->endTransaction();
             } finally {
@@ -448,7 +441,7 @@ final class NoteController extends Controller
             throw new RuntimeException('Не удалось начать удаление заметки');
         }
         try {
-            WorkspaceSearchDraftStorage::lockState($db, $userId, 'notes');
+            (new AccountStateTransaction($db))->lockActiveAccount($userId);
             $query = ORM::fromTable($db, 'notes', 'n', 'n.id')
                 ->where('n.uid', '=', $uid)->where('n.user_id', '=', $userId)
                 ->where('n.is_deleted', '=', 0);
@@ -470,7 +463,6 @@ final class NoteController extends Controller
                 ]) !== 1) {
                     throw new RuntimeException('Не удалось удалить заметку');
                 }
-                WorkspaceSearchDraftStorage::advanceRevision($db, $userId, 'notes');
             }
             $db->endTransaction();
         } finally {

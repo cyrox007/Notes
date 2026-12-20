@@ -82,13 +82,6 @@ namespace {
         $db->execute("INSERT INTO permissions VALUES (1,'tasks.use')");
         $db->execute('INSERT INTO user_roles VALUES (11,1)');
         $db->execute('INSERT INTO role_permissions VALUES (1,1)');
-        $db->execute("CREATE TABLE workspace_search_generation_state (
-            owner_user_id INT NOT NULL, module_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            revision BIGINT UNSIGNED NOT NULL DEFAULT 0, published_generation BIGINT UNSIGNED NULL,
-            published_revision BIGINT UNSIGNED NULL, PRIMARY KEY (owner_user_id,module_id),
-            FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
-            CHECK (module_id='tasks' AND published_generation IS NULL AND published_revision IS NULL)
-        ) ENGINE=InnoDB");
         $db->execute('CREATE TABLE tasks (
             id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
             uid CHAR(32) NOT NULL UNIQUE,
@@ -107,22 +100,16 @@ namespace {
         ensure(is_string($ddl), 'нет платформенного журнала');
         $db->execute(substr($ddl, strpos($ddl, 'CREATE TABLE')));
         $creator = new TaskApiCreateService($db);
-        $searchRevision = static fn (): int => (int) $db->fetchValue(
-            "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=11 AND module_id='tasks'");
         $created = $creator->create(11, 'task-create-command-001', ['title' => 'Новая задача', 'priority' => 'high']);
-        ensure($searchRevision() === 1, 'создание не повысило поисковую ревизию');
         $repeat = $creator->create(11, 'task-create-command-001', ['priority' => 'high', 'title' => 'Новая задача']);
-        ensure($searchRevision() === 1, 'повтор создания повысил поисковую ревизию');
         ensure(($created['success'] ?? false) && ($repeat['replayed'] ?? false), 'повтор создания не идемпотентен');
         ensure($created['task_uid'] === $repeat['task_uid'], 'повтор выдал второй UID');
         ensure((int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === 1, 'создалась вторая задача');
 
         $mutator = new TaskVersionMutationService($db);
-        $initialSearchRevision = $searchRevision();
         $updated = $mutator->mutateOwned(11, $created['task_uid'], 1, 'task-update-command-001',
             'task.api.update', ['title' => 'Исправлено']);
         ensure($updated['version'] === 2, 'не повысилась версия');
-        ensure($searchRevision() === $initialSearchRevision + 1, 'изменение названия не повысило поисковую ревизию');
         $repeated = $mutator->mutateOwned(11, $created['task_uid'], 1, 'task-update-command-001',
             'task.api.update', ['title' => 'Исправлено']);
         ensure($repeated['replayed'] === true && $repeated['version'] === 2, 'повтор изменения не сохранён');
@@ -140,9 +127,6 @@ namespace {
             $denied = true;
         }
         ensure($denied, 'можно изменить чужую задачу');
-        ensure($searchRevision() === $initialSearchRevision + 1 && $db->fetchValue(
-            "SELECT revision FROM workspace_search_generation_state WHERE owner_user_id=12 AND module_id='tasks'"
-        ) === null, 'повтор, конфликт или чужая команда изменили поисковую ревизию');
 
         // Внешняя команда смены состояния обязана сохранять историю версий и
         // проставлять время завершения на сервере, а не доверять клиенту.
@@ -168,7 +152,6 @@ namespace {
             'SELECT completed_at FROM tasks WHERE uid=:uid', [':uid' => $created['task_uid']]
         ) === null, 'возврат задачи в работу не очистил завершение');
 
-        ensure($searchRevision() === $initialSearchRevision + 1, 'смена статуса изменила поисковую ревизию');
 
         $db->execute('UPDATE tasks SET archived_at=NOW() WHERE uid=:uid',
             [':uid' => $created['task_uid']]);
@@ -230,9 +213,7 @@ namespace {
             $collision = true;
         }
         ensure($collision, 'один command_id принят для другого содержимого');
-        ensure($searchRevision() === $initialSearchRevision + 1, 'отклонённое создание изменило ревизию');
 
-        $beforeCreate = $searchRevision();
         $beforeTaskCount = (int) $db->fetchValue('SELECT COUNT(*) FROM tasks');
         // CHECK отклоняет завершение квитанции, не требуя SUPER при включённом binlog.
         $db->execute("ALTER TABLE mutation_commands ADD CONSTRAINT reject_search_create_receipt
@@ -246,98 +227,97 @@ namespace {
                     && str_contains($error->getMessage(), 'reject_search_create_receipt');
             }
             ensure($failed && !$db->inTransaction()
-                && $searchRevision() === $beforeCreate
                 && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $beforeTaskCount
                 && $db->fetchValue('SELECT id FROM mutation_commands WHERE command_id=:command',
                     [':command' => 'search-create-rollback-001']) === null,
-                'отказ квитанции не откатил создание и поисковую ревизию');
+                'отказ квитанции не откатил создание');
         } finally {
             $db->execute('ALTER TABLE mutation_commands DROP CHECK reject_search_create_receipt');
         }
         $retryCreate = $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
-        ensure(($retryCreate['success'] ?? false) && $searchRevision() === $beforeCreate + 1
+        ensure(($retryCreate['success'] ?? false)
             && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $beforeTaskCount + 1,
-            'повтор после отката не создал ровно одну задачу и ревизию');
-        $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
-        ensure($searchRevision() === $beforeCreate + 1, 'повтор успешного создания повысил ревизию');
-        echo "Tasks: создание через API, поисковая ревизия, повтор и откат подтверждены\n";
+            'повтор после отката не создал ровно одну задачу');
+        $createReplay = $creator->create(11, 'search-create-rollback-001', ['title' => 'Откатываемое создание']);
+        ensure($createReplay['replayed'] === true && $createReplay['task_uid'] === $retryCreate['task_uid']
+            && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $beforeTaskCount + 1,
+            'повтор после отката не должен создать вторую задачу');
+        echo "Tasks: создание через API, повтор и откат подтверждены\n";
 
         // Версионный путь изменения личной задачи: только изменение видимого заголовка.
         $searchTask = $creator->create(11, 'search-source-create-001', ['title' => 'Исходный заголовок']);
         $searchUid = $searchTask['task_uid'];
-        $baseRevision = $searchRevision();
         $mutateSearch = static fn (int $version, string $action, array $changes): array => $mutator->mutateOwned(
             11, $searchUid, $version, 'search-source-change-' . $version, $action, $changes);
-        $expectRevision = static function (int $version, string $action, array $changes, int $delta) use (
-            $mutateSearch, $searchRevision, $baseRevision
+        $expectSource = static function (int $version, string $action, array $changes, ?string $title) use (
+            $mutateSearch, $db, $searchUid
         ): void {
             $result = $mutateSearch($version, $action, $changes);
             ensure(($result['success'] ?? false) && $result['version'] === $version + 1
-                && $searchRevision() === $baseRevision + $delta, 'неверная поисковая ревизия: ' . $action);
+                && $db->fetchValue(
+                    'SELECT title FROM tasks WHERE uid=:uid AND user_id=11 AND is_deleted=0 AND archived_at IS NULL',
+                    [':uid' => $searchUid]) === $title, 'неверный видимый источник: ' . $action);
         };
-        $expectRevision(1, 'task.update', ['title' => 'Исходный заголовок'], 0);
-        $expectRevision(2, 'task.update', ['description' => 'Закрытое описание'], 0);
-        $expectRevision(3, 'task.update', ['title' => 'Новый заголовок'], 1);
-        $expectRevision(4, 'task.archive', ['archived_at' => '2026-12-16 12:00:00'], 2);
-        $expectRevision(5, 'task.update', ['title' => 'Заголовок в архиве'], 2);
-        $expectRevision(6, 'task.restore', ['archived_at' => null], 3);
+        $expectSource(1, 'task.update', ['title' => 'Исходный заголовок'], 'Исходный заголовок');
+        $expectSource(2, 'task.update', ['description' => 'Закрытое описание'], 'Исходный заголовок');
+        $expectSource(3, 'task.update', ['title' => 'Новый заголовок'], 'Новый заголовок');
+        $expectSource(4, 'task.archive', ['archived_at' => '2026-12-16 12:00:00'], null);
+        $expectSource(5, 'task.update', ['title' => 'Заголовок в архиве'], null);
+        $expectSource(6, 'task.restore', ['archived_at' => null], 'Заголовок в архиве');
         $db->beginTransaction();
         try {
             $offline = $mutator->mutateOffline(11, $searchUid, 7, 'search-source-offline-001',
                 ['title' => 'Откатываемый заголовок']);
             ensure($offline['success'] && $offline['applied_version'] === 8
-                && $searchRevision() === $baseRevision + 4, 'автономное изменение не повысило ревизию в транзакции');
+                && $db->fetchValue('SELECT title FROM tasks WHERE uid=:uid', [':uid' => $searchUid]) === 'Откатываемый заголовок',
+                'автономное изменение не сохранило заголовок в транзакции');
         } finally {
             $db->endTransaction(false);
         }
         $restored = $db->fetchOne('SELECT title,version FROM tasks WHERE uid=:uid', [':uid' => $searchUid]);
         ensure($restored['title'] === 'Заголовок в архиве' && (int) $restored['version'] === 7
-            && $searchRevision() === $baseRevision + 3 && $db->fetchValue(
+            && $db->fetchValue(
                 'SELECT id FROM mutation_commands WHERE command_id=:command',
-                [':command' => 'search-source-offline-001']) === null, 'откат оставил заголовок, ревизию или квитанцию');
-        $expectRevision(7, 'task.delete', ['is_deleted' => 1, 'deleted_at' => '2026-12-16 12:00:00'], 4);
+                [':command' => 'search-source-offline-001']) === null, 'откат оставил заголовок или квитанцию');
+        $expectSource(7, 'task.delete', ['is_deleted' => 1, 'deleted_at' => '2026-12-16 12:00:00'], null);
         $deleteReplay = $mutateSearch(7, 'task.delete', ['is_deleted' => 1, 'deleted_at' => '2026-12-16 12:00:00']);
-        ensure($deleteReplay['replayed'] === true && $searchRevision() === $baseRevision + 4,
-            'повтор удаления увеличил поисковую ревизию');
+        ensure($deleteReplay['replayed'] === true && (int) $db->fetchValue('SELECT version FROM tasks WHERE uid=:uid', [':uid' => $searchUid]) === 8,
+            'повтор удаления изменил версию задачи');
         // Веб-контроллер использует тот же реальный менеджер и изолированное соединение.
         $instance = new ReflectionProperty(DatabaseManager::class, 'instance');
         $instance->setValue(null, $db);
         $web = new \App\Controllers\TaskController();
         $webInput = ['title' => '  Веб   задача  ', 'description' => 'Описание',
             'status' => 'completed', 'priority' => 'high', 'due_date' => '2026-12-16T12:00'];
-        $webBefore = $searchRevision();
         $webCount = (int) $db->fetchValue('SELECT COUNT(*) FROM tasks');
         $web->create(new Core\Request(11, $webInput));
         $webRow = $db->fetchOne("SELECT * FROM tasks WHERE user_id=11 AND title='Веб задача'");
         ensure($webRow !== null && $webRow['description'] === 'Описание' && $webRow['status'] === 'completed'
             && $webRow['priority'] === 'high' && $webRow['completed_at'] !== null
             && $webRow['due_date'] === '2026-12-16 12:00:00' && (int) $webRow['is_deleted'] === 0
-            && $searchRevision() === $webBefore + 1
             && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $webCount + 1
-            && Core\Router::$redirects === [['tasks', 'name', []]], 'веб-создание нарушило форму, ревизию или редирект');
+            && Core\Router::$redirects === [['tasks', 'name', []]], 'веб-создание нарушило форму или редирект');
 
-        $webLimit = $searchRevision();
-        $db->execute('ALTER TABLE workspace_search_generation_state ADD CONSTRAINT reject_web_revision
-            CHECK (revision <= ' . $webLimit . ')');
+        $db->execute("ALTER TABLE tasks ADD CONSTRAINT reject_web_title
+            CHECK (title <> 'Откатываемая веб задача')");
         try {
             $failed = false;
             try {
                 $web->create(new Core\Request(11, ['title' => 'Откатываемая веб задача']));
             } catch (PDOException $error) {
                 $failed = (int) ($error->errorInfo[1] ?? 0) === 3819
-                    && str_contains($error->getMessage(), 'reject_web_revision');
+                    && str_contains($error->getMessage(), 'reject_web_title');
             }
-            ensure($failed && !$db->inTransaction() && $searchRevision() === $webLimit
+            ensure($failed && !$db->inTransaction()
                 && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $webCount + 1
-                && Core\Router::$redirects === [['tasks', 'name', []]], 'отказ ревизии не откатил веб-создание');
+                && Core\Router::$redirects === [['tasks', 'name', []]], 'отказ записи не откатил веб-создание');
         } finally {
-            $db->execute('ALTER TABLE workspace_search_generation_state DROP CHECK reject_web_revision');
+            $db->execute('ALTER TABLE tasks DROP CHECK reject_web_title');
             $instance->setValue(null, null);
         }
-        echo "Tasks: веб-создание, сохранение формы, поисковая ревизия и откат подтверждены\n";
+        echo "Tasks: веб-создание, сохранение формы и откат подтверждены\n";
         // Межмодульный контракт: настоящий поставщик, ACL и БД без HTTP-двойников.
         $workspaceCreator = new \Modules\Tasks\TasksCapability($db);
-        $workspaceBefore = $searchRevision();
         $workspaceCount = (int) $db->fetchValue('SELECT COUNT(*) FROM tasks');
         $sourceDescription = "Описание\nИсточник: сообщение Messenger";
         $workspaceTask = $workspaceCreator->createWorkspaceTask(
@@ -349,9 +329,8 @@ namespace {
             && $workspaceRow['title'] === $workspaceTask['title'] && $workspaceRow['description'] === $sourceDescription
             && $workspaceRow['status'] === 'pending' && $workspaceRow['priority'] === 'high'
             && $workspaceRow['due_date'] === $workspaceTask['due_date'] && $workspaceRow['completed_at'] === null
-            && (int) $workspaceRow['is_deleted'] === 0 && !$db->inTransaction()
-            && $searchRevision() === $workspaceBefore + 1,
-            'межмодульное создание изменило контракт или не сохранило ревизию');
+            && (int) $workspaceRow['is_deleted'] === 0 && !$db->inTransaction(),
+            'межмодульное создание изменило контракт или не сохранило задачу');
         try {
             $workspaceCreator->createWorkspaceTask(12, 'Без права', '');
             ensure(false, 'межмодульное создание обошло ACL');
@@ -361,41 +340,39 @@ namespace {
         $db->beginTransaction();
         try {
             $externalTask = $workspaceCreator->createWorkspaceTask(11, 'Внешняя транзакция', '');
-            ensure($db->inTransaction() && $searchRevision() === $workspaceBefore + 2
+            ensure($db->inTransaction()
                 && $db->fetchValue('SELECT id FROM tasks WHERE uid=:uid', [':uid' => $externalTask['uid']]) !== null,
-                'поставщик завершил внешнюю транзакцию или не повысил ревизию');
+                'поставщик завершил внешнюю транзакцию или не сохранил задачу');
         } finally {
             $db->endTransaction(false);
         }
-        ensure($searchRevision() === $workspaceBefore + 1
-            && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $workspaceCount + 1,
-            'откат внешней транзакции оставил задачу или ревизию');
 
-        $workspaceLimit = $searchRevision();
-        $db->execute('ALTER TABLE workspace_search_generation_state ADD CONSTRAINT reject_workspace_revision
-            CHECK (revision <= ' . $workspaceLimit . ')');
+        ensure((int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $workspaceCount + 1,
+            'откат внешней транзакции оставил задачу');
+
+        $db->execute("ALTER TABLE tasks ADD CONSTRAINT reject_workspace_title
+            CHECK (title <> 'Откатываемая межмодульная задача')");
         try {
             $failed = false;
             try {
                 $workspaceCreator->createWorkspaceTask(11, 'Откатываемая межмодульная задача', '');
             } catch (PDOException $error) {
                 $failed = (int) ($error->errorInfo[1] ?? 0) === 3819
-                    && str_contains($error->getMessage(), 'reject_workspace_revision');
+                    && str_contains($error->getMessage(), 'reject_workspace_title');
             }
-            ensure($failed && !$db->inTransaction() && $searchRevision() === $workspaceLimit
+            ensure($failed && !$db->inTransaction()
                 && (int) $db->fetchValue('SELECT COUNT(*) FROM tasks') === $workspaceCount + 1,
-                'отказ ревизии не откатил межмодульное создание');
+                'отказ записи не откатил межмодульное создание');
         } finally {
-            $db->execute('ALTER TABLE workspace_search_generation_state DROP CHECK reject_workspace_revision');
+            $db->execute('ALTER TABLE tasks DROP CHECK reject_workspace_title');
         }
-        echo "Tasks: межмодульное создание, ACL, внешняя транзакция и откат ревизии подтверждены\n";
+        echo "Tasks: межмодульное создание, ACL, внешняя транзакция и откат подтверждены\n";
 
-        echo "Tasks: версионная запись, поисковая ревизия, повтор, архив, восстановление и откат подтверждены\n";
+        echo "Tasks: версионная запись, повтор, архив, восстановление и откат подтверждены\n";
         echo "Tasks API: создание, статусы, версии, даты завершения, повтор, архив и владельцы проверены\n";
     } finally {
         $db->execute('DROP TABLE IF EXISTS mutation_commands');
         $db->execute('DROP TABLE IF EXISTS tasks');
-        $db->execute('DROP TABLE IF EXISTS workspace_search_generation_state');
         $db->execute('DROP TABLE IF EXISTS role_permissions');
         $db->execute('DROP TABLE IF EXISTS user_roles');
         $db->execute('DROP TABLE IF EXISTS permissions');

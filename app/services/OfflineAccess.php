@@ -36,7 +36,7 @@ final class OfflineAccess
             $this->db->getPdo()->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
             if (!$this->db->beginTransaction()) throw new RuntimeException('Не удалось начать транзакцию');
             try {
-                // Писатель поисковой проекции берёт исключительный барьер сразу, без повышения shared-блокировки.
+                // Исключительный барьер владельца берём сразу, без повышения shared-блокировки.
                 (new AccountStateTransaction($this->db))->lockAccounts([$actor], $exclusiveAccount);
                 $account = $this->db->fetchOne('SELECT is_active,account_status,auth_session_epoch FROM users
                     WHERE id=:id LOCK IN SHARE MODE', [':id' => $actor]);

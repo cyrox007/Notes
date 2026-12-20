@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-require_once dirname(__DIR__, 2) . '/core/DatabaseManager.php';
+$root = dirname(__DIR__, 2);
+require_once $root . '/core/RuntimeAutoloader.php';
+Core\RuntimeAutoloader::register($root);
 require_once dirname(__DIR__, 2) . '/core/Uuid.php';
 require_once dirname(__DIR__, 2) . '/modules/calendar/services/CalendarRecurrence.php';
 require_once dirname(__DIR__, 2) . '/modules/calendar/services/CalendarReminderScheduler.php';
@@ -16,24 +18,53 @@ final class MissingCalendarEventDatabase extends DatabaseManager
 {
     /** @var list<array<string, mixed>> */
     public array $queries = [];
+    public bool $ownerActive = true;
+    private bool $transaction = false;
 
     public function __construct()
     {
     }
 
+    public function getPdo(): PDO
+    {
+        return new class($this->transaction) extends PDO {
+            public function __construct(private bool $transaction) {}
+
+            public function inTransaction(): bool
+            {
+                return $this->transaction;
+            }
+
+            public function getAttribute(int $attribute): mixed
+            {
+                return $attribute === PDO::ATTR_DRIVER_NAME ? 'mysql' : null;
+            }
+        };
+    }
+
     public function fetchOne(string $query, #[SensitiveParameter] array $params = []): ?array
     {
         $this->queries[] = ['sql' => $query, 'params' => $params];
+        if (preg_match('/\bFROM\s+`?users`?\s/i', $query) === 1) {
+            return ['id' => 42, 'is_active' => (int) $this->ownerActive,
+                'account_status' => $this->ownerActive ? 'active' : 'disabled', 'anonymized_at' => null];
+        }
         return null;
     }
 
     public function beginTransaction(): bool
     {
-        return true;
+        return $this->transaction = true;
+    }
+
+    public function inTransaction(): bool
+    {
+        return $this->transaction;
     }
 
     public function endTransaction(bool $commit = true): void
     {
+        $this->transaction = false;
     }
 }
 
@@ -67,9 +98,17 @@ foreach ([
     }
 }
 
-foreach ($db->queries as $query) {
+checkPrivateCalendarEvent(count($db->queries) === 3, 'Неожиданная последовательность чтений Calendar');
+[$detailQuery, $accountQuery, $cancelQuery] = $db->queries;
+checkPrivateCalendarEvent(
+    preg_match('/\bFROM\s+`?users`?\s/i', $accountQuery['sql']) === 1
+        && str_ends_with($accountQuery['sql'], ' FOR UPDATE')
+        && in_array($ownerId, $accountQuery['params'], true),
+    'Перед отменой должен блокироваться активный аккаунт владельца'
+);
+foreach ([$detailQuery, $cancelQuery] as $query) {
     checkPrivateCalendarEvent(
-        str_contains((string) $query['sql'], 'owner_user_id = :user_id'),
+        str_contains($query['sql'], 'owner_user_id = :user_id'),
         'Запрос Calendar потерял ограничение по владельцу'
     );
     checkPrivateCalendarEvent(
@@ -77,6 +116,19 @@ foreach ($db->queries as $query) {
         'Запрос Calendar использовал неправильного владельца'
     );
 }
+
+$db->queries = [];
+$db->ownerActive = false;
+try {
+    $calendar->cancelForUser($ownerId, $uid);
+    checkPrivateCalendarEvent(false, 'Неактивный владелец смог выполнить отмену');
+} catch (DomainException $error) {
+    checkPrivateCalendarEvent($error->getCode() === 403, 'Отмена неактивным владельцем не вернула 403');
+}
+checkPrivateCalendarEvent(
+    count($db->queries) === 1 && !$db->inTransaction(),
+    'При отказе Calendar не должен читать событие или оставлять транзакцию открытой'
+);
 
 $controller = file_get_contents(dirname(__DIR__, 2) . '/modules/calendar/controllers/CalendarApiController.php');
 checkPrivateCalendarEvent(

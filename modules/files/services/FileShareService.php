@@ -8,7 +8,6 @@ use Core\DatabaseManager;
 use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceSearchProvider;
-use Core\WorkspaceSearchDraftStorage;
 use DomainException;
 use InvalidArgumentException;
 use RuntimeException;
@@ -326,85 +325,6 @@ final class FileShareService
             ->where('f.type', '<>', 'folder')->where('f.uid', 'IS NOT', null);
     }
 
-    /**
-     * Внутренний источник черновика Files: только ID, UID и имя без расширения.
-     * Курсор продвигается по прочитанным строкам, даже если вся страница скрыта ACL.
-     * Права, файлы и цепочки папок блокируются до конца транзакции вызывающего кода.
-     * @return array{items:list<array{id:int,uid:string,name:string}>,next:?int}
-     */
-    public function readSearchDraftPage(int $actor, int $after = 0, int $limit = WorkspaceSearchProvider::MAX_CANDIDATES, ?int $through = null): array
-    {
-        if ($after < 0 || $limit < 1 || $limit > WorkspaceSearchProvider::MAX_CANDIDATES || ($through !== null && $through < $after)) {
-            throw new InvalidArgumentException('Некорректная страница черновика Files');
-        }
-        (new PermissionService($this->db()))->lockGrantsForUser($actor, 'files.use');
-        $query = $this->activePersonalFiles($actor, 'f.id', 'f.uid', 'f.parent_id', 'f.user_id', 'f.name')
-            ->where('f.id', '>', $after);
-        if ($through !== null) {
-            $query->where('f.id', '<=', $through);
-        }
-        $rows = $query->orderBy('f.id', 'ASC')->limit($limit)->rowsForUpdate();
-        $next = count($rows) === $limit ? (int) $rows[array_key_last($rows)]['id'] : null;
-        $items = array_map(static fn (array $row): array => [
-            'id' => (int) $row['id'], 'uid' => $row['uid'], 'name' => $row['name'],
-        ], $this->authorizedSearchItems($actor, $rows, lock: true));
-        return ['items' => $items, 'next' => $next];
-    }
-
-    /** Сохранить только разрешённую страницу непубличного поколения; транзакцией управляет вызывающая сторона. */
-    public function saveSearchDraftPage(int $actor, int $generation, int $after = 0, int $limit = WorkspaceSearchProvider::MAX_CANDIDATES, ?int $through = null): array
-    {
-        if ($generation < 1 || $after < 0 || $limit < 1 || $limit > WorkspaceSearchProvider::MAX_CANDIDATES || ($through !== null && $through < $after)) {
-            throw new InvalidArgumentException('Некорректная страница сохранения черновика Files');
-        }
-        return WorkspaceSearchDraftStorage::savePage($this->db(), $actor, 'files', $generation, $limit,
-            fn (): array => $this->readSearchDraftPage($actor, $after, $limit, $through), 'name', explicitCursor: true);
-    }
-
-    /** Сверка только существующих UID выбранного черновика, под общим барьером владельца. */
-    public function reconcileSearchMetadataDraftPage(int $actor, int $generation, ?string $after = null): array
-    {
-        $db = $this->db();
-        return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'files', $generation,
-            fn (string $uid): string => WorkspaceSearchDraftStorage::writeMetadata(
-                $db, $actor, 'files', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
-    }
-
-    /** Один транзакционный шаг непубличного перестроения Files. */
-    public function advanceSearchMetadataDraft(int $actor, int $generation, array $state, bool $restart = false): array
-    {
-        $db = $this->db();
-        return WorkspaceSearchDraftStorage::advanceDraft($db, $actor, 'files', $generation, $state,
-            $this->activePersonalFiles($actor, 'f.id'),
-            fn (int $after, int $through): array => $this->saveSearchDraftPage($actor, $generation, $after, through: $through),
-            fn (?string $after): array => $this->reconcileSearchMetadataDraftPage($actor, $generation, $after),
-            $restart, sourceAlias: 'f');
-    }
-
-    /** Сверяет черновик с доступными файлами, не публикуя его. */
-    public function verifySearchMetadataDraftSnapshotWithRevision(int $actor, int $generation): array
-    {
-        $db = $this->db();
-        return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'files', $generation,
-            fn (): string => WorkspaceSearchDraftStorage::verifyMetadataPages($db, $actor, 'files', $generation,
-                $this->activePersonalFiles($actor, 'f.id', 'f.uid', 'f.parent_id', 'f.user_id', 'f.name'),
-                'f', 'name', self::isSearchUid(...),
-                fn (array $rows): array => $this->authorizedSearchItems($actor, $rows)));
-    }
-
-    private function searchDraftTitle(int $actor, string $uid): ?string
-    {
-        if (!self::isSearchUid($uid)) {
-            return null;
-        }
-        $row = $this->activePersonalFiles($actor, 'f.id', 'f.uid', 'f.user_id', 'f.parent_id', 'f.name')
-            ->where('f.uid', '=', $uid)->firstRowForUpdate();
-        if ($row === null || $row['uid'] !== $uid) {
-            return null;
-        }
-        return $this->authorizedSearchItems($actor, [$row], lock: true) === [] ? null : $row['name'];
-    }
-
     public function searchCandidateIds(int $userId, string $query, int $limit): array
     {
         $query = trim($query);
@@ -498,7 +418,7 @@ final class FileShareService
      * Загружает родительские папки одним запросом на уровень, не по запросу на результат.
      * Права и ограничение глубины проверяются тем же методом, что у обычного открытия.
      */
-    private function authorizedSearchItems(int $userId, array $rows, bool $lock = false): array
+    private function authorizedSearchItems(int $userId, array $rows): array
     {
         $parents = [];
         $frontier = array_column($rows, 'parent_id');
@@ -515,7 +435,7 @@ final class FileShareService
                 ->whereGroup(static function (ORM $matches) use ($needed): void {
                     foreach (array_keys($needed) as $id) $matches->whereOR('p.id', '=', $id);
                 });
-            $found = $lock ? $query->limit(count($needed))->rowsForUpdate() : $query->rows();
+            $found = $query->rows();
             $frontier = [];
             foreach ($found as $parent) {
                 $parents[(int) $parent['id']] = $parent;

@@ -7,11 +7,11 @@ namespace Modules\Tasks;
 require_once dirname(__DIR__, 2) . '/core/PersonalTaskAutomationProvider.php';
 require_once dirname(__DIR__, 2) . '/core/SharedTaskAutomationProvider.php';
 
+use App\Services\AccountStateTransaction;
 use App\Services\PermissionService;
 use App\Services\RolePolicyService;
 use Core\DatabaseManager;
 use Core\ORM;
-use Core\WorkspaceSearchDraftStorage;
 use Core\AccountDeactivationGuard;
 use Core\ProfileContentProvider;
 use Core\WorkspaceTaskCreator;
@@ -210,7 +210,7 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
         }
         try {
             // Внешний владелец транзакции отвечает за её фиксацию или откат.
-            WorkspaceSearchDraftStorage::lockState($db, $userId, 'tasks', requireIndexAccess: true);
+            (new AccountStateTransaction($db))->lockActiveAccount($userId, 'tasks.use');
             $limit = (int) (new RolePolicyService($db))->effectiveValue($userId, 'tasks', 'max_personal_tasks');
             if ($limit > 0) {
                 $count = (int) $db->fetchValue(
@@ -240,7 +240,6 @@ final class TasksCapability implements ProfileContentProvider, WorkspaceTaskCrea
             ]) !== 1) {
                 throw new RuntimeException('Не удалось создать задачу');
             }
-            WorkspaceSearchDraftStorage::advanceRevision($db, $userId, 'tasks');
             if ($ownsTransaction) {
                 $db->endTransaction();
             }

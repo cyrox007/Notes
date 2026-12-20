@@ -262,8 +262,8 @@ final class RetentionService
                     );
                 }
                 $this->moduleCleanup()->purgeAccountData($userId, $this->cleanupContext());
-                // Производные данные поиска принадлежат ядру; исходные события сохраняются.
-                // Строка владельца уже заблокирована, как и в писателях Calendar.
+                // Старые копии заголовков также содержат персональные данные.
+                // Пока таблицы доступны для совместимости, удаляем записи только этого владельца.
                 foreach (['workspace_search_generation_state', 'workspace_search_metadata'] as $table) {
                     if ($this->hasTable($table)) {
                         ORM::fromTable($this->db, $table, 's')

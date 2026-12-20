@@ -6,19 +6,16 @@ namespace Modules\Tasks;
 
 use App\Services\PermissionService;
 use Core\DatabaseManager;
-use Core\ModuleEntitlementResolver;
 use Core\ORM;
 use Core\RouteTemplate;
 use Core\WorkspaceCalendarLinkTargetProvider;
 use Core\WorkspaceSearchProvider;
-use Core\WorkspaceSearchDraftStorage;
 use DomainException;
 use InvalidArgumentException;
 
 final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProvider, WorkspaceSearchProvider
 {
-    public function __construct(private ?DatabaseManager $db = null, private ?ModuleEntitlementResolver $searchEntitlements = null,
-        private bool $usePublishedSearchIndex = false)
+    public function __construct(private ?DatabaseManager $db = null)
     {
     }
 
@@ -90,37 +87,8 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
             throw new InvalidArgumentException('Некорректный запрос поиска задач');
         }
         $this->requireAccess($actor);
-        $rows = $this->usePublishedSearchIndex ? $this->indexedSearchCandidates($actor, $query, $limit) : null;
-        $rows ??= $this->searchMetadata($actor, 't.uid')->whereContainsLiteral('t.title', $query)
-            ->orderBy('t.id', 'DESC')->limit($limit)->rows();
-        if ($this->usePublishedSearchIndex) {
-            $this->requireAccess($actor);
-        }
-        return array_values(array_filter(array_column($rows, 'uid'), self::isFocusedUid(...)));
-    }
-
-    private function indexedSearchCandidates(int $actor, string $query, int $limit): ?array
-    {
-        $db = $this->database();
-        return WorkspaceSearchDraftStorage::indexedCandidates($db, $actor, 'tasks', $query, self::MAX_CANDIDATES,
-            self::isFocusedUid(...),
-            function (array $uids) use ($actor, $query, $limit): ?array {
-                $rows = $this->searchMetadata($actor, 't.uid')->whereContainsLiteral('t.title', $query)
-                    ->whereGroup(static function (ORM $matches) use ($uids): void {
-                        foreach ($uids as $uid) $matches->whereOR('t.uid', '=', $uid);
-                    })->orderBy('t.id', 'DESC')->limit(count($uids))->rows();
-                // UID источника сравнивается без учёта регистра; индекс допустим только при точном совпадении.
-                if (count($rows) !== count($uids)) {
-                    return null;
-                }
-                foreach ($rows as $row) {
-                    if (!in_array($row['uid'], $uids, true)) return null;
-                }
-                return array_slice($rows, 0, $limit);
-            }, static fn (): bool => (int) $db->fetchValue("SELECT COUNT(*) FROM information_schema.COLUMNS
-                WHERE TABLE_SCHEMA=DATABASE() AND COLLATION_NAME='utf8mb4_unicode_ci'
-                AND ((TABLE_NAME='tasks' AND COLUMN_NAME='title')
-                    OR (TABLE_NAME='workspace_search_metadata' AND COLUMN_NAME='title'))") === 2);
+        return array_column($this->searchMetadata($actor, 't.uid')->whereContainsLiteral('t.title', $query)
+            ->orderBy('t.id', 'DESC')->limit($limit)->rows(), 'uid');
     }
 
     public function resolveSearchResults(int $actor, array $uids, ?string $searchQuery = null): array
@@ -148,102 +116,6 @@ final class TasksCalendarLinkProvider implements WorkspaceCalendarLinkTargetProv
                 'href' => RouteTemplate::normalize('/tasks') . '?task=' . rawurlencode($row['uid'])];
         }
         return $result;
-    }
-
-    /**
-     * Источник непубличного черновика Tasks: только метаданные личных задач.
-     * Текущие права и строки удерживаются до конца транзакции вызывающего кода.
-     * @return list<array{id:int|string,uid:string,title:string}>
-     */
-    public function readSearchDraftPage(int $actor, int $after = 0, int $limit = self::MAX_CANDIDATES, ?int $through = null): array
-    {
-        if ($after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES || ($through !== null && $through < $after)) {
-            throw new InvalidArgumentException('Некорректная страница черновика Tasks');
-        }
-        $db = $this->database();
-        (new PermissionService($db))->lockGrantsForUser($actor, 'tasks.use');
-        $query = $this->searchMetadata($actor, 't.id', 't.uid', 't.title')->where('t.id', '>', $after);
-        if ($through !== null) {
-            $query->where('t.id', '<=', $through);
-        }
-        $rows = $query->orderBy('t.id', 'ASC')->limit($limit)->rowsForUpdate();
-        foreach ($rows as $row) {
-            if (!self::isFocusedUid($row['uid'])) {
-                throw new InvalidArgumentException('Некорректный UID источника Tasks');
-            }
-        }
-        return $rows;
-    }
-
-    /**
-     * Один транзакционный шаг наполнения непубличного поколения Tasks.
-     * Курсор сохраняется только после коммита вызывающей стороны.
-     * @return array{written:int,unchanged:int,next:?int}
-     */
-    public function saveSearchDraftPage(int $actor, int $generation, int $after = 0, int $limit = self::MAX_CANDIDATES, ?int $through = null): array
-    {
-        if ($generation < 1 || $after < 0 || $limit < 1 || $limit > self::MAX_CANDIDATES || ($through !== null && $through < $after)) {
-            throw new InvalidArgumentException('Некорректная страница сохранения черновика Tasks');
-        }
-        return WorkspaceSearchDraftStorage::savePage($this->database(), $actor, 'tasks', $generation, $limit,
-            fn () => $this->readSearchDraftPage($actor, $after, $limit, $through), 'title');
-    }
-
-    /**
-     * Сверка непубличного поколения Tasks с текущими разрешёнными задачами.
-     * @return array{written:int,removed:int,unchanged:int,next:?string}
-     */
-    public function reconcileSearchMetadataDraftPage(int $actor, int $generation, ?string $after = null): array
-    {
-        $db = $this->database();
-        return WorkspaceSearchDraftStorage::reconcilePage($db, $actor, 'tasks', $generation,
-            fn (string $uid): string => WorkspaceSearchDraftStorage::writeMetadata(
-                $db, $actor, 'tasks', $generation, $uid, $this->searchDraftTitle($actor, $uid)), $after);
-    }
-
-    /** Один шаг непубличного перестроения; транзакцией управляет вызывающая сторона. */
-    public function advanceSearchMetadataDraft(int $actor, int $generation, array $state, bool $restart = false): array
-    {
-        $db = $this->database();
-        $source = ORM::fromTable($db, 'tasks', 's', 's.id')
-            ->where('s.user_id', '=', $actor)->where('s.is_deleted', '=', 0)->where('s.archived_at', 'IS', null);
-        return WorkspaceSearchDraftStorage::advanceDraft($db, $actor, 'tasks', $generation, $state, $source,
-            fn (int $after, int $through): array => $this->saveSearchDraftPage($actor, $generation, $after, through: $through),
-            fn (?string $after): array => $this->reconcileSearchMetadataDraftPage($actor, $generation, $after), $restart);
-    }
-
-    /** Полная сверка черновика без публикации или изменения источника.
-     * @return array{status:string,revision:?int}
-     */
-    public function verifySearchMetadataDraftSnapshotWithRevision(int $actor, int $generation): array
-    {
-        $db = $this->database();
-        return WorkspaceSearchDraftStorage::verifySnapshotWithRevision($db, $actor, 'tasks', $generation,
-            fn (): string => $this->verifySearchDraftPages($actor, $generation));
-    }
-
-    /** Операторская публикация не переключает прямой поиск. */
-    public function publishSearchMetadataDraft(int $actor, int $generation): string
-    {
-        return WorkspaceSearchDraftStorage::publishDraft($this->database(), $actor, 'tasks', $generation,
-            fn (): string => $this->verifySearchDraftPages($actor, $generation), $this->searchEntitlements);
-    }
-
-    private function verifySearchDraftPages(int $actor, int $generation): string
-    {
-        return WorkspaceSearchDraftStorage::verifyMetadataPages($this->database(), $actor, 'tasks', $generation,
-            $this->searchMetadata($actor, 't.id', 't.uid', 't.title'), 't', 'title', self::isFocusedUid(...));
-    }
-
-    private function searchDraftTitle(int $actor, string $uid): ?string
-    {
-        if (!self::isFocusedUid($uid)) {
-            return null;
-        }
-        $row = $this->searchMetadata($actor, 't.uid', 't.title')
-            ->where('t.uid', '=', $uid)->firstRowForUpdate();
-        // В проекции UID сравнивается побайтно, независимо от collation источника.
-        return $row !== null && $row['uid'] === $uid ? $row['title'] : null;
     }
 
     private function searchMetadata(int $actor, string ...$columns): ORM
