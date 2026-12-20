@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS work_permit_issuances (
  time_zone VARCHAR(64) NOT NULL DEFAULT 'UTC',
  special_instructions TEXT NOT NULL,
  work_conditions TEXT NULL,
+ issued_crew_json JSON DEFAULT NULL,
  issued_by_user_id INT DEFAULT NULL,
  issued_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
  CONSTRAINT fk_wpi_doc FOREIGN KEY (document_id) REFERENCES work_permit_documents(id) ON DELETE RESTRICT,

@@ -154,22 +154,24 @@ function stableSnapshot(
         ensureSignedFixture(array_column($index, 0) === ($committed ? $columns : []),
             'Индекс не соответствует результату обновления или отката: ' . $indexName);
     }
-    $documentTable = $db->namespace->name('work_permit_documents');
-    $stmt = $raw->prepare("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT
-        FROM information_schema.COLUMNS
-        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='draft_plan_json'");
-    $stmt->bind_param('s', $documentTable);
-    $stmt->execute();
-    $draftPlanColumn = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    $validDraftPlan = in_array($draftPlanColumn['COLUMN_TYPE'] ?? null, ['json', 'longtext'], true)
-        && ($draftPlanColumn['IS_NULLABLE'] ?? null) === 'YES'
-        && strtoupper((string) ($draftPlanColumn['COLUMN_DEFAULT'] ?? 'NULL')) === 'NULL';
-    ensureSignedFixture($committed ? $validDraftPlan : $draftPlanColumn === null,
-        'Поле плана черновика не соответствует результату обновления или отката');
-    if ($committed) {
-        ensureSignedFixture((int) $raw->query("SELECT COUNT(*) FROM `{$documentTable}` WHERE draft_plan_json IS NOT NULL")->fetch_row()[0] === 0,
-            'Исторический наряд получил план после обновления');
+    foreach (['work_permit_documents' => 'draft_plan_json', 'work_permit_issuances' => 'issued_crew_json'] as $logical => $column) {
+        $table = $db->namespace->name($logical);
+        $stmt = $raw->prepare('SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT
+            FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?');
+        $stmt->bind_param('ss', $table, $column);
+        $stmt->execute();
+        $info = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        $valid = in_array($info['COLUMN_TYPE'] ?? null, ['json', 'longtext'], true)
+            && ($info['IS_NULLABLE'] ?? null) === 'YES'
+            && strtoupper((string) ($info['COLUMN_DEFAULT'] ?? 'NULL')) === 'NULL';
+        ensureSignedFixture($committed ? $valid : $info === null,
+            'Поле наряда не соответствует результату обновления или отката: ' . $column);
+        if ($committed) {
+            ensureSignedFixture((int) $raw->query("SELECT COUNT(*) FROM `{$table}` WHERE `{$column}` IS NOT NULL")->fetch_row()[0] === 0,
+                'Исторический наряд получил неподтверждённые данные: ' . $column);
+        }
     }
 
     $sourceRoot = (string) getenv('UPGRADE_SOURCE_ROOT');
@@ -197,6 +199,7 @@ function stableSnapshot(
         '20261216_workspace_search_tasks_draft.sql',
         '20261217_workspace_search_tasks_publication.sql',
         '20261217_workspace_search_files_draft.sql',
+        '20261220_work_permits_issued_crew.sql',
         ...$real['migrations'],
     ];
     if ($added) $newMigrations[] = '20261130_composition_probe.sql';

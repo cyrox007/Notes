@@ -455,6 +455,7 @@ foreach ([[$shortPermissions, false], [$longPermissions, true]] as [$form, $long
 
 // Разницу выводим только между соседними полными архивными снимками, по ID работника.
 $crewForm = $read;
+unset($crewForm['lifecycle']['issued_crew']); // История старого наряда без исходного снимка.
 $crewRoles = [
     ['role' => 'issuer', 'employee_id' => 101, 'employee_name' => 'ВЫДАЮЩИЙ101'],
     ['role' => 'producer', 'employee_id' => 102, 'employee_name' => 'ПРОИЗВОДИТЕЛЬ102'],
@@ -644,5 +645,73 @@ wpAssert(is_string($controller)
     && str_contains($controller, 'render($document)')
     && str_contains($controller, '(new WorkPermitsCapability())->draft($id, $actor)'),
     'Печатный макет отдельно выбирается при сохранении доступа и старого PDF');
+// Проверяем реальные выдачу, смену бригады и перепечатку из сохранённых данных.
+$crewRef = new \Modules\WorkPermits\Services\WorkPermitReferenceService($db);
+$crewPerson = static fn (string $name, string $group) => $crewRef->create(
+    'employees',
+    ['name' => $name, 'organization_id' => $org1['id'],
+     'department_id' => $dept['id'], 'electrical_group' => $group],
+    $userB
+);
+$crewProbeOriginal = $crewPerson('Исходный', 'III');
+$crewProbeNext = $crewPerson('Введённый', 'II');
+$crewProbeId = $drafts->create($userA, [
+    'kind' => 'permit', 'organization_id' => $org1['id'], 'department_id' => $dept['id'],
+    'facility_id' => $facility['id'], 'work_description' => 'Тест состава при выдаче',
+    'roles' => ['issuer' => $person['id'], 'producer' => $safetyProducer['id']],
+    'member_ids' => [$crewProbeOriginal['id']], 'command_id' => sprintf('%032x', 41501),
+])['id'];
+$crewProbeIssue = [...$issue, 'version' => 1, 'command_id' => sprintf('%032x', 41502)];
+$issuing->issue($crewProbeId, $userB, $crewProbeIssue);
+$beforeCrewChange = $drafts->detail($crewProbeId, $userA);
+wpAssert(($beforeCrewChange['lifecycle']['issued_crew'] ?? null) == $beforeCrewChange['crew'],
+    'Снимок состава сохраняется в той же команде, что и выдача');
+$crewProbeChange = [
+    'version' => 2, 'command_id' => sprintf('%032x', 41503), 'changed_at' => '2026-12-15 09:00:00',
+    'reason' => 'Тестовая замена', 'member_ids' => [$crewProbeNext['id']],
+];
+$crewChanges = new \Modules\WorkPermits\Services\WorkPermitChangeService($db);
+wpAssert($crewChanges->changeCrew($crewProbeId, $userB, $crewProbeChange)['version'] === 3
+    && $crewChanges->changeCrew($crewProbeId, $userB, $crewProbeChange)['replayed']
+    && $issuing->issue($crewProbeId, $userB, $crewProbeIssue)['replayed'],
+    'Повтор выдачи и замены не переписывает сохранённый состав');
+$crewAfter = $drafts->detail($crewProbeId, $userA);
+wpAssert($crewAfter['lifecycle']['issued_crew'] == $beforeCrewChange['crew']
+    && $crewAfter['crew'] !== $beforeCrewChange['crew']
+    && count($crewAfter['lifecycle']['crew_revisions']) === 1,
+    'Текущий состав и первая замена хранятся отдельно от состава при выдаче');
+
+$crewProofText = static function (string $contents): string {
+    $file = tempnam(sys_get_temp_dir(), 'naryad-issued-crew-');
+    if (!is_string($file)) throw new RuntimeException('Не удалось подготовить проверку состава');
+    try {
+        file_put_contents($file, $contents);
+        $output = [];
+        exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($file) . ' - 2>&1', $output, $status);
+        wpAssert($status === 0, 'Состав бригады доступен в PDF');
+        return preg_replace('/\s+/u', ' ', implode("\n", $output)) ?? '';
+    } finally {
+        @unlink($file);
+    }
+};
+$issuedText = $crewProofText($renderer->renderForm($crewAfter));
+[$issuedFront, $issuedBack] = array_pad(explode('ОБОРОТНАЯ СТОРОНА', $issuedText, 2), 2, '');
+wpAssert(str_contains($issuedFront, 'Члены бригады Исходный (гр. III)')
+    && !str_contains($issuedFront, 'Введённый')
+    && str_contains($issuedBack, 'Введённый (гр. II) Исходный (гр. III)')
+    && str_contains($crewProofText($renderer->render($crewAfter)), 'Члены бригады Введённый'),
+    'На лице исходный состав, на обороте первая замена, в отчёте действующий состав');
+
+// Миграция сохраняет NULL для исторической выдачи: в ней исходный состав не известен.
+$db->execute('UPDATE work_permit_issuances SET issued_crew_json=NULL WHERE document_id=:id', [':id' => $crewProbeId]);
+$withoutSnapshot = $drafts->detail($crewProbeId, $userA);
+$historicText = $crewProofText($renderer->renderForm($withoutSnapshot));
+$historicFront = explode('ОБОРОТНАЯ СТОРОНА', $historicText, 2)[0];
+wpAssert(!isset($withoutSnapshot['lifecycle']['issued_crew'])
+    && str_contains($historicFront, 'Состав при выдаче не сохранён')
+    && !str_contains($historicFront, 'Введённый')
+    && $renderer->render($crewAfter) === $renderer->render($withoutSnapshot),
+    'Старому наряду не приписывается исходный состав, а учётный отчёт не меняется');
+
 DatabaseManager::resetInstance();
 echo "Печатный макет: три графы, снимки, старые команды, обе стороны и PDF проверены\n";
