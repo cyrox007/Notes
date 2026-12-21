@@ -106,7 +106,8 @@ try {
     for (const [index, [step, expected]] of steps.entries()) {
         // При повторном запросе в той же сессии проверяем действительно новое решение.
         if (step === 'license-revoke') limitedLicense = true;
-        control(step);
+        const observed = control(step);
+        if (step.startsWith('acl-')) console.log('S08_MODULE_ACL ' + observed);
         if (step === 'license-restore') limitedLicense = false;
         assert.deepEqual(await status(), previous, step + ': исходный DOM до следующего запроса');
         const url = await navigate(index % 2 ? 'tasks' : 'notes', step);

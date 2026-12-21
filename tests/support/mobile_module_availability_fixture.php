@@ -34,28 +34,46 @@ $activate = static function (array $states) use ($pdo): void {
         $stmt->execute([$state, $module]);
     }
 };
-$setGrants = static function (bool $grant) use ($pdo, $roleId): void {
+$setGrants = static function (bool $grant) use ($pdo, $roleId, $root): void {
     $id = $roleId();
     if ($id < 1) {
         throw new RuntimeException('Нет изолированной роли проверки меню');
     }
+    define('SITEPATH', $root);
+    require_once $root . '/core/RuntimeAutoloader.php';
+    \Core\RuntimeAutoloader::register($root);
+    $read = new \App\Services\PermissionService(\Core\DatabaseManager::forConnection($pdo));
+    $userId = (int) $pdo->query("SELECT id FROM users WHERE username='s08-menu-ci'")->fetchColumn();
+    $codes = ['boards.use','auto.use'];
+    $roles = $read->roleCodesForUser($userId);
+    if ($roles !== ['s08_menu_ci']) {
+        throw new RuntimeException('У проверочной учётной записи есть посторонняя роль');
+    }
+    $permissionIds = $pdo->query(
+        "SELECT code,id FROM permissions WHERE code IN ('boards.use','auto.use')"
+    )->fetchAll(PDO::FETCH_KEY_PAIR);
+    if (count($permissionIds) !== 2) {
+        throw new RuntimeException('Нет обеих штатных регистраций разрешений');
+    }
     $pdo->beginTransaction();
-    $pdo->prepare(
-        "DELETE FROM role_permissions WHERE role_id=? AND permission_id IN (
-            SELECT id FROM permissions WHERE code IN ('boards.use','auto.use')
-        )"
-    )->execute([$id]);
-    if ($grant) {
-        $add = $pdo->prepare(
-            "INSERT INTO role_permissions(role_id,permission_id)
-             SELECT ?, id FROM permissions WHERE code IN ('boards.use','auto.use')"
-        );
-        $add->execute([$id]);
-        if ($add->rowCount() !== 2) {
-            throw new RuntimeException('Нет обеих штатных регистраций разрешений');
+    $change = $pdo->prepare($grant
+        ? 'INSERT INTO role_permissions(role_id,permission_id) VALUES (?,?)'
+        : 'DELETE FROM role_permissions WHERE role_id=? AND permission_id=?');
+    foreach ($codes as $code) {
+        $change->execute([$id, $permissionIds[$code]]);
+        if ($change->rowCount() !== 1) {
+            throw new RuntimeException('Не изменилось разрешение для роли стенда: ' . $code);
         }
     }
     $pdo->commit();
+    $current = $read->permissionsForUser($userId);
+    foreach ($codes as $code) {
+        if (in_array($code, $current, true) !== $grant || $read->hasPermission($userId, $code) !== $grant) {
+            throw new RuntimeException('Серверный RBAC не подтвердил разрешение для роли стенда: ' . $code);
+        }
+    }
+    echo json_encode(['role' => 's08_menu_ci', 'boards' => $grant, 'auto' => $grant], JSON_THROW_ON_ERROR);
+
 };
 $refreshLicense = static function (bool $enabled) use ($pdo, $root): void {
     // Не подменяем решение в приложении: имеющийся CI-генератор выпускает
