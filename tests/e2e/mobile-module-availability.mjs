@@ -16,16 +16,33 @@ const user = 's08-menu-ci';
 const control = (step, input) => execFileSync('php', ['tests/support/mobile_module_availability_fixture.php', step], {
     input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
 });
-const original = control('setup');
 const rows = [];
+const failures = [];
+let current = {step: 'initial', phase: 'fixture-setup'};
 let browser;
+let original;
 let limitedLicense = false;
+const phase = name => { current = {...current, phase: name}; };
+const failure = error => {
+    const cause = error?.cause ?? error;
+    const type = cause?.name === 'TimeoutError' ? 'timeout'
+        : cause?.code === 'ERR_ASSERTION' ? 'assertion'
+        : typeof cause?.status === 'number' ? 'fixture-command' : 'error';
+    const entry = {...current, type};
+    failures.push(entry);
+    // В журнал попадают только имена известных этапов и числовые/логические наблюдения.
+    // Сообщения исключений, полное тело ответа, cookies и заголовки не сохраняем.
+    console.error('::error::S08_MODULE_MENU ' + JSON.stringify(entry));
+};
 try {
+    original = control('setup');
+    phase('browser-start');
     browser = await chromium.launch({headless: true});
     const context = await browser.newContext({
         hasTouch: true, isMobile: true, viewport: {width: 390, height: 844}, deviceScaleFactor: 2,
     });
     const page = await context.newPage();
+    phase('login');
     await page.goto(base + '/auth/login/');
     await page.locator('#login').fill(user);
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
@@ -48,12 +65,16 @@ try {
         await page.waitForFunction(() => document.getElementById('workspaceSidebar')?.classList.contains('sidebar--open'));
     };
     const assertLiveMenu = async (label, expected) => {
+        const menuPhase = current.phase;
+        phase(menuPhase + '-visibility');
+        current.expected = expected;
         await page.waitForFunction(wanted => ['boards', 'auto'].every((key, index) =>
             !!document.querySelector(`#workspaceSidebar [data-nav-key="${key}"]`) === wanted[index]),
         expected, {timeout: 10000}).catch(async error => {
-            throw new Error(label + ': мобильное меню ожидает ' + JSON.stringify(expected)
-                + ', показывает ' + JSON.stringify(await status()), {cause: error});
+            current.liveMenu = await status().catch(() => null);
+            throw error;
         });
+        phase(menuPhase + '-open');
         await openSidebar();
         for (const [i, key] of ['boards', 'auto'].entries()) {
             assert.equal(await link(key).count(), expected[i] ? 1 : 0, label + ': ' + key);
@@ -63,36 +84,44 @@ try {
                     basePath + '/' + key, label + ': маршрут ' + key);
             }
         }
+        phase(menuPhase + '-close');
         await page.keyboard.press('Escape');
         await page.waitForFunction(() => !document.getElementById('workspaceSidebar')?.classList.contains('sidebar--open'));
+        phase(menuPhase + '-worker');
         await waitForWorker();
         const sw = await page.evaluate(async () => ({
             active: navigator.serviceWorker.controller?.state === 'activated',
             cacheCount: (await caches.keys()).length,
         }));
+        current.worker = sw;
         assert.deepEqual(sw, {active: true, cacheCount: 0}, label + ': не должно быть кеша приватного меню');
     };
     const freshServerMenu = async (url, label, expected) => {
         const response = await context.request.get(url);
+        current.serverStatus = response.status();
         assert.equal(response.status(), 200, label);
         assert.match(response.headers()['cache-control'] ?? '', /\bno-store\b/i, label);
         const html = await response.text();
         const actual = ['boards', 'auto'].map(key => html.includes(`data-nav-key="${key}"`));
+        current.serverMenu = actual;
         console.log('S08_MODULE_SERVER ' + JSON.stringify({step: label, expected, actual}));
         assert.deepEqual(actual, expected, label + ': меню свежего серверного ответа');
     };
     const navigate = async (key, label) => {
         // Первичный login/reload может завершить смену URL раньше загрузки
         // defer-скриптов. Не выдаём нативный переход до запуска за вызов AJAX.
+        phase('ajax-bootstrap');
         await page.waitForFunction(() => typeof window.wspace?.navigation?.visit === 'function'
             && typeof window.wspace?.page?.mayLeave === 'function', null, {timeout: 15000});
         await openSidebar();
         const href = await link(key).getAttribute('href');
         const url = new URL(href, page.url());
         const received = [];
+        phase('ajax-response');
+        current.ajax = received;
         const onResponse = item => {
             if (new URL(item.url()).pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, '')) {
-                received.push([item.request().resourceType(), item.status()]);
+                if (received.length < 6) received.push([item.request().resourceType(), item.status()]);
             }
         };
         page.on('response', onResponse);
@@ -108,11 +137,13 @@ try {
         } finally {
             page.off('response', onResponse);
         }
+        phase('ajax-url');
         await page.waitForURL(value => value.pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, ''));
         return url.href;
     };
     const both = [true, true];
     const none = [false, false];
+    phase('initial-menu');
     await assertLiveMenu('исходное состояние', both);
 
     const steps = [
@@ -123,37 +154,63 @@ try {
     let previous = both;
     for (const [index, [step, expected]] of steps.entries()) {
         // При повторном запросе в той же сессии проверяем действительно новое решение.
+        current = {step, phase: 'fixture-transition', expected};
         if (step === 'license-revoke') limitedLicense = true;
         console.log('S08_MODULE_STAGE ' + step);
         const observed = control(step);
         if (step.startsWith('acl-')) console.log('S08_MODULE_ACL ' + observed);
         if (step === 'license-restore') limitedLicense = false;
-        assert.deepEqual(await status(), previous, step + ': исходный DOM до следующего запроса');
+        phase('before-navigation');
+        current.liveMenu = await status();
+        assert.deepEqual(current.liveMenu, previous, step + ': исходный DOM до следующего запроса');
         const url = await navigate(index % 2 ? 'tasks' : 'notes', step);
+        phase('fresh-server');
         await freshServerMenu(url, step, expected);
+        phase('mobile-menu');
         await assertLiveMenu(step, expected);
         // Новый документ в том же контролируемом PWA-контексте не должен
         // получить ни старый приватный HTML, ни устаревшие пункты меню.
+        phase('pwa-reload');
         await page.reload({waitUntil: 'domcontentloaded'});
+        phase('pwa-menu');
         await assertLiveMenu(step + '/PWA reload', expected);
         rows.push({step, mobileAjax: true, freshServer: true, workerControlledReload: true,
             boards: expected[0], auto: expected[1]});
         previous = expected;
     }
-    const report = {profile: 'Chromium 390×844, touch', browser: browser.version(),
-        dbprefix: process.env.DBPREFIX ?? '', pwa: 'реальный Service Worker, не нативная установка', rows};
-    if (process.env.E2E_S08_MODULE_RESULT) {
-        await writeFile(process.env.E2E_S08_MODULE_RESULT, JSON.stringify(report, null, 2) + '\n');
-    }
-    console.log('S08_MODULE_MENU ' + JSON.stringify(report));
+} catch (error) {
+    failure(error);
 } finally {
+    phase('browser-close');
     try {
         await browser?.close();
-    } finally {
-        try {
-            if (limitedLicense) control('license-restore');
-        } finally {
-            control('cleanup', original);
-        }
+    } catch (error) {
+        failure(error);
+    }
+    phase('license-cleanup');
+    try {
+        if (limitedLicense) control('license-restore');
+    } catch (error) {
+        failure(error);
+    }
+    phase('fixture-cleanup');
+    try {
+        if (original !== undefined) control('cleanup', original);
+    } catch (error) {
+        failure(error);
     }
 }
+const report = {status: failures.length ? 'failed' : 'ok',
+    profile: 'Chromium 390×844, touch', browser: browser?.version() ?? null,
+    dbprefix: process.env.DBPREFIX ?? '', pwa: 'реальный Service Worker, не нативная установка',
+    rows, failures};
+if (process.env.E2E_S08_MODULE_RESULT) {
+    try {
+        await writeFile(process.env.E2E_S08_MODULE_RESULT, JSON.stringify(report, null, 2) + '\n');
+    } catch {
+        process.exitCode = 1;
+        console.error('::error::S08_MODULE_MENU не удалось записать диагностический JSON');
+    }
+}
+console.log('S08_MODULE_MENU ' + JSON.stringify(report));
+if (failures.length) process.exitCode = 1;
