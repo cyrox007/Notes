@@ -228,6 +228,140 @@ async function verifyLatestDayReadMobile(storageState) {
   }
 }
 
+async function verifyEditorRacesMobile(storageState) {
+  const context = await browser.newContext({
+    storageState, locale: 'ru-RU', timezoneId: 'Europe/Stockholm',
+    viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, reducedMotion:'reduce',
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline:false, latency:180, downloadThroughput:40000, uploadThroughput:12000,
+  });
+  await page.addInitScript(() => localStorage.setItem('workspace.calendar.view','day'));
+  instrument(page);
+  const api = baseUrl + '/api/calendar/events';
+  const editor = page.locator('[data-calendar-editor]');
+  const fields = name => editor.locator('[data-field="' + name + '"]');
+  const save = editor.locator('[data-calendar-save]');
+  const remove = editor.locator('[data-calendar-delete]');
+  const form = editor.locator('[data-calendar-form]');
+  const modalFeedback = editor.locator('[data-calendar-form-feedback]');
+  const create = page.locator('[data-calendar-create]');
+  const card = title => page.locator('.calendar-agenda-card').filter({hasText:title});
+  const firstTitle = 'Мобильная гонка A ' + Date.now();
+  const secondTitle = 'Мобильная гонка B ' + Date.now();
+  let first, second;
+  const waitAbort = () => page.waitForEvent('requestfailed', {
+    predicate: request => request.method() === 'GET' && request.url() === api + '/' + first,
+    timeout:10000,
+  });
+  const readHold = async (trigger) => {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const pause = async route => {
+      await held;
+      await route.continue().catch(() => {});
+    };
+    await page.route(api + '/' + first, pause, {times:1});
+    try {
+      await Promise.all([
+        page.waitForRequest(request => request.method() === 'GET' && request.url() === api + '/' + first),
+        card(firstTitle).press('Enter'),
+      ]);
+      await editor.waitFor({state:'visible'});
+      assert.equal(await fields('uid').inputValue(), '');
+      assert.equal(await form.getAttribute('aria-busy'), 'true');
+      assert.equal(await save.isDisabled(), true);
+      assert.equal(await remove.isHidden(), true);
+      const [aborted] = await Promise.all([waitAbort(), trigger()]);
+      assert.match(aborted.failure()?.errorText || '', /ABORTED/i);
+    } finally {
+      release();
+      await page.unroute(api + '/' + first, pause);
+    }
+  };
+  const makeEvent = async title => page.evaluate(async ({api, title}) => {
+    const now = new Date();
+    const pad = val => String(val).padStart(2, '0');
+    const date = [now.getFullYear(),pad(now.getMonth()+1),pad(now.getDate())].join('-');
+    const response = await fetch(api, {
+      method:'POST', headers:{'Content-Type':'application/json','Accept':'application/json'},
+      body:JSON.stringify({title,starts_at:date+'T10:00',ends_at:date+'T11:00',
+        timezone:'Europe/Stockholm',all_day:false,recurrence:null,reminder_offsets:[]}),
+    });
+    return {status:response.status, uid:(await response.json()).event?.uid};
+  }, {api,title});
+  const currentEvent = async uid => {
+    const response = await context.request.get(api + '/' + uid);
+    assert.equal(response.status(), 200);
+    return (await response.json()).event;
+  };
+  try {
+    await openCalendar(page);
+    const createdA = await makeEvent(firstTitle);
+    const createdB = await makeEvent(secondTitle);
+    assert.equal(createdA.status, 200);
+    assert.equal(createdB.status, 200);
+    first = createdA.uid;
+    second = createdB.uid;
+    assert.ok(first && second && first !== second);
+    await openCalendar(page);
+    await readHold(() => page.keyboard.press('Escape'));
+    await editor.waitFor({state:'hidden'});
+    assert.equal(await fields('uid').inputValue(), '');
+    await modalFeedback.waitFor({state:'hidden'});
+
+    // Воспроизводим смену намерения раньше завершения запроса, даже если
+    // анимация модального окна уже закрывает кнопку от указателя.
+    await readHold(() => create.evaluate(button => button.click()));
+    assert.equal(await fields('uid').inputValue(), '');
+    assert.equal(await save.isEnabled(), true);
+    assert.equal(await remove.isHidden(), true);
+    await modalFeedback.waitFor({state:'hidden'});
+    await page.keyboard.press('Escape');
+    await editor.waitFor({state:'hidden'});
+
+    let updated = secondTitle;
+    for (const method of ['PUT','DELETE']) {
+      const intended = updated;
+      await readHold(() => card(intended).evaluate(button => button.click()));
+      await waitForEditorEvent(page, editor, second, intended);
+      assert.equal(await form.getAttribute('aria-busy'), null);
+      await modalFeedback.waitFor({state:'hidden'});
+      if (method === 'PUT') {
+        updated += ' обновлено';
+        await fields('title').fill(updated);
+      } else {
+        page.once('dialog', dialog => dialog.accept());
+      }
+      const [response] = await Promise.all([
+        page.waitForResponse(item => item.request().method() === method && item.url().startsWith(api + '/')),
+        (method === 'PUT' ? save : remove).click(),
+      ]);
+      assert.equal(response.url(), api + '/' + second);
+      assert.equal(response.status(), 200);
+      await editor.waitFor({state:'hidden'});
+      await waitForCalendarIdle(page);
+      assert.equal((await currentEvent(first)).title, firstTitle, 'Устаревший UID не должен становиться целью записи');
+      if (method === 'PUT') assert.equal((await currentEvent(second)).title, updated);
+      else assert.equal(await card(updated).count(), 0);
+    }
+
+    await readHold(() => page.evaluate(() => {
+      const link = document.querySelector('.sidebar__menu [data-nav-key="home"]');
+      return wspace.navigation.visit(link.href);
+    }));
+    await page.locator('[data-calendar-root]').waitFor({state:'detached'});
+    await page.goto(baseUrl + '/calendar/?event=' + first, {waitUntil:'domcontentloaded'});
+    await waitForEditorEvent(page, editor, first, firstTitle);
+    stage('390px/180ms: редактор отменяет старые GET; сохранение и удаление меняют только выбранный UID');
+  } finally {
+    await context.close();
+  }
+}
+
 async function waitForEditorEvent(page, editor, uid, expectedTitle = '') {
   await editor.waitFor({ state: 'visible', timeout: 10000 });
   await page.waitForFunction(
@@ -329,6 +463,7 @@ try {
   stage('локализованная ошибка чтения дня и клавиатурный повтор без перезагрузки');
   await verifyDayReadRecovery(alicePage);
   await verifyLatestDayReadMobile(await aliceContext.storageState());
+  await verifyEditorRacesMobile(await aliceContext.storageState());
 
   stage('переключение месяц/неделя/день');
   for (const view of ['week', 'day', 'month']) {

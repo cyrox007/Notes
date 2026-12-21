@@ -27,6 +27,7 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
     const weekdaysBox = editor.querySelector('[data-calendar-weekdays]');
     const editorTitle = editor.querySelector('[data-calendar-editor-title]');
     const deleteButton = editor.querySelector('[data-calendar-delete]');
+    const saveButton = editor.querySelector('[data-calendar-save]');
     const formFeedback = editor.querySelector('[data-calendar-form-feedback]');
 
     const state = {
@@ -39,6 +40,10 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
     };
     if (!['month', 'week', 'day'].includes(state.view)) state.view = 'month';
     let rangeRequest = null;
+    let editorRequest = null;
+    let editorTouched = false;
+    let editorReady = false;
+    let editorWriting = false;
 
     init();
 
@@ -59,8 +64,13 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
         pageScope.listen(document, 'keydown', (event) => {
             if (event.key === 'Escape' && state.editorOpen) closeEditor();
         });
-        pageScope.onDispose(() => rangeRequest?.abort());
-        void refresh().then(() => !pageScope.disposed && openLinkedEvent());
+        pageScope.onDispose(() => {
+            rangeRequest?.abort();
+            cancelEditorRead();
+        });
+        void refresh().then(() => {
+            if (!pageScope.disposed && !editorTouched) return openLinkedEvent();
+        });
     }
 
     function setView(view) {
@@ -245,6 +255,10 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
     }
 
     function openCreate(date) {
+        if (editorWriting || pageScope.disposed) return;
+        editorTouched = true;
+        cancelEditorRead();
+        editorReady = true;
         resetForm();
         const start = roundedStart(date);
         const end = new Date(start.getTime() + 60 * 60 * 1000);
@@ -255,23 +269,44 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
         syncRecurrenceFields();
         editorTitle.textContent = 'Новое событие';
         deleteButton.hidden = true;
+        setEditorReadBusy(false);
         openEditor();
         fields.title.focus();
     }
 
+    function cancelEditorRead() {
+        editorRequest?.abort();
+        editorRequest = null;
+    }
+
     async function openEdit(uid) {
+        if (editorWriting || pageScope.disposed) return;
+        editorTouched = true;
+        cancelEditorRead();
+        const request = editorRequest = new AbortController();
+        const current = () => request === editorRequest && !request.signal.aborted && !pageScope.disposed;
+        editorReady = false;
+        resetForm();
+        editorTitle.textContent = 'Изменить событие';
+        deleteButton.hidden = true;
+        setEditorReadBusy(true);
         openEditor();
-        form.classList.add('is-saving');
-        hideFeedback(formFeedback);
         try {
-            const payload = await requestJson(`${apiRoot()}/${encodeURIComponent(uid)}`);
-            fillForm(payload.event || {});
-            editorTitle.textContent = 'Изменить событие';
+            const payload = await requestJson(`${apiRoot()}/${encodeURIComponent(uid)}`, { signal: request.signal });
+            if (!current()) return;
+            if (safe(payload.event?.uid).toLowerCase() !== safe(uid).toLowerCase()) {
+                throw new Error('Сервер не вернул выбранное событие.');
+            }
+            fillForm(payload.event);
+            editorReady = true;
             deleteButton.hidden = false;
         } catch (error) {
-            showFeedback(formFeedback, message(error, 'Не удалось открыть событие.'));
+            if (current()) showFeedback(formFeedback, message(error, 'Не удалось открыть событие.'));
         } finally {
-            form.classList.remove('is-saving');
+            if (current()) {
+                editorRequest = null;
+                setEditorReadBusy(false);
+            }
         }
     }
 
@@ -317,6 +352,7 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
 
     async function saveEvent(event) {
         event.preventDefault();
+        if (!state.editorOpen || !editorReady || editorWriting) return;
         hideFeedback(formFeedback);
         const payload = formPayload();
         if (!payload.title || !payload.starts_at || !payload.timezone) {
@@ -352,6 +388,7 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
     }
 
     async function deleteEvent() {
+        if (!state.editorOpen || !editorReady || editorWriting) return;
         const uid = fields.uid.value.trim();
         if (!uid || !window.confirm('Удалить это событие и будущие напоминания?')) return;
         setFormBusy(true);
@@ -394,7 +431,11 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
     }
 
     function closeEditor() {
+        editorTouched = true;
+        cancelEditorRead();
+        editorReady = false;
         state.editorOpen = false;
+        if (!editorWriting) setEditorReadBusy(false);
         window.wspace.modalMotion.close(refs.editor, () => {
             refs.editor.hidden = true;
             if (!document.querySelector('.calendar-editor:not([hidden])')) document.documentElement.classList.remove('calendar-editor-open');
@@ -402,9 +443,23 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
         });
     }
 
-    function setFormBusy(busy) {
+    function setEditorReadBusy(busy) {
         form.classList.toggle('is-saving', busy);
+        if (busy) form.setAttribute('aria-busy', 'true');
+        else form.removeAttribute('aria-busy');
+        saveButton.disabled = !editorReady;
+        deleteButton.disabled = !editorReady;
+    }
+
+    function setFormBusy(busy) {
+        editorWriting = busy;
         form.querySelectorAll('button,input,select,textarea').forEach((control) => { control.disabled = busy; });
+        if (busy) {
+            form.classList.add('is-saving');
+            form.setAttribute('aria-busy', 'true');
+        } else {
+            setEditorReadBusy(false);
+        }
     }
 
     function setLoading(loading) {
