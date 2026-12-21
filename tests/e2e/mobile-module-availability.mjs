@@ -18,6 +18,8 @@ const control = (step, input) => execFileSync('php', ['tests/support/mobile_modu
 });
 const rows = [];
 const failures = [];
+const notesRoute = [];
+let reportNotesRoute;
 let current = {step: 'initial', phase: 'fixture-setup'};
 let browser;
 let original;
@@ -54,6 +56,22 @@ try {
     const sidebar = page.locator('#workspaceSidebar');
     const toggle = page.locator('.navbar__menu-button[data-sidebar-toggle]');
     const link = key => sidebar.locator(`[data-nav-key="${key}"]`);
+    const notesHref = await link('notes').getAttribute('href');
+    assert.ok(notesHref, 'На исходной странице нет ссылки Заметок');
+    const notesUrl = new URL(notesHref, page.url());
+    assert.equal(notesUrl.origin, origin);
+    assert.equal(notesUrl.pathname.replace(/\/$/, ''), basePath + '/notes');
+    // Одинаковая авторизованная ссылка до и после смены лицензии. Проверка
+    // отдельно от переходов меню: 404 или redirect не маскирует результат.
+    reportNotesRoute = async stage => {
+        let status = null;
+        try {
+            const response = await context.request.get(notesUrl.href, {maxRedirects: 0, timeout: 5000});
+            status = response.status();
+            await response.dispose();
+        } catch { /* Нет HTTP-ответа; в отчёте остаётся null. */ }
+        notesRoute.push({route: 'notes', stage, status});
+    };
     const status = () => page.evaluate(() => ['boards', 'auto'].map(key =>
         !!document.querySelector(`#workspaceSidebar [data-nav-key="${key}"]`)));
     const workerUrl = base + '/service-worker.js';
@@ -146,24 +164,35 @@ try {
     phase('initial-menu');
     await assertLiveMenu('исходное состояние', both);
 
+    await reportNotesRoute('before-revoke');
+
     const steps = [
         ['license-revoke', none], ['license-restore', both],
         ['modules-disable', none], ['modules-enable', both],
         ['acl-revoke', none], ['acl-restore', both],
     ];
     let previous = both;
-    for (const [index, [step, expected]] of steps.entries()) {
+    for (const [step, expected] of steps) {
         // При повторном запросе в той же сессии проверяем действительно новое решение.
         current = {step, phase: 'fixture-transition', expected};
         if (step === 'license-revoke') limitedLicense = true;
         console.log('S08_MODULE_STAGE ' + step);
         const observed = control(step);
         if (step.startsWith('acl-')) console.log('S08_MODULE_ACL ' + observed);
-        if (step === 'license-restore') limitedLicense = false;
+        if (step === 'license-revoke') await reportNotesRoute('after-revoke');
+        if (step === 'license-restore') {
+            limitedLicense = false;
+            await reportNotesRoute('after-restore');
+        }
         phase('before-navigation');
         current.liveMenu = await status();
         assert.deepEqual(current.liveMenu, previous, step + ': исходный DOM до следующего запроса');
-        const url = await navigate(index % 2 ? 'tasks' : 'notes', step);
+        // Следующий документ должен быть доступен при любом из шести
+        // изменений лицензии, состояния модулей или grants в этой проверке.
+        const home = new URL(await link('home').getAttribute('href'), page.url());
+        const currentPath = new URL(page.url()).pathname.replace(/\/$/, '');
+        const key = currentPath === home.pathname.replace(/\/$/, '') ? 'profile' : 'home';
+        const url = await navigate(key, step);
         phase('fresh-server');
         await freshServerMenu(url, step, expected);
         phase('mobile-menu');
@@ -181,15 +210,18 @@ try {
 } catch (error) {
     failure(error);
 } finally {
-    phase('browser-close');
+    phase('license-cleanup');
     try {
-        await browser?.close();
+        if (limitedLicense) {
+            control('license-restore');
+            await reportNotesRoute?.('after-cleanup-restore');
+        }
     } catch (error) {
         failure(error);
     }
-    phase('license-cleanup');
+    phase('browser-close');
     try {
-        if (limitedLicense) control('license-restore');
+        await browser?.close();
     } catch (error) {
         failure(error);
     }
@@ -203,7 +235,7 @@ try {
 const report = {status: failures.length ? 'failed' : 'ok',
     profile: 'Chromium 390×844, touch', browser: browser?.version() ?? null,
     dbprefix: process.env.DBPREFIX ?? '', pwa: 'реальный Service Worker, не нативная установка',
-    rows, failures};
+    rows, notesRoute, failures};
 if (process.env.E2E_S08_MODULE_RESULT) {
     try {
         await writeFile(process.env.E2E_S08_MODULE_RESULT, JSON.stringify(report, null, 2) + '\n');
