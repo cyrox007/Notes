@@ -179,6 +179,11 @@ try {
         console.log('S08_MODULE_STAGE ' + step);
         const observed = control(step);
         if (step.startsWith('acl-')) console.log('S08_MODULE_ACL ' + observed);
+        if (step.startsWith('license-')) {
+            current.license = JSON.parse(observed);
+            assert.deepEqual(current.license, {licenseValid: true, notes: true, tasks: true,
+                boards: expected[0], auto: expected[1]});
+        }
         if (step === 'license-revoke') await reportNotesRoute('after-revoke');
         if (step === 'license-restore') {
             limitedLicense = false;
@@ -207,6 +212,9 @@ try {
             boards: expected[0], auto: expected[1]});
         previous = expected;
     }
+    phase('unchanged-notes-route');
+    assert.deepEqual(notesRoute.map(item => item.status), [200, 200, 200],
+        'Смена разрешений Досок и Авто не должна скрывать Заметки');
 } catch (error) {
     failure(error);
 } finally {
