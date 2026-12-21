@@ -50,7 +50,10 @@ try {
     const assertLiveMenu = async (label, expected) => {
         await page.waitForFunction(wanted => ['boards', 'auto'].every((key, index) =>
             !!document.querySelector(`#workspaceSidebar [data-nav-key="${key}"]`) === wanted[index]),
-        expected, {timeout: 10000});
+        expected, {timeout: 10000}).catch(async error => {
+            throw new Error(label + ': мобильное меню ожидает ' + JSON.stringify(expected)
+                + ', показывает ' + JSON.stringify(await status()), {cause: error});
+        });
         await openSidebar();
         for (const [i, key] of ['boards', 'auto'].entries()) {
             assert.equal(await link(key).count(), expected[i] ? 1 : 0, label + ': ' + key);
@@ -75,6 +78,7 @@ try {
         assert.match(response.headers()['cache-control'] ?? '', /\bno-store\b/i, label);
         const html = await response.text();
         const actual = ['boards', 'auto'].map(key => html.includes(`data-nav-key="${key}"`));
+        console.log('S08_MODULE_SERVER ' + JSON.stringify({step: label, expected, actual}));
         assert.deepEqual(actual, expected, label + ': меню свежего серверного ответа');
     };
     const navigate = async (key, label) => {
@@ -106,8 +110,8 @@ try {
         if (step === 'license-restore') limitedLicense = false;
         assert.deepEqual(await status(), previous, step + ': исходный DOM до следующего запроса');
         const url = await navigate(index % 2 ? 'tasks' : 'notes', step);
-        await assertLiveMenu(step, expected);
         await freshServerMenu(url, step, expected);
+        await assertLiveMenu(step, expected);
         // Новый документ в том же контролируемом PWA-контексте не должен
         // получить ни старый приватный HTML, ни устаревшие пункты меню.
         await page.reload({waitUntil: 'domcontentloaded'});

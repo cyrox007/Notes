@@ -12,7 +12,7 @@ use App\Services\LicenseVerifier;
  * полностью включённой во время браузерных и HTTP-тестов с изменением данных.
  * Закрытый ключ production не читается, не копируется и никуда не передаётся.
  */
-function workspaceEnsureCiLicense(): void
+function workspaceEnsureCiLicense(bool $replace = false): void
 {
     static $done = false;
     if ($done) {
@@ -25,6 +25,11 @@ function workspaceEnsureCiLicense(): void
 
     $root = dirname(__DIR__, 2);
     $env = workspaceCiLicenseEnvironment($root);
+    if ($replace && (PHP_SAPI !== 'cli' || getenv('CI') !== 'true'
+        || $env['DBHOST'] !== '127.0.0.1' || $env['DBNAME'] !== 'ajax_browser_lifecycle'
+        || $env['DBPORT'] !== '3306' || !in_array((string) getenv('DBPREFIX'), ['', 'test_'], true))) {
+        throw new RuntimeException('Обновление фикстуры лицензии разрешено только на одноразовой базе CI');
+    }
     if ($env['DBNAME'] === '') {
         return;
     }
@@ -88,7 +93,8 @@ function workspaceEnsureCiLicense(): void
         $existingToken = trim((string) ($existing->fetchColumn() ?: ''));
 
         if (
-            isset($keys[$keyId])
+            !$replace
+            && isset($keys[$keyId])
             && is_string($keys[$keyId])
             && str_starts_with($existingToken, LicenseVerifier::TOKEN_PREFIX . '.' . $keyId . '.')
         ) {
@@ -102,6 +108,13 @@ function workspaceEnsureCiLicense(): void
             $publicKey = sodium_crypto_sign_publickey($keypair);
             $publicEncoded = LicenseVerifier::base64UrlEncode($publicKey);
             $installationId = workspaceCiLicenseUuid();
+            if ($replace) {
+                $existing->execute([':key' => 'installation_id']);
+                $previousId = (string) $existing->fetchColumn();
+                if (preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/Di', $previousId) === 1) {
+                    $installationId = $previousId;
+                }
+            }
 
             $payload = [
                 'v' => LicenseVerifier::PAYLOAD_VERSION,

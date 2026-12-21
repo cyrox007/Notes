@@ -57,12 +57,20 @@ $setGrants = static function (bool $grant) use ($pdo, $roleId): void {
     }
     $pdo->commit();
 };
-$refreshLicense = static function (bool $enabled) use ($pdo): void {
+$refreshLicense = static function (bool $enabled) use ($pdo, $root): void {
     // Не подменяем решение в приложении: имеющийся CI-генератор выпускает
     // настоящую проверяемую подпись другого набора возможностей.
     putenv('E2E_ENABLE_WORKSPACE_SEARCH=' . (int) $enabled);
-    $pdo->exec("UPDATE system_settings SET setting_value='' WHERE setting_key='workspace_license_token'");
-    workspaceEnsureCiLicense();
+    workspaceEnsureCiLicense(true);
+    $license = $pdo->query("SELECT setting_key, setting_value FROM system_settings
+        WHERE setting_key IN ('workspace_license_token','installation_id')")->fetchAll(PDO::FETCH_KEY_PAIR);
+    $verifier = new \App\Services\LicenseVerifier(require $root . '/config/license_trusted_keys.php');
+    $result = $verifier->verify($license['workspace_license_token'], $license['installation_id']);
+    foreach (['workspace.boards', 'workspace.auto'] as $feature) {
+        if (empty($result['valid']) || in_array($feature, $result['payload']['features'] ?? [], true) !== $enabled) {
+            throw new RuntimeException('Не применился ожидаемый набор возможностей тестовой лицензии');
+        }
+    }
 };
 
 if ($command === 'setup') {
