@@ -170,6 +170,64 @@ async function verifyDayReadRecovery(page) {
   await waitForCalendarIdle(page);
 }
 
+async function verifyLatestDayReadMobile(storageState) {
+  const context = await browser.newContext({
+    storageState, locale: 'ru-RU', timezoneId: 'Europe/Stockholm',
+    viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true,
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false, latency: 180, downloadThroughput: 40000, uploadThroughput: 12000,
+  });
+  instrument(page);
+  try {
+    await openCalendar(page);
+    const day = page.locator('[data-calendar-view="day"]');
+    const next = page.locator('[data-calendar-next]');
+    const loading = page.locator('[data-calendar-loading]');
+    await day.press('Enter');
+    await waitForCalendarIdle(page);
+    const endpoint = url => url.origin === origin && url.pathname === basePath + '/api/calendar/events'
+      && url.searchParams.has('from') && url.searchParams.has('to');
+    let release, first;
+    const held = new Promise(resolve => { release = resolve; });
+    const pauseFirst = async route => {
+      first = route.request();
+      await held;
+      await route.continue().catch(() => {});
+    };
+    await page.route(endpoint, pauseFirst, {times: 1});
+    try {
+      await next.press('Enter');
+      await loading.waitFor({state: 'visible'});
+      const deadline = Date.now() + 10000;
+      while (!first && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.ok(first, 'Первый запрос периода не дошёл до сетевой фикстуры');
+      const started = Date.now();
+      const [aborted, latest] = await Promise.all([
+        page.waitForEvent('requestfailed', {predicate: request => request === first, timeout: 10000}),
+        page.waitForResponse(response => endpoint(new URL(response.url()))
+          && response.url() !== first.url(), {timeout: 10000}),
+        next.press('Enter'),
+      ]);
+      assert.match(aborted.failure()?.errorText || '', /ABORTED/i);
+      assert.equal(latest.status(), 200);
+      assert.match(latest.headers()['cache-control'] || '', /no-store/i);
+      await waitForCalendarIdle(page);
+      await page.locator('[data-calendar-feedback]').waitFor({state: 'hidden'});
+      stage(`390px/180ms: устаревший запрос отменён, актуальный 200, ${Date.now() - started} мс`);
+    } finally {
+      release();
+      await page.unroute(endpoint, pauseFirst);
+    }
+    await verifyDayReadRecovery(page);
+  } finally {
+    await context.close();
+  }
+}
+
 async function waitForEditorEvent(page, editor, uid, expectedTitle = '') {
   await editor.waitFor({ state: 'visible', timeout: 10000 });
   await page.waitForFunction(
@@ -270,6 +328,7 @@ try {
 
   stage('локализованная ошибка чтения дня и клавиатурный повтор без перезагрузки');
   await verifyDayReadRecovery(alicePage);
+  await verifyLatestDayReadMobile(await aliceContext.storageState());
 
   stage('переключение месяц/неделя/день');
   for (const view of ['week', 'day', 'month']) {

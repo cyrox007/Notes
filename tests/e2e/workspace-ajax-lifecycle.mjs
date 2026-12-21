@@ -2707,6 +2707,67 @@ try {
     const fileId = await fileItem.getAttribute('data-id');
     assert.ok(fileId, 'У загруженного файла отсутствует идентификатор');
     const fileUrl = base + '/files/get/' + encodeURIComponent(fileId) + '/';
+    async function verifyMobileFilePreview(fileId, fileContent) {
+        const mobile = await browser.newContext({
+            storageState: await context.storageState(),
+            viewport: {width:390,height:844}, isMobile:true, hasTouch:true, reducedMotion:'reduce',
+        });
+        const mobilePage = await mobile.newPage();
+        const cdp = await mobile.newCDPSession(mobilePage);
+        await cdp.send('Network.enable');
+        await cdp.send('Network.emulateNetworkConditions', {
+            offline:false, latency:180, downloadThroughput:40000, uploadThroughput:12000,
+        });
+        mobilePage.on('pageerror', error => errors.push(error.message));
+        const endpoint = base + '/files/get/' + encodeURIComponent(fileId) + '/';
+        const item = mobilePage.locator('.file-manager__item[data-id="' + fileId + '"]');
+        const preview = mobilePage.locator('#text-preview-modal');
+        const content = mobilePage.locator('#text-preview-content');
+        let release, first;
+        const held = new Promise(resolve => { release = resolve; });
+        const pauseFirst = async route => {
+            first = route.request();
+            await held;
+            await route.continue().catch(() => {});
+        };
+        try {
+            const pageResponse = await mobilePage.goto(base + '/files/');
+            assert.equal(pageResponse.status(), 200);
+            await mobilePage.route(endpoint, pauseFirst, {times: 1});
+            await item.tap();
+            await preview.waitFor();
+            assert.equal(await content.innerText(), 'Загрузка…');
+            const deadline = Date.now() + 10000;
+            while (!first && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+            assert.ok(first, 'Запрос предпросмотра не дошёл до сетевой фикстуры');
+            const [aborted] = await Promise.all([
+                mobilePage.waitForEvent('requestfailed', {predicate: request => request === first, timeout:10000}),
+                preview.getByRole('button', {name:'Закрыть'}).tap(),
+            ]);
+            assert.match(aborted.failure()?.errorText || '', /ABORTED/i);
+            release();
+            await preview.waitFor({state:'hidden'});
+            await mobilePage.route(endpoint, route => route.abort('connectionreset'), {times: 1});
+            await item.tap();
+            await mobilePage.waitForFunction(() => document.getElementById('text-preview-content').textContent
+                === 'Не удалось загрузить содержимое файла.');
+            await preview.getByRole('button', {name:'Закрыть'}).tap();
+            await preview.waitFor({state:'hidden'});
+            const started = Date.now();
+            const [response] = await Promise.all([
+                mobilePage.waitForResponse(itemResponse => itemResponse.url() === endpoint && itemResponse.status() === 200),
+                item.tap(),
+            ]);
+            assert.match(response.headers()['cache-control'] || '', /no-store/i);
+            await mobilePage.waitForFunction(expected => document.getElementById('text-preview-content').textContent
+                === expected, fileContent);
+            console.log(`Files 390px/180ms: закрытие отменяет чтение, повтор после обрыва 200, ${Date.now() - started} мс`);
+        } finally {
+            release();
+            await mobile.close();
+        }
+    }
+    if (process.env.E2E_S08_MOBILE_FILE_PREVIEW === '1') await verifyMobileFilePreview(fileId, fileContent);
     const fileUid = await fileItem.getAttribute('data-uid');
     assert.ok(fileUid, 'У загруженного файла отсутствует UID');
     const renameInput = page.locator('#rename-input');

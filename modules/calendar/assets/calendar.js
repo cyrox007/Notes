@@ -38,6 +38,7 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
         editorOpen: false
     };
     if (!['month', 'week', 'day'].includes(state.view)) state.view = 'month';
+    let rangeRequest = null;
 
     init();
 
@@ -58,7 +59,8 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
         pageScope.listen(document, 'keydown', (event) => {
             if (event.key === 'Escape' && state.editorOpen) closeEditor();
         });
-        void refresh().then(openLinkedEvent);
+        pageScope.onDispose(() => rangeRequest?.abort());
+        void refresh().then(() => !pageScope.disposed && openLinkedEvent());
     }
 
     function setView(view) {
@@ -79,6 +81,8 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
     }
 
     async function refresh() {
+        rangeRequest?.abort();
+        const request = rangeRequest = new AbortController();
         const range = visibleRange();
         state.range = range;
         refs.period.textContent = periodTitle(range);
@@ -88,14 +92,19 @@ window.wspace.page.register('modules/calendar/assets/calendar.js', (pageScope) =
             const url = new URL(apiRoot(), window.location.origin);
             url.searchParams.set('from', range.start.toISOString());
             url.searchParams.set('to', range.end.toISOString());
-            const payload = await requestJson(url.href);
+            const payload = await requestJson(url.href, { signal: request.signal });
+            if (request !== rangeRequest || request.signal.aborted) return;
             state.events = Array.isArray(payload.events) ? payload.events : [];
             render();
         } catch {
+            if (request !== rangeRequest || request.signal.aborted) return;
             showFeedback(refs.feedback, 'Не удалось загрузить календарь.');
             refs.surface.replaceChildren(emptyState('Не удалось открыть расписание.'));
         } finally {
-            setLoading(false);
+            if (request === rangeRequest) {
+                rangeRequest = null;
+                if (!pageScope.disposed) setLoading(false);
+            }
         }
     }
 
