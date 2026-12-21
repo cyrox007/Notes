@@ -782,12 +782,12 @@ jobs:
         run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
 
       - name: Сохранить доказательства обновления мобильного меню и PWA
-        if: ${{ !cancelled() && steps.s08_mobile_menu.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.s08_mobile_menu.outcome == 'success' || steps.s08_mobile_menu.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
           path: ${{ runner.temp }}/s08-menu-evidence.json
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Logs on failure
         if: failure()
