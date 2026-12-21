@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { writeFile } from 'node:fs/promises';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const origin = process.env.E2E_ORIGIN || 'http://127.0.0.1:18093';
+const basePath = process.env.E2E_BASE_PATH ?? '/workspace';
+assert.equal(process.env.CI, 'true', 'Только одноразовый стенд CI');
+assert.equal(origin, 'http://127.0.0.1:18093');
+assert.equal(basePath, '/workspace');
+assert.ok(['', 'test_'].includes(process.env.DBPREFIX ?? ''));
+assert.ok(process.env.E2E_PASSWORD, 'Нет пароля одноразовой учётной записи');
+const base = origin + basePath;
+const user = 's08-menu-ci';
+const control = (step, input) => execFileSync('php', ['tests/support/mobile_module_availability_fixture.php', step], {
+    input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+});
+const original = control('setup');
+const rows = [];
+let browser;
+let limitedLicense = false;
+try {
+    browser = await chromium.launch({headless: true});
+    const context = await browser.newContext({
+        hasTouch: true, isMobile: true, viewport: {width: 390, height: 844}, deviceScaleFactor: 2,
+    });
+    const page = await context.newPage();
+    await page.goto(base + '/auth/login/');
+    await page.locator('#login').fill(user);
+    await page.locator('#password').fill(process.env.E2E_PASSWORD);
+    await Promise.all([
+        page.waitForURL(url => !url.pathname.includes('/auth/login')),
+        page.getByRole('button', {name: 'Войти', exact: true}).click(),
+    ]);
+
+    const sidebar = page.locator('#workspaceSidebar');
+    const toggle = page.locator('.navbar__menu-button[data-sidebar-toggle]');
+    const link = key => sidebar.locator(`[data-nav-key="${key}"]`);
+    const status = () => page.evaluate(() => ['boards', 'auto'].map(key =>
+        !!document.querySelector(`#workspaceSidebar [data-nav-key="${key}"]`)));
+    const workerUrl = base + '/service-worker.js';
+    const waitForWorker = () => page.waitForFunction(
+        url => navigator.serviceWorker.controller?.scriptURL === url, workerUrl, {timeout: 20000});
+    const openSidebar = async () => {
+        await toggle.waitFor({state: 'visible'});
+        if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+        await page.waitForFunction(() => document.getElementById('workspaceSidebar')?.classList.contains('sidebar--open'));
+    };
+    const assertLiveMenu = async (label, expected) => {
+        await page.waitForFunction(wanted => ['boards', 'auto'].every((key, index) =>
+            !!document.querySelector(`#workspaceSidebar [data-nav-key="${key}"]`) === wanted[index]),
+        expected, {timeout: 10000});
+        await openSidebar();
+        for (const [i, key] of ['boards', 'auto'].entries()) {
+            assert.equal(await link(key).count(), expected[i] ? 1 : 0, label + ': ' + key);
+            if (expected[i]) {
+                await link(key).waitFor({state: 'visible'});
+                assert.equal(new URL(await link(key).getAttribute('href'), page.url()).pathname.replace(/\/$/, ''),
+                    basePath + '/' + key, label + ': маршрут ' + key);
+            }
+        }
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => !document.getElementById('workspaceSidebar')?.classList.contains('sidebar--open'));
+        await waitForWorker();
+        const sw = await page.evaluate(async () => ({
+            active: navigator.serviceWorker.controller?.state === 'activated',
+            cacheCount: (await caches.keys()).length,
+        }));
+        assert.deepEqual(sw, {active: true, cacheCount: 0}, label + ': не должно быть кеша приватного меню');
+    };
+    const freshServerMenu = async (url, label, expected) => {
+        const response = await context.request.get(url);
+        assert.equal(response.status(), 200, label);
+        assert.match(response.headers()['cache-control'] ?? '', /\bno-store\b/i, label);
+        const html = await response.text();
+        const actual = ['boards', 'auto'].map(key => html.includes(`data-nav-key="${key}"`));
+        assert.deepEqual(actual, expected, label + ': меню свежего серверного ответа');
+    };
+    const navigate = async (key, label) => {
+        await openSidebar();
+        const href = await link(key).getAttribute('href');
+        const url = new URL(href, page.url());
+        const response = page.waitForResponse(item =>
+            ['xhr', 'fetch'].includes(item.request().resourceType())
+            && new URL(item.url()).pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, '')
+            && item.status() === 200, {timeout: 15000});
+        await Promise.all([response, link(key).click()]);
+        await page.waitForURL(value => value.pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, ''));
+        return url.href;
+    };
+    const both = [true, true];
+    const none = [false, false];
+    await assertLiveMenu('исходное состояние', both);
+
+    const steps = [
+        ['license-revoke', none], ['license-restore', both],
+        ['modules-disable', none], ['modules-enable', both],
+        ['acl-revoke', none], ['acl-restore', both],
+    ];
+    let previous = both;
+    for (const [index, [step, expected]] of steps.entries()) {
+        // При повторном запросе в той же сессии проверяем действительно новое решение.
+        if (step === 'license-revoke') limitedLicense = true;
+        control(step);
+        if (step === 'license-restore') limitedLicense = false;
+        assert.deepEqual(await status(), previous, step + ': исходный DOM до следующего запроса');
+        const url = await navigate(index % 2 ? 'tasks' : 'notes', step);
+        await assertLiveMenu(step, expected);
+        await freshServerMenu(url, step, expected);
+        // Новый документ в том же контролируемом PWA-контексте не должен
+        // получить ни старый приватный HTML, ни устаревшие пункты меню.
+        await page.reload({waitUntil: 'domcontentloaded'});
+        await assertLiveMenu(step + '/PWA reload', expected);
+        rows.push({step, mobileAjax: true, freshServer: true, workerControlledReload: true,
+            boards: expected[0], auto: expected[1]});
+        previous = expected;
+    }
+    const report = {profile: 'Chromium 390×844, touch', browser: browser.version(),
+        dbprefix: process.env.DBPREFIX ?? '', pwa: 'реальный Service Worker, не нативная установка', rows};
+    if (process.env.E2E_S08_MODULE_RESULT) {
+        await writeFile(process.env.E2E_S08_MODULE_RESULT, JSON.stringify(report, null, 2) + '\n');
+    }
+    console.log('S08_MODULE_MENU ' + JSON.stringify(report));
+} finally {
+    try {
+        await browser?.close();
+    } finally {
+        try {
+            if (limitedLicense) control('license-restore');
+        } finally {
+            control('cleanup', original);
+        }
+    }
+}

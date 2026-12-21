@@ -155,6 +155,11 @@ jobs:
           node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
           printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
 
+      - name: Проверить обезличенную HTTP-диагностику Календаря и Файлов в Chromium
+        if: matrix.prefix == 'test_'
+        shell: bash
+        run: NODE_PATH="$RUNNER_TEMP/workspace-browser-tools/node_modules" node tests/e2e/ajax-navigation.mjs
+
       - name: Установить Opera и Яндекс Браузер из подписанных репозиториев
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
@@ -384,6 +389,18 @@ jobs:
             cat /tmp/workspace-ajax-browser-http.log >&2
             exit 1
           fi
+
+      - name: Проверить обновление мобильного меню и PWA при изменении доступа
+        if: env.E2E_BACKUP_FOCUSED != '1'
+        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
+
+      - name: Сохранить доказательства обновления мобильного меню и PWA
+        if: success() && env.E2E_BACKUP_FOCUSED != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
+          path: ${{ runner.temp }}/s08-menu-evidence.json
+          if-no-files-found: error
 
       - name: Сквозной HTTP-поиск по семи поставщикам
         if: env.E2E_BACKUP_FOCUSED != '1'

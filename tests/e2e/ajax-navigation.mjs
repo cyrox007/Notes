@@ -205,7 +205,12 @@ try {
     await diagnosticPage.route(failedUrl, failed);
     await diagnosticPage.evaluate(endpoint => fetch(endpoint + '&offline=1').catch(() => undefined), endpoint);
     await diagnosticPage.unroute(failedUrl, failed);
+    const recoveryLog = diagnosticPage.waitForEvent('console', {
+        predicate: message => message.text().startsWith('[Notes mobile HTTP] ')
+            && message.text().includes('"module":"calendar"') && message.text().includes('"recovered":true'),
+    });
     await diagnosticPage.evaluate(endpoint => fetch(endpoint), endpoint);
+    await recoveryLog;
 
     assert.deepEqual(trace.map(entry => [entry.module, entry.outcome, entry.status, entry.recovered]), [
         ['calendar', 'http_error', 503, false],

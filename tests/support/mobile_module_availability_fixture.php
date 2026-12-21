@@ -1,0 +1,123 @@
+<?php
+
+declare(strict_types=1);
+
+// Команды предназначены исключительно для одноразовой базы штатной матрицы.
+if (PHP_SAPI !== 'cli' || getenv('CI') !== 'true') {
+    exit(2);
+}
+$root = dirname(__DIR__, 2);
+require_once $root . '/tests/support/ci_license_fixture.php';
+require_once $root . '/core/PrefixPDO.php';
+$config = workspaceCiLicenseEnvironment($root);
+if ($config['DBHOST'] !== '127.0.0.1' || $config['DBNAME'] !== 'ajax_browser_lifecycle'
+    || $config['DBPORT'] !== '3306' || !in_array((string) getenv('DBPREFIX'), ['', 'test_'], true)) {
+    throw new RuntimeException('Проверка меню допускается только на одноразовой базе CI');
+}
+$pdo = new \Core\PrefixPDO(
+    'mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4',
+    $config['DBUSER'],
+    $config['DBPASS'],
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION],
+);
+$command = $argv[1] ?? '';
+$user = 's08-menu-ci';
+$role = 's08_menu_ci';
+$roleId = static fn (): int => (int) $pdo->query("SELECT id FROM roles WHERE code='s08_menu_ci'")->fetchColumn();
+$modules = ['boards', 'auto'];
+$states = static fn (): array => $pdo->query(
+    "SELECT module_id, configured_state FROM module_lifecycle WHERE module_id IN ('boards','auto')"
+)->fetchAll(PDO::FETCH_KEY_PAIR);
+$activate = static function (array $states) use ($pdo): void {
+    $stmt = $pdo->prepare('UPDATE module_lifecycle SET configured_state=? WHERE module_id=?');
+    foreach ($states as $module => $state) {
+        $stmt->execute([$state, $module]);
+    }
+};
+$setGrants = static function (bool $grant) use ($pdo, $roleId): void {
+    $id = $roleId();
+    if ($id < 1) {
+        throw new RuntimeException('Нет изолированной роли проверки меню');
+    }
+    $pdo->beginTransaction();
+    $pdo->prepare(
+        "DELETE FROM role_permissions WHERE role_id=? AND permission_id IN (
+            SELECT id FROM permissions WHERE code IN ('boards.use','auto.use')
+        )"
+    )->execute([$id]);
+    if ($grant) {
+        $add = $pdo->prepare(
+            "INSERT INTO role_permissions(role_id,permission_id)
+             SELECT ?, id FROM permissions WHERE code IN ('boards.use','auto.use')"
+        );
+        $add->execute([$id]);
+        if ($add->rowCount() !== 2) {
+            throw new RuntimeException('Нет обеих штатных регистраций разрешений');
+        }
+    }
+    $pdo->commit();
+};
+$refreshLicense = static function (bool $enabled) use ($pdo): void {
+    // Не подменяем решение в приложении: имеющийся CI-генератор выпускает
+    // настоящую проверяемую подпись другого набора возможностей.
+    putenv('E2E_ENABLE_WORKSPACE_SEARCH=' . (int) $enabled);
+    $pdo->exec("UPDATE system_settings SET setting_value='' WHERE setting_key='workspace_license_token'");
+    workspaceEnsureCiLicense();
+};
+
+if ($command === 'setup') {
+    $original = $states();
+    if (count($original) !== 2 || $roleId() > 0) {
+        throw new RuntimeException('Не готова изолированная конфигурация Досок и Авто');
+    }
+    $pdo->beginTransaction();
+    $pdo->prepare("INSERT INTO roles(code,name,is_system) VALUES (?, 'Проверка меню С08', 0)")->execute([$role]);
+    $id = (int) $pdo->lastInsertId();
+    $seed = $pdo->prepare(
+        "INSERT INTO users(uid,username,email,password_hash,firstname,lastname,role,is_active,created_at,updated_at)
+         SELECT ?, ?, ?, password_hash, 'Тест', 'С08', 888, 1, NOW(), NOW()
+         FROM users WHERE username='admin-lifecycle-user'"
+    );
+    $seed->execute([workspaceCiLicenseUuid(), $user, $user . '@example.test']);
+    if ($seed->rowCount() !== 1) {
+        throw new RuntimeException('Нет тестовой учётной записи');
+    }
+    $userId = (int) $pdo->lastInsertId();
+    $pdo->prepare('INSERT INTO user_roles(user_id,role_id) VALUES (?,?)')->execute([$userId, $id]);
+    $grant = $pdo->prepare(
+        "INSERT INTO role_permissions(role_id,permission_id)
+         SELECT ?, id FROM permissions WHERE code IN ('notes.use','tasks.use','boards.use','auto.use')"
+    );
+    $grant->execute([$id]);
+    if ($grant->rowCount() !== 4) {
+        throw new RuntimeException('В стенде не зарегистрированы четыре штатных разрешения');
+    }
+    $activate(array_fill_keys($modules, 'enabled'));
+    $pdo->commit();
+    echo json_encode($original, JSON_THROW_ON_ERROR);
+    exit;
+}
+
+match ($command) {
+    'license-revoke' => $refreshLicense(false),
+    'license-restore' => $refreshLicense(true),
+    'modules-disable' => $activate(array_fill_keys($modules, 'disabled')),
+    'modules-enable' => $activate(array_fill_keys($modules, 'enabled')),
+    'acl-revoke' => $setGrants(false),
+    'acl-restore' => $setGrants(true),
+    'cleanup' => (static function () use ($pdo, $user, $role, $roleId, $modules, $activate): void {
+        $original = json_decode((string) stream_get_contents(STDIN), true, 8, JSON_THROW_ON_ERROR);
+        if (!is_array($original) || array_diff(array_keys($original), $modules)
+            || count($original) !== 2 || array_diff($original, ['enabled', 'disabled'])) {
+            throw new RuntimeException('Некорректный снимок состояния тестовых модулей');
+        }
+        $pdo->beginTransaction();
+        $activate($original);
+        $pdo->prepare("DELETE FROM user_roles WHERE role_id=?")->execute([$roleId()]);
+        $pdo->prepare("DELETE FROM role_permissions WHERE role_id=?")->execute([$roleId()]);
+        $pdo->prepare("DELETE FROM users WHERE username=?")->execute([$user]);
+        $pdo->prepare("DELETE FROM roles WHERE code=?")->execute([$role]);
+        $pdo->commit();
+    })(),
+    default => throw new RuntimeException('Неизвестный шаг проверки меню'),
+};
