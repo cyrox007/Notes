@@ -185,6 +185,10 @@ try {
     await diagnosticPage.addInitScript(() => sessionStorage.setItem('notes.mobileHttpDiagnostics', '1'));
     await diagnosticPage.goto(origin + '/home/');
     const endpoint = '/api/calendar/events?private=event-title-not-for-diagnostics';
+    const filesTimeoutLog = diagnosticPage.waitForEvent('console', {
+        predicate: message => message.text().startsWith('[Notes mobile HTTP] ')
+            && message.text().includes('"module":"files"') && message.text().includes('"outcome":"timeout"'),
+    });
     await diagnosticPage.evaluate(async endpoint => {
         await fetch(endpoint + '&mode=server');
         const controller = new AbortController();
@@ -198,8 +202,10 @@ try {
             xhr.addEventListener('loadend', resolve, { once: true });
             xhr.send();
         });
-        await fetch('/files/quota');
     }, endpoint);
+    // В браузере await в пользовательском loadend может возобновиться до обработчика диагностики.
+    await filesTimeoutLog;
+    await diagnosticPage.evaluate(() => fetch('/files/quota'));
     const failed = route => route.abort('failed');
     const failedUrl = url => url.searchParams.has('offline');
     await diagnosticPage.route(failedUrl, failed);
