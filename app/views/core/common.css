@@ -37,10 +37,10 @@ body:has(.wp-journal) .sidebar-backdrop:not(.is-visible){display:none}
 
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
 
-body.workspace-viewport{height:100dvh;overflow:hidden}
-body.workspace-viewport .wrapper{height:100dvh;min-height:0}
-body.workspace-viewport .wrapper__content{height:100dvh;min-height:0;display:flex;flex-direction:column;overflow:hidden}
-body.workspace-viewport .navbar{flex:0 0 var(--ui-header)}
-body.workspace-viewport .license-readonly-banner{flex:0 0 auto}
-body.workspace-viewport .content-wrapper{min-height:0;flex:1;display:flex;flex-direction:column;overflow:hidden}
-body.workspace-viewport .main-footer{display:none}
+body:is(.workspace-viewport,:has([data-workspace-viewport])){height:100dvh;overflow:hidden}
+body:is(.workspace-viewport,:has([data-workspace-viewport])) .wrapper{height:100dvh;min-height:0}
+body:is(.workspace-viewport,:has([data-workspace-viewport])) .wrapper__content{height:100dvh;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+body:is(.workspace-viewport,:has([data-workspace-viewport])) .navbar{flex:0 0 var(--ui-header)}
+body:is(.workspace-viewport,:has([data-workspace-viewport])) .license-readonly-banner{flex:0 0 auto}
+body:is(.workspace-viewport,:has([data-workspace-viewport])) .content-wrapper{min-height:0;flex:1;display:flex;flex-direction:column;overflow:hidden}
+body:is(.workspace-viewport,:has([data-workspace-viewport])) .main-footer{display:none}

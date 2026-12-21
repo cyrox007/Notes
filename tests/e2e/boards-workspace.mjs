@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const template = execFileSync(process.env.E2E_PHP || 'php', [join(root,'tests/e2e/fixtures/boards-workspace.php')]);
+const css = [
+    '/assets/css/workspace.css',
+    '/app/views/core/common.css',
+    '/app/views/footer.css',
+    '/modules/boards/assets/viewport.css',
+];
+const assets = new Map(await Promise.all(css.map(async path => [
+    path, await readFile(join(root,path === '/app/views/footer.css' ? 'app/views/^shared/footer/style.css' : path.slice(1))),
+])));
+const program = await readFile(join(root,'modules/boards/assets/boards.js'), 'utf8');
+const server = createServer((request,response) => {
+    const path = new URL(request.url,'http://127.0.0.1').pathname;
+    if (path === '/boards/') {
+        response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(template);
+    } else if (assets.has(path)) {
+        response.writeHead(200,{'Content-Type':'text/css'}).end(assets.get(path));
+    } else {
+        response.writeHead(404).end();
+    }
+});
+await new Promise((resolve,reject) => server.once('error',reject).listen(0,'127.0.0.1',resolve));
+const origin = 'http://127.0.0.1:' + server.address().port;
+const boardId = 'a'.repeat(32);
+const objects = [{uid:'b'.repeat(32),type:'sticky',x:110,y:95,width:170,height:90,rotation:0,color:'yellow',text:'Исходный стикер'}];
+const paletteFixture = {uid:boardId,title:'Тестовая доска',state:'active',version:1,access_role:'owner',objects,members:[],invitations:[]};
+let browser;
+try {
+    browser = await chromium.launch({executablePath:process.env.E2E_CHROMIUM_PATH});
+    for (const [width, height] of [[320,600],[390,844],[1440,900]]) {
+        const page = await browser.newPage({viewport:{width,height},reducedMotion:width===390?'reduce':'no-preference'});
+        page.setDefaultTimeout(8000);
+        const errors = [];
+        page.on('pageerror',error=>errors.push(error.message));
+        const board = structuredClone(paletteFixture);
+        let release, releaseSave, rejectOpen = false, writes = 0;
+        const saveGate = new Promise(resolve=>{ releaseSave = resolve; });
+        let gate = new Promise(resolve=>{ release = resolve; });
+        await page.route('**/api/**',async route=>{
+            const name = new URL(route.request().url()).pathname.split('/').at(-1);
+            let result;
+            if (name==='boards_list') result={items:[board],page:1,has_more:false};
+            else if (name==='boards_invitations') result={items:[],page:1,has_more:false};
+            else if (name==='boards_show') {
+                await gate;
+                if (rejectOpen) return route.fulfill({status:503,json:{message:'Доска пока недоступна.'}});
+                result=board;
+            } else if (name==='boards_command') {
+                assert.equal(route.request().method(),'POST');
+                writes++;
+                await saveGate;
+                const payload=route.request().postDataJSON();
+                assert.equal(payload.action,'object_save');
+                board.objects.push({...payload.object,type:payload.object.type ?? 'sticky'});
+                result={uid:boardId,version:++board.version,object_uid:payload.object.uid};
+            } else throw Error('Unexpected request: '+name);
+            await route.fulfill({json:result});
+        });
+        await page.goto(origin+'/boards/');
+        await page.evaluate(() => {
+            window.wspace = {
+                path: value=>value,
+                page: {register:(_path,init)=>init({
+                    disposed:false,
+                    fetch:(url,options)=>fetch(url,options),
+                    listen:(target,...params)=>target.addEventListener(...params),
+                    observer:(Observer,callback)=>new Observer(callback),
+                    onDispose(){},
+                    setInterval:(callback,delay)=>setInterval(callback,delay),
+                })},
+            };
+        });
+        await page.addScriptTag({content:program});
+        const list=page.locator('[data-board-library]'), item=list.getByRole('button',{name:board.title});
+        const pending=page.locator('.board-activity');
+        await item.waitFor();
+        await item.press('Enter');
+        await page.waitForFunction(()=>document.querySelector('[data-board-feedback]').textContent==='Открываем доску…');
+        assert.equal(await pending.isVisible(),width!==390);
+        rejectOpen=true;
+        release();
+        await page.waitForFunction(()=>document.querySelector('[data-board-feedback]').textContent==='Доска пока недоступна.');
+        assert.equal(await list.isVisible(),true);
+        assert.equal(await pending.isVisible(),false);
+        rejectOpen=false;
+        gate=Promise.resolve();
+        await item.press('Enter');
+
+        const title=page.locator('[data-board-title]'), surface=page.locator('[data-board-surface-home] [data-board-surface]');
+        await surface.waitFor();
+        assert.equal(await list.isVisible(),false);
+        assert.equal(await title.evaluate(node=>document.activeElement===node),true);
+        const box=await surface.boundingBox();
+        const mainBox=await page.locator('#main-content').boundingBox();
+        for (const key of ['x','y','width','height']) assert.ok(Math.abs(box[key]-mainBox[key]) <= 2,key);
+        assert.ok(box.height >= height-100,'Холст должен занимать доступную высоту');
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollHeight <= innerHeight+1),true);
+        const toggles=['tools','settings'].map(name=>page.locator('[data-board-'+name+'] > summary'));
+        for (const toggle of toggles) {
+            await toggle.press('Enter');
+            assert.deepEqual(await surface.boundingBox(),box,'Панель не должна сдвигать холст');
+            await toggle.press('Enter');
+        }
+        await toggles[0].press('Enter');
+        await page.locator('[data-board-object-form] textarea[name="label"]').fill('Новый стикер');
+        await page.locator('[data-board-object-save]').click();
+        await page.locator('[data-board-save-state][data-state="saving"]').waitFor();
+        assert.equal(await pending.isVisible(),width!==390);
+        releaseSave();
+        await page.getByText('Новый стикер',{exact:true}).waitFor();
+        await page.locator('[data-board-save-state][data-state="saved"]').waitFor();
+        assert.equal(await pending.isVisible(),false);
+        assert.equal(writes,1);
+        await toggles[0].press('Enter');
+        await page.locator('[data-board-zoom-in]').click();
+        await page.waitForFunction(()=>document.querySelector('[data-board-zoom-level]').value==='125%');
+        await surface.focus();
+        const world=page.locator('[data-board-world]');
+        const before=await world.getAttribute('transform');
+        await surface.press('ArrowRight');
+        await page.waitForFunction(previous=>document.querySelector('[data-board-world]').getAttribute('transform')!==previous,before);
+        if (process.env.E2E_SCREENSHOTS) await page.screenshot({path:join(process.env.E2E_SCREENSHOTS,'boards-'+width+'.png')});
+        await page.locator('[data-board-back]').press('Enter');
+        await list.waitFor();
+        assert.equal(await item.evaluate(node=>document.activeElement===node),true);
+        assert.equal(await page.locator('.main-footer').isVisible(),true);
+        assert.deepEqual(errors,[]);
+        await page.close();
+        console.log('Доски: AJAX/полноэкранный холст/наложения/сохранение/клавиатура — '+width+'×'+height);
+    }
+} finally {
+    await browser?.close();
+    await new Promise(resolve=>server.close(resolve));
+}

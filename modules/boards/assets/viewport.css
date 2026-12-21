@@ -33,7 +33,7 @@
 }
 @media (prefers-reduced-motion: no-preference) {
     [data-board-detail]:not([hidden]) { animation: board-detail-enter .16s ease-out; }
-    @keyframes board-detail-enter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+    @keyframes board-detail-enter { from { opacity: 0; } to { opacity: 1; } }
 }
 .board-viewport__toolbar {
     display: flex;
@@ -216,3 +216,241 @@
 [data-board-camera-menu]{inset:auto;margin:0;padding:.4rem;border:1px solid var(--ui-border);border-radius:var(--control-radius);background:var(--ui-surface);color:var(--ui-text)}
 [data-board-camera-menu]:not(:popover-open){display:none}
 [data-board-camera-menu] button{display:block;width:100%}
+
+/* Workspace mode reuses the shell's full-height layout. The board alone owns
+   the overlays: opening any panel must not move or resize the surface. */
+.content-wrapper:has(> [data-visual-boards][data-workspace-viewport]) {
+    inline-size: 100%;
+    padding: 0;
+}
+[data-visual-boards][data-workspace-viewport] {
+    position: relative;
+    flex: 1;
+    min-block-size: 0;
+    padding: 0;
+}
+[data-visual-boards] > [hidden],
+.board-workspace [hidden] { display: none; }
+.board-workspace:not([hidden]) {
+    position: absolute;
+    inset: 0;
+    isolation: isolate;
+    background: var(--ui-surface);
+}
+.board-workspace__heading {
+    position: absolute;
+    z-index: 3;
+    inset: .65rem .65rem auto;
+    display: flex;
+    align-items: center;
+    gap: .65rem;
+    min-inline-size: 0;
+    pointer-events: none;
+}
+.board-workspace__heading > * { pointer-events: auto; }
+.board-workspace__heading :is(h1,p) {
+    max-inline-size: 55%;
+    margin: 0;
+    padding: .3rem .6rem;
+    border-radius: var(--ui-radius-sm);
+    background: var(--ui-surface);
+    font-size: .95rem;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow-wrap: normal;
+}
+.board-workspace__heading p { font-size: .75rem; }
+.board-workspace__heading button { flex: none; }
+.board-workspace .board-viewport {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+}
+.board-workspace [data-board-surface-home] { position: absolute; inset: 0; }
+.board-workspace [data-board-surface-home] .board-viewport__surface {
+    position: absolute;
+    inset: 0;
+    block-size: auto;
+    border: 0;
+    border-radius: 0;
+}
+.board-workspace :is(.board-workspace__tools,.board-workspace__settings) {
+    position: absolute;
+    z-index: 4;
+    inset-block-start: 3.75rem;
+    inline-size: max-content;
+    max-inline-size: calc(100% - 1.3rem);
+}
+.board-workspace__tools { inset-inline-start: .65rem; }
+.board-workspace__settings { inset-inline-end: .65rem; }
+.board-workspace__settings > summary { margin-inline-start: auto; }
+.board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary {
+    display: flex;
+    width: max-content;
+    list-style: none;
+    cursor: pointer;
+}
+.board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary::-webkit-details-marker { display: none; }
+.board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary::after {
+    content: "";
+    inline-size: .4rem;
+    block-size: .4rem;
+    border: solid currentColor;
+    border-width: 0 1px 1px 0;
+    rotate: 45deg;
+}
+.board-workspace :is(.board-workspace__tools,.board-workspace__settings)[open] > summary::after { rotate: 225deg; }
+.board-workspace :is(.board-viewport__objects,.board-workspace__settings-body) {
+    box-sizing: border-box;
+    inline-size: min(19rem,100%);
+    max-block-size: max(4rem, calc(100dvh - var(--ui-header, 4rem) - 13rem));
+    overflow: auto;
+    overscroll-behavior: contain;
+    margin-block-start: .4rem;
+    padding: .7rem;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-sm);
+    background: var(--ui-surface);
+    box-shadow: var(--ui-shadow-sm);
+}
+.board-workspace .board-viewport__objects fieldset {
+    padding: 0;
+    border: 0;
+    margin: 0;
+}
+.board-workspace__settings-body > * + * { margin-block-start: .7rem; }
+.board-workspace .board-workspace__zoom,
+.board-workspace [data-board-saving]:not([hidden]),
+.board-workspace [data-board-region-nav]:not([hidden]),
+.board-workspace [data-board-presence]:not([hidden]),
+.board-workspace [data-board-conflict]:not([hidden]),
+.board-workspace .board-viewport__map {
+    position: absolute;
+    z-index: 2;
+    padding: .3rem;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-sm);
+    background: var(--ui-surface);
+    box-shadow: var(--ui-shadow-sm);
+}
+.board-workspace__bottom {
+    position: absolute;
+    z-index: 3;
+    inset: auto .65rem .65rem;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: .45rem;
+    pointer-events: none;
+}
+.board-workspace__bottom > .board-workspace__zoom,
+.board-workspace__bottom > [data-board-saving]:not([hidden]) {
+    position: relative;
+    max-inline-size: 100%;
+    pointer-events: auto;
+}
+.board-workspace__zoom label { white-space: nowrap; }
+.board-workspace .board-viewport__map { inset: auto .65rem 4rem auto; margin: 0; }
+.board-workspace [data-board-saving]:not([hidden]) {
+    order: -1;
+    margin-inline-end: auto;
+}
+.board-workspace :is([data-board-undo],[data-board-redo]) { min-inline-size: 2rem; }
+.board-workspace [data-board-region-nav]:not([hidden]) { inset: auto auto 4rem .65rem; margin: 0; }
+.board-workspace [data-board-presence]:not([hidden]) { inset: 3.6rem 9rem auto auto; margin: 0; }
+.board-workspace [data-board-conflict]:not([hidden]) { inset: 6rem auto auto .65rem; z-index: 5; max-inline-size: calc(100% - 1.3rem); }
+[data-visual-boards][data-workspace-viewport] > [data-board-feedback]:not(:empty) {
+    position: absolute;
+    z-index: 6;
+    inset: auto auto 4.2rem 50%;
+    max-inline-size: min(85%,30rem);
+    translate: -50% 0;
+    padding: .3rem .6rem;
+    border-radius: var(--ui-radius-sm);
+    background: var(--ui-surface);
+    box-shadow: var(--ui-shadow-sm);
+    pointer-events: none;
+}
+@media (max-width: 720px) {
+    .board-workspace__heading p { display: none; }
+    .board-workspace__heading h1 { max-inline-size: 100%; }
+    .board-workspace .board-viewport__map { inset-block: 9.3rem auto; inline-size: 5rem; }
+    .board-workspace [data-board-region-nav]:not([hidden]) { inset-block: 7.7rem auto; max-inline-size: calc(100% - 1.3rem); }
+    .board-workspace [data-board-presence]:not([hidden]) { inset: 6.4rem .65rem auto auto; }
+    .board-workspace [data-board-save-state][data-state="saved"] {
+        position: absolute;
+        inline-size: 1px;
+        block-size: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+    }
+    [data-visual-boards][data-workspace-viewport] > [data-board-feedback]:not(:empty) { inset-block: 6.65rem auto; }
+}
+
+[data-visual-boards] { --board-gap: .75rem; position: relative; }
+[data-visual-boards] .board-activity {
+    position: absolute;
+    z-index: 7;
+    inset: 0 0 auto;
+    inline-size: 100%;
+    block-size: .2rem;
+    accent-color: var(--ui-primary);
+    visibility: hidden;
+    pointer-events: none;
+}
+[data-visual-boards][aria-busy="true"] > .board-activity,
+[data-visual-boards]:has([data-board-save-state][data-state="saving"]) > .board-activity { visibility: visible; }
+@media (prefers-reduced-motion: reduce) {
+    [data-visual-boards] > .board-activity { display: none; }
+}
+.board-library { display: grid; gap: var(--board-gap); align-content: start; }
+.board-library[hidden] { display: none; }
+.board-library :is([data-board-create],[data-board-filter]) fieldset {
+    display: flex;
+    align-items: end;
+    flex-wrap: wrap;
+    gap: var(--board-gap);
+}
+.board-library fieldset > label { display: grid; flex: 1 1 12rem; gap: .3rem; }
+.board-library :is([data-board-create],[data-board-filter]) fieldset > button { flex: 0 0 auto; }
+.board-library :is([data-board-create],[data-board-filter]) fieldset,
+.board-workspace__settings-body fieldset {
+    box-sizing: border-box;
+    margin: 0;
+    padding: var(--board-gap);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-sm);
+}
+.board-library fieldset [hidden],
+.board-workspace__settings-body fieldset [hidden] { display: none; }
+.board-library details > summary,
+.board-workspace__settings-body details > summary { cursor: pointer; margin-block-end: .3rem; }
+.board-workspace :is(.board-viewport__objects,.board-workspace__settings-body) fieldset {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--board-gap);
+    align-items: end;
+    min-inline-size: 0;
+}
+.board-workspace :is(.board-viewport__objects,.board-workspace__settings-body) fieldset label:not([hidden]) {
+    display: grid;
+    gap: .3rem;
+    min-inline-size: 0;
+}
+.board-workspace :is(.board-viewport__objects,.board-workspace__settings-body) fieldset label:has(input[type="checkbox"]) {
+    display: flex;
+    align-items: center;
+}
+.board-workspace :is(.board-viewport__objects,.board-workspace__settings-body) fieldset :is(input:not([type="checkbox"]),select,textarea) {
+    box-sizing: border-box;
+    max-inline-size: 100%;
+}
+.board-workspace .board-viewport__diagram-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: var(--board-gap);
+}
+.board-workspace .board-viewport__diagram-tools[hidden] { display: none; }

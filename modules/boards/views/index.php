@@ -15,10 +15,12 @@ ob_start();
          data-show-url="<?= $view->e($view->route('boards_show', ['uid'=>'BOARD_UID'])) ?>"
          data-sync-url="<?= $view->e($view->route('boards_sync', ['uid'=>'BOARD_UID'])) ?>"
          data-command-url="<?= $view->e($view->route('boards_command', ['uid'=>'BOARD_UID'])) ?>">
-    <header class="module-page-header"><h1>Визуальные доски</h1></header>
     <?= $view->csrfInput() ?>
     <noscript>Для работы с досками включите JavaScript.</noscript>
+    <progress class="board-activity" aria-hidden="true"></progress>
     <p role="status" aria-live="polite" data-board-feedback></p>
+    <div class="board-library" data-board-library>
+    <header class="module-page-header"><h1 tabindex="-1" data-board-library-heading>Визуальные доски</h1></header>
     <form data-board-create>
         <fieldset disabled>
             <legend>Новая личная доска</legend>
@@ -56,33 +58,39 @@ ob_start();
     <ul class="board-collection" data-board-list></ul>
     <button type="button" class="ui-button ui-button--secondary" data-board-previous hidden>Предыдущие</button>
     <button type="button" class="ui-button ui-button--secondary" data-board-next hidden>Следующие</button>
-    <section aria-label="Приглашения на доски">
-        <h2>Входящие приглашения</h2>
+    <details class="board-library__invitations" aria-label="Приглашения на доски" open>
+        <summary>Входящие приглашения</summary>
         <p>Ваш ID для приглашений: <?= (int) $viewer_id ?></p>
         <p class="board-collection-status" data-board-inbox-status role="status" hidden></p>
         <button type="button" class="ui-button ui-button--secondary" data-board-inbox-retry hidden>Повторить загрузку приглашений</button>
         <ul class="board-collection" data-board-inbox></ul>
         <button type="button" class="ui-button ui-button--secondary" data-board-inbox-prev hidden>Предыдущие приглашения</button>
         <button type="button" class="ui-button ui-button--secondary" data-board-inbox-next hidden>Ещё приглашения</button>
-    </section>
-    <section data-board-detail hidden aria-labelledby="visualBoardTitle">
-        <h2 id="visualBoardTitle" data-board-title></h2>
-        <p data-board-state></p>
+    </details>
+    </div>
+    <section class="board-workspace" data-board-detail hidden aria-labelledby="visualBoardTitle">
+        <header class="board-workspace__heading">
+            <button type="button" class="ui-button ui-button--secondary" data-board-back>К доскам</button>
+            <h1 id="visualBoardTitle" data-board-title tabindex="-1"></h1>
+            <p data-board-state></p>
+        </header>
         <section class="board-viewport" data-board-viewport hidden aria-labelledby="visualBoardViewportTitle">
-            <h3 id="visualBoardViewportTitle">Холст</h3>
-            <div class="board-viewport__toolbar">
+            <h3 id="visualBoardViewportTitle" class="visually-hidden">Холст</h3>
+            <div class="board-workspace__bottom">
+            <div class="board-viewport__toolbar board-workspace__zoom" role="group" aria-label="Масштаб и направляющие">
                 <button type="button" class="ui-button ui-button--secondary" data-board-zoom-out aria-label="Уменьшить масштаб">−</button>
                 <output data-board-zoom-level aria-live="off">100%</output>
                 <button type="button" class="ui-button ui-button--secondary" data-board-zoom-in aria-label="Увеличить масштаб">+</button>
-                <button type="button" class="ui-button ui-button--secondary" data-board-fit>Показать всё</button>
+                <button type="button" class="ui-button ui-button--secondary" data-board-fit aria-label="Показать всё">Всё</button>
                 <label><input type="checkbox" data-board-grid checked> Сетка</label>
-                <label><input type="checkbox" data-board-guides checked> Направляющие</label>
+                <label><input type="checkbox" data-board-guides checked> Оси</label>
             </div>
             <div class="board-viewport__toolbar" data-board-saving hidden>
-                <button class="ui-button ui-button--secondary" type="button" data-board-undo>Отменить действие</button>
-                <button class="ui-button ui-button--secondary" type="button" data-board-redo>Повторить действие</button>
+                <button class="ui-button ui-button--secondary" type="button" data-board-undo aria-label="Отменить действие" title="Отменить действие">↶</button>
+                <button class="ui-button ui-button--secondary" type="button" data-board-redo aria-label="Повторить действие" title="Повторить действие">↷</button>
                 <button class="ui-button ui-button--secondary" type="button" data-board-save-retry hidden>Повторить сохранение</button>
                 <output data-board-save-state role="status" aria-live="polite"></output>
+            </div>
             </div>
             <p data-board-presence hidden></p>
             <details data-board-conflict hidden>
@@ -95,6 +103,8 @@ ob_start();
                 <button type="button" class="ui-button ui-button--secondary" data-board-region-jump>Перейти</button>
                 <button type="button" class="ui-button ui-button--primary" data-board-presentation-open hidden>Режим презентации</button>
             </div>
+            <details class="board-workspace__tools" data-board-tools hidden>
+                <summary class="ui-button ui-button--secondary">Инструменты</summary>
             <form class="board-viewport__objects" data-board-object-form hidden>
                 <fieldset disabled>
                     <legend>Объекты холста</legend>
@@ -195,7 +205,8 @@ ob_start();
                     <p role="status" data-board-object-hint></p>
                 </fieldset>
             </form>
-            <p id="visualBoardViewportHelp">Перетащите холст или используйте стрелки. Прокрутка перемещает холст. Для масштаба используйте Ctrl и колесо, щипок на тачпаде или экране либо кнопки. По объекту: щелчок выделяет, Shift + щелчок добавляет или убирает из выделения, перетаскивание перемещает. Нажмите Esc, чтобы выйти к кнопкам.</p>
+            </details>
+            <p id="visualBoardViewportHelp" class="visually-hidden">Перетащите холст или используйте стрелки. Прокрутка перемещает холст. Для масштаба используйте Ctrl и колесо, щипок на тачпаде или экране либо кнопки. По объекту: щелчок выделяет, Shift + щелчок добавляет или убирает из выделения, перетаскивание перемещает. Нажмите Esc, чтобы выйти к кнопкам.</p>
             <div data-board-surface-home>
                 <div class="board-viewport__surface" data-board-surface tabindex="0" role="region"
                      aria-label="Бесконечный холст" aria-describedby="visualBoardViewportHelp">
@@ -232,6 +243,9 @@ ob_start();
                 </svg>
             </button>
         </section>
+        <details class="board-workspace__settings" data-board-settings>
+            <summary class="ui-button ui-button--secondary">Управление</summary>
+            <div class="board-workspace__settings-body">
         <details data-board-discussions hidden>
             <summary>Обсуждения на доске</summary>
             <p data-board-discussion-status role="status" aria-live="polite"></p>
@@ -324,6 +338,8 @@ ob_start();
             <h4>Ожидают ответа</h4>
             <ul data-board-outgoing></ul>
         </section>
+            </div>
+        </details>
     </section>
 </section>
 <?php
