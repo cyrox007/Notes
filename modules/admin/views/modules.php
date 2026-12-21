@@ -23,6 +23,18 @@ $stateLabel = static fn (string $state): string => match ($state) {
     default => $state !== '' ? $state : 'Неизвестно',
 };
 
+$accessReasonLabel = static fn (?string $reason): string => match ($reason) {
+    'missing_package' => 'Пакет модуля отсутствует в установке.',
+    'not_registered' => 'Путь пакета найден, но модуль не зарегистрирован. Проверьте состав установки и сервисный журнал.',
+    'disabled' => 'Модуль выключен администратором.',
+    'license_denied' => 'Лицензия не разрешает модуль.',
+    'lifecycle_unavailable' => 'Модуль недоступен в текущем состоянии жизненного цикла.',
+    'runtime_unavailable' => 'Возможность модуля не инициализирована. Проверьте сервисный журнал.',
+    'permission_denied' => 'У текущего пользователя нет права на использование модуля.',
+    'available' => 'Модуль доступен текущему пользователю.',
+    default => '',
+};
+
 ob_start();
 ?>
 <section class="admin-page">
@@ -70,7 +82,15 @@ ob_start();
                         $entitled = !empty($module['license_entitled']);
                         $canToggle = $entitled && in_array($configured, ['enabled', 'disabled'], true) && !$required;
                         $nextEnabled = $configured !== 'enabled';
+                        $accessReason = $accessReasonLabel($module['access_reason'] ?? null);
                     ?>
+                    <?php if (!empty($module['unregistered'])): ?>
+                        <tr>
+                            <td data-label="Модуль"><strong><?= $view->e($module['name'] ?? $moduleId) ?></strong></td>
+                            <td colspan="4" data-label="Состояние"><?= $view->e($accessReason) ?></td>
+                        </tr>
+                        <?php continue; ?>
+                    <?php endif; ?>
                     <tr>
                         <td data-label="Модуль">
                             <strong><?= $view->e($module['name'] ?? $moduleId) ?></strong><br>
@@ -85,6 +105,9 @@ ob_start();
                             <?php endif; ?>
                             <?php if (!empty($module['last_error'])): ?>
                                 <br><small><?= $view->e($module['last_error']) ?></small>
+                            <?php endif; ?>
+                            <?php if ($accessReason !== ''): ?>
+                                <br><small><?= $view->e($accessReason) ?></small>
                             <?php endif; ?>
                         </td>
                         <td data-label="Лицензия">

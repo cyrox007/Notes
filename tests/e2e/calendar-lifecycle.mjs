@@ -206,15 +206,31 @@ async function verifyLatestDayReadMobile(storageState) {
       while (!first && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
       assert.ok(first, 'Первый запрос периода не дошёл до сетевой фикстуры');
       const started = Date.now();
-      const [aborted, latest] = await Promise.all([
-        page.waitForEvent('requestfailed', {predicate: request => request === first, timeout: 10000}),
-        page.waitForResponse(response => endpoint(new URL(response.url()))
-          && response.url() !== first.url(), {timeout: 10000}),
-        next.press('Enter'),
-      ]);
-      assert.match(aborted.failure()?.errorText || '', /ABORTED/i);
-      assert.equal(latest.status(), 200);
-      assert.match(latest.headers()['cache-control'] || '', /no-store/i);
+      let releaseLatest;
+      const latestHeld = new Promise(resolve => { releaseLatest = resolve; });
+      const pauseLatest = async route => {
+        await latestHeld;
+        await route.continue().catch(() => {});
+      };
+      await page.route(endpoint, pauseLatest, {times:1});
+      try {
+        const [aborted, currentRequest] = await Promise.all([
+          page.waitForEvent('requestfailed', {predicate: request => request === first, timeout: 10000}),
+          page.waitForRequest(request => endpoint(new URL(request.url())) && request.url() !== first.url()),
+          next.press('Enter'),
+        ]);
+        assert.match(aborted.failure()?.errorText || '', /ABORTED/i);
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await loading.isVisible(), true, 'Отмена старого запроса не должна скрывать текущий индикатор');
+        const latest = page.waitForResponse(response => response.request() === currentRequest, {timeout:10000});
+        releaseLatest();
+        const response = await latest;
+        assert.equal(response.status(), 200);
+        assert.match(response.headers()['cache-control'] || '', /no-store/i);
+      } finally {
+        releaseLatest();
+        await page.unroute(endpoint, pauseLatest);
+      }
       await waitForCalendarIdle(page);
       await page.locator('[data-calendar-feedback]').waitFor({state: 'hidden'});
       stage(`390px/180ms: устаревший запрос отменён, актуальный 200, ${Date.now() - started} мс`);
@@ -326,8 +342,27 @@ async function verifyEditorRacesMobile(storageState) {
     let updated = secondTitle;
     for (const method of ['PUT','DELETE']) {
       const intended = updated;
-      await readHold(() => card(intended).evaluate(button => button.click()));
-      await waitForEditorEvent(page, editor, second, intended);
+      let releaseLatest;
+      const latestHeld = new Promise(resolve => { releaseLatest = resolve; });
+      const pauseLatest = async route => {
+        await latestHeld;
+        await route.continue().catch(() => {});
+      };
+      await page.route(api + '/' + second, pauseLatest, {times:1});
+      try {
+        const currentRequest = page.waitForRequest(request => request.method() === 'GET' && request.url() === api + '/' + second);
+        await readHold(() => card(intended).evaluate(button => button.click()));
+        await currentRequest;
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await form.getAttribute('aria-busy'), 'true');
+        assert.equal(await save.isDisabled(), true);
+        assert.equal(await remove.isHidden(), true);
+        releaseLatest();
+        await waitForEditorEvent(page, editor, second, intended);
+      } finally {
+        releaseLatest();
+        await page.unroute(api + '/' + second, pauseLatest);
+      }
       assert.equal(await form.getAttribute('aria-busy'), null);
       await modalFeedback.waitFor({state:'hidden'});
       if (method === 'PUT') {

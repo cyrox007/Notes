@@ -113,7 +113,12 @@ final class ModuleRuntimeLoader
     {
         foreach ($this->runtimeComposition as $moduleId) {
             if (isset($this->providers[$moduleId])) {
-                $this->providers[$moduleId]->registerRoutes($router);
+                try {
+                    $this->providers[$moduleId]->registerRoutes($router);
+                } catch (\Throwable $failure) {
+                    self::recordInitializationFailure($moduleId, 'routes', $failure);
+                    throw $failure;
+                }
             }
         }
     }
@@ -127,46 +132,69 @@ final class ModuleRuntimeLoader
             }
             $seen[$moduleId] = true;
 
-            $manifest = $this->registry->get($moduleId);
-            if ($manifest->runtimeMode() !== 'isolated') {
-                continue;
+            try {
+                $this->loadProvider($moduleId);
+            } catch (\Throwable $failure) {
+                self::recordInitializationFailure($moduleId, 'provider', $failure);
+                throw $failure;
             }
-
-            $entrypoint = $manifest->runtimeEntrypoint();
-            if ($entrypoint === null) {
-                throw new RuntimeException("Isolated module {$moduleId} has no runtime entrypoint");
-            }
-
-            $moduleRoot = realpath(dirname($manifest->manifestPath()));
-            if ($moduleRoot === false || !is_dir($moduleRoot) || is_link($moduleRoot)) {
-                throw new RuntimeException("Isolated module root is invalid: {$moduleId}");
-            }
-
-            $candidate = $moduleRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $entrypoint);
-            $resolved = realpath($candidate);
-            if ($resolved === false || !is_file($resolved) || is_link($candidate)) {
-                throw new RuntimeException("Isolated module entrypoint is missing or invalid: {$moduleId}");
-            }
-
-            $prefix = rtrim($moduleRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
-            if (!str_starts_with($resolved, $prefix)) {
-                throw new RuntimeException("Isolated module entrypoint escapes its module root: {$moduleId}");
-            }
-
-            $provider = require $resolved;
-            if (!$provider instanceof ModuleRuntimeProvider) {
-                throw new RuntimeException("Isolated module entrypoint must return ModuleRuntimeProvider: {$moduleId}");
-            }
-            if ($provider->moduleId() !== $moduleId) {
-                throw new RuntimeException("Isolated module provider id mismatch: {$moduleId}");
-            }
-
-            $provider->boot();
-            $this->registerCapabilities($manifest, $provider);
-            $this->registerOwnedRoot($manifest, $moduleRoot, 'views', $this->viewRoots);
-            $this->registerOwnedRoot($manifest, $moduleRoot, 'assets', $this->assetRoots);
-            $this->providers[$moduleId] = $provider;
         }
+    }
+
+    private static function recordInitializationFailure(string $moduleId, string $phase, \Throwable $failure): void
+    {
+        if (!class_exists(ServiceLog::class)) {
+            return;
+        }
+
+        ServiceLog::emit('modules.initialization_failed', 'error', 'modules', [
+            'module_code' => $moduleId,
+            'phase' => $phase,
+            'error_type' => get_debug_type($failure),
+        ]);
+    }
+
+    private function loadProvider(string $moduleId): void
+    {
+        $manifest = $this->registry->get($moduleId);
+        if ($manifest->runtimeMode() !== 'isolated') {
+            return;
+        }
+
+        $entrypoint = $manifest->runtimeEntrypoint();
+        if ($entrypoint === null) {
+            throw new RuntimeException("Isolated module {$moduleId} has no runtime entrypoint");
+        }
+
+        $moduleRoot = realpath(dirname($manifest->manifestPath()));
+        if ($moduleRoot === false || !is_dir($moduleRoot) || is_link($moduleRoot)) {
+            throw new RuntimeException("Isolated module root is invalid: {$moduleId}");
+        }
+
+        $candidate = $moduleRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $entrypoint);
+        $resolved = realpath($candidate);
+        if ($resolved === false || !is_file($resolved) || is_link($candidate)) {
+            throw new RuntimeException("Isolated module entrypoint is missing or invalid: {$moduleId}");
+        }
+
+        $prefix = rtrim($moduleRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        if (!str_starts_with($resolved, $prefix)) {
+            throw new RuntimeException("Isolated module entrypoint escapes its module root: {$moduleId}");
+        }
+
+        $provider = require $resolved;
+        if (!$provider instanceof ModuleRuntimeProvider) {
+            throw new RuntimeException("Isolated module entrypoint must return ModuleRuntimeProvider: {$moduleId}");
+        }
+        if ($provider->moduleId() !== $moduleId) {
+            throw new RuntimeException("Isolated module provider id mismatch: {$moduleId}");
+        }
+
+        $provider->boot();
+        $this->registerCapabilities($manifest, $provider);
+        $this->registerOwnedRoot($manifest, $moduleRoot, 'views', $this->viewRoots);
+        $this->registerOwnedRoot($manifest, $moduleRoot, 'assets', $this->assetRoots);
+        $this->providers[$moduleId] = $provider;
     }
 
     private function registerCapabilities(ModuleManifest $manifest, ModuleRuntimeProvider $provider): void

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Files;
 
+use Core\MobileRequestDiagnostics;
 use DomainException;
 
 /** Передача уже разрешённого локального файла без mmap-выдачи одним большим блоком. */
@@ -32,6 +33,9 @@ final class FileDownloadStream
         try {
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
+                if (class_exists(MobileRequestDiagnostics::class, false) && MobileRequestDiagnostics::active()) {
+                    MobileRequestDiagnostics::sessionClosed();
+                }
             }
             while (!feof($stream) && !connection_aborted()) {
                 $chunk = fread($stream, 64 * 1024);

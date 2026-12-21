@@ -61,7 +61,51 @@
         return appBasePath + normalized;
     };
 
+    // Локальное наблюдение в текущей вкладке; события не отправляются на сервер.
+    function enableMobileHttpObservation() {
+        try {
+            if (sessionStorage.getItem('notes.mobileHttpDiagnostics') !== '1' || !window.crypto?.getRandomValues) return null;
+        } catch (_) { return null; }
+
+        const failed = new Map();
+        const allowedMethods = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH']);
+        const base = appBasePath.replace(/\/$/, '');
+
+        return {
+            begin(rawUrl, method) {
+                if (!allowedMethods.has(method)) return null;
+                let url;
+                try { url = new URL(rawUrl, location.href); } catch (_) { return null; }
+                if (url.origin !== location.origin || (base && !url.pathname.startsWith(base + '/'))) return null;
+                const path = url.pathname.slice(base.length).replace(/\/+$/, '');
+                const module = path === '/calendar' || /^\/api\/calendar\/(events|planning)(\/|$)/.test(path) ? 'calendar'
+                    : (path === '/files' || (path.startsWith('/files/') && !/^\/files\/shared(\/|$)/.test(path))) ? 'files' : null;
+                if (!module) return null;
+                const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+                const id = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+                return { id, module, method, started: performance.now() };
+            },
+            finish(entry, outcome, status = null, echoed = false) {
+                const end = performance.now();
+                const failedAt = failed.get(entry.module);
+                const recovered = outcome === 'http_ok' && failedAt !== undefined && entry.started >= failedAt;
+                if (recovered) failed.delete(entry.module);
+                if (outcome === 'network_error' || outcome === 'timeout') failed.set(entry.module, end);
+                console.info('[Notes mobile HTTP] ' + JSON.stringify({
+                    request_id: entry.id, module: entry.module, method: entry.method, outcome, status, echoed, recovered,
+                    duration_ms: Math.round(end - entry.started),
+                }));
+            },
+            failed(error, signal) {
+                if (error?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError') return 'timeout';
+                if (error?.name === 'AbortError' || signal?.aborted) return 'client_abort';
+                return 'network_error';
+            },
+        };
+    }
+
     (function bootstrapSecurity() {
+        const mobileHttp = enableMobileHttpObservation();
         const unsafeMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
         const template = document.getElementById('csrf-token-template');
         const tokenInput = template && template.content
@@ -117,7 +161,20 @@
                     init = Object.assign({}, init, { headers });
                 }
 
-                return nativeFetch(securedInput, init);
+                const trace = mobileHttp?.begin(requestUrl, requestMethod);
+                if (!trace) return nativeFetch(securedInput, init);
+
+                const request = typeof Request !== 'undefined' && input instanceof Request ? input : null;
+                const headers = new Headers(init.headers || request?.headers);
+                headers.set('X-Notes-Request-ID', trace.id);
+                return nativeFetch(securedInput, { ...init, headers }).then(response => {
+                    mobileHttp.finish(trace, response.ok ? 'http_ok' : 'http_error', response.status,
+                        response.headers.get('X-Notes-Request-ID') === trace.id);
+                    return response;
+                }, error => {
+                    mobileHttp.finish(trace, mobileHttp.failed(error, init.signal || request?.signal));
+                    throw error;
+                });
             };
         }
 
@@ -140,7 +197,27 @@
                 ) {
                     this.setRequestHeader('X-CSRF-Token', csrfToken);
                 }
-                return nativeSend.call(this, body);
+                const trace = mobileHttp?.begin(this.__wspaceUrl, this.__wspaceMethod);
+                if (!trace) return nativeSend.call(this, body);
+
+                this.setRequestHeader('X-Notes-Request-ID', trace.id);
+                const hooks = new AbortController();
+                let outcome = null;
+                for (const [type, result] of [['abort', 'client_abort'], ['timeout', 'timeout'], ['error', 'network_error']]) {
+                    this.addEventListener(type, () => { outcome = result; }, { signal: hooks.signal });
+                }
+                this.addEventListener('loadend', () => {
+                    hooks.abort();
+                    mobileHttp.finish(trace, outcome || (this.status >= 200 && this.status < 300 ? 'http_ok' : 'http_error'),
+                        this.status || null, this.getResponseHeader('X-Notes-Request-ID') === trace.id);
+                }, { once: true, signal: hooks.signal });
+                try {
+                    return nativeSend.call(this, body);
+                } catch (error) {
+                    hooks.abort();
+                    mobileHttp.finish(trace, mobileHttp.failed(error));
+                    throw error;
+                }
             };
         }
 

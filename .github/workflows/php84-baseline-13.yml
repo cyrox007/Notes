@@ -81,7 +81,9 @@ jobs:
             'tasks_api_tokens_12.php',
             'tasks_read_api_12.php',
             'security_observability_contract.php',
-            'router_session_security_contract.php'
+            'router_session_security_contract.php',
+            'mobile_http_diagnostics_contract.php',
+            'admin_module_catalog_contract.php'
           )
           foreach ($test in $tests) {
             $output = @(php -d error_reporting=32767 -d display_errors=1 -d log_errors=0 ("tests/integration/" + $test) 2>&1)
