@@ -75,20 +75,41 @@ $setGrants = static function (bool $grant) use ($pdo, $roleId, $root): void {
     echo json_encode(['role' => 's08_menu_ci', 'boards' => $grant, 'auto' => $grant], JSON_THROW_ON_ERROR);
 
 };
-$refreshLicense = static function (bool $enabled) use ($pdo, $root): void {
-    // Не подменяем решение в приложении: имеющийся CI-генератор выпускает
-    // настоящую проверяемую подпись другого набора возможностей.
-    putenv('E2E_ENABLE_WORKSPACE_SEARCH=' . (int) $enabled);
-    workspaceEnsureCiLicense(true);
-    $license = $pdo->query("SELECT setting_key, setting_value FROM system_settings
-        WHERE setting_key IN ('workspace_license_token','installation_id')")->fetchAll(PDO::FETCH_KEY_PAIR);
-    $verifier = new \App\Services\LicenseVerifier(require $root . '/config/license_trusted_keys.php');
-    $result = $verifier->verify($license['workspace_license_token'], $license['installation_id']);
+$pairPath = workspaceCiMobileLicensePairPath($config);
+$refreshLicense = static function (bool $enabled) use ($pdo, $root, $pairPath): void {
+    // Оба токена подписаны заранее одним ключом. Меняется только лицензионное
+    // значение той же установки, без правок trust registry и обхода проверки.
+    if (!is_file($pairPath) || is_link($pairPath) || (fileperms($pairPath) & 0777) !== 0600) {
+        throw new RuntimeException('Нет закрытой пары временных лицензий CI');
+    }
+    require_once $root . '/app/services/LicenseVerifier.php';
+    $tokens = json_decode((string) file_get_contents($pairPath), true, 8, JSON_THROW_ON_ERROR);
+    $token = $tokens[$enabled ? 'full' : 'restricted'] ?? null;
+    if (!is_string($token)) {
+        throw new RuntimeException('Нет выбранной временной лицензии CI');
+    }
+    $installationId = (string) $pdo->query("SELECT setting_value FROM system_settings
+        WHERE setting_key='installation_id'")->fetchColumn();
+    $verifier = new \App\Services\LicenseVerifier();
+    $result = $verifier->verify($token, $installationId);
+    $features = $result['payload']['features'] ?? [];
+    if (empty($result['valid']) || array_diff(['workspace.notes', 'workspace.tasks'], $features)) {
+        throw new RuntimeException('Тестовая лицензия недействительна или скрывает несвязанные модули');
+    }
     foreach (['workspace.boards', 'workspace.auto'] as $feature) {
-        if (empty($result['valid']) || in_array($feature, $result['payload']['features'] ?? [], true) !== $enabled) {
-            throw new RuntimeException('Не применился ожидаемый набор возможностей тестовой лицензии');
+        if (in_array($feature, $features, true) !== $enabled) {
+            throw new RuntimeException('Неверный набор возможностей тестовой лицензии');
         }
     }
+    $pdo->prepare("UPDATE system_settings SET setting_value=? WHERE setting_key='workspace_license_token'")
+        ->execute([$token]);
+    $saved = (string) $pdo->query("SELECT setting_value FROM system_settings
+        WHERE setting_key='workspace_license_token'")->fetchColumn();
+    if ($saved !== $token) {
+        throw new RuntimeException('Тестовая лицензия не сохранена в ожидаемом пространстве БД');
+    }
+    echo json_encode(['licenseValid' => true, 'notes' => true, 'tasks' => true,
+                      'boards' => $enabled, 'auto' => $enabled], JSON_THROW_ON_ERROR);
 };
 
 if ($command === 'setup') {
@@ -146,7 +167,7 @@ match ($command) {
     'modules-enable' => $activate(array_fill_keys($modules, 'enabled')),
     'acl-revoke' => $setGrants(false),
     'acl-restore' => $setGrants(true),
-    'cleanup' => (static function () use ($pdo, $user, $role, $roleId, $modules, $activate): void {
+    'cleanup' => (static function () use ($pdo, $user, $role, $roleId, $modules, $activate, $pairPath): void {
         $original = json_decode((string) stream_get_contents(STDIN), true, 8, JSON_THROW_ON_ERROR);
         if (!is_array($original) || array_diff(array_keys($original), $modules)
             || count($original) !== 2 || array_diff($original, ['enabled', 'disabled'])) {
@@ -159,6 +180,9 @@ match ($command) {
         $pdo->prepare("DELETE FROM users WHERE username=?")->execute([$user]);
         $pdo->prepare("DELETE FROM roles WHERE code=?")->execute([$role]);
         $pdo->commit();
+        if (is_file($pairPath) && !unlink($pairPath)) {
+            throw new RuntimeException('Не удалось удалить временные лицензии CI');
+        }
     })(),
     default => throw new RuntimeException('Неизвестный шаг проверки меню'),
 };

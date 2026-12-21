@@ -12,7 +12,7 @@ use App\Services\LicenseVerifier;
  * полностью включённой во время браузерных и HTTP-тестов с изменением данных.
  * Закрытый ключ production не читается, не копируется и никуда не передаётся.
  */
-function workspaceEnsureCiLicense(bool $replace = false): void
+function workspaceEnsureCiLicense(bool $prepareMobilePair = false): void
 {
     static $done = false;
     if ($done) {
@@ -25,11 +25,7 @@ function workspaceEnsureCiLicense(bool $replace = false): void
 
     $root = dirname(__DIR__, 2);
     $env = workspaceCiLicenseEnvironment($root);
-    if ($replace && (PHP_SAPI !== 'cli' || getenv('CI') !== 'true'
-        || $env['DBHOST'] !== '127.0.0.1' || $env['DBNAME'] !== 'ajax_browser_lifecycle'
-        || $env['DBPORT'] !== '3306' || !in_array((string) getenv('DBPREFIX'), ['', 'test_'], true))) {
-        throw new RuntimeException('Обновление фикстуры лицензии разрешено только на одноразовой базе CI');
-    }
+    $pairPath = $prepareMobilePair ? workspaceCiMobileLicensePairPath($env) : null;
     if ($env['DBNAME'] === '') {
         return;
     }
@@ -93,7 +89,7 @@ function workspaceEnsureCiLicense(bool $replace = false): void
         $existingToken = trim((string) ($existing->fetchColumn() ?: ''));
 
         if (
-            !$replace
+            !$prepareMobilePair
             && isset($keys[$keyId])
             && is_string($keys[$keyId])
             && str_starts_with($existingToken, LicenseVerifier::TOKEN_PREFIX . '.' . $keyId . '.')
@@ -108,7 +104,7 @@ function workspaceEnsureCiLicense(bool $replace = false): void
             $publicKey = sodium_crypto_sign_publickey($keypair);
             $publicEncoded = LicenseVerifier::base64UrlEncode($publicKey);
             $installationId = workspaceCiLicenseUuid();
-            if ($replace) {
+            if ($prepareMobilePair) {
                 $existing->execute([':key' => 'installation_id']);
                 $previousId = (string) $existing->fetchColumn();
                 if (preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/Di', $previousId) === 1) {
@@ -143,19 +139,30 @@ function workspaceEnsureCiLicense(bool $replace = false): void
             if (getenv('E2E_ENABLE_WORK_PERMITS') === '1') {
                 $payload['features'][] = 'workspace.work-permits';
             }
-            $json = json_encode(
-                $payload,
-                JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
-            );
-            $payloadEncoded = LicenseVerifier::base64UrlEncode($json);
-            $signedBytes = LicenseVerifier::TOKEN_PREFIX . '.' . $keyId . '.' . $payloadEncoded;
-            $signature = sodium_crypto_sign_detached($signedBytes, $secretKey);
-            $token = $signedBytes . '.' . LicenseVerifier::base64UrlEncode($signature);
-
+            $sign = static function (array $claims, #[SensitiveParameter] string $key) use ($keyId): string {
+                $json = json_encode($claims, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+                $signedBytes = LicenseVerifier::TOKEN_PREFIX . '.' . $keyId . '.' . LicenseVerifier::base64UrlEncode($json);
+                return $signedBytes . '.' . LicenseVerifier::base64UrlEncode(sodium_crypto_sign_detached($signedBytes, $key));
+            };
+            $token = $sign($payload, $secretKey);
             $verifier = new LicenseVerifier([$keyId => $publicEncoded]);
-            $status = $verifier->verify($token, $installationId);
-            if (!($status['valid'] ?? false)) {
+            if (empty($verifier->verify($token, $installationId)['valid'])) {
                 throw new RuntimeException('Временная CI-лицензия не прошла самопроверку');
+            }
+
+            $pair = null;
+            if ($pairPath !== null) {
+                $removed = ['workspace.auto', 'workspace.boards'];
+                if (array_diff($removed, $payload['features'])) {
+                    throw new RuntimeException('Полная лицензия фикстуры должна включать Доски и Авто');
+                }
+                $restricted = $payload;
+                $restricted['features'] = array_values(array_diff($payload['features'], $removed));
+                $restrictedToken = $sign($restricted, $secretKey);
+                if (empty($verifier->verify($restrictedToken, $installationId)['valid'])) {
+                    throw new RuntimeException('Ограниченная CI-лицензия не прошла самопроверку');
+                }
+                $pair = ['full' => $token, 'restricted' => $restrictedToken];
             }
 
             // Изменяется только одноразовая рабочая копия runner. Боевой открытый
@@ -191,6 +198,11 @@ function workspaceEnsureCiLicense(bool $replace = false): void
                 ':description' => 'Временный подписанный токен лицензии CI',
             ]);
 
+            if ($pair !== null) {
+                // На диске только два подписанных тестовых токена. Общий ключ
+                // создаётся до запуска HTTP и далее не меняется между запросами.
+                workspaceWriteCiMobileLicensePair($pairPath, $pair);
+            }
             $done = true;
         } finally {
             sodium_memzero($secretKey);
@@ -199,6 +211,39 @@ function workspaceEnsureCiLicense(bool $replace = false): void
     } finally {
         flock($lock, LOCK_UN);
         fclose($lock);
+    }
+}
+
+/** @param array{DBHOST:string,DBPORT:string,DBNAME:string} $env */
+function workspaceCiMobileLicensePairPath(array $env): string
+{
+    $prefix = (string) getenv('DBPREFIX');
+    $runnerTemp = getenv('RUNNER_TEMP');
+    $temp = is_string($runnerTemp) && $runnerTemp !== '' ? realpath($runnerTemp) : false;
+    if (PHP_SAPI !== 'cli' || getenv('CI') !== 'true' || $temp === false || !is_dir($temp)
+        || $env['DBHOST'] !== '127.0.0.1' || $env['DBNAME'] !== 'ajax_browser_lifecycle'
+        || $env['DBPORT'] !== '3306' || !in_array($prefix, ['', 'test_'], true)) {
+        throw new RuntimeException('Пара тестовых лицензий допускается только на одноразовом runner CI');
+    }
+    return $temp . '/s08-mobile-license-pair-' . ($prefix ?: 'default') . '.json';
+}
+
+function workspaceWriteCiMobileLicensePair(string $path, #[SensitiveParameter] array $pair): void
+{
+    $temporary = tempnam(dirname($path), 's08-lic-');
+    if ($temporary === false) {
+        throw new RuntimeException('Не удалось создать файл временных лицензий CI');
+    }
+    try {
+        if (!chmod($temporary, 0600)
+            || file_put_contents($temporary, json_encode($pair, JSON_THROW_ON_ERROR), LOCK_EX) === false
+            || !rename($temporary, $path)) {
+            throw new RuntimeException('Не удалось зафиксировать временные лицензии CI');
+        }
+    } finally {
+        if (is_file($temporary)) {
+            unlink($temporary);
+        }
     }
 }
 
@@ -261,6 +306,14 @@ if (
     && isset($_SERVER['SCRIPT_FILENAME'])
     && realpath((string) $_SERVER['SCRIPT_FILENAME']) === __FILE__
 ) {
-    workspaceEnsureCiLicense();
+    $prepareMobilePair = in_array('--mobile-pair', $argv ?? [], true);
+    $pair = $prepareMobilePair ? workspaceCiMobileLicensePairPath(workspaceCiLicenseEnvironment(dirname(__DIR__, 2))) : null;
+    if ($pair !== null && (is_file($pair) || is_link($pair)) && !unlink($pair)) {
+        throw new RuntimeException('Не удалось удалить прежнюю временную фикстуру');
+    }
+    workspaceEnsureCiLicense($prepareMobilePair);
+    if ($pair !== null && !is_file($pair)) {
+        throw new RuntimeException('Пара CI-лицензий не подготовлена');
+    }
     fwrite(STDOUT, "[OK] временная CI-лицензия активирована при наличии тестовой базы\n");
 }
