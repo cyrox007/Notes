@@ -391,6 +391,20 @@ jobs:
             exit 1
           fi
 
+      - name: Проверить обновление мобильного меню и PWA при изменении доступа
+        id: s08_mobile_menu
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.s08_http_server.outcome == 'success' && env.E2E_BACKUP_FOCUSED != '1' }}
+        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
+
+      - name: Сохранить доказательства обновления мобильного меню и PWA
+        if: ${{ !cancelled() && (steps.s08_mobile_menu.outcome == 'success' || steps.s08_mobile_menu.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
+          path: ${{ runner.temp }}/s08-menu-evidence.json
+          if-no-files-found: warn
+
       - name: Сквозной HTTP-поиск по семи поставщикам
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
@@ -769,18 +783,9 @@ jobs:
           PHP
           node tests/e2e/workspace-ajax-lifecycle.mjs
 
-      - name: Проверить обновление мобильного меню и PWA при изменении доступа
-        id: s08_mobile_menu
-        if: ${{ !cancelled() && steps.s08_http_server.outcome == 'success' && env.E2E_BACKUP_FOCUSED != '1' }}
-        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
-
-      - name: Сохранить доказательства обновления мобильного меню и PWA
-        if: ${{ !cancelled() && (steps.s08_mobile_menu.outcome == 'success' || steps.s08_mobile_menu.outcome == 'failure') }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
-          path: ${{ runner.temp }}/s08-menu-evidence.json
-          if-no-files-found: warn
+      - name: Проверить итог отдельного теста мобильного меню и PWA
+        if: ${{ !cancelled() && steps.s08_mobile_menu.outcome == 'failure' }}
+        run: exit 1
 
       - name: Logs on failure
         if: failure()
