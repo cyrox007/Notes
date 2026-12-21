@@ -191,7 +191,7 @@ try {
         // изменений лицензии, состояния модулей или grants в этой проверке.
         const home = new URL(await link('home').getAttribute('href'), page.url());
         const currentPath = new URL(page.url()).pathname.replace(/\/$/, '');
-        const key = currentPath === home.pathname.replace(/\/$/, '') ? 'profile' : 'home';
+        const key = currentPath === home.pathname.replace(/\/$/, '') ? 'search' : 'home';
         const url = await navigate(key, step);
         phase('fresh-server');
         await freshServerMenu(url, step, expected);
