@@ -378,6 +378,7 @@ jobs:
 
       - &http_server
         name: Start subdirectory application
+        id: s08_http_server
         shell: bash
         run: |
           set -euo pipefail
@@ -396,18 +397,6 @@ jobs:
             cat /tmp/workspace-ajax-browser-http.log >&2
             exit 1
           fi
-
-      - name: Проверить обновление мобильного меню и PWA при изменении доступа
-        if: env.E2E_BACKUP_FOCUSED != '1'
-        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
-
-      - name: Сохранить доказательства обновления мобильного меню и PWA
-        if: success() && env.E2E_BACKUP_FOCUSED != '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
-          path: ${{ runner.temp }}/s08-menu-evidence.json
-          if-no-files-found: error
 
       - name: Сквозной HTTP-поиск по семи поставщикам
         if: env.E2E_BACKUP_FOCUSED != '1'
@@ -786,6 +775,19 @@ jobs:
           $pdo->commit();
           PHP
           node tests/e2e/workspace-ajax-lifecycle.mjs
+
+      - name: Проверить обновление мобильного меню и PWA при изменении доступа
+        id: s08_mobile_menu
+        if: ${{ !cancelled() && steps.s08_http_server.outcome == 'success' && env.E2E_BACKUP_FOCUSED != '1' }}
+        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
+
+      - name: Сохранить доказательства обновления мобильного меню и PWA
+        if: ${{ !cancelled() && steps.s08_mobile_menu.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
+          path: ${{ runner.temp }}/s08-menu-evidence.json
+          if-no-files-found: error
 
       - name: Logs on failure
         if: failure()

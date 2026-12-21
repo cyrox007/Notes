@@ -82,14 +82,32 @@ try {
         assert.deepEqual(actual, expected, label + ': меню свежего серверного ответа');
     };
     const navigate = async (key, label) => {
+        // Первичный login/reload может завершить смену URL раньше загрузки
+        // defer-скриптов. Не выдаём нативный переход до запуска за вызов AJAX.
+        await page.waitForFunction(() => typeof window.wspace?.navigation?.visit === 'function'
+            && typeof window.wspace?.page?.mayLeave === 'function', null, {timeout: 15000});
         await openSidebar();
         const href = await link(key).getAttribute('href');
         const url = new URL(href, page.url());
-        const response = page.waitForResponse(item =>
-            ['xhr', 'fetch'].includes(item.request().resourceType())
-            && new URL(item.url()).pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, '')
-            && item.status() === 200, {timeout: 15000});
-        await Promise.all([response, link(key).click()]);
+        const received = [];
+        const onResponse = item => {
+            if (new URL(item.url()).pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, '')) {
+                received.push([item.request().resourceType(), item.status()]);
+            }
+        };
+        page.on('response', onResponse);
+        try {
+            const response = page.waitForResponse(item =>
+                ['xhr', 'fetch'].includes(item.request().resourceType())
+                && new URL(item.url()).pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, ''),
+            {timeout: 15000});
+            const [ajax] = await Promise.all([response, link(key).click()]);
+            assert.equal(ajax.status(), 200, label + ': AJAX HTTP');
+        } catch (error) {
+            throw new Error(label + ': мобильный переход ' + key + ', ответы ' + JSON.stringify(received), {cause: error});
+        } finally {
+            page.off('response', onResponse);
+        }
         await page.waitForURL(value => value.pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, ''));
         return url.href;
     };
@@ -106,6 +124,7 @@ try {
     for (const [index, [step, expected]] of steps.entries()) {
         // При повторном запросе в той же сессии проверяем действительно новое решение.
         if (step === 'license-revoke') limitedLicense = true;
+        console.log('S08_MODULE_STAGE ' + step);
         const observed = control(step);
         if (step.startsWith('acl-')) console.log('S08_MODULE_ACL ' + observed);
         if (step === 'license-restore') limitedLicense = false;

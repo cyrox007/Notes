@@ -109,7 +109,22 @@ if ($command === 'setup') {
         throw new RuntimeException('Нет тестовой учётной записи');
     }
     $userId = (int) $pdo->lastInsertId();
+    // AFTER INSERT users_after_insert_rbac_bridge назначает базовую роль user.
+    // Убираем только её связь с нашей одноразовой учётной записью, не саму роль
+    // и не её разрешения. Иначе базовые grants продолжают разрешать оба модуля.
+    $removeDefault = $pdo->prepare(
+        "DELETE FROM user_roles WHERE user_id=? AND role_id=(SELECT id FROM roles WHERE code='user')"
+    );
+    $removeDefault->execute([$userId]);
+    if ($removeDefault->rowCount() !== 1) {
+        throw new RuntimeException('Стенд не назначил ожидаемую базовую роль проверочному пользователю');
+    }
     $pdo->prepare('INSERT INTO user_roles(user_id,role_id) VALUES (?,?)')->execute([$userId, $id]);
+    $assigned = $pdo->prepare('SELECT role_id FROM user_roles WHERE user_id=? ORDER BY role_id');
+    $assigned->execute([$userId]);
+    if (array_map('intval', $assigned->fetchAll(PDO::FETCH_COLUMN)) !== [$id]) {
+        throw new RuntimeException('Проверочному пользователю должна принадлежать только изолированная роль');
+    }
     $grant = $pdo->prepare(
         "INSERT INTO role_permissions(role_id,permission_id)
          SELECT ?, id FROM permissions WHERE code IN ('notes.use','tasks.use','boards.use','auto.use')"
