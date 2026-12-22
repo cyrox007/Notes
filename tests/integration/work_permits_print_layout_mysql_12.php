@@ -462,6 +462,76 @@ try {
     @unlink($geometryFile);
 }
 
+// Проверяем не только шапку, но и отложенный заголовок раздела на границе листа.
+// Метки строк уникальны: в каждой странице с шапкой обязаны быть данные, в
+// каждой странице с данными — шапка. Порядок и полнота проверяются по страницам.
+$boundaryCases = [
+    ['достаточно места', 48, 4, ['ROW001'], 1, 1],
+    ['короткая шапка — без лишнего переноса', 51, 1, ['ROW001'], 1, 1],
+    ['граница: один ряд помещается', 52, 1, ['ROW001'], 1, 1],
+    ['граница: одного ряда не хватает', 53, 1, ['ROW001'], 2, 2],
+    ['недостаточно места', 55, 1, ['ROW001'], 2, 2],
+    ['высокая шапка', 49, 8, ['ROW001'], 2, 2],
+    ['длинная первая строка', 52, 1, array_map(fn (int $i): string => sprintf('ROW%03d', $i), range(1, 90)), 1, 3],
+    ['много отдельных строк', 52, 1, array_map(fn (int $i): string => sprintf('ROW%03d', $i), range(1, 100)), 1, 4],
+];
+$boundaryFile = tempnam(sys_get_temp_dir(), 'naryad-section-boundary-');
+if ($boundaryFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    foreach ($boundaryCases as [$name, $fillerLines, $headerLines, $rowLabels, $firstPage, $pageCount]) {
+        $boundaryPdf = new \Modules\WorkPermits\Services\WorkPermitPdfDocument(new \Modules\WorkPermits\Services\WorkPermitPdfFont());
+        $boundaryPdf->paragraph('', implode("\n", array_fill(0, $fillerLines, 'Контрольная строка')));
+        $boundaryPdf->section('SECTIONMARK', beforeTable: true);
+        $header = implode("\n", array_merge(['HEADERMARK'], array_fill(0, $headerLines - 1, 'Строка шапки')));
+        $rows = $name === 'длинная первая строка'
+            ? [[implode("\n", $rowLabels)]]
+            : array_map(fn (string $label): array => [$label], $rowLabels);
+        $boundaryPdf->table([$header], $rows);
+        file_put_contents($boundaryFile, $boundaryPdf->build());
+        $boundaryLines = [];
+        exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($boundaryFile) . ' - 2>&1', $boundaryLines, $boundaryStatus);
+        $pages = array_values(array_filter(explode("\f", implode("\n", $boundaryLines)),
+            fn (string $page): bool => trim($page) !== ''));
+        wpAssert($boundaryStatus === 0 && count($pages) === $pageCount,
+            'Количество листов, без лишних и пустых страниц: ' . $name);
+        $printedLabels = [];
+        foreach ($pages as $index => $page) {
+            preg_match_all('/\bROW[0-9]{3}\b/', $page, $found);
+            $hasHeader = str_contains($page, 'HEADERMARK');
+            $hasSection = str_contains($page, 'SECTIONMARK');
+            wpAssert($hasSection === ($index === $firstPage - 1)
+                && $hasHeader === ($index >= $firstPage - 1)
+                && $hasHeader === ($found[0] !== []),
+                'Раздел, шапка, данные и повторные шапки на ожидаемых листах: ' . $name);
+            wpAssert($hasHeader || str_contains($page, 'Контрольная строка'),
+                'Не должно быть листа без содержимого: ' . $name);
+            if ($index === $firstPage - 1) {
+                wpAssert($found[0][0] === 'ROW001' && substr_count($page, 'SECTIONMARK') === 1,
+                    'На первом листе таблицы присутствует начало первой строки: ' . $name);
+            }
+            if ($hasHeader) {
+                wpAssert(substr_count($page, 'HEADERMARK') === 1
+                    && substr_count($page, 'Строка шапки') === $headerLines - 1,
+                    'Шапка полностью повторяется ровно один раз: ' . $name);
+            }
+            $printedLabels = array_merge($printedLabels, $found[0]);
+        }
+        wpAssert($printedLabels === $rowLabels, 'Данные не теряются и не повторяются: ' . $name);
+    }
+    // Заведомо невозможное размещение отклоняем, не создавая цикл пустых листов.
+    $oversized = new \Modules\WorkPermits\Services\WorkPermitPdfDocument(new \Modules\WorkPermits\Services\WorkPermitPdfFont());
+    $oversized->section('SECTIONMARK', beforeTable: true);
+    try {
+        $oversized->table([implode("\n", array_fill(0, 80, 'Строка шапки'))], [['ROW001']]);
+        wpAssert(false, 'Шапка высотой больше страницы не может быть напечатана');
+    } catch (RuntimeException $error) {
+        wpAssert(str_contains($error->getMessage(), 'не помещаются на странице PDF'),
+            'Невозможный блок отклоняется до переноса');
+    }
+} finally {
+    @unlink($boundaryFile);
+}
+
 // Разрешения печатаются на лицевой стороне, включая продолжение длинной таблицы.
 $permissionFixture = [
     'granted_at' => '2026-10-25 01:45:00',
