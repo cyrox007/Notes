@@ -100,6 +100,12 @@ let emptyWorkspaceLinks = false;
 const openedAutoReports = new Set();
 const defects = new Map();
 let emptyBoardList = false;
+let transportFault = null;
+let redirectFixture = null;
+let redirectHits = 0;
+let redirectMaxHop = 0;
+let redirectActive = 0;
+const hashFile = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 const server = http.createServer(async (req, res) => {
   const cookie = req.headers.cookie || '';
@@ -148,6 +154,48 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   authorizedCalls++;
+  if (redirectFixture && (pathname === '/notes/' || pathname.startsWith('/notes/redirect/'))) {
+    const hop = pathname === '/notes/' ? 0 : Number(pathname.split('/').pop());
+    redirectHits++;
+    redirectActive++;
+    res.on('close', () => { redirectActive--; });
+    redirectMaxHop = Math.max(redirectMaxHop, hop);
+    if (hop > 0 && !cookie.includes('redirect-step=' + (hop - 1))) errors.push('Cookie потерян на перенаправлении');
+    if (hop < redirectFixture.hops) {
+      const delayed = setTimeout(() => {
+        if (res.destroyed) return;
+        res.writeHead(302, { Location: redirectFixture.foreign ? 'http://127.0.0.1:1/' : '/workspace/notes/redirect/' + (hop + 1),
+          'Set-Cookie': 'redirect-step=' + hop + '; Path=/' });
+        res.end();
+      }, redirectFixture.delay);
+      res.on('close', () => clearTimeout(delayed));
+    } else if (redirectFixture.drip) {
+      res.writeHead(200, { 'Content-Length': 100 });
+      res.write('abc');
+      const drip = setInterval(() => res.write('a'), 20);
+      res.on('close', () => clearInterval(drip));
+    } else {
+      res.writeHead(200).end('redirect complete');
+    }
+    return;
+  }
+  if (pathname === '/notes/' && transportFault) {
+    if (transportFault === 'empty') {
+      res.writeHead(200).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Length': 100, 'Content-Type': 'text/plain' });
+    res.write('abc');
+    if (transportFault === 'abort') {
+      setTimeout(() => res.destroy(), 30);
+    } else {
+      // Каждый кусок приходит раньше тайм-аута простаивания: абсолютный срок
+      // всё равно должен прервать запрос, не оставив зависший сокет.
+      const drip = setInterval(() => res.write('a'), 25);
+      res.on('close', () => clearInterval(drip));
+    }
+    return;
+  }
   if (req.method === 'GET' && pathname.startsWith('/api/workspaces/')) {
     const uid = createHash('sha256').update('performance:workspace:' + state.username).digest('hex').slice(0, 32);
     let response;
@@ -409,9 +457,10 @@ function readBody(req) {
   });
 }
 
-function run(options, overrides = {}) {
+function run(options, overrides = {}, interruption = null, direct = false) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['tools/performance/load-runner.mjs', ...options], {
+    const child = spawn(direct ? './tools/performance/load-runner.mjs' : process.execPath,
+      direct ? options : ['tools/performance/load-runner.mjs', ...options], {
       cwd: root,
       env: { ...process.env, ...overrides },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -419,9 +468,183 @@ function run(options, overrides = {}) {
     let transcript = '';
     child.stdout.on('data', chunk => { transcript += chunk.toString(); });
     child.stderr.on('data', chunk => { transcript += chunk.toString(); });
-    child.on('error', reject);
-    child.on('close', code => resolve({ code, transcript }));
+    const watchdog = setTimeout(() => child.kill('SIGKILL'), 20000);
+    let signalSent = false;
+    const observe = interruption && setInterval(() => {
+      if (signalSent || !fs.existsSync(interruption.checkpoint)) return;
+      const snapshot = JSON.parse(fs.readFileSync(interruption.checkpoint, 'utf8'));
+      if (snapshot.run_state !== 'in_progress' || snapshot.sessions.ready !== 3 || (interruption.ready && !interruption.ready())) return;
+      signalSent = true;
+      Promise.resolve().then(() => interruption.beforeSignal?.(snapshot)).then(
+        () => child.kill(interruption.signal),
+        error => { child.kill('SIGKILL'); reject(error); }
+      );
+    }, 50);
+    child.on('error', error => {
+      clearTimeout(watchdog);
+      if (observe) clearInterval(observe);
+      reject(error);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(watchdog);
+      if (observe) clearInterval(observe);
+      resolve({ code, signal, signalSent, transcript });
+    });
   });
+}
+
+
+// Проверяем настоящую shell-обёртку независимыми OS-процессами. Только
+// наблюдатель PHP и генератор заменены локальными управляемыми двойниками:
+// никакого развёртывания приложения, нагрузки или внешних запросов.
+async function testReferenceOwnership(temporary) {
+  if (process.platform !== 'linux') return; // Обёртка предназначена для Linux-стенда.
+  const fixture = path.join(temporary, 'reference-fixture');
+  const bin = path.join(fixture, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const trace = path.join(fixture, 'trace.ndjson');
+  const creds = path.join(fixture, 'credentials.ndjson');
+  const profile = path.join(fixture, 'profile.json');
+  fs.writeFileSync(creds, 'synthetic-only');
+  fs.writeFileSync(profile, '{}');
+  fs.writeFileSync(path.join(bin, 'git'), '#!/bin/bash\nif [[ "$1" == rev-parse ]]; then echo test-sha; fi\nexit 0\n', { mode: 0o700 });
+  const prefix = '#!' + process.execPath + '\n' + `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    const label = process.env.REFERENCE_LABEL;
+    const value = key => args.find(arg => arg.startsWith(key + '='))?.slice(key.length + 1);
+    const record = kind => fs.appendFileSync(process.env.REFERENCE_TRACE,
+      JSON.stringify({ label, kind, pid: process.pid }) + '\\n');
+    const write = (file, data) => fs.writeFileSync(file, JSON.stringify({ label, ...data }) + '\\n');
+  `;
+  fs.writeFileSync(path.join(bin, 'php'), prefix + `
+    if (args[0] === '-r') {
+      console.log('10200');
+    } else if (args[0].includes('collect-environment.php')) {
+      record('collector');
+      // Пауза делает окно гонки исходной оболочки воспроизводимым.
+      setTimeout(() => write(value('--output'), { kind: 'environment' }), 150);
+    } else if (args.includes('--sql-snapshot') || args.includes('--sql-delta')) {
+      record('sql');
+      console.log(JSON.stringify({ label, kind: 'sql' }));
+    } else {
+      record('metrics');
+      write(value('--output'), { kind: 'metrics' });
+      const stop = () => { record('metrics-stop'); process.exit(0); };
+      process.on('SIGTERM', stop);
+      process.on('SIGINT', stop);
+      const timer = setInterval(() => {
+        if (fs.existsSync(value('--until-file'))) { clearInterval(timer); stop(); }
+      }, 30);
+    }
+  `, { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'node'), prefix + `
+    record('runner');
+    const output = value('--output');
+    const checkpoint = output + '.partial.json';
+    write(checkpoint, { run_state: 'in_progress' });
+    const finish = (signal) => {
+      const result = { run_state: signal ? 'interrupted' : 'completed', acceptance: { passed: false } };
+      write(output, result);
+      if (signal) write(checkpoint, result);
+      else fs.rmSync(checkpoint);
+      record('runner-stop');
+      process.exit(signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 0);
+    };
+    process.on('SIGINT', () => finish('SIGINT'));
+    process.on('SIGTERM', () => finish('SIGTERM'));
+    if (process.env.REFERENCE_HOLD === '1') setInterval(() => {}, 1000);
+    else setTimeout(() => finish(null), 150);
+  `, { mode: 0o700 });
+
+  const events = () => fs.existsSync(trace)
+    ? fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  const allHashes = directory => Object.fromEntries(fs.readdirSync(directory).sort()
+    .filter(name => fs.statSync(path.join(directory, name)).isFile())
+    .map(name => [name, hashFile(path.join(directory, name))]));
+  async function until(predicate, description) {
+    const deadline = Date.now() + 8000;
+    while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 40));
+    assert.ok(predicate(), description);
+  }
+  function launch(label, directory, hold = false) {
+    const child = spawn('bash', [path.join(root, 'tools/performance/run-reference.sh')], {
+      env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
+        PERF_FIXTURE_CONFIRM: 'WORKSPACE_PERFORMANCE_ONLY', PERF_ISOLATED_STAND: '1',
+        PERF_BASE_URL: 'http://127.0.0.1/', PERF_CREDENTIALS: creds,
+        PERF_PROFILE: profile, PERF_OUTPUT_DIR: directory,
+        REFERENCE_LABEL: label, REFERENCE_TRACE: trace, REFERENCE_HOLD: hold ? '1' : '0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let transcript = '';
+    child.stdout.on('data', chunk => { transcript += chunk; });
+    child.stderr.on('data', chunk => { transcript += chunk; });
+    const watchdog = setTimeout(() => child.kill('SIGTERM'), 15000);
+    const done = new Promise((resolve, reject) => {
+      child.on('error', error => { clearTimeout(watchdog); reject(error); });
+      child.on('close', (code, signal) => { clearTimeout(watchdog); resolve({ label, code, signal, transcript }); });
+    });
+    return { label, child, done };
+  }
+  const wasStarted = (label, kind) => events().some(e => e.label === label && e.kind === kind);
+  const completedDirectory = path.join(fixture, 'completed');
+  assert.equal((await launch('complete', completedDirectory).done).code, 0);
+  const completeHashes = allHashes(completedDirectory);
+  const completedRetry = await launch('retry-complete', completedDirectory).done;
+  assert.equal(completedRetry.code, 2, completedRetry.transcript);
+  assert.deepEqual(allHashes(completedDirectory), completeHashes);
+  assert.ok(!events().some(e => e.label === 'retry-complete'));
+
+  // Две оболочки запускаются одновременно, только одна доходит до PHP.
+  const raceDirectory = path.join(fixture, 'race');
+  const contenders = [launch('race-a', raceDirectory, true), launch('race-b', raceDirectory, true)];
+  const loser = await Promise.race(contenders.map(c => c.done));
+  assert.equal(loser.code, 2, loser.transcript);
+  const winner = contenders.find(c => c.label !== loser.label);
+  try {
+    await until(() => wasStarted(winner.label, 'runner') && wasStarted(winner.label, 'metrics'), 'Победитель запустил оба процесса');
+    assert.ok(!events().some(e => e.label === loser.label), 'Проигравший не запускает сборщики');
+    const before = allHashes(raceDirectory);
+    assert.equal((await launch('retry-active', raceDirectory).done).code, 2);
+    assert.deepEqual(allHashes(raceDirectory), before);
+    assert.ok(!events().some(e => e.label === 'retry-active'));
+  } finally {
+    winner.child.kill('SIGTERM');
+    const stopped = await winner.done;
+    assert.equal(stopped.code, 143, stopped.transcript);
+  }
+
+  for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGKILL', null]]) {
+    const label = 'wrapper-' + signal;
+    const directory = path.join(fixture, label);
+    const running = launch(label, directory, true);
+    await until(() => wasStarted(label, 'runner') && wasStarted(label, 'metrics')
+      && fs.existsSync(path.join(directory, 'load-report.json.partial.json')), 'Дочерние процессы готовы');
+    const environmentHash = hashFile(path.join(directory, 'environment.json'));
+    const sqlHash = hashFile(path.join(directory, 'sql-before.json'));
+    running.child.kill(signal);
+    const stopped = await running.done;
+    assert.equal(stopped.code, status, stopped.transcript);
+    if (signal === 'SIGKILL') assert.equal(stopped.signal, signal);
+    await until(() => wasStarted(label, 'runner-stop') && wasStarted(label, 'metrics-stop'),
+      'После ' + signal + ' оба дочерних процесса завершены');
+    assert.equal(hashFile(path.join(directory, 'environment.json')), environmentHash);
+    assert.equal(hashFile(path.join(directory, 'sql-before.json')), sqlHash);
+    const partial = JSON.parse(fs.readFileSync(path.join(directory, 'load-report.json.partial.json'), 'utf8'));
+    assert.equal(partial.label, label);
+    assert.equal(partial.acceptance?.passed, false);
+    assert.equal(partial.run_state, 'interrupted');
+    const hashes = allHashes(directory);
+    assert.equal((await launch('retry-' + signal, directory).done).code, 2);
+    assert.deepEqual(allHashes(directory), hashes);
+    assert.ok(!events().some(e => e.label === 'retry-' + signal));
+  }
+  const independent = await Promise.all([
+    launch('independent-a', path.join(fixture, 'independent-a')).done,
+    launch('independent-b', path.join(fixture, 'independent-b')).done,
+  ]);
+  assert.deepEqual(independent.map(result => result.code), [0, 0]);
+  console.log('Shell: эксклюзивный каталог, гонка процессов, SHA-256, SIGINT/SIGTERM/SIGKILL и очистка дочерних процессов проверены.');
 }
 
 try {
@@ -440,10 +663,11 @@ try {
     '--ramp=1',
     '--steady=5',
   ];
-  const smoke = await run(options, { PERF_MODE: 'smoke' });
+  const smoke = await run(options, { PERF_MODE: 'smoke' }, null, process.platform !== 'win32');
   assert.equal(smoke.code, 2, 'Пробный тест не должен выдать релизную приёмку: ' + smoke.transcript);
   const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
   assert.equal(report.sessions.ready, 3);
+  assert.equal(fs.existsSync(reportFile + '.partial.json'), false, 'Штатный итог заменяет контрольный снимок');
   assert.equal(report.sessions.failed, 0);
   assert.equal(report.sessions.active_peak, 3);
   assert.equal(report.acceptance.passed, false);
@@ -456,6 +680,12 @@ try {
   assert.equal(loginCount, 3);
   assert.ok(authorizedCalls >= 3);
   assert.deepEqual(errors, []);
+  const originalReportHash = hashFile(reportFile);
+  const completedConflict = await run(options, { PERF_MODE: 'smoke' });
+  assert.equal(completedConflict.code, 1, completedConflict.transcript);
+  assert.match(completedConflict.transcript, /Итоговый отчёт уже существует/);
+  assert.equal(hashFile(reportFile), originalReportHash);
+  assert.equal(fs.existsSync(reportFile + '.partial.json'), false);
 
   // Принудительно выбираем 100% изменяющих запросов, чтобы случайное
   // распределение пробного профиля не скрывало неработающую запись Tasks.
@@ -579,9 +809,10 @@ try {
   assert.equal(openedBoards.size, 3);
   assert.equal(JSON.parse(fs.readFileSync(boardsReportPath, 'utf8')).requests.errors, 0);
   emptyBoardList = true;
-  const emptyBoardsRun = await run(boardsArgs, { PERF_MODE: 'smoke' });
+  const emptyBoardsPath = path.join(temporary, 'empty-boards-report.json');
+  const emptyBoardsRun = await run(boardsArgs.map(arg => arg === '--output=' + boardsReportPath ? '--output=' + emptyBoardsPath : arg), { PERF_MODE: 'smoke' });
   assert.equal(emptyBoardsRun.code, 2, emptyBoardsRun.transcript);
-  const emptyReport = JSON.parse(fs.readFileSync(boardsReportPath, 'utf8'));
+  const emptyReport = JSON.parse(fs.readFileSync(emptyBoardsPath, 'utf8'));
   assert.ok(emptyReport.requests.errors >= 3, emptyBoardsRun.transcript);
   assert.equal(openedBoards.size, 3);
   assert.deepEqual(errors, []);
@@ -600,9 +831,10 @@ try {
   assert.equal(openedWorkspaces.size, 3);
   assert.equal(JSON.parse(fs.readFileSync(workspaceReportPath, 'utf8')).requests.errors, 0);
   emptyWorkspaceLinks = true;
-  const emptyWorkspaceRun = await run(workspaceArgs, { PERF_MODE: 'smoke' });
+  const emptyWorkspacePath = path.join(temporary, 'empty-workspace-report.json');
+  const emptyWorkspaceRun = await run(workspaceArgs.map(arg => arg === '--output=' + workspaceReportPath ? '--output=' + emptyWorkspacePath : arg), { PERF_MODE: 'smoke' });
   assert.equal(emptyWorkspaceRun.code, 2, emptyWorkspaceRun.transcript);
-  const noLinks = JSON.parse(fs.readFileSync(workspaceReportPath, 'utf8'));
+  const noLinks = JSON.parse(fs.readFileSync(emptyWorkspacePath, 'utf8'));
   assert.ok(noLinks.requests.errors >= 3);
   assert.ok(noLinks.acceptance.requirements.all_operations_exercised.missing.includes('workspaces_open'));
   assert.deepEqual(errors, []);
@@ -646,6 +878,154 @@ try {
   assert.ok([...defects.values()].every(defect => defect.version === 2));
   assert.deepEqual(errors, []);
 
+  // Реальный незавершённый HTTP-ответ ранее оставлял Promise ожидать бесконечно.
+  const faultProfilePath = path.join(temporary, 'transport-profile.json');
+  const faultProfile = JSON.parse(fs.readFileSync(path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'));
+  faultProfile.operations = [{ name: 'notes_list', kind: 'read', weight: 100 }];
+  faultProfile.request_timeout_ms = 250;
+  fs.writeFileSync(faultProfilePath, JSON.stringify(faultProfile));
+  for (const [fault, reason] of [['abort', 'HTTP_BODY_ABORTED'], ['drip', 'HTTP_TIMEOUT'], ['empty', null]]) {
+    transportFault = fault;
+    const faultReportPath = path.join(temporary, fault + '.json');
+    const failure = await run([
+      '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+      '--credentials=' + credentialsFile, '--output=' + faultReportPath,
+      '--users=3', '--ramp=1', '--steady=2',
+    ], { PERF_MODE: 'smoke' });
+    assert.equal(failure.code, 2, 'Контролируемый отказ без зависания: ' + failure.transcript);
+    const faultReport = JSON.parse(fs.readFileSync(faultReportPath, 'utf8'));
+    assert.equal(faultReport.sessions.ready, 3);
+    if (reason) {
+      assert.ok(faultReport.requests.transport_reasons[reason] > 0, JSON.stringify(faultReport.requests));
+    } else {
+      assert.equal(faultReport.requests.transport_failures, 0, 'Пустое тело HTTP200 не является транспортным сбоем');
+    }
+    assert.equal(faultReport.requests.errors, faultReport.requests.total);
+    assert.equal(faultReport.acceptance.passed, false);
+  }
+  transportFault = null;
+
+  // Контрольный отчёт до сигнала должен содержать три реальные независимые сессии.
+  // SIGINT/SIGTERM оставляют итоговый отчёт, SIGKILL — последний атомарный снимок.
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGKILL', null]]) {
+    const interruptedFile = path.join(temporary, 'interrupted-' + signal + '.json');
+    const checkpoint = interruptedFile + '.partial.json';
+    const interruptedOptions = [
+      '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+      '--credentials=' + credentialsFile, '--output=' + interruptedFile,
+      '--users=3', '--ramp=1', '--steady=60',
+    ];
+    const beforeSignal = signal === 'SIGTERM' ? async snapshot => {
+      // Второй живой процесс с тем же output не может захватить снимок первого.
+      const before = hashFile(checkpoint);
+      const concurrent = await run(interruptedOptions, { PERF_MODE: 'smoke' });
+      assert.equal(concurrent.code, 1, concurrent.transcript);
+      assert.match(concurrent.transcript, /существующие результаты сохранены/);
+      const remaining = JSON.parse(fs.readFileSync(checkpoint, 'utf8'));
+      assert.equal(remaining.started_at, snapshot.started_at);
+      assert.equal(remaining.sessions.ready, 3);
+      assert.equal(hashFile(checkpoint), before);
+      assert.equal(fs.existsSync(interruptedFile), false);
+    } : undefined;
+    const stopped = await run(interruptedOptions, { PERF_MODE: 'smoke' }, { signal, checkpoint, beforeSignal });
+    assert.equal(stopped.signalSent, true, 'Сигнал подан после готовности трёх сессий');
+    assert.equal(stopped.code, code, stopped.transcript);
+    const partial = JSON.parse(fs.readFileSync(checkpoint, 'utf8'));
+    assert.equal(partial.sessions.ready, 3);
+    assert.equal(partial.sessions.started, 3);
+    assert.equal(partial.acceptance.passed, false);
+    assert.equal(partial.acceptance.evaluated_as_release_evidence, false);
+    if (signal === 'SIGKILL') {
+      assert.equal(stopped.signal, signal);
+      assert.equal(partial.run_state, 'in_progress');
+      assert.equal(fs.existsSync(interruptedFile), false);
+    } else {
+      const final = JSON.parse(fs.readFileSync(interruptedFile, 'utf8'));
+      assert.equal(final.run_state, 'interrupted');
+      assert.equal(final.interrupted_signal, signal);
+      assert.equal(final.sessions.active_now, 0);
+      assert.equal(final.acceptance.passed, false);
+      assert.deepEqual(final, partial);
+    }
+    assert.equal(JSON.stringify(partial).includes(users[0].password), false);
+    const partialHash = hashFile(checkpoint);
+    const finalHash = fs.existsSync(interruptedFile) ? hashFile(interruptedFile) : null;
+    const retry = await run(interruptedOptions, { PERF_MODE: 'smoke' });
+    assert.equal(retry.code, 1, retry.transcript);
+    assert.equal(hashFile(checkpoint), partialHash);
+    if (finalHash) assert.equal(hashFile(interruptedFile), finalHash);
+    else assert.equal(fs.existsSync(interruptedFile), false);
+  }
+  console.log('Обрыв ответа, абсолютный тайм-аут, пустой HTTP200, SIGINT/SIGTERM и контрольный снимок SIGKILL проверены.');
+
+  // Абсолютный срок распространяется на всю логическую цепочку перенаправлений.
+  for (const [name, fixture, reason] of [
+    ['one', { hops: 1, delay: 10 }, null],
+    ['many', { hops: 3, delay: 10 }, null],
+    ['slow', { hops: 3, delay: 110 }, 'HTTP_TIMEOUT'],
+    ['body', { hops: 1, delay: 70, drip: true }, 'HTTP_TIMEOUT'],
+    ['limit', { hops: 7, delay: 0 }, 'HTTP_REDIRECT_LIMIT'],
+    ['foreign', { hops: 1, delay: 0, foreign: true }, 'HTTP_REDIRECT_ORIGIN'],
+  ]) {
+    redirectFixture = fixture;
+    redirectHits = redirectMaxHop = 0;
+    const redirectFile = path.join(temporary, 'redirect-' + name + '.json');
+    const redirected = await run([
+      '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+      '--credentials=' + credentialsFile, '--output=' + redirectFile,
+      '--users=3', '--ramp=1', '--steady=2',
+    ], { PERF_MODE: 'smoke' });
+    assert.equal(redirected.code, 2, redirected.transcript);
+    const result = JSON.parse(fs.readFileSync(redirectFile, 'utf8'));
+    assert.equal(result.sessions.ready, 3);
+    assert.ok(redirectHits > 0);
+    if (!reason) {
+      assert.equal(result.requests.errors, 0, redirected.transcript);
+      assert.equal(redirectMaxHop, fixture.hops);
+    } else {
+      assert.equal(result.requests.errors, result.requests.total);
+      assert.ok(result.requests.transport_reasons[reason] > 0, JSON.stringify(result.requests));
+      if (reason === 'HTTP_TIMEOUT') assert.ok(result.requests.latency.max_ms < 600);
+      if (name === 'slow') assert.ok(redirectMaxHop < fixture.hops, 'Нельзя выдавать полный новый тайм-аут каждому переходу');
+      if (name === 'limit') assert.equal(redirectMaxHop, 5);
+      if (name === 'foreign') assert.equal(redirectMaxHop, 0);
+    }
+    assert.equal(result.generator.pending_http, 0);
+  }
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    redirectFixture = { hops: 3, delay: 150 };
+    redirectHits = 0;
+    const redirectFile = path.join(temporary, 'redirect-' + signal + '.json');
+    const stopped = await run([
+      '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+      '--credentials=' + credentialsFile, '--output=' + redirectFile,
+      '--users=3', '--ramp=1', '--steady=60',
+    ], { PERF_MODE: 'smoke' }, { signal, checkpoint: redirectFile + '.partial.json', ready: () => redirectActive > 0 });
+    assert.equal(stopped.code, code, stopped.transcript);
+    const result = JSON.parse(fs.readFileSync(redirectFile, 'utf8'));
+    assert.equal(result.run_state, 'interrupted');
+    assert.equal(result.generator.pending_http, 0);
+    assert.equal(result.acceptance.passed, false);
+  }
+  redirectFixture = null;
+  assert.deepEqual(errors, []);
+  console.log('Redirect: общий срок, cookies, предел переходов, запрет другого origin и прерывания проверены.');
+
+  // Чужой контрольный снимок не заменяется и не удаляется другим запуском.
+  const occupiedOutput = path.join(temporary, 'occupied.json');
+  const occupiedCheckpoint = occupiedOutput + '.partial.json';
+  const foreignSnapshot = '{"run_state":"interrupted","owner":"other-run"}';
+  fs.writeFileSync(occupiedCheckpoint, foreignSnapshot, { mode: 0o600 });
+  const blockedRun = await run([
+    '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+    '--credentials=' + credentialsFile, '--output=' + occupiedOutput,
+    '--users=3', '--ramp=1', '--steady=2',
+  ], { PERF_MODE: 'smoke' });
+  assert.equal(blockedRun.code, 1, blockedRun.transcript);
+  assert.match(blockedRun.transcript, /существующие результаты сохранены/);
+  assert.equal(fs.readFileSync(occupiedCheckpoint, 'utf8'), foreignSnapshot);
+  assert.equal(fs.existsSync(occupiedOutput), false);
+
   const duplicateCredentials = path.join(temporary, 'duplicate.ndjson');
   fs.writeFileSync(duplicateCredentials, [users[0], { ...users[0], username: users[0].username.toUpperCase() }]
     .map(item => JSON.stringify(item)).join('\n'), { mode: 0o600 });
@@ -665,6 +1045,7 @@ try {
   ], { PERF_MODE: 'full', PERF_FIXTURE_CONFIRM: '', PERF_ISOLATED_STAND: '' });
   assert.notEqual(denied.code, 0);
   assert.match(denied.transcript, /изолированном стенде/);
+  await testReferenceOwnership(temporary);
   console.log('Пробный HTTP-прогон, запись Tasks, файловые операции, передача содержимого с очисткой, отправка Messenger и закрытие дефектов проверены.');
 } finally {
   await new Promise(resolve => server.close(resolve));
