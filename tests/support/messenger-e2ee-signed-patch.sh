@@ -121,8 +121,9 @@ $db->beginTransaction();
 $stmt=$db->prepare("INSERT INTO users(uid,username,email,password_hash,firstname,lastname,role,is_active) VALUES ('ba5e0000-0000-4000-8000-000000001301','s10-peer','s10-peer@example.test',?,'Получатель','С10',1,1)");
 $stmt->execute([password_hash(getenv('E2E_PASSWORD'),PASSWORD_ARGON2ID)]);
 $id=(int)$db->lastInsertId();
-$roles=$db->prepare("INSERT INTO user_roles(user_id,role_id,assigned_at,assigned_by) SELECT ?,ur.role_id,NOW(),NULL FROM user_roles ur JOIN users u ON u.id=ur.user_id WHERE u.username='two-three-upgrade'");
+$roles=$db->prepare("SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.user_id=? AND r.code='superadmin'");
 $roles->execute([$id]);
+if((int)$roles->fetchColumn()!==1)throw new RuntimeException('Не назначена штатная роль синтетического пользователя');
 $db->commit();
 PHP
 # Исходная обычная группа через действующий сервис каталога Messenger,

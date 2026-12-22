@@ -13,6 +13,7 @@ const browser=await (process.env.E2E_E2EE_BROWSER==='firefox'?firefox:chromium).
 const contexts=[];
 const violations=[];
 const pending=[];
+const protectedOpen=new Map();
 let messengerRequests=0,checkedBodies=0,unreadBodies=0,wsFrames=0,protectedBodies=0,protectedSettled=0,protectedUnread=0;
 const hasMarker=value=>[marker,markerFile].some(part=>Buffer.from(value||'').includes(Buffer.from(part)));
 const inspectFrame=payload=>{wsFrames++;if(hasMarker(payload))violations.push('websocket');};
@@ -28,8 +29,10 @@ async function login(username){
     page.on('response',response=>{
         if(!response.url().includes('/messenger/')||response.url().includes('/sdk/')||response.url().includes('/client/'))return;
         if(response.status()>=300&&response.status()<400){if(hasMarker(response.headers().location||''))violations.push('redirect');return;}
-        const protectedRoute=response.url().includes('/messenger/e2ee/');if(protectedRoute)protectedBodies++;
-        pending.push(response.body().then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');}).catch(()=>{unreadBodies++;if(protectedRoute)protectedUnread++;}).finally(()=>{if(protectedRoute)protectedSettled++;}));
+        const protectedRoute=response.url().includes('/messenger/e2ee/');
+        const bodyId=protectedRoute?++protectedBodies:0;
+        if(bodyId)protectedOpen.set(bodyId,{route:new URL(response.url()).pathname.replace(/\/media\/[^/]+$/,'/media/:uid'),method:response.request().method(),status:response.status()});
+        pending.push(response.body().then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');}).catch(()=>{unreadBodies++;if(protectedRoute)protectedUnread++;}).finally(()=>{if(protectedRoute){protectedSettled++;protectedOpen.delete(bodyId);}}));
     });
     page.on('websocket',ws=>{ws.on('framesent',frame=>inspectFrame(frame.payload));ws.on('framereceived',frame=>inspectFrame(frame.payload));});
     await page.goto(base+'/auth/login/');
@@ -192,16 +195,20 @@ try{
         const root=new URL(base).pathname+'/messenger/e2ee/';
         const token=window.wspace.security.getCSRFToken();
         const posts=['room-events','send','prekeys'];
-        const result=await Promise.all(posts.map(p=>fetch(root+p,{method:'POST',
-            headers:{'X-CSRF-Token':token,'Content-Type':'application/x-www-form-urlencoded'},body:'payload=%7B%7D'}).then(r=>r.status)));
-        result.push((await fetch(root+'inbox?device_id='+window.__e2eeSmoke.id)).status);
-        result.push((await fetch(root+'media/'+uid)).status);
+        // Для диагностического теста статус фиксируется только после фактического
+        // чтения тела; иначе Chromium оставляет response.body() незавершённым.
+        const readStatus=async promise=>{const response=await promise;await response.arrayBuffer();return response.status;};
+        const result=await Promise.all(posts.map(p=>readStatus(fetch(root+p,{method:'POST',
+            headers:{'X-CSRF-Token':token,'Content-Type':'application/x-www-form-urlencoded'},body:'payload=%7B%7D'}))));
+        result.push(await readStatus(fetch(root+'inbox?device_id='+window.__e2eeSmoke.id)));
+        result.push(await readStatus(fetch(root+'media/'+uid)));
         const form=new FormData();form.append('dialog_uid',dialog);form.append('attachment_uid',crypto.randomUUID());
         form.append('file',new Blob([new Uint8Array(33)],{type:'application/octet-stream'}),'encrypted.bin');
-        result.push((await fetch(root+'upload',{method:'POST',headers:{'X-CSRF-Token':token},body:form})).status);
+        result.push(await readStatus(fetch(root+'upload',{method:'POST',headers:{'X-CSRF-Token':token},body:form})));
         const sdk=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm');
         const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js');
         const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual'});
+        await Promise.all([sdk.arrayBuffer(),js.arrayBuffer(),stale.arrayBuffer()]);
         return {result,mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),stale:stale.status};
     },{base,dialog,uid:old.uid});
     if(patch){assert.ok(rejected.result.every(status=>[401,403,419,426].includes(status)));}
@@ -291,6 +298,7 @@ try{
     }
     await closeMachine(fresh); await closeMachine(a);await closeMachine(b);
     let timeout;try{await Promise.race([Promise.all([...pending]),new Promise(resolve=>{timeout=setTimeout(resolve,15000);})]);}finally{clearTimeout(timeout);}
+    if(protectedOpen.size)console.error('Незавершённые защищённые HTTP-тела: '+JSON.stringify([...protectedOpen.values()]));
     assert.equal(protectedSettled,protectedBodies,'Не все реальные защищённые HTTP-ответы прочитаны');
     assert.equal(protectedUnread,0,'Часть защищённых HTTP-тел не доступна для проверки');
     assert.deepEqual(violations,[]);
