@@ -30,8 +30,14 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
   exit 2
 fi
 
-mkdir -p "$OUTPUT_DIR"
-chmod 700 "$OUTPUT_DIR"
+# Сам каталог — атомарная заявка владения, не переиспользуем даже пустой.
+# Право получаем до создания любых артефактов и запуска наблюдателей.
+umask 077
+mkdir -p -- "$(dirname "$OUTPUT_DIR")"
+if ! mkdir -- "$OUTPUT_DIR"; then
+  echo "Каталог уже занят или недоступен. Укажите новый PERF_OUTPUT_DIR; существующие результаты сохранены." >&2
+  exit 2
+fi
 
 export PERF_MODE=full
 export PERF_ISOLATED_STAND=1
@@ -49,11 +55,6 @@ MANIFEST_FILE="$OUTPUT_DIR/manifest.txt"
 SQL_BEFORE="$OUTPUT_DIR/sql-before.json"
 SQL_AFTER="$OUTPUT_DIR/sql-after.json"
 SQL_REPORT="$OUTPUT_DIR/sql-profile.json"
-umask 077
-if [[ -e "$REPORT_FILE" || -e "$PARTIAL_FILE" || -e "$MANIFEST_FILE" ]]; then
-  echo "Каталог содержит результаты другого запуска. Укажите новый PERF_OUTPUT_DIR." >&2
-  exit 2
-fi
 
 php tools/performance/collect-environment.php \
   --output="$ENVIRONMENT_FILE" \
@@ -72,7 +73,32 @@ echo $total;
 COLLECTOR_STATE="$(mktemp -d "$OUTPUT_DIR/.collector.XXXXXXXX")"
 METRICS_PID=''
 RUNNER_PID=''
+METRICS_WATCH_PID=''
+RUNNER_WATCH_PID=''
 SIGNAL_STATUS=0
+OWNER_PID=$$
+# SIGKILL не позволяет выполнить trap в оболочке. Наблюдатель проверяет
+# своего фактического родителя и завершает только исходный дочерний процесс.
+watch_owner() {
+  local child="$1" self="$BASHPID" started parent current
+  started="$(ps -o lstart= -p "$child" 2>/dev/null)" || return 0
+  [[ -n "$started" ]] || return 0
+  while current="$(ps -o lstart= -p "$child" 2>/dev/null)" && [[ "$current" == "$started" ]]; do
+    parent="$(ps -o ppid= -p "$self" 2>/dev/null)" || return 0
+    if [[ "${parent//[[:space:]]/}" != "$OWNER_PID" ]]; then
+      kill -TERM "$child" 2>/dev/null || true
+      return 0
+    fi
+    sleep 1
+  done
+}
+stop_watch() {
+  local pid="$1"
+  if [[ -n "$pid" ]]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+}
 cleanup() {
   if [[ -n "$RUNNER_PID" ]] && kill -0 "$RUNNER_PID" 2>/dev/null; then
     kill -TERM "$RUNNER_PID" 2>/dev/null || true
@@ -82,6 +108,8 @@ cleanup() {
     kill "$METRICS_PID" 2>/dev/null || true
     wait "$METRICS_PID" 2>/dev/null || true
   fi
+  stop_watch "$RUNNER_WATCH_PID"
+  stop_watch "$METRICS_WATCH_PID"
   rm -f "$COLLECTOR_STATE/runner-finished"
   rmdir "$COLLECTOR_STATE" 2>/dev/null || true
 }
@@ -106,6 +134,8 @@ php tools/performance/sample-metrics.php \
   --environment="$PERF_ENVIRONMENT_NAME" \
   >"$METRICS_LOG" 2>&1 &
 METRICS_PID=$!
+watch_owner "$METRICS_PID" &
+METRICS_WATCH_PID=$!
 
 set +e
 node tools/performance/load-runner.mjs \
@@ -113,6 +143,8 @@ node tools/performance/load-runner.mjs \
   --output="$REPORT_FILE" \
   >"$RUN_LOG" 2>&1 &
 RUNNER_PID=$!
+watch_owner "$RUNNER_PID" &
+RUNNER_WATCH_PID=$!
 wait "$RUNNER_PID"
 RUNNER_STATUS=$?
 # wait может прерваться сигналом shell раньше, чем runner сохранит отчёт.
@@ -121,12 +153,16 @@ if [[ "$SIGNAL_STATUS" -ne 0 ]]; then
   RUNNER_STATUS="$SIGNAL_STATUS"
 fi
 RUNNER_PID=''
+stop_watch "$RUNNER_WATCH_PID"
+RUNNER_WATCH_PID=''
 set -e
 
 touch "$COLLECTOR_STATE/runner-finished"
 METRICS_STATUS=0
 wait "$METRICS_PID" || METRICS_STATUS=$?
 METRICS_PID=''
+stop_watch "$METRICS_WATCH_PID"
+METRICS_WATCH_PID=''
 cleanup
 trap - EXIT INT TERM
 

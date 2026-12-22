@@ -35,7 +35,7 @@ if (sqlSlowLog && (!sqlRouteOutput || process.env.PERF_SQL_LOG_DISPOSABLE !== '1
 }
 let sqlRouteErrors = 0;
 if (sqlRouteOutput && (mode !== 'smoke' || settings.nominalUsers !== 1
-    || sqlRouteOutput === outputPath
+    || sqlRouteOutput === outputPath || sqlRouteOutput === checkpointPath
     || process.env.PERF_FIXTURE_CONFIRM !== 'WORKSPACE_PERFORMANCE_ONLY'
     || process.env.PERF_ISOLATED_STAND !== '1')) {
   fail('SQL-профиль маршрутов требует smoke, одного пользователя, отдельного файла и подтверждённого стенда.');
@@ -707,6 +707,7 @@ async function measuredRequest(vu, op, method, requestPath, options = {}) {
 
 async function request(vu, method, requestPath, options = {}) {
   if (interruptedSignal) throw transportError('HTTP_INTERRUPTED');
+  const deadline = performance.now() + settings.requestTimeoutMs;
   let url = new URL(requestPath.replace(/^\/+/, ''), target);
   let currentMethod = method;
   let body = options.body ?? null;
@@ -715,17 +716,22 @@ async function request(vu, method, requestPath, options = {}) {
   const maxRedirects = 5;
 
   for (let redirect = 0; redirect <= maxRedirects; redirect += 1) {
-    const send = () => requestOnce(vu, url, currentMethod, headers, body, options.captureBody === true);
+    const send = () => {
+      if (interruptedSignal) throw transportError('HTTP_INTERRUPTED');
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw transportError('HTTP_TIMEOUT');
+      return requestOnce(vu, url, currentMethod, headers, body, options.captureBody === true, remaining);
+    };
     const response = sqlRouteOutput
       ? await profileHttpRequest(send, options.sqlOperation || 'login', currentMethod, url)
       : await send();
     const location = response.headers.location;
     if (!follow || !location || ![301, 302, 303, 307, 308].includes(response.status)) return response;
-    if (redirect === maxRedirects) throw new Error('Превышен предел HTTP-переходов.');
+    if (redirect === maxRedirects) throw transportError('HTTP_REDIRECT_LIMIT');
 
     url = new URL(location, url);
     if (url.origin !== target.origin) {
-      throw new Error('Переход на сторонний узел запрещён для авторизованного нагрузочного клиента.');
+      throw transportError('HTTP_REDIRECT_ORIGIN');
     }
     if ([301, 302, 303].includes(response.status) && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
       currentMethod = 'GET';
@@ -799,11 +805,11 @@ function transportError(code) {
 function transportReason(error) {
   const code = error?.code;
   return ['HTTP_TIMEOUT', 'HTTP_BODY_ABORTED', 'HTTP_INTERRUPTED',
-    'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)
+    'HTTP_REDIRECT_LIMIT', 'HTTP_REDIRECT_ORIGIN', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)
     ? code : 'OTHER';
 }
 
-function requestOnce(vu, url, method, headers, body, captureBody) {
+function requestOnce(vu, url, method, headers, body, captureBody, timeoutMs) {
   return new Promise((resolve, reject) => {
     const isHttps = url.protocol === 'https:';
     const client = isHttps ? https : http;
@@ -869,7 +875,7 @@ function requestOnce(vu, url, method, headers, body, captureBody) {
       const error = transportError('HTTP_TIMEOUT');
       finish(error);
       req.destroy(error);
-    }, settings.requestTimeoutMs);
+    }, timeoutMs);
     req.on('error', error => finish(error));
     if (body !== null && body !== undefined) req.write(body);
     req.end();
@@ -1389,11 +1395,26 @@ function runReport(state) {
   return report;
 }
 
+function reportExists(file) {
+  try {
+    fs.lstatSync(file);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 function writeReport(file, report, exclusive = false) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = file + '.tmp-' + process.pid;
+  const temporary = file + '.tmp-' + randomUUID();
+  const fd = fs.openSync(temporary, 'wx', 0o600);
   try {
-    fs.writeFileSync(temporary, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+    try {
+      fs.writeFileSync(fd, JSON.stringify(report, null, 2) + '\n');
+    } finally {
+      fs.closeSync(fd);
+    }
     // Первый снимок публикуем без перезаписи чужого или незавершённого запуска.
     if (exclusive) fs.linkSync(temporary, file);
     else fs.renameSync(temporary, file);
@@ -1421,7 +1442,16 @@ function enterPhase(phase) {
 
 metrics = new Metrics(settings, baseUrl, profilePath, mode);
 try {
+  if (reportExists(outputPath) || (sqlRouteOutput && reportExists(sqlRouteOutput))) {
+    fail('Итоговый отчёт уже существует. Укажите новый путь --output; существующие результаты сохранены.');
+  }
   writeReport(checkpointPath, runReport('in_progress'), true);
+  // Повторная проверка уже под эксклюзивно захваченным снимком устраняет гонку
+  // с предыдущим запуском, который успел опубликовать итог и удалить свой снимок.
+  if (reportExists(outputPath)) {
+    fs.rmSync(checkpointPath);
+    fail('Итоговый отчёт уже существует. Укажите новый путь --output; существующие результаты сохранены.');
+  }
 } catch {
   fail('Не удалось создать собственный контрольный снимок. Укажите новый путь --output; существующие результаты сохранены.');
 }
@@ -1473,7 +1503,13 @@ try {
   agents.https.destroy();
 
   const report = runReport(interruptedSignal ? 'interrupted' : completed ? 'completed' : 'failed');
-  writeReport(outputPath, report);
+  try {
+    // Даже если сторонний процесс создал итог во время работы, не перезаписываем его.
+    writeReport(outputPath, report, true);
+  } catch {
+    writeReport(checkpointPath, runReport('failed'));
+    fail('Не удалось опубликовать новый итоговый отчёт. Существующий файл не изменён; контрольный снимок сохранён.');
+  }
   // При штатном завершении итоговый файл заменяет временный контрольный снимок.
   // При прерывании оставляем оба, а при SIGKILL остаётся последний снимок.
   if (report.run_state === 'completed') fs.rmSync(checkpointPath, { force: true });
@@ -1486,13 +1522,12 @@ try {
       && report.requests.errors === 0 && report.requests.transport_failures === 0
       && missing.length === 0 && sqlRoutes.length > 0
       && sqlRoutes.some(entry => entry.sql?.executions > 0);
-    fs.mkdirSync(path.dirname(sqlRouteOutput), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(sqlRouteOutput, JSON.stringify({
+    writeReport(sqlRouteOutput, {
       schema: 1, valid, commit_sha: process.env.PERF_COMMIT_SHA || 'unknown',
       coverage: 'Последовательные HTTP-интервалы на выделенном стенде; не причинная трассировка параллельной нагрузки',
       slow_log_diagnostic: sqlSlowLog,
       errors: sqlRouteErrors, missing_operations: missing, routes: sqlRoutes,
-    }, null, 2) + '\n', { mode: 0o600 });
+    }, true);
     if (!valid) process.exitCode = 2;
   } else if (!report.acceptance.passed) {
     process.exitCode = 2;
