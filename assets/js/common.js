@@ -85,16 +85,57 @@
                 const id = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
                 return { id, module, method, started: performance.now() };
             },
+            headers(entry, status, echoed) {
+                console.info('[Notes mobile HTTP] ' + JSON.stringify({
+                    request_id: entry.id, module: entry.module, method: entry.method, phase: 'headers',
+                    status, echoed, duration_ms: Math.round(performance.now() - entry.started),
+                }));
+            },
             finish(entry, outcome, status = null, echoed = false) {
+                if (entry.finished) return;
+                entry.finished = true;
                 const end = performance.now();
                 const failedAt = failed.get(entry.module);
                 const recovered = outcome === 'http_ok' && failedAt !== undefined && entry.started >= failedAt;
                 if (recovered) failed.delete(entry.module);
-                if (outcome === 'network_error' || outcome === 'timeout') failed.set(entry.module, end);
+                if (['network_error', 'body_error', 'timeout'].includes(outcome)) failed.set(entry.module, end);
                 console.info('[Notes mobile HTTP] ' + JSON.stringify({
-                    request_id: entry.id, module: entry.module, method: entry.method, outcome, status, echoed, recovered,
+                    request_id: entry.id, module: entry.module, method: entry.method, phase: 'complete', outcome, status, echoed, recovered,
                     duration_ms: Math.round(end - entry.started),
                 }));
+            },
+            observeResponse(entry, response, signal) {
+                const echoed = response.headers.get('X-Notes-Request-ID') === entry.id;
+                const status = response.status;
+                this.headers(entry, status, echoed);
+                const finish = outcome => this.finish(entry, outcome, status, echoed);
+                // Наблюдаем только реальные методы чтения; не клонируем и не буферизуем поток.
+                // Для загрузок с body.getReader()/pipeTo остаётся фаза заголовков, не ложный успех.
+                if (!response.body) {
+                    finish(response.ok ? 'http_ok' : 'http_error');
+                    return response;
+                }
+                for (const name of ['json', 'text', 'blob', 'arrayBuffer', 'formData', 'bytes']) {
+                    const read = response[name];
+                    if (typeof read !== 'function') continue;
+                    Object.defineProperty(response, name, { configurable: true, writable: true,
+                        value: (...args) => {
+                            const wasUsed = response.bodyUsed;
+                            return read.apply(response, args).then(value => {
+                                if (!wasUsed) finish(response.ok ? 'http_ok' : 'http_error');
+                                return value;
+                            }, error => {
+                                if (!wasUsed) {
+                                    const failure = this.failed(error, signal);
+                                    finish(failure !== 'network_error' ? failure
+                                        : error?.name === 'SyntaxError' ? 'invalid_body' : 'body_error');
+                                }
+                                throw error;
+                            });
+                        }
+                    });
+                }
+                return response;
             },
             failed(error, signal) {
                 if (error?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError') return 'timeout';
@@ -168,9 +209,7 @@
                 const headers = new Headers(init.headers || request?.headers);
                 headers.set('X-Notes-Request-ID', trace.id);
                 return nativeFetch(securedInput, { ...init, headers }).then(response => {
-                    mobileHttp.finish(trace, response.ok ? 'http_ok' : 'http_error', response.status,
-                        response.headers.get('X-Notes-Request-ID') === trace.id);
-                    return response;
+                    return mobileHttp.observeResponse(trace, response, init.signal || request?.signal);
                 }, error => {
                     mobileHttp.finish(trace, mobileHttp.failed(error, init.signal || request?.signal));
                     throw error;
@@ -206,9 +245,19 @@
                 for (const [type, result] of [['abort', 'client_abort'], ['timeout', 'timeout'], ['error', 'network_error']]) {
                     this.addEventListener(type, () => { outcome = result; }, { signal: hooks.signal });
                 }
+                this.addEventListener('readystatechange', () => {
+                    if (this.readyState === XMLHttpRequest.HEADERS_RECEIVED) {
+                        mobileHttp.headers(trace, this.status, this.getResponseHeader('X-Notes-Request-ID') === trace.id);
+                    }
+                }, { signal: hooks.signal });
                 this.addEventListener('loadend', () => {
                     hooks.abort();
-                    mobileHttp.finish(trace, outcome || (this.status >= 200 && this.status < 300 ? 'http_ok' : 'http_error'),
+                    // JSON null может быть корректным JSON или ошибкой встроенного декодера XHR.
+                    // Не выдаём неопределённый результат за успешный разбор.
+                    const result = outcome || (this.status >= 200 && this.status < 300
+                        ? (this.responseType === 'json' && this.response === null ? 'body_unverified' : 'http_ok')
+                        : 'http_error');
+                    mobileHttp.finish(trace, result,
                         this.status || null, this.getResponseHeader('X-Notes-Request-ID') === trace.id);
                 }, { once: true, signal: hooks.signal });
                 try {
