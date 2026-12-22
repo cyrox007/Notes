@@ -19,6 +19,7 @@ final class ModuleRegistry
         private readonly array $modules,
         private readonly array $loadOrder,
         private readonly string $coreVersion,
+        private readonly string $modulesRoot,
         private readonly ?ModuleLifecycleStore $lifecycleStore = null,
     ) {
     }
@@ -33,6 +34,7 @@ final class ModuleRegistry
             $discovered->modules,
             $discovered->loadOrder,
             $coreVersion,
+            $discovered->modulesRoot,
             $lifecycleStore,
         );
         if ($lifecycleStore !== null) {
@@ -74,7 +76,17 @@ final class ModuleRegistry
                 throw new RuntimeException("Module path escapes modules root: {$moduleId}");
             }
 
-            $manifest = ModuleManifest::fromFile($modulePath . '/module.json', $moduleId);
+            try {
+                $manifest = ModuleManifest::fromFile($modulePath . '/module.json', $moduleId);
+            } catch (\Throwable $failure) {
+                if (class_exists(ServiceLog::class)) {
+                    ServiceLog::emit('modules.registration_failed', 'error', 'modules', [
+                        'module_code' => $moduleId,
+                        'error_type' => get_debug_type($failure),
+                    ]);
+                }
+                throw $failure;
+            }
             if (isset($modules[$manifest->id()])) {
                 throw new RuntimeException("Duplicate module id: {$manifest->id()}");
             }
@@ -89,12 +101,23 @@ final class ModuleRegistry
         self::assertDependenciesExist($modules);
         $loadOrder = self::resolveLoadOrder($modules);
 
-        return new self($modules, $loadOrder, $coreVersion);
+        return new self($modules, $loadOrder, $coreVersion, $root);
     }
 
     public function has(string $moduleId): bool
     {
         return isset($this->modules[$moduleId]);
+    }
+
+    /** Проверка существования пакета для диагностики, не источник полномочий. */
+    public function hasPackagePath(string $moduleId): bool
+    {
+        if (preg_match('/^[a-z][a-z0-9_.-]{1,63}$/D', $moduleId) !== 1) {
+            return false;
+        }
+        $path = $this->modulesRoot . DIRECTORY_SEPARATOR . $moduleId;
+
+        return file_exists($path) || is_link($path);
     }
 
     public function get(string $moduleId): ModuleManifest

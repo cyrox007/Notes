@@ -389,9 +389,10 @@ class DatabaseManager
             );
         }
 
+        $measureMobile = class_exists(MobileRequestDiagnostics::class, false) && MobileRequestDiagnostics::active();
+        $started = ($this->traceQueries || $measureMobile) ? hrtime(true) : null;
         try {
             $stmt = $this->pdo->prepare($query);
-            $started = $this->traceQueries ? microtime(true) : null;
             $stmt->execute($params);
         } catch (Throwable $e) {
             ServiceLog::emit(
@@ -405,10 +406,14 @@ class DatabaseManager
                 ]
             );
             throw $e;
+        } finally {
+            if ($measureMobile && $started !== null) {
+                MobileRequestDiagnostics::sqlFinished($started);
+            }
         }
 
-        if ($started !== null) {
-            $elapsed = round((microtime(true) - $started) * 1000, 2);
+        if ($this->traceQueries && $started !== null) {
+            $elapsed = round((hrtime(true) - $started) / 1000000, 2);
             $this->log("[execute] Завершено за {$elapsed}мс", LogLevel::DEBUG);
         }
 
@@ -463,8 +468,9 @@ class DatabaseManager
                 LogLevel::DEBUG
             );
         }
+        $measureMobile = class_exists(MobileRequestDiagnostics::class, false) && MobileRequestDiagnostics::active();
+        $started = ($this->traceQueries || $measureMobile) ? hrtime(true) : null;
         try {
-            $started = $this->traceQueries ? microtime(true) : null;
             if ($parameters === null) {
                 $statement->execute();
             } else {
@@ -477,9 +483,13 @@ class DatabaseManager
                  'error_code' => (string) $error->getCode()]
             );
             throw $error;
+        } finally {
+            if ($measureMobile && $started !== null) {
+                MobileRequestDiagnostics::sqlFinished($started);
+            }
         }
-        if ($started !== null) {
-            $elapsed = round((microtime(true) - $started) * 1000, 2);
+        if ($this->traceQueries && $started !== null) {
+            $elapsed = round((hrtime(true) - $started) / 1000000, 2);
             $this->log("[execute] Завершено за {$elapsed}мс", LogLevel::DEBUG);
         }
     }

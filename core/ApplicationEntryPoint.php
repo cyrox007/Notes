@@ -27,6 +27,9 @@ final class ApplicationEntryPoint
         // До проверки не запускаем сессии, lifecycle и провайдеры модулей.
         require_once $root . '/core/RuntimeAutoloader.php';
         RuntimeAutoloader::register($root);
+        if (getenv('NOTES_MOBILE_HTTP_DIAGNOSTICS') === '1') {
+            MobileRequestDiagnostics::begin();
+        }
         $schemaState = SchemaReadiness::inspect($root, DatabaseManager::getInstance());
         if (!$schemaState['ready']) {
             self::respondSchemaUpgradeRequired($schemaState);
@@ -39,6 +42,9 @@ final class ApplicationEntryPoint
     public static function dispatch(string $root): void
     {
         require_once $root . '/core/Router.php';
+        if (class_exists(MobileRequestDiagnostics::class, false)) {
+            MobileRequestDiagnostics::phase('routing');
+        }
 
         $router = Router::getInstance();
         $router->addGlobalMiddleware(\App\Middlewares\EnforceMaintenanceMode::class);

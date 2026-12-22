@@ -223,7 +223,14 @@ class Router
      */
     private function dispatchMatchedRoute(array $route, array $params, string $requestMethod): void
     {
+        $diagnostics = class_exists(MobileRequestDiagnostics::class, false);
+        if ($diagnostics) {
+            MobileRequestDiagnostics::phase('session_open');
+        }
         $request = new Request();
+        if ($diagnostics) {
+            MobileRequestDiagnostics::phase('middleware');
+        }
         if ($request->hasInvalidJson()) {
             $this->handleBadRequest($request->jsonError() ?? 'invalid_json');
         }
@@ -245,6 +252,9 @@ class Router
             $route['path']
         );
 
+        if ($diagnostics) {
+            MobileRequestDiagnostics::phase('controller');
+        }
         $this->invokeController($controllerInstance, $methodName, $request, $typedParams);
     }
 
