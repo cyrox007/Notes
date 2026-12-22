@@ -146,8 +146,8 @@ jobs:
           node tools/install-messenger-e2ee-sdk.mjs --verify modules/messenger/crypto/sdk
           HISTORICAL="$RUNNER_TEMP/sdk-policy-430a"
           mkdir -p "$HISTORICAL/modules/messenger/"{services,crypto}
-          git show 430a0e16f986b9aee9ce73c99bb69b765e72c35b:modules/messenger/services/MessengerE2eeSdkPolicy.php > "$HISTORICAL/modules/messenger/services/MessengerE2eeSdkPolicy.php"
-          git show 430a0e16f986b9aee9ce73c99bb69b765e72c35b:modules/messenger/crypto/sdk-pins.json > "$HISTORICAL/modules/messenger/crypto/sdk-pins.json"
+          git show 430a0e16f986a1a434678770a9db1ef253cbc12f:modules/messenger/services/MessengerE2eeSdkPolicy.php > "$HISTORICAL/modules/messenger/services/MessengerE2eeSdkPolicy.php"
+          git show 430a0e16f986a1a434678770a9db1ef253cbc12f:modules/messenger/crypto/sdk-pins.json > "$HISTORICAL/modules/messenger/crypto/sdk-pins.json"
           E2EE_OLD_POLICY="$HISTORICAL/modules/messenger/services/MessengerE2eeSdkPolicy.php" php tests/integration/messenger_e2ee_sdk_policy_13.php
           # Предыдущая версия в комплекте новой не должна пройти штатный verify.
           cp -a modules/messenger/crypto/sdk "$RUNNER_TEMP/sdk-mismatch"
