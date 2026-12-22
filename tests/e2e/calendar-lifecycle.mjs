@@ -182,8 +182,26 @@ async function verifyLatestDayReadMobile(storageState) {
     offline: false, latency: 180, downloadThroughput: 40000, uploadThroughput: 12000,
   });
   instrument(page);
+  const created = [];
   try {
     await openCalendar(page);
+    const markers = ['Устаревший период ' + Date.now(), 'Актуальный период ' + Date.now()];
+    for (let offset = 1; offset <= 2; offset++) {
+      const result = await page.evaluate(async ({offset, title}) => {
+        const day = new Date();
+        day.setDate(day.getDate() + offset);
+        const date = [day.getFullYear(), String(day.getMonth()+1).padStart(2,'0'), String(day.getDate()).padStart(2,'0')].join('-');
+        const response = await fetch(wspace.path('/api/calendar/events'), {
+          method:'POST', headers:{'Content-Type':'application/json','Accept':'application/json'},
+          body:JSON.stringify({title,starts_at:date+'T10:00',ends_at:date+'T11:00',
+            timezone:'Europe/Stockholm',all_day:false,recurrence:null,reminder_offsets:[]}),
+        });
+        return {status:response.status, uid:(await response.json()).event?.uid};
+      }, {offset,title:markers[offset-1]});
+      assert.equal(result.status, 200);
+      assert.ok(result.uid);
+      created.push(result.uid);
+    }
     const day = page.locator('[data-calendar-view="day"]');
     const next = page.locator('[data-calendar-next]');
     const loading = page.locator('[data-calendar-loading]');
@@ -227,19 +245,35 @@ async function verifyLatestDayReadMobile(storageState) {
         const response = await latest;
         assert.equal(response.status(), 200);
         assert.match(response.headers()['cache-control'] || '', /no-store/i);
+        const payload = await response.json();
+        assert.ok(payload.events.some(event => event.uid === created[1] && event.title === markers[1]));
+        assert.ok(!payload.events.some(event => event.uid === created[0]));
       } finally {
         releaseLatest();
         await page.unroute(endpoint, pauseLatest);
       }
       await waitForCalendarIdle(page);
       await page.locator('[data-calendar-feedback]').waitFor({state: 'hidden'});
-      stage(`390px/180ms: устаревший запрос отменён, актуальный 200, ${Date.now() - started} мс`);
+      const latestCard = page.locator('.calendar-agenda-card').filter({hasText:markers[1]});
+      await latestCard.waitFor({state:'visible'});
+      assert.equal(await page.locator('.calendar-agenda-card').filter({hasText:markers[0]}).count(), 0);
+      release();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await latestCard.count(), 1);
+      assert.equal(await page.locator('.calendar-agenda-card').filter({hasText:markers[0]}).count(), 0);
+      stage(`390px/180ms: устаревший период не отображён, актуальное событие подтверждено, ${Date.now() - started} мс`);
     } finally {
       release();
       await page.unroute(endpoint, pauseFirst);
     }
     await verifyDayReadRecovery(page);
   } finally {
+    for (const uid of created) {
+      await page.evaluate(async uid => {
+        const response = await fetch(wspace.path('/api/calendar/events/' + encodeURIComponent(uid)), {method:'DELETE'});
+        if (!response.ok) throw new Error('Не удалось удалить тестовое событие: ' + response.status);
+      }, uid);
+    }
     await context.close();
   }
 }
