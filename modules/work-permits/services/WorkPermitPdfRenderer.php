@@ -88,7 +88,7 @@ final class WorkPermitPdfRenderer
                 $live !== '' ? $live : 'Не указано в записи выдачи',
             ];
         }
-        $pdf->section('Мероприятия по подготовке рабочих мест');
+        $pdf->section('Мероприятия по подготовке рабочих мест', beforeTable: true);
         $pdf->table(['Электроустановка', 'Что должно быть отключено и заземлено',
             'Что должно быть изолировано (ограждено)'], $rows);
         $pdf->paragraph('Условия производства работ', $this->text($issue['work_conditions'] ?? null));
@@ -273,7 +273,7 @@ final class WorkPermitPdfRenderer
                 $removed,
                 $this->localTime($revision['changed_at'] ?? null, $zone),
                 $this->text($revision['reason'] ?? null),
-                '____________',
+                "__________\n\n__________",
             ];
             // Каждая запись хранит состав после изменения. Нельзя сравнивать через пробел в истории.
             $previousMembers = $members;
@@ -283,14 +283,14 @@ final class WorkPermitPdfRenderer
             // До электронной записи ни состав, ни время, ни разрешивший не считаются известными.
             $revisions[] = ['', '', '', '', "\n__________\n\n__________"];
         }
-        $pdf->section('Изменения состава бригады', beforeTable: $paperCrewChange);
+        $pdf->section('Изменения состава бригады', beforeTable: true);
         $pdf->table(
             ['Введены в состав', 'Выведены из состава', 'Дата и время', 'Основание', 'Разрешил: ФИО, подпись'],
             $revisions, [1.2, 1.2, 1.11, 1.4, 0.9]
         );
         $completion = $lifecycle['completion'] ?? null;
         $closure = $lifecycle['closure'] ?? null;
-        $pdf->section('Оформление полного окончания и закрытия');
+        $pdf->section('Оформление полного окончания и закрытия', beforeTable: true);
         $pdf->table(['Сведения об окончании', 'Учётная отметка'], [
             ['Работа закончена', $this->localTime($completion['completed_at'] ?? null, $zone)],
             ['Производитель работ', $this->text($completion['producer_name'] ?? null)],

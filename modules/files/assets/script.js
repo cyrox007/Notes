@@ -30,6 +30,8 @@ pageScope.onInit( function () {
     let uploadingFiles = false;
     let renamePending = false;
     let lastFocusedElement = null;
+    let previewRequest = null;
+    pageScope.onDispose(cancelTextPreview);
 
     const imageExtensions = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp']);
     const audioExtensions = new Set(['mp3', 'wav', 'ogg', 'flac', 'm4a']);
@@ -49,6 +51,7 @@ pageScope.onInit( function () {
 
     function hideModal(modal, focusTarget = () => lastFocusedElement) {
         if (!modal) return;
+        if (modal === modalTextPreview) cancelTextPreview();
         window.wspace.modalMotion.close(modal, () => {
             modal.classList.remove('show');
             if (!document.querySelector('.file-manager__modal.show')) {
@@ -311,6 +314,11 @@ pageScope.onInit( function () {
         showModal(modalPlayer);
     }
 
+    function cancelTextPreview() {
+        previewRequest?.abort();
+        previewRequest = null;
+    }
+
     async function openTextPreview(item) {
         if (!modalTextPreview) return;
         const id = item.dataset.id;
@@ -320,22 +328,30 @@ pageScope.onInit( function () {
         const content = document.getElementById('text-preview-content');
         if (!id || !title || !content) return;
 
+        cancelTextPreview();
+        const request = previewRequest = new AbortController();
         title.textContent = `Просмотр: ${name}.${extension}`;
         content.textContent = 'Загрузка…';
         showModal(modalTextPreview);
 
         try {
             const response = await pageScope.fetch(fileUrl(id), {
+                signal: request.signal,
+                cache: 'no-store',
                 headers: { 'X-Requested-With': 'XMLHttpRequest' }
             });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const text = await response.text();
+            if (request !== previewRequest || request.signal.aborted) return;
             content.textContent = text.length > 500000
                 ? `${text.slice(0, 500000)}\n\n… предпросмотр ограничен 500 000 символами`
                 : text;
         } catch (error) {
+            if (request !== previewRequest || request.signal.aborted) return;
             console.error('Text preview failed:', error);
             content.textContent = 'Не удалось загрузить содержимое файла.';
+        } finally {
+            if (request === previewRequest) previewRequest = null;
         }
     }
 

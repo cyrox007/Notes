@@ -31,8 +31,8 @@ final class WorkPermitPdfDocument
     {
         $lines = $this->wrap($heading, $this->contentWidth() - 14, 10.5);
         $height = max(22.0, 8.0 + count($lines) * 13.0);
-        // Keep a following table header and the start of its first row on this page.
-        $this->ensure($height + 7 + ($beforeTable ? 60 : 0));
+        // Оставляем место для высокой шапки таблицы и начала первой строки.
+        $this->ensure($height + 7 + ($beforeTable ? 90 : 0));
         $this->rect(self::MARGIN, $this->y, $this->contentWidth(), $height, true);
         foreach ($lines as $index => $line) {
             $this->write(self::MARGIN + 7, $this->y + 14.5 + $index * 13, $line, 10.5);
@@ -69,7 +69,6 @@ final class WorkPermitPdfDocument
         $total = array_sum($weights);
         if ($total <= 0) throw new RuntimeException('Неправильная ширина столбцов');
         $widths = array_map(fn (float $x): float => $this->contentWidth() * $x / $total, $weights);
-        $this->ensure(52);
         $this->tableHeader($headers, $widths);
 
         foreach ($rows === [] ? [array_fill(0, $count, 'Нет записей')] : $rows as $cells) {
@@ -221,7 +220,8 @@ final class WorkPermitPdfDocument
             $maxLines = max($maxLines, count($columns[$index]));
         }
         $height = max(24.0, 7.0 + $maxLines * 10.0);
-        if ($this->y + $height > self::BOTTOM) $this->newPage();
+        // Не оставляем шапку без данных: цикл строк требует минимум 30 pt.
+        $this->ensure($height + 30);
         $x = self::MARGIN;
         foreach ($widths as $index => $width) {
             $this->rect($x, $this->y, $width, $height, true);

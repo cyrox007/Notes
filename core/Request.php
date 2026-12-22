@@ -30,7 +30,12 @@ class Request
     private function initialize(): void
     {
         if (session_status() === PHP_SESSION_NONE) {
-            session_start();
+            $timing = class_exists(MobileRequestDiagnostics::class, false) && MobileRequestDiagnostics::active()
+                ? hrtime(true) : null;
+            $opened = session_start();
+            if ($timing !== null) {
+                MobileRequestDiagnostics::sessionOpened($timing, $opened);
+            }
         }
 
         $this->get = $_GET;

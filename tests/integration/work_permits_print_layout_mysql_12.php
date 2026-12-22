@@ -113,6 +113,36 @@ try {
     @unlink($sample);
 }
 
+// Историческая строка с именами, но без подтверждения, не становится фактом;
+ // длинные подтверждённые имена сохраняются при переносе в своей графе.
+$primaryProbe = $legacy;
+$primaryProbe['lifecycle']['first_admission']['briefed_by_name'] = 'Контрольный Проводивший ' . str_repeat('Длинная фамилия ', 6) . 'КОНЕЦПРОВЁЛ';
+$primaryProbe['lifecycle']['first_admission']['briefing_recipient_name'] = 'Контрольный Получатель ' . str_repeat('Длинное отчество ', 6) . 'КОНЕЦПОЛУЧИЛ';
+$primaryProbeFile = tempnam(sys_get_temp_dir(), 'naryad-primary-long-');
+if ($primaryProbeFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    foreach ([true, false] as $confirmed) {
+        $primaryProbe['lifecycle']['first_admission']['briefing_confirmed'] = $confirmed;
+        file_put_contents($primaryProbeFile, $renderer->renderForm($primaryProbe));
+        $probeLines = [];
+        exec('pdftotext -raw -enc UTF-8 ' . escapeshellarg($primaryProbeFile) . ' - 2>&1', $probeLines, $probeStatus);
+        $probeText = preg_replace('/\s+/u', ' ', implode("\n", $probeLines)) ?? '';
+        $probeBlock = explode('Ежедневные допуски и окончание работ',
+            explode('Целевой инструктаж при первичном допуске', $probeText, 2)[1] ?? '', 2)[0];
+        wpAssert($probeStatus === 0 && $probeBlock !== ''
+            && str_contains($probeBlock, 'Ответственный руководитель работ')
+            && str_contains($probeBlock, 'Члены бригады')
+            && substr_count($probeBlock, '__________') === ($confirmed ? 6 : 8),
+            'Длинная строка и отсутствие подтверждения не уничтожают бумажные графы');
+        foreach (['КОНЕЦПРОВЁЛ', 'КОНЕЦПОЛУЧИЛ'] as $nameEnd) {
+            wpAssert(substr_count($probeBlock, $nameEnd) === ($confirmed ? 1 : 0),
+                'Печатается только полный подтверждённый снимок имени, а неподтверждённое имя не подставляется');
+        }
+    }
+} finally {
+    @unlink($primaryProbeFile);
+}
+
 $new = $drafts->create($userA, [
     'kind' => 'permit', 'organization_id' => $org1['id'],
     'department_id' => $dept['id'], 'facility_id' => $facility['id'],
@@ -413,6 +443,25 @@ try {
     @unlink($boundaryFile);
 }
 
+// Высокая шапка после длинного текста не может остаться одна внизу страницы.
+$geometry = new \Modules\WorkPermits\Services\WorkPermitPdfDocument(new \Modules\WorkPermits\Services\WorkPermitPdfFont());
+$geometry->paragraph('', implode("\n", array_fill(0, 54, 'Контрольная строка')));
+$geometry->table(["КОНТРОЛЬНАЯШАПКА\nВторая строка\nТретья строка\nЧетвёртая строка"], [['ПЕРВАЯСТРОКАДАННЫХ']]);
+$geometryFile = tempnam(sys_get_temp_dir(), 'naryad-header-boundary-');
+if ($geometryFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($geometryFile, $geometry->build());
+    $geometryLines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($geometryFile) . ' - 2>&1', $geometryLines, $geometryStatus);
+    $headerPages = array_values(array_filter(explode("\f", implode("\n", $geometryLines)),
+        fn (string $page): bool => str_contains($page, 'КОНТРОЛЬНАЯШАПКА')));
+    wpAssert($geometryStatus === 0 && count($headerPages) === 1
+        && str_contains($headerPages[0], 'ПЕРВАЯСТРОКАДАННЫХ'),
+        'Высокая шапка таблицы и первая строка остаются вместе, нет пустого повтора шапки');
+} finally {
+    @unlink($geometryFile);
+}
+
 // Разрешения печатаются на лицевой стороне, включая продолжение длинной таблицы.
 $permissionFixture = [
     'granted_at' => '2026-10-25 01:45:00',
@@ -512,8 +561,8 @@ try {
         && !str_contains($crewText, 'НОВОЕИМЯ203'), 'Переименование не является заменой работника');
     wpAssert(substr_count($crewText, 'Нет снимка для') === 6 && !str_contains($crewText, 'ПОСЛЕПРОБЕЛА204')
         && !str_contains($crewText, 'ВЫДАЮЩИЙ101') && !str_contains($crewText, '909')
-        && substr_count($crewText, '____________') === 5,
-        'Первое изменение и пробелы не домысливаются; оператор и выдающий не подставляются в подпись');
+        && substr_count($crewText, '__________') === 10,
+        'Первое изменение и пробелы не домысливаются; по две отдельные графы ФИО и подписи на каждую запись');
 } finally {
     @unlink($crewFile);
 }

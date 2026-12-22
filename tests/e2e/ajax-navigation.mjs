@@ -8,6 +8,7 @@ const sections = ['home', 'notes', 'tasks', 'calendar', 'files', 'profile', 'adm
 let version = 0;
 let mutations = 0;
 let csrf = '';
+const traceRequests = [];
 const moduleCode = `window.wspace.page.register('fixture-module',scope=>{
  window.initializations=(window.initializations||0)+1;
  scope.listen(document,'fixture-action',()=>window.actions=(window.actions||0)+1);
@@ -38,6 +39,31 @@ const server = createServer(async (request, response) => {
     if (url.pathname === '/layout.css') {
         response.setHeader('Content-Type', 'text/css');
         setTimeout(() => response.end('main{width:auto}'), 200); return;
+    }
+    if (url.pathname === '/api/calendar/events' || url.pathname === '/files/quota') {
+        const id = request.headers['x-notes-request-id'] || '';
+        traceRequests.push({ module: url.pathname === '/files/quota' ? 'files' : 'calendar', id });
+        const mode = url.searchParams.get('mode');
+        const status = mode === 'server' ? 503 : 200;
+        if (['broken-body', 'slow-body'].includes(mode)) {
+            response.writeHead(200, { 'Content-Type': 'application/json', 'X-Notes-Request-ID': id,
+                'Content-Length': 1024 });
+            response.write('{"partial":');
+            setTimeout(() => {
+                if (response.destroyed) return;
+                if (mode === 'broken-body') response.destroy();
+                else response.end('true}');
+            }, 170);
+            return;
+        }
+        const send = () => {
+            if (response.destroyed) return;
+            response.writeHead(status, { 'Content-Type': 'application/json', 'X-Notes-Request-ID': id });
+            response.end(mode === 'invalid' ? '{invalid' : '{"secret":"body-not-for-diagnostics"}');
+        };
+        if (url.searchParams.get('mode') === 'slow') setTimeout(send, 170);
+        else send();
+        return;
     }
     if (url.pathname === '/tasks/create') {
         let body = ''; for await (const chunk of request) body += chunk;
@@ -157,6 +183,100 @@ try {
     await page.waitForURL('**/tasks/');
     assert.equal(await page.evaluate(() => window.instance), instance);
     assert.deepEqual(errors, []);
+
+    // Тот же транспорт работает без наблюдения по умолчанию.
+    await page.evaluate(() => fetch('/api/calendar/events'));
+    assert.equal(traceRequests.at(-1).id, '');
+
+    for (const width of [390, 1440]) {
+    const diagnosticPage = await browser.newPage({ viewport: { width, height: 844 } });
+    const trace = [];
+    diagnosticPage.on('console', message => {
+        const line = message.text();
+        if (line.startsWith('[Notes mobile HTTP] ')) trace.push(JSON.parse(line.slice('[Notes mobile HTTP] '.length)));
+    });
+    await diagnosticPage.addInitScript(() => sessionStorage.setItem('notes.mobileHttpDiagnostics', '1'));
+    await diagnosticPage.goto(origin + '/home/');
+    const endpoint = '/api/calendar/events?private=event-title-not-for-diagnostics';
+    const filesTimeoutLog = diagnosticPage.waitForEvent('console', {
+        predicate: message => message.text().startsWith('[Notes mobile HTTP] ')
+            && message.text().includes('"module":"files"') && message.text().includes('"outcome":"timeout"'),
+    });
+    await diagnosticPage.evaluate(async endpoint => {
+        await (await fetch(endpoint + '&mode=server')).json();
+        const controller = new AbortController();
+        const read = fetch(endpoint + '&mode=slow', { signal: controller.signal }).catch(() => undefined);
+        setTimeout(() => controller.abort('private-cancel-reason'), 25);
+        await read;
+        await new Promise(resolve => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', '/files/quota?mode=slow&private=file-title-not-for-diagnostics');
+            xhr.timeout = 20;
+            xhr.addEventListener('loadend', resolve, { once: true });
+            xhr.send();
+        });
+    }, endpoint);
+    // В браузере await в пользовательском loadend может возобновиться до обработчика диагностики.
+    await filesTimeoutLog;
+    await diagnosticPage.evaluate(async () => (await fetch('/files/quota')).json());
+    const failed = route => route.abort('failed');
+    const failedUrl = url => url.searchParams.has('offline');
+    await diagnosticPage.route(failedUrl, failed);
+    await diagnosticPage.evaluate(endpoint => fetch(endpoint + '&offline=1').catch(() => undefined), endpoint);
+    await diagnosticPage.unroute(failedUrl, failed);
+    const recoveryLog = diagnosticPage.waitForEvent('console', {
+        predicate: message => message.text().startsWith('[Notes mobile HTTP] ')
+            && message.text().includes('"module":"calendar"') && message.text().includes('"recovered":true'),
+    });
+    await diagnosticPage.evaluate(async endpoint => (await fetch(endpoint)).json(), endpoint);
+    await recoveryLog;
+
+    await diagnosticPage.evaluate(async endpoint => {
+        const consume = async (mode, signal) => {
+            try { await (await fetch(endpoint + '&mode=' + mode, {signal})).json(); } catch (_) {}
+        };
+        await consume('broken-body');
+        await consume('invalid');
+        const controller = new AbortController();
+        const response = await fetch(endpoint + '&mode=slow-body', {signal: controller.signal});
+        const reading = response.json().catch(() => undefined);
+        controller.abort();
+        await reading;
+        await consume('slow-body', AbortSignal.timeout(60));
+        await consume('success');
+        const preview = await fetch('/files/quota');
+        await preview.text();
+        const untouched = await fetch('/files/quota');
+        const reader = untouched.body.getReader();
+        while (!(await reader.read()).done) {} // поток не заменяется диагностикой
+    }, endpoint);
+    const terminal = trace.filter(entry => entry.phase === 'complete');
+    assert.deepEqual(terminal.map(entry => [entry.module, entry.outcome, entry.status, entry.recovered]), [
+        ['calendar', 'http_error', 503, false],
+        ['calendar', 'client_abort', null, false],
+        ['files', 'timeout', null, false],
+        ['files', 'http_ok', 200, true],
+        ['calendar', 'network_error', null, false],
+        ['calendar', 'http_ok', 200, true],
+        ['calendar', 'body_error', 200, false],
+        ['calendar', 'invalid_body', 200, false],
+        ['calendar', 'client_abort', 200, false],
+        ['calendar', 'timeout', 200, false],
+        ['calendar', 'http_ok', 200, true],
+        ['files', 'http_ok', 200, false],
+    ]);
+    const seen = new Set(traceRequests.map(entry => entry.id));
+    assert.ok(trace.every(entry => /^[0-9a-f]{32}$/.test(entry.request_id) && entry.duration_ms >= 0));
+    assert.equal(new Set(terminal.map(entry => entry.request_id)).size, terminal.length);
+    assert.ok(terminal.filter(entry => entry.status === 200).every(entry =>
+        trace.findIndex(item => item.phase === 'headers' && item.request_id === entry.request_id) < trace.indexOf(entry)));
+    const streamed = traceRequests.at(-1).id;
+    assert.ok(trace.some(entry => entry.request_id === streamed && entry.phase === 'headers'));
+    assert.ok(!terminal.some(entry => entry.request_id === streamed));
+    assert.ok(trace.filter(entry => entry.status !== null).every(entry => entry.echoed && seen.has(entry.request_id)));
+    assert.ok(!JSON.stringify(trace).match(/not-for-diagnostics|private-cancel-reason|\/api\/calendar|\/files\/quota/));
+    await diagnosticPage.close();
+    }
     console.log('AJAX: all module navigation, lifecycle cleanup, HTML forms, CSRF rotation, CSP, back/forward passed');
 } finally {
     await browser.close();

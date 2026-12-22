@@ -42,4 +42,17 @@ catalogAssert(!str_contains($html, 'name="module_id" value="admin"') && str_cont
 $missingDecision = $modules[1];
 unset($missingDecision['license_entitled']);
 catalogAssert(!str_contains(renderCatalog([$missingDecision]), 'name="module_id"'), 'Missing license decision must fail closed');
+$unavailable = [
+    ['id' => 'boards', 'name' => 'Доски', 'unregistered' => true, 'access_reason' => 'missing_package'],
+    ['id' => 'auto', 'name' => 'Авто', 'unregistered' => true, 'access_reason' => 'not_registered'],
+];
+$availability = renderCatalog($unavailable);
+catalogAssert(str_contains($availability, 'Пакет модуля отсутствует в установке'), 'Missing package has no explanation');
+catalogAssert(str_contains($availability, 'модуль не зарегистрирован'), 'Unregistered package has no explanation');
+catalogAssert(!str_contains($availability, 'module_id') && !str_contains($availability, 'system_license'),
+    'Unregistered package must not have activate or license actions');
+$denied = $modules[1];
+$denied['id'] = 'boards';
+$denied['access_reason'] = 'permission_denied';
+catalogAssert(str_contains(renderCatalog([$denied]), 'нет права на использование'), 'Missing permission has no explanation');
 echo "[OK] installed module catalog: locked modules visible, no unlicensed mutations, licensed controls and required-module protection preserved\n";

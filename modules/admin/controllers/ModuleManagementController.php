@@ -9,6 +9,7 @@ use App\Services\ModuleManagementService;
 use Core\Controller;
 use Core\Request;
 use Core\Router;
+use Core\ServiceLog;
 use DomainException;
 use InvalidArgumentException;
 use Throwable;
@@ -30,7 +31,7 @@ final class ModuleManagementController extends Controller
             http_response_code($this->status($e, 403));
             return;
         } catch (Throwable $e) {
-            error_log('Загрузка управления модулями завершилась ошибкой: ' . $e->getMessage());
+            ServiceLog::emit('modules.catalog_failed', 'warning', 'modules', ['error_type' => get_debug_type($e)]);
             http_response_code(503);
             $modules = [];
         }
@@ -69,7 +70,7 @@ final class ModuleManagementController extends Controller
         } catch (InvalidArgumentException|DomainException $e) {
             $this->redirect($request, false, $e->getMessage(), $this->status($e, 422));
         } catch (Throwable $e) {
-            error_log('Изменение состояния модуля завершилось ошибкой: ' . $e->getMessage());
+            ServiceLog::emit('modules.transition_failed', 'warning', 'modules', ['error_type' => get_debug_type($e)]);
             $this->redirect($request, false, 'Не удалось изменить состояние модуля', 500);
         }
     }
