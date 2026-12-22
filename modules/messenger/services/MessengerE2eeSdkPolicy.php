@@ -24,6 +24,7 @@ final class MessengerE2eeSdkPolicy
     public static function bundleReady(?string $folder = null): bool
     {
         $folder ??= dirname(__DIR__) . '/crypto/sdk';
+        clearstatcache(true);
         $pins = self::pinned();
         $path = $folder . '/MANIFEST.json';
         $raw = is_readable($path) ? file_get_contents($path) : false;
@@ -37,7 +38,11 @@ final class MessengerE2eeSdkPolicy
             return false;
         }
         foreach ($pins['sha256'] as $name => $hash) {
-            if (!is_file($folder . '/' . $name) || !is_readable($folder . '/' . $name)) {
+            $path = $folder . '/' . $name;
+            // Содержимое может измениться при прежнем размере и mtime.
+            // Проверяем потоково, без межзапросного кеша и накопления в памяти.
+            if (!is_file($path) || !is_readable($path)
+                || hash_file('sha256', $path) !== $hash) {
                 return false;
             }
         }
@@ -54,8 +59,7 @@ final class MessengerE2eeSdkPolicy
     {
         $folder ??= dirname(__DIR__) . '/crypto/sdk';
         $hash = self::pinned()['sha256'][$name] ?? null;
-        // Для каждого отдаваемого файла подтверждаем закреплённый хеш.
-        return is_string($hash) && self::bundleReady($folder)
-            && hash_file('sha256', $folder . '/' . $name) === $hash;
+        // Готовность подтверждает все файлы, повторное хеширование не нужно.
+        return is_string($hash) && self::bundleReady($folder);
     }
 }

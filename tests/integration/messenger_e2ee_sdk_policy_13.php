@@ -55,8 +55,53 @@ try {
     foreach (array_slice($files, 0, 4) as $file) {
         checkSdk(MessengerE2eeSdkPolicy::assetMatches($file, $fixture), 'Неверно отклонён исходный файл');
     }
-    file_put_contents($fixture . '/pkg/matrix_sdk_crypto_wasm_bg.js', 'не тот файл');
-    checkSdk(!MessengerE2eeSdkPolicy::assetMatches('pkg/matrix_sdk_crypto_wasm_bg.js', $fixture), 'Принят несогласованный JS');
+    // Профиль без межзапросного кеша: полное чтение четырёх файлов,
+    // один потоковый хеш на файл. Не нагрузочная проверка.
+    $bytes = 0;
+    foreach (array_slice($files, 0, 4) as $file) $bytes += filesize($fixture . '/' . $file);
+    $times = [];
+    $memoryBefore = memory_get_usage();
+    for ($i = 0; $i < 5; $i++) {
+        $started = hrtime(true);
+        checkSdk(MessengerE2eeSdkPolicy::bundleReady($fixture), 'Корректный комплект перестал приниматься');
+        $times[] = (hrtime(true)-$started)/1000000;
+    }
+    $memoryGrowth = memory_get_usage() - $memoryBefore;
+    sort($times);
+    printf("SDK profile: 5 checks, %d bytes/check, median %.2f ms, min %.2f ms, max %.2f ms, memory delta %d bytes\\n",
+        $bytes, $times[2], $times[0], $times[4], $memoryGrowth);
+    foreach (array_slice($files, 0, 4) as $file) {
+        $path = $fixture . '/' . $file;
+        $backup = $root . '/modules/messenger/crypto/sdk/' . $file;
+        unlink($path);
+        checkSdk(!MessengerE2eeSdkPolicy::bundleReady($fixture), 'Принят неполный комплект: ' . $file);
+        checkSdk(copy($backup, $path), 'Не восстановлен файл');
+        $mtime = filemtime($path);
+        $size = filesize($path);
+        $handle = fopen($path, 'r+b');
+        $byte = fread($handle, 1);
+        rewind($handle);
+        fwrite($handle, chr(ord($byte) ^ 1));
+        fclose($handle);
+        touch($path, $mtime);
+        clearstatcache(true, $path);
+        checkSdk(filesize($path) === $size && filemtime($path) === $mtime, 'Неверная фикстура подмены');
+        checkSdk(!MessengerE2eeSdkPolicy::bundleReady($fixture), 'Принята подмена с прежними stat: ' . $file);
+        checkSdk(!MessengerE2eeSdkPolicy::assetMatches('index.mjs', $fixture), 'Выдан файл из повреждённого комплекта');
+        // Независимый процесс проверяет тот же комплект, не наследуя успешный результат.
+        $code = 'require ' . var_export($root . '/modules/messenger/services/MessengerE2eeSdkPolicy.php', true)
+            . '; exit(\\App\\Services\\MessengerE2eeSdkPolicy::bundleReady(' . var_export($fixture, true) . ') ? 1 : 0);';
+        exec(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code), $out, $status);
+        checkSdk($status === 0, 'Другой PHP-процесс принял повреждённый комплект');
+        checkSdk(copy($backup, $path), 'Не восстановлен файл');
+        checkSdk(MessengerE2eeSdkPolicy::bundleReady($fixture), 'Не восстановлена готовность');
+    }
+    $oldFixture = getenv('RUNNER_TEMP') . '/notes-e2ee-upgrade/18.9.0/package/pkg/matrix_sdk_crypto_wasm_bg.js';
+    if (is_file($oldFixture)) {
+        copy($oldFixture, $fixture . '/pkg/matrix_sdk_crypto_wasm_bg.js');
+        checkSdk(!MessengerE2eeSdkPolicy::bundleReady($fixture), 'Принят смешанный комплект');
+        copy($root . '/modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.js', $fixture . '/pkg/matrix_sdk_crypto_wasm_bg.js');
+    }
     $manifest = json_decode((string) file_get_contents($fixture . '/MANIFEST.json'), true);
     $manifest['version'] = '18.9.0';
     file_put_contents($fixture . '/MANIFEST.json', json_encode($manifest));
