@@ -145,7 +145,9 @@ try{
         for(let i=0;i<5;i++){const start=performance.now();await s.transport.getDevices(s.uid);timings.push(performance.now()-start);}
         timings.sort((a,b)=>a-b);return {median:timings[2],min:timings[0],max:timings[4]};
     });
-    const operator=patch?await a.context().newPage():null;
+    // Оператор имеет отдельную сессию: старые пользовательские вкладки
+    // сохраняют память/IndexedDB, но отключены от сети на время закрытого updater.
+    const operator=patch?await login(process.env.E2E_USER):null;
     async function moduleState(enabled,change){
         await operator.goto(base+'/admin/modules');
         const row=operator.locator('.admin-users-table tbody tr').filter({has:operator.locator('td:first-child small',{hasText:'messenger'})});
@@ -162,10 +164,10 @@ try{
         await row.getByRole('button',{name:enabled?'Отключить':'Включить',exact:true}).waitFor({state:'visible'});
     }
     async function disabledRoutes(){
-        const oldAsset=await a.request.get(base+'/messenger/e2ee/sdk/index.mjs',{maxRedirects:0});
-        const inbox=await a.request.get(base+'/messenger/e2ee/inbox?device_id='+aid.id,{maxRedirects:0});
+        const oldAsset=await operator.request.get(base+'/messenger/e2ee/sdk/index.mjs',{maxRedirects:0});
+        const inbox=await operator.request.get(base+'/messenger/e2ee/inbox?device_id='+aid.id,{maxRedirects:0});
         assert.notEqual(oldAsset.status(),200);assert.notEqual(inbox.status(),200);
-        const freshTab=await a.context().newPage();
+        const freshTab=await operator.context().newPage();
         const nav=await freshTab.goto(base+'/messenger/',{waitUntil:'domcontentloaded'});
         assert.ok(nav.status()!==200 || !await freshTab.evaluate(()=>Boolean(window.wspace?.messenger?.userUid)));
         await freshTab.close();
@@ -175,7 +177,10 @@ try{
         // Перед защитной точкой закрываем Messenger; восстановленная БД должна оставить его закрытым.
         // Старую вкладку A оставляем открытой на неизменённом синтетическом профиле.
         await closeMachine(b);
-        await moduleState(false,true);await disabledRoutes();
+        await moduleState(false,true);
+        await a.context().setOffline(true);await b.context().setOffline(true);
+        assert.equal(await a.evaluate(()=>navigator.onLine),false);assert.equal(await b.evaluate(()=>navigator.onLine),false);
+        await disabledRoutes();
         for(const phase of ['migrations','postcheck']){
             const env={...process.env,E2E_INTERRUPT_PHASE:phase};delete env.E2E_EXPECT_BACKUP_TABLES_FILE;
             execFileSync(process.execPath,['tests/e2e/admin-update-interrupt.mjs'],{env,stdio:'inherit'});
@@ -189,6 +194,7 @@ try{
         execFileSync(process.execPath,['tools/install-messenger-e2ee-sdk.mjs','--verify',process.env.E2E_APP_ROOT+'/modules/messenger/crypto/sdk'],{stdio:'inherit'});
         await moduleState(false,false);await disabledRoutes();
         await moduleState(true,true);
+        await a.context().setOffline(false);await b.context().setOffline(false);
         // Старый импортированный транспорт больше не может выполнять штатные операции.
         assert.equal(await a.evaluate(async dialog=>window.__e2eeSmoke.transport.participants(dialog).then(()=>false,()=>true),dialog),true);
         assert.equal(await a.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-stale').then(()=>false,()=>true),{dialog,marker}),true);
