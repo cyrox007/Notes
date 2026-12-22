@@ -70,6 +70,15 @@ try {
     sort($times);
     printf("SDK profile: 5 checks, %d bytes/check, median %.2f ms, min %.2f ms, max %.2f ms, memory delta %d bytes\\n",
         $bytes, $times[2], $times[0], $times[4], $memoryGrowth);
+    // Сравнение с точным контрольным кодом до исправления (отдельный PHP-процесс).
+    $historical = getenv('E2EE_OLD_POLICY');
+    if (is_string($historical) && is_file($historical)) {
+        $code = 'require ' . var_export($historical, true) . '; $times=[]; for($i=0;$i<5;$i++){'
+            . '$start=hrtime(true); if(!\\App\\Services\\MessengerE2eeSdkPolicy::bundleReady(' . var_export($fixture,true)
+            . '))exit(1); $times[]=(hrtime(true)-$start)/1000000;} sort($times); printf("Исторический профиль 430a: median %.3f ms, min %.3f ms, max %.3f ms\\n",$times[2],$times[0],$times[4]);';
+        passthru(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code), $status);
+        checkSdk($status === 0, 'Контрольная политика не запущена');
+    }
     foreach (array_slice($files, 0, 4) as $file) {
         $path = $fixture . '/' . $file;
         $backup = $root . '/modules/messenger/crypto/sdk/' . $file;
@@ -86,6 +95,13 @@ try {
         touch($path, $mtime);
         clearstatcache(true, $path);
         checkSdk(filesize($path) === $size && filemtime($path) === $mtime, 'Неверная фикстура подмены');
+        if ($file === 'pkg/matrix_sdk_crypto_wasm_bg.wasm' && is_string($historical) && is_file($historical)) {
+            $code = 'require ' . var_export($historical,true) . '; exit(\\App\\Services\\MessengerE2eeSdkPolicy::bundleReady('
+                . var_export($fixture,true) . ') ? 0 : 1);';
+            exec(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code), $out, $status);
+            checkSdk($status === 0, 'Не воспроизведена ложная готовность в контрольном SHA');
+            echo "Контрольный 430a: повреждённый WASM прежнего размера и mtime признан готовым; новый код отклоняет.\n";
+        }
         checkSdk(!MessengerE2eeSdkPolicy::bundleReady($fixture), 'Принята подмена с прежними stat: ' . $file);
         checkSdk(!MessengerE2eeSdkPolicy::assetMatches('index.mjs', $fixture), 'Выдан файл из повреждённого комплекта');
         // Независимый процесс проверяет тот же комплект, не наследуя успешный результат.

@@ -542,6 +542,7 @@ jobs:
           done
 
       - name: Проверить защищённые маршруты установленного Notes с настоящим SDK
+        timeout-minutes: 8
         if: env.E2E_BACKUP_FOCUSED != '1' && matrix.prefix == ''
         shell: bash
         env:

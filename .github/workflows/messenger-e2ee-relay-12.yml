@@ -77,6 +77,9 @@ jobs:
     steps:
       - name: Получить исходники ветки
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Подготовить PHP 8.4
         uses: shivammathur/setup-php@v2
@@ -141,7 +144,11 @@ jobs:
           test -s modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.js
           test -s modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm
           node tools/install-messenger-e2ee-sdk.mjs --verify modules/messenger/crypto/sdk
-          php tests/integration/messenger_e2ee_sdk_policy_13.php
+          HISTORICAL="$RUNNER_TEMP/sdk-policy-430a"
+          mkdir -p "$HISTORICAL/modules/messenger/"{services,crypto}
+          git show 430a0e16f986b9aee9ce73c99bb69b765e72c35b:modules/messenger/services/MessengerE2eeSdkPolicy.php > "$HISTORICAL/modules/messenger/services/MessengerE2eeSdkPolicy.php"
+          git show 430a0e16f986b9aee9ce73c99bb69b765e72c35b:modules/messenger/crypto/sdk-pins.json > "$HISTORICAL/modules/messenger/crypto/sdk-pins.json"
+          E2EE_OLD_POLICY="$HISTORICAL/modules/messenger/services/MessengerE2eeSdkPolicy.php" php tests/integration/messenger_e2ee_sdk_policy_13.php
           # Предыдущая версия в комплекте новой не должна пройти штатный verify.
           cp -a modules/messenger/crypto/sdk "$RUNNER_TEMP/sdk-mismatch"
           cp "$RUNNER_TEMP/notes-e2ee-upgrade/18.9.0/package/pkg/matrix_sdk_crypto_wasm_bg.js" "$RUNNER_TEMP/sdk-mismatch/pkg/"

@@ -1,29 +1,37 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { writeFile } from 'node:fs/promises';
-const {chromium}=createRequire(import.meta.url)('playwright');
+import { writeFile,readFile,stat,utimes } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+const patch=process.env.E2E_SAME_VERSION_PATCH==='1';
+const {chromium,firefox}=createRequire(import.meta.url)('playwright');
 const base=(process.env.E2E_ORIGIN||'http://127.0.0.1:18093')+(process.env.E2E_BASE_PATH||'/workspace');
 const nonce=Date.now().toString(36);
 const marker='S10-HTTP-'+nonce;
 const markerFile=marker+'-file.bin';
 const bytes=Array.from(new TextEncoder().encode(marker+'-bytes'));
-const browser=await chromium.launch({headless:true});
+const browser=await (process.env.E2E_E2EE_BROWSER==='firefox'?firefox:chromium).launch({headless:true});
 const contexts=[];
 const violations=[];
 const pending=[];
+let messengerRequests=0,checkedBodies=0,unreadBodies=0,wsFrames=0,protectedBodies=0,protectedSettled=0,protectedUnread=0;
+const hasMarker=value=>[marker,markerFile].some(part=>Buffer.from(value||'').includes(Buffer.from(part)));
+const inspectFrame=payload=>{wsFrames++;if(hasMarker(payload))violations.push('websocket');};
 async function login(username){
     const context=await browser.newContext();
     contexts.push(context);
     const page=await context.newPage();
     page.on('request',req=>{
-        if(req.url().includes('/messenger/e2ee/') && [marker,markerFile].some(value=>(req.postData()||'').includes(value)))violations.push('request');
+        if(!req.url().includes('/messenger/'))return;
+        messengerRequests++;
+        if(hasMarker(req.url())||hasMarker(req.postData()||''))violations.push('request');
     });
     page.on('response',response=>{
-        if(!response.url().includes('/messenger/e2ee/')||response.url().includes('/sdk/')||response.url().includes('/client/'))return;
-        pending.push(response.body().then(body=>{
-            if([marker,markerFile].some(value=>body.includes(Buffer.from(value))))violations.push('response');
-        }).catch(()=>{}));
+        if(!response.url().includes('/messenger/')||response.url().includes('/sdk/')||response.url().includes('/client/'))return;
+        if(response.status()>=300&&response.status()<400){if(hasMarker(response.headers().location||''))violations.push('redirect');return;}
+        const protectedRoute=response.url().includes('/messenger/e2ee/');if(protectedRoute)protectedBodies++;
+        pending.push(response.body().then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');}).catch(()=>{unreadBodies++;if(protectedRoute)protectedUnread++;}).finally(()=>{if(protectedRoute)protectedSettled++;}));
     });
+    page.on('websocket',ws=>{ws.on('framesent',frame=>inspectFrame(frame.payload));ws.on('framereceived',frame=>inspectFrame(frame.payload));});
     await page.goto(base+'/auth/login/');
     await page.locator('#login').fill(username);
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
@@ -32,11 +40,11 @@ async function login(username){
     await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
     return page;
 }
-async function initialize(page,id,first=true){
-    return page.evaluate(async({id,first,base})=>{
+async function initialize(page,id,first=true,oldSdk=false){
+    return page.evaluate(async({id,first,base,oldSdk})=>{
         const path=new URL(base).pathname+'/messenger/e2ee/';
         const client=name=>import(path+'client/'+name+'.mjs');
-        const sdk=await import(path+'sdk/19.3.1/index.mjs');
+        const sdk=await import(path+(oldSdk?'sdk/index.mjs':'sdk/19.3.1/index.mjs'));
         const bootstrap=await client('matrix-device-bootstrap');
         const http=await client('matrix-http-transport');
         const trustApi=await client('matrix-device-trust');
@@ -57,7 +65,7 @@ async function initialize(page,id,first=true){
         const conversation=createE2eeConversation({sdk,machine,transport,trust,userUid:uid,deviceId:id});
         window.__e2eeSmoke={uid,id,sdk,machine,db,trust,transport,conversation,pairing,archiveApi,passphrase};
         return {uid,id,signing,agreement,code};
-    },{id,first,base});
+    },{id,first,base,oldSdk});
 }
 async function confirm(page,peer){
     await page.evaluate(async peer=>{
@@ -73,10 +81,37 @@ async function closeMachine(page){
 try{
     const a=await login(process.env.E2E_USER);
     const b=await login(process.env.E2E_TARGET_USER);
-    const aid=await initialize(a,'SDK_A_'+nonce);
-    const bid=await initialize(b,'SDK_B_'+nonce);
+    console.log('С10: штатный вход двух независимых браузеров завершён.');
+    const aid=await initialize(a,'SDK_A_'+nonce,true,patch);
+    const bid=await initialize(b,'SDK_B_'+nonce,true,patch);
     const dialog=await a.evaluate(async uid=>(await window.__e2eeSmoke.transport.createEncryptedDialog(uid)).dialog.uid,bid.uid);
     await confirm(a,bid);await confirm(b,aid);
+    console.log('С10: исходные устройства опубликованы и сверены.');
+    if(!patch){
+        assert.equal(process.env.CI,'true');assert.ok(new URL(base).hostname==='127.0.0.1');
+        const license='modules/messenger/crypto/sdk/LICENSE';
+        const original=await readFile(license);const info=await stat(license);const corrupted=Buffer.from(original);corrupted[0]^=1;
+        const headers={'X-Notes-E2EE-SDK':'19.3.1','Accept':'application/json'};
+        async function endpoints(){return Promise.all([
+            a.request.get(base+'/messenger/e2ee/devices?user_uid='+aid.uid,{headers}),
+            b.request.get(base+'/messenger/e2ee/devices?user_uid='+bid.uid,{headers}),
+            a.request.get(base+'/messenger/e2ee/sdk/19.3.1/index.mjs')
+        ]).then(responses=>responses.map(r=>r.status()));}
+        assert.deepEqual(await endpoints(),[200,200,200]);
+        try{
+            await writeFile(license,corrupted);await utimes(license,info.atime,info.mtime);
+            assert.deepEqual(await endpoints(),[426,426,503]);
+        }finally{await writeFile(license,original);await utimes(license,info.atime,info.mtime);}
+        assert.deepEqual(await endpoints(),[200,200,200]);
+        console.log('HTTP SDK: две независимые сессии, повреждение LICENSE и восстановление: 200→426/503→200.');
+    }
+    const group=patch?await a.evaluate(async source=>(await window.__e2eeSmoke.transport.createEncryptedGroup(source)).dialog.uid,process.env.E2E_SOURCE_GROUP):null;
+    let groupCursor=0;
+    if(group){
+        await a.evaluate(async({group,marker})=>window.__e2eeSmoke.conversation.send(group,marker+'-group-before'),{group,marker});
+        const history=await b.evaluate(group=>window.__e2eeSmoke.conversation.receive(group,0),group);
+        assert.equal(history.messages[0]?.text,marker+'-group-before');groupCursor=history.next_cursor;
+    }
     await a.evaluate(async({dialog,marker,markerFile,bytes})=>{
         const s=window.__e2eeSmoke;
         await s.conversation.send(dialog,marker+'-text');
@@ -90,6 +125,68 @@ try{
             uid:message.attachment.uid,bytes:Array.from(await s.conversation.receiveFile(dialog,message.attachment)),cursor:history.next_cursor};
     },dialog);
     assert.equal(old.text,marker+'-text');assert.equal(old.name,markerFile);assert.deepEqual(old.bytes,bytes);
+    console.log('С10: прежняя история и зашифрованные байты получены.');
+    // Архив создаётся только на клиенте; его содержимое не передаётся стенду.
+    const archive=await b.evaluate(async()=>{
+        const s=window.__e2eeSmoke;
+        return s.archiveApi.createEncryptedRoomKeyArchive({sdk:s.sdk,machine:s.machine,userUid:s.uid,passphrase:s.passphrase});
+    });
+    assert.ok(archive.keyCount>0); assert.ok(!archive.archive.includes(marker));
+    console.log('С10: локальный зашифрованный архив подготовлен.');
+
+    const profile=async page=>page.evaluate(async()=>{
+        const s=window.__e2eeSmoke;const timings=[];
+        for(let i=0;i<5;i++){const start=performance.now();await s.transport.getDevices(s.uid);timings.push(performance.now()-start);}
+        timings.sort((a,b)=>a-b);return {median:timings[2],min:timings[0],max:timings[4]};
+    });
+    const operator=patch?await a.context().newPage():null;
+    async function moduleState(enabled,change){
+        await operator.goto(base+'/admin/modules');
+        const row=operator.locator('.admin-users-table tbody tr').filter({has:operator.locator('td:first-child small',{hasText:'messenger'})});
+        await row.waitFor({state:'visible'});
+        if(change){
+            const navigation=operator.waitForNavigation({waitUntil:'domcontentloaded'});
+            await row.getByRole('button',{name:enabled?'Включить':'Отключить',exact:true}).click();
+            const dialog=operator.locator('.wspace-dialog').last();
+            if(await dialog.waitFor({state:'visible',timeout:1000}).then(()=>true,()=>false)){
+                await dialog.locator('.wspace-dialog__button--danger, .wspace-dialog__button--primary').last().click();
+            }
+            await navigation;
+        }
+        await row.getByRole('button',{name:enabled?'Отключить':'Включить',exact:true}).waitFor({state:'visible'});
+    }
+    async function disabledRoutes(){
+        const oldAsset=await a.request.get(base+'/messenger/e2ee/sdk/index.mjs',{maxRedirects:0});
+        const inbox=await a.request.get(base+'/messenger/e2ee/inbox?device_id='+aid.id,{maxRedirects:0});
+        assert.notEqual(oldAsset.status(),200);assert.notEqual(inbox.status(),200);
+        const freshTab=await a.context().newPage();
+        const nav=await freshTab.goto(base+'/messenger/',{waitUntil:'domcontentloaded'});
+        assert.ok(nav.status()!==200 || !await freshTab.evaluate(()=>Boolean(window.wspace?.messenger?.userUid)));
+        await freshTab.close();
+    }
+    if(patch){
+        console.log('HTTP SDK 18.9.0, пять полных GET: '+JSON.stringify(await profile(a)));
+        // Перед защитной точкой закрываем Messenger; восстановленная БД должна оставить его закрытым.
+        // Старую вкладку A оставляем открытой на неизменённом синтетическом профиле.
+        await closeMachine(b);
+        await moduleState(false,true);await disabledRoutes();
+        for(const phase of ['migrations','postcheck']){
+            const env={...process.env,E2E_INTERRUPT_PHASE:phase};delete env.E2E_EXPECT_BACKUP_TABLES_FILE;
+            execFileSync(process.execPath,['tests/e2e/admin-update-interrupt.mjs'],{env,stdio:'inherit'});
+            execFileSync(process.execPath,[process.env.E2E_OLD_SDK_INSTALLER,'--verify',process.env.E2E_APP_ROOT+'/modules/messenger/crypto/sdk'],{stdio:'inherit'});
+            // Boot recovery мог завершить сессию; используем штатный вход оператора заново.
+            await operator.goto(base+'/auth/login/');
+            if(await operator.locator('#login').isVisible()){await operator.locator('#login').fill(process.env.E2E_USER);await operator.locator('#password').fill(process.env.E2E_PASSWORD);await Promise.all([operator.waitForURL(u=>!u.pathname.includes('/auth/login')),operator.getByRole('button',{name:'Войти',exact:true}).click()]);}
+            await moduleState(false,false);await disabledRoutes();
+        }
+        execFileSync(process.execPath,['tests/e2e/admin-update-apply.mjs'],{stdio:'inherit'});
+        execFileSync(process.execPath,['tools/install-messenger-e2ee-sdk.mjs','--verify',process.env.E2E_APP_ROOT+'/modules/messenger/crypto/sdk'],{stdio:'inherit'});
+        await moduleState(false,false);await disabledRoutes();
+        await moduleState(true,true);
+        // Старый импортированный транспорт больше не может выполнять штатные операции.
+        assert.equal(await a.evaluate(async dialog=>window.__e2eeSmoke.transport.participants(dialog).then(()=>false,()=>true),dialog),true);
+        assert.equal(await a.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-stale').then(()=>false,()=>true),{dialog,marker}),true);
+    }
     // Старый клиент штатно пытается обратиться без маркера; отказ до записи.
     const rejected=await a.evaluate(async({base,dialog,uid})=>{
         const root=new URL(base).pathname+'/messenger/e2ee/';
@@ -103,15 +200,35 @@ try{
         form.append('file',new Blob([new Uint8Array(33)],{type:'application/octet-stream'}),'encrypted.bin');
         result.push((await fetch(root+'upload',{method:'POST',headers:{'X-CSRF-Token':token},body:form})).status);
         const sdk=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm');
+        const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js');
         const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual'});
-        return {result,mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),stale:stale.status};
+        return {result,mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),stale:stale.status};
     },{base,dialog,uid:old.uid});
-    assert.deepEqual(rejected.result.slice(0,5),[426,426,426,426,426]);assert.equal(rejected.result[5],426);
-    assert.match(rejected.mime,/application\/wasm/);assert.match(rejected.cache,/no-store/);assert.notEqual(rejected.stale,200);
-    await closeMachine(b);await b.reload();
-    await b.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
-    const reloaded=await initialize(b,bid.id,false);
+    if(patch){assert.ok(rejected.result.every(status=>[401,403,419,426].includes(status)));}
+    else{assert.deepEqual(rejected.result.slice(0,5),[426,426,426,426,426]);assert.equal(rejected.result[5],426);}
+    assert.match(rejected.mime,/application\/wasm/);assert.match(rejected.cache,/no-store/);assert.match(rejected.jsMime,/javascript/);assert.match(rejected.jsCache,/no-store/);assert.notEqual(rejected.stale,200);
+    if(patch){await closeMachine(a);}
+    else{await closeMachine(b);}
+    async function reopen(page,username,identity){
+        await page.goto(base+'/messenger/');
+        if(await page.locator('#login').isVisible()){
+            await page.locator('#login').fill(username); await page.locator('#password').fill(process.env.E2E_PASSWORD);
+            await Promise.all([page.waitForURL(u=>!u.pathname.includes('/auth/login')),page.getByRole('button',{name:'Войти',exact:true}).click()]);
+            await page.goto(base+'/messenger/');
+        }
+        await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
+        return initialize(page,identity.id,false);
+    }
+    if(patch){assert.deepEqual(await reopen(a,process.env.E2E_USER,aid),aid);console.log('HTTP SDK 19.3.1, пять полных GET: '+JSON.stringify(await profile(a)));}
+    const reloaded=await reopen(b,process.env.E2E_TARGET_USER,bid);
+    const cacheState=await b.evaluate(async()=>{
+        const names=await caches.keys();const urls=[];
+        for(const name of names){for(const request of await (await caches.open(name)).keys())urls.push(request.url);}
+        return {sdk:urls.some(url=>url.includes('/messenger/e2ee/sdk/')),workers:(await navigator.serviceWorker.getRegistrations()).length};
+    });
+    assert.equal(cacheState.sdk,false);console.log('С10 CacheStorage: SDK не сохранён, регистраций SW: '+cacheState.workers);
     assert.deepEqual(reloaded,bid);
+    console.log('С10: идентичность после повторного открытия совпала.');
     const reopened=await b.evaluate(async({dialog,uid})=>{
         const s=window.__e2eeSmoke;
         const history=await s.conversation.receive(dialog,0);
@@ -119,17 +236,42 @@ try{
         return {text:history.messages.find(m=>m.type==='text')?.text,bytes:Array.from(await s.conversation.receiveFile(dialog,message.attachment))};
     },{dialog,uid:old.uid});
     assert.equal(reopened.text,old.text);assert.deepEqual(reopened.bytes,bytes);
-    // Архив создаётся только на клиенте; его содержимое не передаётся стенду.
-    const archive=await b.evaluate(async()=>{
-        const s=window.__e2eeSmoke;
-        return s.archiveApi.createEncryptedRoomKeyArchive({sdk:s.sdk,machine:s.machine,userUid:s.uid,passphrase:s.passphrase});
-    });
-    assert.ok(archive.keyCount>0); assert.ok(!archive.archive.includes(marker));
+    if(group){
+        const history=await b.evaluate(group=>window.__e2eeSmoke.conversation.receive(group,0),group);
+        assert.equal(history.messages[0]?.text,marker+'-group-before');
+        await b.evaluate(async({group,marker})=>window.__e2eeSmoke.conversation.send(group,marker+'-group-after'),{group,marker});
+        const received=await a.evaluate(async({group,groupCursor})=>window.__e2eeSmoke.conversation.receive(group,groupCursor),{group,groupCursor});
+        assert.deepEqual(received.messages.map(m=>m.text),[marker+'-group-after']);
+    }
     await b.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-reply'),{dialog,marker});
     const response=await a.evaluate(async({dialog,cursor})=>(await window.__e2eeSmoke.conversation.receive(dialog,cursor)).messages.map(m=>m.text),{dialog,cursor:old.cursor});
     assert.deepEqual(response,[marker+'-reply']);
+    if(patch){
+        // После успешного commit новый SDK уже открыл прежние IndexedDB и
+        // обменялся сообщениями. Возврат старого кода — только offline.
+        await closeMachine(a);await closeMachine(b);
+        await moduleState(false,true);await disabledRoutes();
+        execFileSync('bash',['tests/support/messenger-e2ee-signed-patch.sh','offline-old'],{stdio:'inherit'});
+        const oldUrl=base+'/messenger/e2ee/sdk/index.mjs';
+        assert.equal(await a.request.get(oldUrl,{timeout:3000}).then(()=>false,()=>true),true);
+        const offlineTab=await a.context().newPage();
+        assert.equal(await offlineTab.goto(base+'/messenger/',{timeout:3000}).then(()=>false,()=>true),true);
+        await offlineTab.close();
+        execFileSync('bash',['tests/support/messenger-e2ee-signed-patch.sh','offline-fixed'],{stdio:'inherit'});
+        // Никакой браузерный профиль не открывался старым SDK после перехода.
+        await moduleState(false,false);await disabledRoutes();await moduleState(true,true);
+        assert.deepEqual(await reopen(a,process.env.E2E_USER,aid),aid);
+        assert.deepEqual(await reopen(b,process.env.E2E_TARGET_USER,bid),bid);
+        const persisted=await b.evaluate(async({dialog,uid})=>{
+            const s=window.__e2eeSmoke;const history=await s.conversation.receive(dialog,0);
+            const file=history.messages.find(m=>m.attachment?.uid===uid);
+            return {text:history.messages.map(m=>m.text),bytes:Array.from(await s.conversation.receiveFile(dialog,file.attachment))};
+        },{dialog,uid:old.uid});
+        assert.ok(persisted.text.includes(old.text));assert.ok(persisted.text.includes(marker+'-reply'));assert.deepEqual(persisted.bytes,bytes);
+        await operator.close();
+    }
     const fresh=await login(process.env.E2E_TARGET_USER);
-    await initialize(fresh,'SDK_C_'+nonce);await confirm(fresh,aid);await confirm(fresh,bid);
+    const freshIdentity=await initialize(fresh,'SDK_C_'+nonce);await confirm(fresh,aid);await confirm(fresh,bid);
     const restored=await fresh.evaluate(async({dialog,archive,uid})=>{
         const s=window.__e2eeSmoke;
         const result=await s.archiveApi.restoreEncryptedRoomKeyArchive({sdk:s.sdk,machine:s.machine,userUid:s.uid,passphrase:s.passphrase,archive});
@@ -139,8 +281,20 @@ try{
         return {count:result.importedCount,text:previous.messages.find(m=>m.type==='text')?.text,bytes:Array.from(await s.conversation.receiveFile(dialog,attachment.attachment))};
     },{dialog,archive:archive.archive,uid:old.uid});
     assert.ok(restored.count>0); assert.equal(restored.text,old.text);assert.deepEqual(restored.bytes,bytes);
+    console.log('С10: архив прочитан настоящим SDK на отдельном профиле.');
+    if(patch){
+        await b.evaluate(async id=>window.__e2eeSmoke.transport.revokeDevice(id),freshIdentity.id);
+        const live=await b.evaluate(async()=>{const s=window.__e2eeSmoke;return (await s.transport.getDevices(s.uid)).devices.map(d=>d.device_id);});
+        assert.ok(!live.includes(freshIdentity.id));
+        const revoked=await fresh.request.get(base+'/messenger/e2ee/inbox?device_id='+freshIdentity.id,{headers:{'X-Notes-E2EE-SDK':'19.3.1'},maxRedirects:0});
+        assert.notEqual(revoked.status(),200);
+    }
     await closeMachine(fresh); await closeMachine(a);await closeMachine(b);
-    await Promise.all(pending);assert.deepEqual(violations,[]);
+    let timeout;try{await Promise.race([Promise.all([...pending]),new Promise(resolve=>{timeout=setTimeout(resolve,15000);})]);}finally{clearTimeout(timeout);}
+    assert.equal(protectedSettled,protectedBodies,'Не все реальные защищённые HTTP-ответы прочитаны');
+    assert.equal(protectedUnread,0,'Часть защищённых HTTP-тел не доступна для проверки');
+    assert.deepEqual(violations,[]);
+    console.log(JSON.stringify({messengerRequests,checkedBodies,unreadBodies,pendingBodies:pending.length-checkedBodies-unreadBodies,protectedBodies,wsFrames}));
     if(process.env.E2E_LEAK_MARKER_FILE)await writeFile(process.env.E2E_LEAK_MARKER_FILE,marker+'\n');
     console.log('Реальный Notes HTTP: независимые сессии, сверка устройств, текст/вложение, повторное открытие, ответ, барьер 426, MIME/no-store; контрольный текст отсутствует в проверенных E2EE запросах/ответах.');
 }finally{

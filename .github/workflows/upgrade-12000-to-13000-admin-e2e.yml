@@ -433,6 +433,10 @@ jobs:
           rm -f "$PRIVATE_KEY"
           test ! -e "$PRIVATE_KEY"
 
+      - name: Подготовить точную старую 1.3 для same-version E2EE
+        if: ${{ matrix.transition == 'real' }}
+        run: bash tests/support/messenger-e2ee-signed-patch.sh prepare
+
       - name: Поднять HTTPS-канал обновлений
         shell: bash
         run: |
@@ -521,6 +525,10 @@ jobs:
           (cd "$E2E_APP_ROOT" && php bin/migrate.php --status && php bin/healthcheck.php --json > /tmp/workspace-1200-1300/post-update-health.json)
           grep -Fq '"status": "ok"' /tmp/workspace-1200-1300/post-update-health.json
           node tests/e2e/admin-update-post-smoke.mjs
+      - name: Подписанный переход установленного Messenger 18.9.0 → 19.3.1
+        if: ${{ matrix.transition == 'real' }}
+        run: bash tests/support/messenger-e2ee-signed-patch.sh apply
+
       - name: Диагностика при ошибке
         if: failure()
         run: |
