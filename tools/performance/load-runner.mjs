@@ -1467,8 +1467,10 @@ try {
 
   const report = runReport(interruptedSignal ? 'interrupted' : completed ? 'completed' : 'failed');
   writeReport(outputPath, report);
-  // Последний контрольный файл также отражает окончательное состояние.
-  writeReport(checkpointPath, report);
+  // При штатном завершении итоговый файл заменяет временный контрольный снимок.
+  // При прерывании оставляем оба, а при SIGKILL остаётся последний снимок.
+  if (report.run_state === 'completed') fs.rmSync(checkpointPath, { force: true });
+  else writeReport(checkpointPath, report);
   printSummary(report, outputPath);
 
   if (sqlRouteOutput) {

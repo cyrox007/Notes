@@ -479,6 +479,7 @@ try {
   assert.equal(smoke.code, 2, 'Пробный тест не должен выдать релизную приёмку: ' + smoke.transcript);
   const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
   assert.equal(report.sessions.ready, 3);
+  assert.equal(fs.existsSync(reportFile + '.partial.json'), false, 'Штатный итог заменяет контрольный снимок');
   assert.equal(report.sessions.failed, 0);
   assert.equal(report.sessions.active_peak, 3);
   assert.equal(report.acceptance.passed, false);
