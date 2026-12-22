@@ -37,6 +37,8 @@ on:
       - 'tests/integration/messenger_e2ee_conversation_12.mjs'
       - 'tests/integration/messenger_e2ee_matrix_real_12.mjs'
       - 'tests/e2e/messenger_e2ee_browser_12.mjs'
+      - 'tests/e2e/messenger_e2ee_sdk_upgrade_13.mjs'
+      - 'tools/inspect-messenger-e2ee-sdk-upgrade.mjs'
       - 'tests/integration/messenger_e2ee_two_devices_real_12.mjs'
       - 'tests/integration/messenger_e2ee_three_devices_real_12.mjs'
       - 'tests/integration/messenger_e2ee_group_epochs_real_12.mjs'
@@ -87,6 +89,20 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Получить официальные SDK для совместимого перехода
+        id: sdk-provenance
+        run: node tools/inspect-messenger-e2ee-sdk-upgrade.mjs "$RUNNER_TEMP/notes-e2ee-upgrade"
+
+      - name: Сохранить происхождение исправленного официального SDK
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-sdk-upgrade-provenance-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/notes-e2ee-upgrade/provenance.json
+            ${{ runner.temp }}/notes-e2ee-upgrade/19.3.1/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Проверить клиентское шифрование вложений и отказ при подмене
         run: |
           node --test tests/integration/messenger_e2ee_file_crypto_12.mjs
@@ -128,8 +144,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium firefox
           node --test tests/e2e/messenger_e2ee_browser_12.mjs
+          E2EE_SDK_UPGRADE_FIXTURE="$RUNNER_TEMP/notes-e2ee-upgrade" node --test tests/e2e/messenger_e2ee_sdk_upgrade_13.mjs
 
       - name: Проверить синтаксис транспорта и маршрутов
         shell: bash
