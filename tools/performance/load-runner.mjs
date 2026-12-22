@@ -1389,12 +1389,14 @@ function runReport(state) {
   return report;
 }
 
-function writeReport(file, report) {
+function writeReport(file, report, exclusive = false) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = file + '.tmp-' + process.pid;
   try {
     fs.writeFileSync(temporary, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(temporary, file);
+    // Первый снимок публикуем без перезаписи чужого или незавершённого запуска.
+    if (exclusive) fs.linkSync(temporary, file);
+    else fs.renameSync(temporary, file);
   } finally {
     fs.rmSync(temporary, { force: true });
   }
@@ -1418,6 +1420,11 @@ function enterPhase(phase) {
 }
 
 metrics = new Metrics(settings, baseUrl, profilePath, mode);
+try {
+  writeReport(checkpointPath, runReport('in_progress'), true);
+} catch {
+  fail('Не удалось создать собственный контрольный снимок. Укажите новый путь --output; существующие результаты сохранены.');
+}
 let completed = false;
 const checkpointTimer = setInterval(saveCheckpoint, 10000);
 checkpointTimer.unref();

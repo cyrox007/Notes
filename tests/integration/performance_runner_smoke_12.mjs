@@ -444,7 +444,10 @@ function run(options, overrides = {}, interruption = null) {
       const snapshot = JSON.parse(fs.readFileSync(interruption.checkpoint, 'utf8'));
       if (snapshot.run_state !== 'in_progress' || snapshot.sessions.ready !== 3) return;
       signalSent = true;
-      child.kill(interruption.signal);
+      Promise.resolve().then(() => interruption.beforeSignal?.(snapshot)).then(
+        () => child.kill(interruption.signal),
+        error => { child.kill('SIGKILL'); reject(error); }
+      );
     }, 50);
     child.on('error', error => {
       clearTimeout(watchdog);
@@ -714,11 +717,22 @@ try {
   for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGKILL', null]]) {
     const interruptedFile = path.join(temporary, 'interrupted-' + signal + '.json');
     const checkpoint = interruptedFile + '.partial.json';
-    const stopped = await run([
+    const interruptedOptions = [
       '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
       '--credentials=' + credentialsFile, '--output=' + interruptedFile,
       '--users=3', '--ramp=1', '--steady=60',
-    ], { PERF_MODE: 'smoke' }, { signal, checkpoint });
+    ];
+    const beforeSignal = signal === 'SIGTERM' ? async snapshot => {
+      // Второй живой процесс с тем же output не может захватить снимок первого.
+      const concurrent = await run(interruptedOptions, { PERF_MODE: 'smoke' });
+      assert.equal(concurrent.code, 1, concurrent.transcript);
+      assert.match(concurrent.transcript, /существующие результаты сохранены/);
+      const remaining = JSON.parse(fs.readFileSync(checkpoint, 'utf8'));
+      assert.equal(remaining.started_at, snapshot.started_at);
+      assert.equal(remaining.sessions.ready, 3);
+      assert.equal(fs.existsSync(interruptedFile), false);
+    } : undefined;
+    const stopped = await run(interruptedOptions, { PERF_MODE: 'smoke' }, { signal, checkpoint, beforeSignal });
     assert.equal(stopped.signalSent, true, 'Сигнал подан после готовности трёх сессий');
     assert.equal(stopped.code, code, stopped.transcript);
     const partial = JSON.parse(fs.readFileSync(checkpoint, 'utf8'));
@@ -741,6 +755,21 @@ try {
     assert.equal(JSON.stringify(partial).includes(users[0].password), false);
   }
   console.log('Обрыв ответа, абсолютный тайм-аут, пустой HTTP200, SIGINT/SIGTERM и контрольный снимок SIGKILL проверены.');
+
+  // Чужой контрольный снимок не заменяется и не удаляется другим запуском.
+  const occupiedOutput = path.join(temporary, 'occupied.json');
+  const occupiedCheckpoint = occupiedOutput + '.partial.json';
+  const foreignSnapshot = '{"run_state":"interrupted","owner":"other-run"}';
+  fs.writeFileSync(occupiedCheckpoint, foreignSnapshot, { mode: 0o600 });
+  const blockedRun = await run([
+    '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+    '--credentials=' + credentialsFile, '--output=' + occupiedOutput,
+    '--users=3', '--ramp=1', '--steady=2',
+  ], { PERF_MODE: 'smoke' });
+  assert.equal(blockedRun.code, 1, blockedRun.transcript);
+  assert.match(blockedRun.transcript, /существующие результаты сохранены/);
+  assert.equal(fs.readFileSync(occupiedCheckpoint, 'utf8'), foreignSnapshot);
+  assert.equal(fs.existsSync(occupiedOutput), false);
 
   const duplicateCredentials = path.join(temporary, 'duplicate.ndjson');
   fs.writeFileSync(duplicateCredentials, [users[0], { ...users[0], username: users[0].username.toUpperCase() }]
