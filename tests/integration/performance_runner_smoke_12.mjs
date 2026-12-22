@@ -100,6 +100,7 @@ let emptyWorkspaceLinks = false;
 const openedAutoReports = new Set();
 const defects = new Map();
 let emptyBoardList = false;
+let transportFault = null;
 
 const server = http.createServer(async (req, res) => {
   const cookie = req.headers.cookie || '';
@@ -148,6 +149,23 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   authorizedCalls++;
+  if (pathname === '/notes/' && transportFault) {
+    if (transportFault === 'empty') {
+      res.writeHead(200).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Length': 100, 'Content-Type': 'text/plain' });
+    res.write('abc');
+    if (transportFault === 'abort') {
+      setTimeout(() => res.destroy(), 30);
+    } else {
+      // Каждый кусок приходит раньше тайм-аута простаивания: абсолютный срок
+      // всё равно должен прервать запрос, не оставив зависший сокет.
+      const drip = setInterval(() => res.write('a'), 25);
+      res.on('close', () => clearInterval(drip));
+    }
+    return;
+  }
   if (req.method === 'GET' && pathname.startsWith('/api/workspaces/')) {
     const uid = createHash('sha256').update('performance:workspace:' + state.username).digest('hex').slice(0, 32);
     let response;
@@ -409,7 +427,7 @@ function readBody(req) {
   });
 }
 
-function run(options, overrides = {}) {
+function run(options, overrides = {}, interruption = null) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['tools/performance/load-runner.mjs', ...options], {
       cwd: root,
@@ -419,8 +437,25 @@ function run(options, overrides = {}) {
     let transcript = '';
     child.stdout.on('data', chunk => { transcript += chunk.toString(); });
     child.stderr.on('data', chunk => { transcript += chunk.toString(); });
-    child.on('error', reject);
-    child.on('close', code => resolve({ code, transcript }));
+    const watchdog = setTimeout(() => child.kill('SIGKILL'), 20000);
+    let signalSent = false;
+    const observe = interruption && setInterval(() => {
+      if (signalSent || !fs.existsSync(interruption.checkpoint)) return;
+      const snapshot = JSON.parse(fs.readFileSync(interruption.checkpoint, 'utf8'));
+      if (snapshot.run_state !== 'in_progress' || snapshot.sessions.ready !== 3) return;
+      signalSent = true;
+      child.kill(interruption.signal);
+    }, 50);
+    child.on('error', error => {
+      clearTimeout(watchdog);
+      if (observe) clearInterval(observe);
+      reject(error);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(watchdog);
+      if (observe) clearInterval(observe);
+      resolve({ code, signal, signalSent, transcript });
+    });
   });
 }
 
@@ -645,6 +680,66 @@ try {
   assert.equal(new Set([...defects.values()].map(defect => defect.sessionId)).size, 3);
   assert.ok([...defects.values()].every(defect => defect.version === 2));
   assert.deepEqual(errors, []);
+
+  // Реальный незавершённый HTTP-ответ ранее оставлял Promise ожидать бесконечно.
+  const faultProfilePath = path.join(temporary, 'transport-profile.json');
+  const faultProfile = JSON.parse(fs.readFileSync(path.join(root, 'tools/performance/profile-1.3.json'), 'utf8'));
+  faultProfile.operations = [{ name: 'notes_list', kind: 'read', weight: 100 }];
+  faultProfile.request_timeout_ms = 250;
+  fs.writeFileSync(faultProfilePath, JSON.stringify(faultProfile));
+  for (const [fault, reason] of [['abort', 'HTTP_BODY_ABORTED'], ['drip', 'HTTP_TIMEOUT'], ['empty', null]]) {
+    transportFault = fault;
+    const faultReportPath = path.join(temporary, fault + '.json');
+    const failure = await run([
+      '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+      '--credentials=' + credentialsFile, '--output=' + faultReportPath,
+      '--users=3', '--ramp=1', '--steady=2',
+    ], { PERF_MODE: 'smoke' });
+    assert.equal(failure.code, 2, 'Контролируемый отказ без зависания: ' + failure.transcript);
+    const faultReport = JSON.parse(fs.readFileSync(faultReportPath, 'utf8'));
+    assert.equal(faultReport.sessions.ready, 3);
+    if (reason) {
+      assert.ok(faultReport.requests.transport_reasons[reason] > 0, JSON.stringify(faultReport.requests));
+    } else {
+      assert.equal(faultReport.requests.transport_failures, 0, 'Пустое тело HTTP200 не является транспортным сбоем');
+    }
+    assert.equal(faultReport.requests.errors, faultReport.requests.total);
+    assert.equal(faultReport.acceptance.passed, false);
+  }
+  transportFault = null;
+
+  // Контрольный отчёт до сигнала должен содержать три реальные независимые сессии.
+  // SIGINT/SIGTERM оставляют итоговый отчёт, SIGKILL — последний атомарный снимок.
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGKILL', null]]) {
+    const interruptedFile = path.join(temporary, 'interrupted-' + signal + '.json');
+    const checkpoint = interruptedFile + '.partial.json';
+    const stopped = await run([
+      '--mode=smoke', '--profile=' + faultProfilePath, '--base-url=' + target,
+      '--credentials=' + credentialsFile, '--output=' + interruptedFile,
+      '--users=3', '--ramp=1', '--steady=60',
+    ], { PERF_MODE: 'smoke' }, { signal, checkpoint });
+    assert.equal(stopped.signalSent, true, 'Сигнал подан после готовности трёх сессий');
+    assert.equal(stopped.code, code, stopped.transcript);
+    const partial = JSON.parse(fs.readFileSync(checkpoint, 'utf8'));
+    assert.equal(partial.sessions.ready, 3);
+    assert.equal(partial.sessions.started, 3);
+    assert.equal(partial.acceptance.passed, false);
+    assert.equal(partial.acceptance.evaluated_as_release_evidence, false);
+    if (signal === 'SIGKILL') {
+      assert.equal(stopped.signal, signal);
+      assert.equal(partial.run_state, 'in_progress');
+      assert.equal(fs.existsSync(interruptedFile), false);
+    } else {
+      const final = JSON.parse(fs.readFileSync(interruptedFile, 'utf8'));
+      assert.equal(final.run_state, 'interrupted');
+      assert.equal(final.interrupted_signal, signal);
+      assert.equal(final.sessions.active_now, 0);
+      assert.equal(final.acceptance.passed, false);
+      assert.deepEqual(final, partial);
+    }
+    assert.equal(JSON.stringify(partial).includes(users[0].password), false);
+  }
+  console.log('Обрыв ответа, абсолютный тайм-аут, пустой HTTP200, SIGINT/SIGTERM и контрольный снимок SIGKILL проверены.');
 
   const duplicateCredentials = path.join(temporary, 'duplicate.ndjson');
   fs.writeFileSync(duplicateCredentials, [users[0], { ...users[0], username: users[0].username.toUpperCase() }]

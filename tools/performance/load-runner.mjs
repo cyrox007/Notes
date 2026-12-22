@@ -15,6 +15,7 @@ const credentialPath = path.resolve(args.credentials || process.env.PERF_CREDENT
 const baseUrl = normalizeBaseUrl(args['base-url'] || process.env.PERF_BASE_URL || '');
 const mode = String(args.mode || process.env.PERF_MODE || 'full').toLowerCase();
 const outputPath = path.resolve(args.output || process.env.PERF_OUTPUT || 'performance-report.json');
+const checkpointPath = outputPath + '.partial.json';
 const insecureTls = truthy(args['insecure-tls'] ?? process.env.PERF_INSECURE_TLS);
 const profile = loadJson(profilePath);
 
@@ -73,14 +74,27 @@ const agents = {
 
 let currentPhase = 'startup';
 let stopping = false;
+let interruptedSignal = null;
+let interruptedPhase = null;
+let checkpointError = false;
+const pendingRequests = new Set();
 let globalSequence = 0;
 const virtualUsers = [];
 let metrics;
 
-process.on('SIGINT', () => {
-  console.error('\nПолучен SIGINT: завершаю новые действия и сохраняю накопленный отчёт.');
-  stopping = true;
-});
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    if (interruptedSignal) return;
+    interruptedSignal = signal;
+    interruptedPhase = currentPhase;
+    stopping = true;
+    console.error(`\nПолучен ${signal}: прекращаю нагрузку и сохраняю накопленный отчёт.`);
+    saveCheckpoint();
+    for (const req of pendingRequests) req.destroy(transportError('HTTP_INTERRUPTED'));
+    agents.http.destroy();
+    agents.https.destroy();
+  });
+}
 
 
 // Отводим ограниченное время завершить обычный вход перед началом
@@ -675,10 +689,11 @@ async function measuredRequest(vu, op, method, requestPath, options = {}) {
   try {
     const response = await request(vu, method, requestPath, { ...options, sqlOperation: op.name });
     const duration = performance.now() - started;
-    const validBody = (!options.requireJsonSuccess || safeJson(response.body)?.success === true)
+    const validBody = (response.bodyBytes > 0 || options.expectedStatus === 204 || method === 'HEAD')
+      && (!options.requireJsonSuccess || safeJson(response.body)?.success === true)
       && (options.expectedBody === undefined || response.body === options.expectedBody)
       && (!options.validateBody || options.validateBody(response.body));
-    const ok = response.status >= 200 && response.status < 400
+    const ok = response.status >= 200 && response.status < 300
       && (options.expectedStatus === undefined || response.status === options.expectedStatus)
       && !response.url.pathname.includes('/auth/login') && validBody;
     metrics.record(op.name, op.kind, currentPhase, duration, response.status, ok);
@@ -691,6 +706,7 @@ async function measuredRequest(vu, op, method, requestPath, options = {}) {
 }
 
 async function request(vu, method, requestPath, options = {}) {
+  if (interruptedSignal) throw transportError('HTTP_INTERRUPTED');
   let url = new URL(requestPath.replace(/^\/+/, ''), target);
   let currentMethod = method;
   let body = options.body ?? null;
@@ -773,6 +789,20 @@ async function profileHttpRequest(send, operation, method, url) {
   }
 }
 
+// Не сохраняем URL, содержимое ответа и тексты исключений в диагностику.
+function transportError(code) {
+  const error = new Error(code);
+  error.code = code;
+  return error;
+}
+
+function transportReason(error) {
+  const code = error?.code;
+  return ['HTTP_TIMEOUT', 'HTTP_BODY_ABORTED', 'HTTP_INTERRUPTED',
+    'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)
+    ? code : 'OTHER';
+}
+
 function requestOnce(vu, url, method, headers, body, captureBody) {
   return new Promise((resolve, reject) => {
     const isHttps = url.protocol === 'https:';
@@ -788,6 +818,16 @@ function requestOnce(vu, url, method, headers, body, captureBody) {
       requestHeaders['Content-Length'] = Buffer.byteLength(body);
     }
 
+    let settled = false;
+    let timer;
+    function finish(error, response) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pendingRequests.delete(req);
+      if (error) reject(error);
+      else resolve(response);
+    }
     const req = client.request({
       protocol: url.protocol,
       hostname: url.hostname,
@@ -800,22 +840,37 @@ function requestOnce(vu, url, method, headers, body, captureBody) {
       vu.cookies.absorb(res.headers['set-cookie']);
       const chunks = [];
       let bytes = 0;
+      let bodyBytes = 0;
       res.on('data', chunk => {
+        bodyBytes += chunk.length;
         if (!captureBody || bytes >= 2_000_000) return;
         bytes += chunk.length;
         if (bytes <= 2_000_000) chunks.push(chunk);
       });
       res.on('end', () => {
-        resolve({
+        finish(null, {
           status: res.statusCode || 0,
           headers: res.headers,
+          bodyBytes,
           body: captureBody ? Buffer.concat(chunks).toString('utf8') : '',
           url,
         });
       });
+      // Ошибка/обрыв тела не обязаны вызвать error на ClientRequest.
+      res.on('aborted', () => finish(transportError('HTTP_BODY_ABORTED')));
+      res.on('error', error => finish(error));
+      res.on('close', () => {
+        if (!res.complete) finish(transportError('HTTP_BODY_ABORTED'));
+      });
     });
-    req.setTimeout(settings.requestTimeoutMs, () => req.destroy(new Error('HTTP timeout')));
-    req.on('error', reject);
+    pendingRequests.add(req);
+    // Абсолютный срок включает очередь сокетов и медленно поступающее тело.
+    timer = setTimeout(() => {
+      const error = transportError('HTTP_TIMEOUT');
+      finish(error);
+      req.destroy(error);
+    }, settings.requestTimeoutMs);
+    req.on('error', error => finish(error));
     if (body !== null && body !== undefined) req.write(body);
     req.end();
   });
@@ -909,12 +964,14 @@ class Metrics {
     this.phaseActivity = new Map();
     this.login = new Histogram();
     this.loginFailures = 0;
+    this.loginTransportReasons = {};
     this.byKind = new Map();
     this.byOperation = new Map();
     this.coveredOperations = new Set();
     this.byPhase = new Map();
     this.steadyByKind = new Map();
     this.transportFailures = 0;
+    this.transportReasons = {};
   }
 
   recordSessionReady() {
@@ -945,8 +1002,12 @@ class Metrics {
     this.sessionFailures += 1;
   }
 
-  recordLogin(duration, ok, status) {
+  recordLogin(duration, ok, status, error) {
     this.login.add(duration);
+    if (error) {
+      const reason = transportReason(error);
+      this.loginTransportReasons[reason] = (this.loginTransportReasons[reason] || 0) + 1;
+    }
     if (!ok) this.loginFailures += 1;
     const key = `login:${status}`;
     this.statuses[key] = (this.statuses[key] || 0) + 1;
@@ -965,8 +1026,10 @@ class Metrics {
     this.bucket(this.byPhase, phase).record(duration, ok, status);
   }
 
-  recordTransportFailure() {
+  recordTransportFailure(error) {
     this.transportFailures += 1;
+    const reason = transportReason(error);
+    this.transportReasons[reason] = (this.transportReasons[reason] || 0) + 1;
   }
 
   bucket(map, key) {
@@ -1057,6 +1120,7 @@ class Metrics {
         phase_activity: activity,
         failed: this.sessionFailures,
         login_failures: this.loginFailures,
+        login_transport_reasons: this.loginTransportReasons,
         login_latency: this.login.summary(),
       },
       requests: {
@@ -1065,6 +1129,7 @@ class Metrics {
         error_rate: errorRate,
         rps: Math.round((this.total / elapsedSeconds) * 100) / 100,
         transport_failures: this.transportFailures,
+        transport_reasons: this.transportReasons,
         statuses: this.statuses,
         latency: overall,
       },
@@ -1303,11 +1368,62 @@ function fail(message) {
   process.exit(1);
 }
 
+function runReport(state) {
+  const report = metrics.report();
+  report.run_state = state;
+  report.current_phase = currentPhase;
+  report.interrupted_signal = interruptedSignal;
+  report.interrupted_phase = interruptedPhase;
+  report.generator = { memory_bytes: process.memoryUsage(), cpu_microseconds: process.cpuUsage(), pending_http: pendingRequests.size };
+  report.sessions.started = virtualUsers.length;
+  report.sessions.active_now = metrics.sessionsActive;
+  report.sessions.pending = Math.max(0, virtualUsers.length - metrics.sessionsReady - metrics.sessionFailures);
+  if (state !== 'completed') {
+    report.acceptance.passed = false;
+    report.acceptance.evaluated_as_release_evidence = false;
+  }
+  if (state === 'in_progress') {
+    report.snapshot_at = report.finished_at;
+    report.finished_at = null;
+  }
+  return report;
+}
+
+function writeReport(file, report) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = file + '.tmp-' + process.pid;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function saveCheckpoint() {
+  if (!metrics || checkpointError) return;
+  try {
+    writeReport(checkpointPath, runReport(interruptedSignal ? 'interrupted' : 'in_progress'));
+  } catch {
+    checkpointError = true;
+    stopping = true;
+    console.error('Не удалось сохранить промежуточный отчёт. Прогон прекращён.');
+  }
+}
+
+function enterPhase(phase) {
+  currentPhase = phase;
+  metrics.sampleActive(phase);
+  saveCheckpoint();
+}
+
 metrics = new Metrics(settings, baseUrl, profilePath, mode);
+let completed = false;
+const checkpointTimer = setInterval(saveCheckpoint, 10000);
+checkpointTimer.unref();
 try {
   console.log(`Профиль: ${mode}; база: ${baseUrl}; пользователей: ${settings.nominalUsers}; пик: ${settings.peakUsers}`);
-  currentPhase = 'ramp';
-  metrics.sampleActive(currentPhase);
+  enterPhase('ramp');
   await rampUsers(settings.nominalUsers, settings.rampSeconds);
   if (sqlRouteOutput) {
     await Promise.allSettled(virtualUsers.map(vu => vu.promise));
@@ -1316,18 +1432,15 @@ try {
   }
 
   if (!stopping && !sqlRouteOutput) {
-    currentPhase = 'steady';
-    metrics.sampleActive(currentPhase);
+    enterPhase('steady');
     await sleepSeconds(settings.steadySeconds);
   }
   if (!stopping && settings.soakSeconds > 0) {
-    currentPhase = 'soak';
-    metrics.sampleActive(currentPhase);
+    enterPhase('soak');
     await sleepSeconds(settings.soakSeconds);
   }
   if (!stopping && settings.peakUsers > settings.nominalUsers && settings.peakSeconds > 0) {
-    currentPhase = 'peak';
-    metrics.sampleActive(currentPhase);
+    enterPhase('peak');
     const peakRamp = Math.min(60, settings.peakSeconds);
     await rampUsers(settings.peakUsers, peakRamp);
     await waitForSessions(settings.peakUsers, 60);
@@ -1338,11 +1451,12 @@ try {
     }
   }
   if (!stopping && settings.recoverySeconds > 0) {
-    currentPhase = 'recovery';
-    metrics.sampleActive(currentPhase);
+    enterPhase('recovery');
     await sleepSeconds(settings.recoverySeconds);
   }
+  completed = !stopping && !checkpointError;
 } finally {
+  clearInterval(checkpointTimer);
   currentPhase = 'shutdown';
   metrics.sampleActive(currentPhase);
   stopping = true;
@@ -1351,9 +1465,10 @@ try {
   agents.http.destroy();
   agents.https.destroy();
 
-  const report = metrics.report();
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+  const report = runReport(interruptedSignal ? 'interrupted' : completed ? 'completed' : 'failed');
+  writeReport(outputPath, report);
+  // Последний контрольный файл также отражает окончательное состояние.
+  writeReport(checkpointPath, report);
   printSummary(report, outputPath);
 
   if (sqlRouteOutput) {
@@ -1373,5 +1488,6 @@ try {
   } else if (!report.acceptance.passed) {
     process.exitCode = 2;
   }
+  if (interruptedSignal) process.exitCode = interruptedSignal === 'SIGINT' ? 130 : 143;
 }
 
