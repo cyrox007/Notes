@@ -123,17 +123,19 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 throw new Error('Защищённый режим требует HTTPS и доступного хранилища ключей.');
             }
             // Все модули загружаются только с сервера Notes: никаких внешних CDN.
+            // Версия в пути исключает смешивание модулей разных поставок в браузере.
+            const http = await import(clientModule('matrix-http-transport.mjs'))
+                .catch((cause) => { throw new Error(engineUnavailable, { cause }); });
             const modules = await Promise.all([
-                import(path('/messenger/e2ee/sdk/index.mjs')),
+                import(path('/messenger/e2ee/sdk/' + http.SDK_VERSION + '/index.mjs')),
                 import(clientModule('matrix-device-bootstrap.mjs')),
                 import(clientModule('matrix-device-session.mjs')),
                 import(clientModule('matrix-device-pairing.mjs')),
                 import(clientModule('matrix-room-key-archive.mjs')),
-                import(clientModule('matrix-http-transport.mjs')),
                 import(clientModule('matrix-device-trust.mjs')),
                 import(clientModule('matrix-conversation.mjs'))
             ]).catch((cause) => { throw new Error(engineUnavailable, { cause }); });
-            const [sdk, bootstrap, sessions, pairing, archiveApi, http, trust, conversations] = modules;
+            const [sdk, bootstrap, sessions, pairing, archiveApi, trust, conversations] = modules;
             if (!sdk.OlmMachine?.initialize) throw new Error('Локальный криптодвижок не установлен.');
             state.sdk = sdk;
             state.bootstrap = bootstrap;

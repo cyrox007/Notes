@@ -39,6 +39,7 @@ on:
       - 'tests/e2e/messenger_e2ee_browser_12.mjs'
       - 'tests/e2e/messenger_e2ee_sdk_upgrade_13.mjs'
       - 'tools/inspect-messenger-e2ee-sdk-upgrade.mjs'
+      - 'tests/integration/messenger_e2ee_sdk_policy_13.php'
       - 'tests/integration/messenger_e2ee_two_devices_real_12.mjs'
       - 'tests/integration/messenger_e2ee_three_devices_real_12.mjs'
       - 'tests/integration/messenger_e2ee_group_epochs_real_12.mjs'
@@ -121,13 +122,13 @@ jobs:
           node --test tests/integration/messenger_e2ee_conversation_12.mjs
           node --test tests/integration/messenger_e2ee_ui_12.mjs
 
-      - name: Проверить совместимость настоящего Matrix Rust Crypto 18.9.0 и PHP
+      - name: Проверить совместимость настоящего Matrix Rust Crypto 19.3.1 и PHP
         shell: bash
         env:
           E2EE_MATRIX_KEY_FIXTURE: /tmp/notes-e2ee-matrix-public-keys.json
         run: |
           set -euo pipefail
-          npm install --no-save --no-package-lock --ignore-scripts @matrix-org/matrix-sdk-crypto-wasm@18.9.0 playwright@1.55.0
+          npm install --no-save --no-package-lock --ignore-scripts @matrix-org/matrix-sdk-crypto-wasm@19.3.1 playwright@1.55.0 --registry=https://registry.npmjs.org/
           node --test tests/integration/messenger_e2ee_matrix_real_12.mjs
           node --test tests/integration/messenger_e2ee_two_devices_real_12.mjs
           node --test tests/integration/messenger_e2ee_three_devices_real_12.mjs
@@ -139,6 +140,15 @@ jobs:
           test -s modules/messenger/crypto/sdk/index.mjs
           test -s modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.js
           test -s modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm
+          node tools/install-messenger-e2ee-sdk.mjs --verify modules/messenger/crypto/sdk
+          php tests/integration/messenger_e2ee_sdk_policy_13.php
+          # Предыдущая версия в комплекте новой не должна пройти штатный verify.
+          cp -a modules/messenger/crypto/sdk "$RUNNER_TEMP/sdk-mismatch"
+          cp "$RUNNER_TEMP/notes-e2ee-upgrade/18.9.0/package/pkg/matrix_sdk_crypto_wasm_bg.js" "$RUNNER_TEMP/sdk-mismatch/pkg/"
+          if node tools/install-messenger-e2ee-sdk.mjs --verify "$RUNNER_TEMP/sdk-mismatch"; then exit 1; fi
+          cp modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.js "$RUNNER_TEMP/sdk-mismatch/pkg/"
+          node -e 'const fs=require("fs"),p=process.argv[1],v=JSON.parse(fs.readFileSync(p));v.version="18.9.0";fs.writeFileSync(p,JSON.stringify(v))' "$RUNNER_TEMP/sdk-mismatch/MANIFEST.json"
+          if node tools/install-messenger-e2ee-sdk.mjs --verify "$RUNNER_TEMP/sdk-mismatch"; then exit 1; fi
 
       - name: Проверить запуск локального WebAssembly в Chromium
         shell: bash
@@ -154,6 +164,7 @@ jobs:
           set -euo pipefail
           php -l modules/messenger/handlers/SocketTicket.php
           php -l modules/messenger/socket/NativeMessengerServer.php
+          php -l modules/messenger/services/MessengerE2eeSdkPolicy.php
           php -l modules/messenger/services/MessengerE2eeIdentity.php
           php -l modules/messenger/services/MessengerGroupService.php
           php -l modules/messenger/services/MessengerE2eeRelayService.php
@@ -201,5 +212,6 @@ jobs:
             modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.js
             modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm
             modules/messenger/crypto/sdk/MANIFEST.json
+            modules/messenger/crypto/sdk/LICENSE
           if-no-files-found: error
           retention-days: 7

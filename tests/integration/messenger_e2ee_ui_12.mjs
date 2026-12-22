@@ -48,8 +48,9 @@ test('сервер отдаёт только локальные проверен
     assert.ok(assets.includes('application/wasm'));
     assert.ok(assets.includes('Cross-Origin-Resource-Policy: same-origin'));
     assert.ok(routes.includes("'/e2ee/client/{str:filename}.mjs'"));
-    assert.ok(routes.includes("'/e2ee/sdk/index.mjs'"));
-    assert.ok(routes.includes("'/e2ee/sdk/pkg/matrix_sdk_crypto_wasm_bg.{str:extension}'"));
+    assert.ok(routes.includes("'/e2ee/sdk/' . MessengerE2eeSdkPolicy::VERSION . '/index.mjs'"));
+    assert.ok(routes.includes("'/e2ee/sdk/' . MessengerE2eeSdkPolicy::VERSION . '/pkg/matrix_sdk_crypto_wasm_bg.{str:extension}'"));
+    assert.ok(logic.includes("'/messenger/e2ee/sdk/' + http.SDK_VERSION + '/index.mjs'"));
 });
 
 test('интерфейс не может переключать существующий обычный чат в защищённый',()=>{

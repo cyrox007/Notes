@@ -12,7 +12,7 @@ foreach ([
     '/messenger/' => true,
     '/app/messenger' => true,
     '/app/messenger/?view=chat' => true,
-    '/app/messenger/e2ee/sdk/index.mjs' => false,
+    '/app/messenger/e2ee/sdk/19.3.1/index.mjs' => false,
     '/app/messenger/e2ee/client/matrix-room-keys.mjs' => false,
     '/app/messenger/group' => false,
     '/profile' => false,

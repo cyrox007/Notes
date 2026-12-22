@@ -13,16 +13,10 @@ import { createHash } from 'node:crypto';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const destination = join(root, 'modules/messenger/crypto/sdk');
-const packageName = '@matrix-org/matrix-sdk-crypto-wasm';
-const pinnedVersion = '18.9.0';
-const files = {
-    'index.mjs': '3fd47497d3cd98e9084474cc200917b0b3192376b80fef1f9338e4b194c17599',
-    'pkg/matrix_sdk_crypto_wasm_bg.js': '1ed396770c0d9607071808c2dbe68c0e509e4296b4369e6c613ef4e560efbbb5',
-    'pkg/matrix_sdk_crypto_wasm_bg.wasm': 'e6fc166a85fc6aef11d67228768a2d61f964e22e37d218f237ce13641c76522d',
-    'LICENSE': '0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594',
-};
-const manifest = { package: packageName, version: pinnedVersion, sha256: files };
-
+const manifest = JSON.parse(readFileSync(join(root, 'modules/messenger/crypto/sdk-pins.json'), 'utf8'));
+const packageName = manifest.package;
+const pinnedVersion = manifest.version;
+const files = manifest.sha256;
 function verifyFiles(directory) {
     for (const [file, expected] of Object.entries(files)) {
         const path = join(directory, file);
@@ -35,7 +29,7 @@ function verifyFiles(directory) {
 function verifyBundle(directory) {
     verifyFiles(directory);
     const metadata = JSON.parse(readFileSync(join(directory, 'MANIFEST.json'), 'utf8'));
-    if (metadata.package !== packageName || metadata.version !== pinnedVersion || !metadata.sha256 ||
+    if (metadata.package !== packageName || metadata.version !== pinnedVersion || metadata.integrity !== manifest.integrity || metadata.registry !== manifest.registry || !metadata.sha256 ||
         Object.keys(metadata.sha256).length !== Object.keys(files).length ||
         Object.entries(files).some(([file, hash]) => metadata.sha256[file] !== hash)) {
         throw new Error('Манифест не соответствует закреплённому комплекту Matrix');
@@ -50,11 +44,22 @@ try {
         process.stdout.write('Комплект Matrix ' + pinnedVersion + ' проверен.\n');
     } else if (args.length === 0) {
         temporary = mkdtempSync(join(tmpdir(), 'notes-e2ee-sdk-'));
+        const [packed] = JSON.parse(execFileSync('npm', [
+            'pack', '--json', '--ignore-scripts', '--registry=https://registry.npmjs.org/',
+            '--pack-destination', temporary, packageName + '@' + pinnedVersion,
+        ], { encoding: 'utf8', timeout: 120000 }));
+        const tarball = join(temporary, packed.filename);
+        const integrity = 'sha512-' + createHash('sha512').update(readFileSync(tarball)).digest('base64');
+        if (packed.name !== packageName || packed.version !== pinnedVersion
+            || packed.integrity !== manifest.integrity || integrity !== manifest.integrity) {
+            throw new Error('Пакет Matrix не соответствует закреплённому SHA-512');
+        }
         execFileSync('npm', [
             'install', '--prefix', temporary,
             '--no-save', '--ignore-scripts', '--no-package-lock',
             '--no-audit', '--no-fund',
-            packageName + '@' + pinnedVersion,
+            '--registry=https://registry.npmjs.org/',
+            tarball,
         ], { stdio: 'inherit', timeout: 120000 });
 
         const source = join(temporary, 'node_modules', '@matrix-org', 'matrix-sdk-crypto-wasm');
