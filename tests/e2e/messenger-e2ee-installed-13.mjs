@@ -35,6 +35,9 @@ async function login(username){
         pending.push(response.body().then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');}).catch(()=>{unreadBodies++;if(protectedRoute)protectedUnread++;}).finally(()=>{if(protectedRoute){protectedSettled++;protectedOpen.delete(bodyId);}}));
     });
     page.on('websocket',ws=>{ws.on('framesent',frame=>inspectFrame(frame.payload));ws.on('framereceived',frame=>inspectFrame(frame.payload));});
+    page.on('requestfailed',request=>{
+        if(request.url().includes('/messenger/e2ee/'))console.log('С10: сетевой отказ '+request.method()+' '+new URL(request.url()).pathname.replace(/\/media\/[^/]+$/,'/media/:uid')+' '+(request.failure()?.errorText||'unknown'));
+    });
     await page.goto(base+'/auth/login/');
     await page.locator('#login').fill(username);
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
@@ -190,30 +193,47 @@ try{
         assert.equal(await a.evaluate(async dialog=>window.__e2eeSmoke.transport.participants(dialog).then(()=>false,()=>true),dialog),true);
         assert.equal(await a.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-stale').then(()=>false,()=>true),{dialog,marker}),true);
     }
-    // Старый клиент штатно пытается обратиться без маркера; отказ до записи.
-    const rejected=await a.evaluate(async({base,dialog,uid})=>{
-        const root=new URL(base).pathname+'/messenger/e2ee/';
-        const token=window.wspace.security.getCSRFToken();
-        const posts=['room-events','send','prekeys'];
-        // Для диагностического теста статус фиксируется только после фактического
-        // чтения тела; иначе Chromium оставляет response.body() незавершённым.
-        const readStatus=async promise=>{const response=await promise;await response.arrayBuffer();return response.status;};
-        const result=await Promise.all(posts.map(p=>readStatus(fetch(root+p,{method:'POST',
-            headers:{'X-CSRF-Token':token,'Content-Type':'application/x-www-form-urlencoded'},body:'payload=%7B%7D'}))));
-        result.push(await readStatus(fetch(root+'inbox?device_id='+window.__e2eeSmoke.id)));
-        result.push(await readStatus(fetch(root+'media/'+uid)));
-        const form=new FormData();form.append('dialog_uid',dialog);form.append('attachment_uid',crypto.randomUUID());
-        form.append('file',new Blob([new Uint8Array(33)],{type:'application/octet-stream'}),'encrypted.bin');
-        result.push(await readStatus(fetch(root+'upload',{method:'POST',headers:{'X-CSRF-Token':token},body:form})));
-        const sdk=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm');
-        const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js');
-        const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual'});
-        await Promise.all([sdk.arrayBuffer(),js.arrayBuffer(),stale.arrayBuffer()]);
-        return {result,mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),stale:stale.status};
-    },{base,dialog,uid:old.uid});
-    if(patch){assert.ok(rejected.result.every(status=>[401,403,419,426].includes(status)));}
-    else{assert.deepEqual(rejected.result.slice(0,5),[426,426,426,426,426]);assert.equal(rejected.result[5],426);}
-    assert.match(rejected.mime,/application\/wasm/);assert.match(rejected.cache,/no-store/);assert.match(rejected.jsMime,/javascript/);assert.match(rejected.jsCache,/no-store/);assert.notEqual(rejected.stale,200);
+    // Старый клиент штатно пытается обратиться без маркера; все шесть
+    // значимых операций проверяются отдельно, без искусственной конкуренции.
+    async function staleRequests(page){
+        return page.evaluate(async({base,dialog,uid})=>{
+            const root=new URL(base).pathname+'/messenger/e2ee/';
+            const token=window.wspace.security.getCSRFToken();
+            const headers={'X-CSRF-Token':token,'Accept':'application/json','X-Requested-With':'XMLHttpRequest'};
+            const readStatus=async(label,options,url=label)=>{
+                try{
+                    const response=await fetch(root+url,{credentials:'same-origin',cache:'no-store',...options});
+                    await response.arrayBuffer();
+                    return response.status;
+                }catch(error){throw new Error('С10 HTTP '+label+': '+error.name+' '+error.message);}
+            };
+            const result=[];
+            for(const route of ['room-events','send','prekeys']){
+                result.push(await readStatus(route,{method:'POST',headers:{...headers,'Content-Type':'application/x-www-form-urlencoded'},body:'payload=%7B%7D'}));
+            }
+            result.push(await readStatus('inbox',{headers},'inbox?device_id='+window.__e2eeSmoke.id));
+            result.push(await readStatus('media',{headers},'media/'+uid));
+            const form=new FormData();form.append('dialog_uid',dialog);form.append('attachment_uid',crypto.randomUUID());
+            form.append('file',new Blob([new Uint8Array(33)],{type:'application/octet-stream'}),'encrypted.bin');
+            result.push(await readStatus('upload',{method:'POST',headers,body:form}));
+            return result;
+        },{base,dialog,uid:old.uid});
+    }
+    async function assets(page){
+        const result=await page.evaluate(async base=>{
+            const root=new URL(base).pathname+'/messenger/e2ee/';
+            const sdk=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm',{cache:'no-store'});
+            const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js',{cache:'no-store'});
+            const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual',cache:'no-store'});
+            await Promise.all([sdk.arrayBuffer(),js.arrayBuffer(),stale.arrayBuffer()]);
+            return {mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),stale:stale.status};
+        },base);
+        assert.match(result.mime,/application\/wasm/);assert.match(result.cache,/no-store/);
+        assert.match(result.jsMime,/javascript/);assert.match(result.jsCache,/no-store/);assert.notEqual(result.stale,200);
+    }
+    const rejected=await staleRequests(a);
+    if(patch){assert.ok(rejected.every(status=>[401,403,419,426].includes(status)));console.log('С10: старый профиль, защищённые маршруты '+JSON.stringify(rejected));}
+    else{assert.deepEqual(rejected,[426,426,426,426,426,426]);await assets(a);}
     if(patch){await closeMachine(a);}
     else{await closeMachine(b);}
     async function reopen(page,username,identity){
@@ -226,7 +246,11 @@ try{
         await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
         return initialize(page,identity.id,false);
     }
-    if(patch){assert.deepEqual(await reopen(a,process.env.E2E_USER,aid),aid);console.log('HTTP SDK 19.3.1, пять полных GET: '+JSON.stringify(await profile(a)));}
+    if(patch){
+        assert.deepEqual(await reopen(a,process.env.E2E_USER,aid),aid);
+        assert.deepEqual(await staleRequests(a),[426,426,426,426,426,426]);await assets(a);
+        console.log('HTTP SDK 19.3.1, пять полных GET: '+JSON.stringify(await profile(a)));
+    }
     const reloaded=await reopen(b,process.env.E2E_TARGET_USER,bid);
     const cacheState=await b.evaluate(async()=>{
         const names=await caches.keys();const urls=[];

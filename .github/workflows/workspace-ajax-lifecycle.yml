@@ -541,28 +541,6 @@ jobs:
             E2E_MESSENGER_BRAND="${browser,,}" E2E_CHROMIUM_PATH="${!variable}" node tests/e2e/messenger-two-users-live-12.mjs
           done
 
-      - name: Проверить защищённые маршруты установленного Notes с настоящим SDK
-        timeout-minutes: 8
-        if: env.E2E_BACKUP_FOCUSED != '1' && matrix.prefix == ''
-        shell: bash
-        env:
-          E2E_ORIGIN: http://127.0.0.1:18093
-          E2E_BASE_PATH: /workspace
-          E2E_LEAK_MARKER_FILE: ${{ runner.temp }}/e2ee-http-marker
-        run: |
-          set -euo pipefail
-          node tools/install-messenger-e2ee-sdk.mjs
-          node --check tests/e2e/messenger-e2ee-installed-13.mjs
-          node tests/e2e/messenger-e2ee-installed-13.mjs
-          marker="$(cat "$E2E_LEAK_MARKER_FILE")"
-          test -n "$marker"
-          # Только синтетическая БД тестового job; дамп не публикуется.
-          mysqldump -h 127.0.0.1 -uroot -proot --single-transaction --skip-lock-tables ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"
-          if grep -Fq -- "$marker" "$RUNNER_TEMP/e2ee-http-db.sql"; then rm -f "$RUNNER_TEMP/e2ee-http-db.sql"; exit 1; fi
-          rm -f "$RUNNER_TEMP/e2ee-http-db.sql"
-          if grep -aRFq -- "$marker" /tmp/workspace-ajax-browser /tmp/workspace-ajax-browser-http.log; then exit 1; fi
-          echo 'Контрольный текст отсутствует в синтетической БД, приватном хранилище и доступном серверном журнале.'
-
       - name: Кросс-браузерная и мобильная проверка рабочего пространства
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
@@ -834,3 +812,71 @@ jobs:
             pkill -TERM -P "$PID" >/dev/null 2>&1 || true
             kill "$PID" >/dev/null 2>&1 || true
           fi
+
+  # Независимый установленный профиль: не удлиняет штатную матрицу
+  # браузеров и её двадцатиминутный лимит.
+  messenger-e2ee-installed:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    env:
+      DBPREFIX: ''
+      E2E_BACKUP_FOCUSED: '0'
+      E2E_BACKUP_SESSION_PROBE: '0'
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ajax_browser_lifecycle
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *checkout
+      - *php_runtime
+      - *dependencies
+      - name: Установить Chromium для установленного E2EE
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          mkdir -p "$TOOLS"
+          npm install --prefix "$TOOLS" --no-save playwright@1.55.0
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
+          printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
+      - name: Установить и проверить закреплённый SDK
+        run: node tools/install-messenger-e2ee-sdk.mjs
+      - *schema
+      - *seed
+      - *license
+      - *http_server
+      - name: Проверить защищённые маршруты установленного Notes с настоящим SDK
+        timeout-minutes: 8
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_LEAK_MARKER_FILE: ${{ runner.temp }}/e2ee-http-marker
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/messenger-e2ee-installed-13.mjs
+          node tests/e2e/messenger-e2ee-installed-13.mjs
+          marker="$(cat "$E2E_LEAK_MARKER_FILE")"
+          test -n "$marker"
+          # Только синтетическая БД тестового job; дамп не публикуется.
+          mysqldump -h 127.0.0.1 -uroot -proot --single-transaction --skip-lock-tables --no-tablespaces ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"
+          if grep -Fq -- "$marker" "$RUNNER_TEMP/e2ee-http-db.sql"; then rm -f "$RUNNER_TEMP/e2ee-http-db.sql"; exit 1; fi
+          rm -f "$RUNNER_TEMP/e2ee-http-db.sql"
+          if grep -aRFq -- "$marker" /tmp/workspace-ajax-browser /tmp/workspace-ajax-browser-http.log; then exit 1; fi
+          echo 'Контрольный текст отсутствует в синтетической БД, приватном хранилище и доступном серверном журнале.'
+      - name: Диагностика изолированного профиля
+        if: failure()
+        run: |
+          tail -n 100 /tmp/workspace-ajax-browser-http.log || true
+          tail -n 50 /tmp/workspace-organizer-startup.log || true
+          tail -n 50 /tmp/workspace-ajax-browser/logs/app.log || true
+      - *stop_server
