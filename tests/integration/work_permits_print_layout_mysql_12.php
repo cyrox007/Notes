@@ -91,7 +91,9 @@ try {
         . ($primaryFact['briefing_recipient_name'] ?? '') . ' __________';
     wpAssert(!empty($primaryFact['briefing_confirmed'])
         && str_contains($primaryBlock, $primaryRow)
-        && substr_count($primaryBlock, '__________') === 2
+        && substr_count($primaryBlock, '__________') === 6
+        && preg_match('/Ответственный руководитель работ\s+__________\s+__________/u', $primaryBlock) === 1
+        && preg_match('/Члены бригады\s+__________\s+__________/u', $primaryBlock) === 1
         && !str_contains($primaryBlock, 'UTC')
         && !str_contains($primaryBlock, 'Границы рабочего места'),
         'Сохранённые участники первичного инструктажа печатаются без подмены отдельной записью, датой допуска или подписью');
@@ -109,6 +111,36 @@ try {
         'Инструктаж не дублируется, остальные этапы остаются на обороте');
 } finally {
     @unlink($sample);
+}
+
+// Историческая строка с именами, но без подтверждения, не становится фактом;
+ // длинные подтверждённые имена сохраняются при переносе в своей графе.
+$primaryProbe = $legacy;
+$primaryProbe['lifecycle']['first_admission']['briefed_by_name'] = 'Контрольный Проводивший ' . str_repeat('Длинная фамилия ', 6) . 'КОНЕЦПРОВЁЛ';
+$primaryProbe['lifecycle']['first_admission']['briefing_recipient_name'] = 'Контрольный Получатель ' . str_repeat('Длинное отчество ', 6) . 'КОНЕЦПОЛУЧИЛ';
+$primaryProbeFile = tempnam(sys_get_temp_dir(), 'naryad-primary-long-');
+if ($primaryProbeFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    foreach ([true, false] as $confirmed) {
+        $primaryProbe['lifecycle']['first_admission']['briefing_confirmed'] = $confirmed;
+        file_put_contents($primaryProbeFile, $renderer->renderForm($primaryProbe));
+        $probeLines = [];
+        exec('pdftotext -raw -enc UTF-8 ' . escapeshellarg($primaryProbeFile) . ' - 2>&1', $probeLines, $probeStatus);
+        $probeText = preg_replace('/\s+/u', ' ', implode("\n", $probeLines)) ?? '';
+        $probeBlock = explode('Ежедневные допуски и окончание работ',
+            explode('Целевой инструктаж при первичном допуске', $probeText, 2)[1] ?? '', 2)[0];
+        wpAssert($probeStatus === 0 && $probeBlock !== ''
+            && str_contains($probeBlock, 'Ответственный руководитель работ')
+            && str_contains($probeBlock, 'Члены бригады')
+            && substr_count($probeBlock, '__________') === ($confirmed ? 6 : 8),
+            'Длинная строка и отсутствие подтверждения не уничтожают бумажные графы');
+        foreach (['КОНЕЦПРОВЁЛ', 'КОНЕЦПОЛУЧИЛ'] as $nameEnd) {
+            wpAssert(substr_count($probeBlock, $nameEnd) === ($confirmed ? 1 : 0),
+                'Печатается только полный подтверждённый снимок имени, а неподтверждённое имя не подставляется');
+        }
+    }
+} finally {
+    @unlink($primaryProbeFile);
 }
 
 $new = $drafts->create($userA, [
@@ -228,13 +260,21 @@ try {
         && substr_count($emptyTeamBriefing, '__________') === 8
         && !str_contains($emptyTeamBriefing, 'Нет записей') && !str_contains($emptyTeamBriefing, 'UTC'),
         'Для инструктажей бригады без электронной записи остаются отдельные строки для ФИО и подписей');
+    // Как и у заполненного бланка, проверяем строки в порядке рисования:
+    // -layout вставляет подпись соседней колонки внутрь перенесённого названия роли.
+    $blankRawLines = [];
+    exec('pdftotext -raw -enc UTF-8 ' . escapeshellarg($blankBriefingFile) . ' - 2>&1', $blankRawLines, $blankRawStatus);
+    wpAssert($blankRawStatus === 0, 'Пустые графы инструктажа извлекаются в порядке рисования PDF');
+    $blankRawText = preg_replace('/\s+/u', ' ', implode("\n", $blankRawLines)) ?? '';
     $emptyFirstBriefing = explode('Ежедневные допуски и окончание работ',
-        explode('Целевой инструктаж при первичном допуске', $blankText, 2)[1] ?? '', 2)[0];
+        explode('Целевой инструктаж при первичном допуске', $blankRawText, 2)[1] ?? '', 2)[0];
     wpAssert(empty($read['lifecycle']['first_admission'])
         && str_contains($emptyFirstBriefing, 'Кто провёл') && str_contains($emptyFirstBriefing, 'Кто получил')
-        && substr_count($emptyFirstBriefing, '__________') === 2
+        && substr_count($emptyFirstBriefing, '__________') === 8
+        && preg_match('/Ответственный руководитель работ\s+__________\s+__________/u', $emptyFirstBriefing) === 1
+        && preg_match('/Члены бригады\s+__________\s+__________/u', $emptyFirstBriefing) === 1
         && !str_contains($emptyFirstBriefing, 'Нет записей') && !str_contains($emptyFirstBriefing, 'UTC'),
-        'Без записи первичного инструктажа остаются две бумажные подписи');
+        'Без электронной записи сохраняются отдельные рукописные графы участников и подписей');
     $emptyAdmissions = explode('Изменения состава бригады',
         explode('Ежедневные допуски и окончание работ', $blankText, 2)[1] ?? '', 2)[0];
     wpAssert(($read['lifecycle']['periods'] ?? []) === []
@@ -403,6 +443,95 @@ try {
     @unlink($boundaryFile);
 }
 
+// Высокая шапка после длинного текста не может остаться одна внизу страницы.
+$geometry = new \Modules\WorkPermits\Services\WorkPermitPdfDocument(new \Modules\WorkPermits\Services\WorkPermitPdfFont());
+$geometry->paragraph('', implode("\n", array_fill(0, 54, 'Контрольная строка')));
+$geometry->table(["КОНТРОЛЬНАЯШАПКА\nВторая строка\nТретья строка\nЧетвёртая строка"], [['ПЕРВАЯСТРОКАДАННЫХ']]);
+$geometryFile = tempnam(sys_get_temp_dir(), 'naryad-header-boundary-');
+if ($geometryFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    file_put_contents($geometryFile, $geometry->build());
+    $geometryLines = [];
+    exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($geometryFile) . ' - 2>&1', $geometryLines, $geometryStatus);
+    $headerPages = array_values(array_filter(explode("\f", implode("\n", $geometryLines)),
+        fn (string $page): bool => str_contains($page, 'КОНТРОЛЬНАЯШАПКА')));
+    wpAssert($geometryStatus === 0 && count($headerPages) === 1
+        && str_contains($headerPages[0], 'ПЕРВАЯСТРОКАДАННЫХ'),
+        'Высокая шапка таблицы и первая строка остаются вместе, нет пустого повтора шапки');
+} finally {
+    @unlink($geometryFile);
+}
+
+// Проверяем не только шапку, но и отложенный заголовок раздела на границе листа.
+// Метки строк уникальны: в каждой странице с шапкой обязаны быть данные, в
+// каждой странице с данными — шапка. Порядок и полнота проверяются по страницам.
+$boundaryCases = [
+    ['достаточно места', 48, 4, ['ROW001'], 1, 1],
+    ['короткая шапка — без лишнего переноса', 51, 1, ['ROW001'], 1, 1],
+    ['граница: один ряд помещается', 52, 1, ['ROW001'], 1, 1],
+    ['граница: одного ряда не хватает', 53, 1, ['ROW001'], 2, 2],
+    ['недостаточно места', 55, 1, ['ROW001'], 2, 2],
+    ['высокая шапка', 49, 8, ['ROW001'], 2, 2],
+    ['длинная первая строка', 52, 1, array_map(fn (int $i): string => sprintf('ROW%03d', $i), range(1, 90)), 1, 3],
+    ['много отдельных строк', 52, 1, array_map(fn (int $i): string => sprintf('ROW%03d', $i), range(1, 100)), 1, 4],
+];
+$boundaryFile = tempnam(sys_get_temp_dir(), 'naryad-section-boundary-');
+if ($boundaryFile === false) throw new RuntimeException('Не удалось создать временный PDF');
+try {
+    foreach ($boundaryCases as [$name, $fillerLines, $headerLines, $rowLabels, $firstPage, $pageCount]) {
+        $boundaryPdf = new \Modules\WorkPermits\Services\WorkPermitPdfDocument(new \Modules\WorkPermits\Services\WorkPermitPdfFont());
+        $boundaryPdf->paragraph('', implode("\n", array_fill(0, $fillerLines, 'Контрольная строка')));
+        $boundaryPdf->section('SECTIONMARK', beforeTable: true);
+        $header = implode("\n", array_merge(['HEADERMARK'], array_fill(0, $headerLines - 1, 'Строка шапки')));
+        $rows = $name === 'длинная первая строка'
+            ? [[implode("\n", $rowLabels)]]
+            : array_map(fn (string $label): array => [$label], $rowLabels);
+        $boundaryPdf->table([$header], $rows);
+        file_put_contents($boundaryFile, $boundaryPdf->build());
+        $boundaryLines = [];
+        exec('pdftotext -layout -enc UTF-8 ' . escapeshellarg($boundaryFile) . ' - 2>&1', $boundaryLines, $boundaryStatus);
+        $pages = array_values(array_filter(explode("\f", implode("\n", $boundaryLines)),
+            fn (string $page): bool => trim($page) !== ''));
+        wpAssert($boundaryStatus === 0 && count($pages) === $pageCount,
+            'Количество листов, без лишних и пустых страниц: ' . $name);
+        $printedLabels = [];
+        foreach ($pages as $index => $page) {
+            preg_match_all('/\bROW[0-9]{3}\b/', $page, $found);
+            $hasHeader = str_contains($page, 'HEADERMARK');
+            $hasSection = str_contains($page, 'SECTIONMARK');
+            wpAssert($hasSection === ($index === $firstPage - 1)
+                && $hasHeader === ($index >= $firstPage - 1)
+                && $hasHeader === ($found[0] !== []),
+                'Раздел, шапка, данные и повторные шапки на ожидаемых листах: ' . $name);
+            wpAssert($hasHeader || str_contains($page, 'Контрольная строка'),
+                'Не должно быть листа без содержимого: ' . $name);
+            if ($index === $firstPage - 1) {
+                wpAssert($found[0][0] === 'ROW001' && substr_count($page, 'SECTIONMARK') === 1,
+                    'На первом листе таблицы присутствует начало первой строки: ' . $name);
+            }
+            if ($hasHeader) {
+                wpAssert(substr_count($page, 'HEADERMARK') === 1
+                    && substr_count($page, 'Строка шапки') === $headerLines - 1,
+                    'Шапка полностью повторяется ровно один раз: ' . $name);
+            }
+            $printedLabels = array_merge($printedLabels, $found[0]);
+        }
+        wpAssert($printedLabels === $rowLabels, 'Данные не теряются и не повторяются: ' . $name);
+    }
+    // Заведомо невозможное размещение отклоняем, не создавая цикл пустых листов.
+    $oversized = new \Modules\WorkPermits\Services\WorkPermitPdfDocument(new \Modules\WorkPermits\Services\WorkPermitPdfFont());
+    $oversized->section('SECTIONMARK', beforeTable: true);
+    try {
+        $oversized->table([implode("\n", array_fill(0, 80, 'Строка шапки'))], [['ROW001']]);
+        wpAssert(false, 'Шапка высотой больше страницы не может быть напечатана');
+    } catch (RuntimeException $error) {
+        wpAssert(str_contains($error->getMessage(), 'не помещаются на странице PDF'),
+            'Невозможный блок отклоняется до переноса');
+    }
+} finally {
+    @unlink($boundaryFile);
+}
+
 // Разрешения печатаются на лицевой стороне, включая продолжение длинной таблицы.
 $permissionFixture = [
     'granted_at' => '2026-10-25 01:45:00',
@@ -502,8 +631,8 @@ try {
         && !str_contains($crewText, 'НОВОЕИМЯ203'), 'Переименование не является заменой работника');
     wpAssert(substr_count($crewText, 'Нет снимка для') === 6 && !str_contains($crewText, 'ПОСЛЕПРОБЕЛА204')
         && !str_contains($crewText, 'ВЫДАЮЩИЙ101') && !str_contains($crewText, '909')
-        && substr_count($crewText, '____________') === 5,
-        'Первое изменение и пробелы не домысливаются; оператор и выдающий не подставляются в подпись');
+        && substr_count($crewText, '__________') === 10,
+        'Первое изменение и пробелы не домысливаются; по две отдельные графы ФИО и подписи на каждую запись');
 } finally {
     @unlink($crewFile);
 }

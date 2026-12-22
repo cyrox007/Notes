@@ -16,11 +16,16 @@ final class WorkPermitPdfDocument
     private const HEIGHT = 841.89;
     private const MARGIN = 39.0;
     private const BOTTOM = 790.0;
+    private const PAGE_START = 66.0;
     private const LEADING = 12.2;
+    private const ROW_PADDING = 8.0;
+    private const ROW_START = self::LEADING + self::ROW_PADDING;
     /** @var list<string> */
     private array $pages = [];
     private int $page = -1;
     private float $y = 0;
+    /** @var array{lines:list<string>,height:float}|null */
+    private ?array $pendingSection = null;
 
     public function __construct(private readonly WorkPermitPdfFont $font)
     {
@@ -29,10 +34,22 @@ final class WorkPermitPdfDocument
 
     public function section(string $heading, bool $beforeTable = false): void
     {
+        $this->flushSection();
         $lines = $this->wrap($heading, $this->contentWidth() - 14, 10.5);
-        $height = max(22.0, 8.0 + count($lines) * 13.0);
-        // Keep a following table header and the start of its first row on this page.
-        $this->ensure($height + 7 + ($beforeTable ? 60 : 0));
+        $this->pendingSection = ['lines' => $lines, 'height' => max(22.0, 8.0 + count($lines) * 13.0)];
+        // Отложенный заголовок размещаем вместе с фактической следующей шапкой.
+        if (!$beforeTable) {
+            $this->flushSection();
+        }
+    }
+
+    private function flushSection(float $followingHeight = 0): void
+    {
+        if ($this->pendingSection === null) return;
+        $lines = $this->pendingSection['lines'];
+        $height = $this->pendingSection['height'];
+        $this->pendingSection = null;
+        $this->ensure($height + 7 + $followingHeight);
         $this->rect(self::MARGIN, $this->y, $this->contentWidth(), $height, true);
         foreach ($lines as $index => $line) {
             $this->write(self::MARGIN + 7, $this->y + 14.5 + $index * 13, $line, 10.5);
@@ -42,6 +59,7 @@ final class WorkPermitPdfDocument
 
     public function paragraph(string $label, string $value): void
     {
+        $this->flushSection();
         if ($label !== '') {
             $this->ensure(22);
             $this->write(self::MARGIN + 1, $this->y + 11, $label, 9.5);
@@ -63,14 +81,18 @@ final class WorkPermitPdfDocument
      */
     public function table(array $headers, array $rows, array $weights = []): void
     {
-        if ($headers === []) return;
+        if ($headers === []) {
+            $this->flushSection();
+            return;
+        }
         $count = count($headers);
         $weights = count($weights) === $count ? $weights : array_fill(0, $count, 1.0);
         $total = array_sum($weights);
         if ($total <= 0) throw new RuntimeException('Неправильная ширина столбцов');
         $widths = array_map(fn (float $x): float => $this->contentWidth() * $x / $total, $weights);
-        $this->ensure(52);
-        $this->tableHeader($headers, $widths);
+        $header = $this->tableHeaderLayout($headers, $widths);
+        $this->flushSection($header['height'] + self::ROW_START);
+        $this->tableHeader($header, $widths);
 
         foreach ($rows === [] ? [array_fill(0, $count, 'Нет записей')] : $rows as $cells) {
             $columns = [];
@@ -82,21 +104,21 @@ final class WorkPermitPdfDocument
             }
             $lineOffset = 0;
             while ($lineOffset < $maxLines) {
-                if ($this->y + 30 > self::BOTTOM) {
+                if ($this->y + self::ROW_START > self::BOTTOM + 0.000001) {
                     $this->newPage();
-                    $this->tableHeader($headers, $widths);
+                    $this->tableHeader($header, $widths);
                 }
-                $maxChunk = (int) floor((self::BOTTOM - $this->y - 8) / self::LEADING);
+                $maxChunk = (int) floor((self::BOTTOM - $this->y - self::ROW_PADDING + 0.000001) / self::LEADING);
                 if ($maxChunk < 1) {
                     $this->newPage();
-                    $this->tableHeader($headers, $widths);
+                    $this->tableHeader($header, $widths);
                     continue;
                 }
                 $take = min($maxLines - $lineOffset, $maxChunk);
                 $height = $take * self::LEADING + 7;
                 if ($this->y + $height > self::BOTTOM) {
                     $this->newPage();
-                    $this->tableHeader($headers, $widths);
+                    $this->tableHeader($header, $widths);
                     continue;
                 }
                 $x = self::MARGIN;
@@ -112,7 +134,7 @@ final class WorkPermitPdfDocument
                 $lineOffset += $take;
                 if ($lineOffset < $maxLines) {
                     $this->newPage();
-                    $this->tableHeader($headers, $widths);
+                    $this->tableHeader($header, $widths);
                 }
             }
         }
@@ -122,11 +144,13 @@ final class WorkPermitPdfDocument
     /** Разделение лицевой и оборотной сторон: оборот всегда на новой странице. */
     public function pageBreak(): void
     {
+        $this->flushSection();
         $this->newPage();
     }
 
     public function build(): string
     {
+        $this->flushSection();
         $pageCount = count($this->pages);
         if ($pageCount > 180) throw new RuntimeException('Слишком большой наряд для печати');
         for ($i = 0; $i < $pageCount; $i++) {
@@ -209,10 +233,11 @@ final class WorkPermitPdfDocument
         $this->y = 39;
         $this->write(self::MARGIN, 44, 'НАРЯД-ДОПУСК · NOTES', 13);
         $this->line(self::MARGIN, 53, self::WIDTH - self::MARGIN, 53);
-        $this->y = 66;
+        $this->y = self::PAGE_START;
     }
 
-    private function tableHeader(array $headers, array $widths): void
+    /** @return array{columns:list<list<string>>,height:float} */
+    private function tableHeaderLayout(array $headers, array $widths): array
     {
         $columns = [];
         $maxLines = 1;
@@ -220,8 +245,16 @@ final class WorkPermitPdfDocument
             $columns[$index] = $this->wrap((string) $headers[$index], $width - 8, 8.0);
             $maxLines = max($maxLines, count($columns[$index]));
         }
-        $height = max(24.0, 7.0 + $maxLines * 10.0);
-        if ($this->y + $height > self::BOTTOM) $this->newPage();
+        return ['columns' => $columns, 'height' => max(24.0, 7.0 + $maxLines * 10.0)];
+    }
+
+    /** @param array{columns:list<list<string>>,height:float} $header */
+    private function tableHeader(array $header, array $widths): void
+    {
+        $columns = $header['columns'];
+        $height = $header['height'];
+        // Резерв первой строки совпадает с формулой разбиения длинной строки.
+        $this->ensure($height + self::ROW_START);
         $x = self::MARGIN;
         foreach ($widths as $index => $width) {
             $this->rect($x, $this->y, $width, $height, true);
@@ -235,7 +268,10 @@ final class WorkPermitPdfDocument
 
     private function ensure(float $required): void
     {
-        if ($this->y + $required > self::BOTTOM) $this->newPage();
+        if ($required > self::BOTTOM - self::PAGE_START + 0.000001) {
+            throw new RuntimeException('Заголовок и начало таблицы не помещаются на странице PDF');
+        }
+        if ($this->y + $required > self::BOTTOM + 0.000001) $this->newPage();
     }
 
     private function contentWidth(): float
