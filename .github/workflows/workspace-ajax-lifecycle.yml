@@ -541,6 +541,27 @@ jobs:
             E2E_MESSENGER_BRAND="${browser,,}" E2E_CHROMIUM_PATH="${!variable}" node tests/e2e/messenger-two-users-live-12.mjs
           done
 
+      - name: Проверить защищённые маршруты установленного Notes с настоящим SDK
+        if: env.E2E_BACKUP_FOCUSED != '1' && matrix.prefix == ''
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_LEAK_MARKER_FILE: ${{ runner.temp }}/e2ee-http-marker
+        run: |
+          set -euo pipefail
+          node tools/install-messenger-e2ee-sdk.mjs
+          node --check tests/e2e/messenger-e2ee-installed-13.mjs
+          node tests/e2e/messenger-e2ee-installed-13.mjs
+          marker="$(cat "$E2E_LEAK_MARKER_FILE")"
+          test -n "$marker"
+          # Только синтетическая БД тестового job; дамп не публикуется.
+          mysqldump -h 127.0.0.1 -uroot -proot --single-transaction --skip-lock-tables ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"
+          if grep -Fq -- "$marker" "$RUNNER_TEMP/e2ee-http-db.sql"; then rm -f "$RUNNER_TEMP/e2ee-http-db.sql"; exit 1; fi
+          rm -f "$RUNNER_TEMP/e2ee-http-db.sql"
+          if grep -aRFq -- "$marker" /tmp/workspace-ajax-browser /tmp/workspace-ajax-browser-http.log; then exit 1; fi
+          echo 'Контрольный текст отсутствует в синтетической БД, приватном хранилище и доступном серверном журнале.'
+
       - name: Кросс-браузерная и мобильная проверка рабочего пространства
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
