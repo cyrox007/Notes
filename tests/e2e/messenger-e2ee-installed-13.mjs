@@ -18,7 +18,7 @@ const protectedOpen=new Map();
 let messengerRequests=0,checkedBodies=0,unreadBodies=0,wsFrames=0,protectedBodies=0,protectedSettled=0,protectedUnread=0;
 const hasMarker=value=>[marker,markerFile].some(part=>Buffer.from(value||'').includes(Buffer.from(part)));
 const inspectFrame=payload=>{wsFrames++;if(hasMarker(payload))violations.push('websocket');};
-async function login(username){
+async function login(username,{messenger=true}={}){
     const context=await browser.newContext();
     contexts.push(context);
     const page=await context.newPage();
@@ -43,8 +43,10 @@ async function login(username){
     await page.locator('#login').fill(username);
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
     await Promise.all([page.waitForURL(url=>!url.pathname.includes('/auth/login')),page.getByRole('button',{name:'Войти',exact:true}).click()]);
-    await page.goto(base+'/messenger/');
-    await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
+    if(messenger){
+        await page.goto(base+'/messenger/');
+        await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
+    }
     return page;
 }
 async function initialize(page,id,first=true,oldSdk=false){
@@ -148,9 +150,13 @@ try{
     });
     // Оператор имеет отдельную сессию: старые пользовательские вкладки
     // сохраняют память/IndexedDB, но отключены от сети на время закрытого updater.
-    const operator=patch?await login(process.env.E2E_USER):null;
+    // Оператор не является третьим пользователем Messenger: не открываем
+    // лишнюю вкладку с фоновым polling. A/B продолжают работать штатно.
+    const operator=patch?await login(process.env.E2E_USER,{messenger:false}):null;
     async function moduleState(enabled,change){
-        await operator.goto(base+'/admin/modules');
+        // Готовность подтверждается реальной строкой и кнопками ниже,
+        // а не загрузкой всех ресурсов страницы.
+        await operator.goto(base+'/admin/modules',{waitUntil:'domcontentloaded'});
         const row=operator.locator('.admin-users-table tbody tr').filter({has:operator.locator('td:first-child small',{hasText:'messenger'})});
         await row.waitFor({state:'visible'});
         if(change){
