@@ -94,6 +94,39 @@ try {
   if (!narrowLayout.linksFit || !narrowLayout.noPageOverflow) {
     throw new Error('Верхние ссылки растягивают админпанель на ширине 320 px');
   }
+  // Реальный Android (360 px): индикатор раскрытия не должен уходить в отдельную строку.
+  const createUser = page.locator('.admin-create-user > summary');
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await createUser.waitFor({ state: 'visible' });
+    const checkSummary = async (open) => {
+      const layout = await createUser.evaluate((summary) => {
+        const style = getComputedStyle(summary);
+        const indicator = getComputedStyle(summary, '::after');
+        return {
+          direction: style.flexDirection,
+          align: style.alignItems,
+          shrink: indicator.flexShrink,
+          fits: summary.scrollWidth <= summary.clientWidth + 1,
+          pageFits: document.documentElement.scrollWidth <= innerWidth,
+          open: summary.parentElement.open,
+        };
+      });
+      if (layout.direction !== 'row' || layout.align !== 'center'
+          || layout.shrink !== '0' || !layout.fits || !layout.pageFits || layout.open !== open) {
+        throw new Error(`Мобильная карточка добавления пользователя (${width}px): ${JSON.stringify(layout)}`);
+      }
+    };
+    await checkSummary(false);
+    await createUser.click();
+    await page.locator('#new_user_login').waitFor({ state: 'visible' });
+    await checkSummary(true);
+    await createUser.click();
+    await page.locator('#new_user_login').waitFor({ state: 'hidden' });
+    await checkSummary(false);
+  }
+  console.log('S08 Admin create-user summary layout: 320/360/390 PASS');
+
   await page.setViewportSize(desktopViewport);
 
   // Admin owns its user-list controls server-side; generic findability JS must not build this surface.
