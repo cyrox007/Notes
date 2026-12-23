@@ -719,6 +719,7 @@ jobs:
         run: node tests/e2e/admin-backup-lifecycle.mjs
 
       - name: Испытать штатный Mozilla Firefox через WebDriver
+        id: firefox_webdriver
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         env:
@@ -728,10 +729,22 @@ jobs:
           E2E_BROWSER_RESULT_OUT: ${{ runner.temp }}/firefox-evidence.json
         run: |
           set -euo pipefail
+          phase=download
+          on_failure() {
+            status=$?
+            if [[ "$status" != 0 && ! -s "$E2E_BROWSER_RESULT_OUT" ]]; then
+              printf '{"status":"error","phase":"%s","exitCode":%d}\\n' "$phase" "$status" > "$E2E_BROWSER_RESULT_OUT"
+            fi
+          }
+          trap on_failure EXIT
           curl --fail --silent --show-error --location --max-time 180 'https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US' -o "$RUNNER_TEMP/firefox.tar.xz"
+          phase=extract
           tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          phase=venv
           python3 -m venv "$RUNNER_TEMP/notes-webdriver"
+          phase=dependencies
           "$RUNNER_TEMP/notes-webdriver/bin/pip" install 'selenium==4.38.0'
+          phase=webdriver
           E2E_FIREFOX_BINARY="$RUNNER_TEMP/firefox/firefox" "$RUNNER_TEMP/notes-webdriver/bin/python" tests/e2e/installed-browser-evidence.py
 
       - name: Сохранить результат Firefox
@@ -739,6 +752,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: firefox-evidence-${{ github.sha }}-${{ matrix.prefix }}
+          path: ${{ runner.temp }}/firefox-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Сохранить обезличенную диагностику отказа Firefox
+        if: ${{ failure() && steps.firefox_webdriver.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-failure-${{ github.sha }}-${{ matrix.prefix }}
           path: ${{ runner.temp }}/firefox-evidence.json
           if-no-files-found: error
           retention-days: 14

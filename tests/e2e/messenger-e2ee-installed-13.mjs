@@ -13,38 +13,151 @@ const bytes=Array.from(new TextEncoder().encode(marker+'-bytes'));
 const browser=await (process.env.E2E_E2EE_BROWSER==='firefox'?firefox:chromium).launch({headless:true});
 const contexts=[];
 const violations=[];
+// Синтетический контрольный текст известен серверной проверке даже при
+// остановке браузера: это не меняет неуспешный статус браузерного сценария.
+if(process.env.E2E_LEAK_MARKER_FILE)await writeFile(process.env.E2E_LEAK_MARKER_FILE,marker+'\n');
 const pending=[];
 const protectedOpen=new Map();
-let messengerRequests=0,checkedBodies=0,unreadBodies=0,wsFrames=0,protectedBodies=0,protectedSettled=0,protectedUnread=0;
+const protectedRecords=new WeakMap();
+const protectedActive=new Map();
+const observedPages=new WeakMap();
+const transitionByPage=new WeakMap();
+const protectedFailures=[];
+const protectedWithoutHeaders=[];
+let messengerRequests=0,checkedBodies=0,unreadBodies=0,wsFrames=0,protectedBodies=0,protectedSettled=0,protectedUnread=0,protectedStarted=0,pageSerial=0,apiChecked=0,apiUnread=0;
 const hasMarker=value=>[marker,markerFile].some(part=>Buffer.from(value||'').includes(Buffer.from(part)));
 const inspectFrame=payload=>{wsFrames++;if(hasMarker(payload))violations.push('websocket');};
-async function login(username,{messenger=true}={}){
-    const context=await browser.newContext();
-    contexts.push(context);
-    const page=await context.newPage();
+const isProtected=url=>url.includes('/messenger/e2ee/')&&!url.includes('/sdk/')&&!url.includes('/client/');
+const safeRoute=url=>new URL(url,base).pathname.replace(new RegExp('/media/[^/]+$'),'/media/:uid');
+function newProtectedRecord(page,request){
+    const row={id:++protectedStarted,page:observedPages.get(page),route:safeRoute(request.url()),method:request.method(),status:null,phase:transitionByPage.get(page)};
+    row.done=new Promise(resolve=>{row.resolve=resolve;});
+    protectedRecords.set(request,row);protectedActive.get(page).set(row.id,row);
+    return row;
+}
+function metadata(row){
+    return {id:row.id,page:row.page,route:row.route,method:row.method,status:row.status,phase:row.phase??null,failedPhase:row.failedPhase??null,failed:row.failed??null,error:row.error??null};
+}
+function finishProtected(page,row){
+    protectedActive.get(page).delete(row.id);row.resolve();
+}
+function observePage(page){
+    if(observedPages.has(page))return;
+    observedPages.set(page,++pageSerial);protectedActive.set(page,new Map());transitionByPage.set(page,'active');
     page.on('request',req=>{
         if(!req.url().includes('/messenger/'))return;
         messengerRequests++;
         if(hasMarker(req.url())||hasMarker(req.postData()||''))violations.push('request');
+        if(isProtected(req.url()))newProtectedRecord(page,req);
     });
     page.on('response',response=>{
         if(!response.url().includes('/messenger/')||response.url().includes('/sdk/')||response.url().includes('/client/'))return;
-        if(response.status()>=300&&response.status()<400){if(hasMarker(response.headers().location||''))violations.push('redirect');return;}
-        const protectedRoute=response.url().includes('/messenger/e2ee/');
-        const bodyId=protectedRoute?++protectedBodies:0;
-        if(bodyId)protectedOpen.set(bodyId,{route:new URL(response.url()).pathname.replace(/\/media\/[^/]+$/,'/media/:uid'),method:response.request().method(),status:response.status()});
-        pending.push(response.body().then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');}).catch(()=>{unreadBodies++;if(protectedRoute)protectedUnread++;}).finally(()=>{if(protectedRoute){protectedSettled++;protectedOpen.delete(bodyId);}}));
+        const request=response.request();
+        const protectedRoute=isProtected(response.url());
+        let row=protectedRoute?protectedRecords.get(request):null;
+        if(protectedRoute&&!row){violations.push('missing-protected-request');row=newProtectedRecord(page,request);}
+        if(row){
+            row.status=response.status();protectedBodies++;
+            protectedOpen.set(row.id,row);
+        }
+        const isRedirect=response.status()>=300&&response.status()<400;
+        if(isRedirect&&hasMarker(response.headers().location||''))violations.push('redirect');
+        // Даже protected redirect нельзя засчитать по одним заголовкам.
+        // Если браузер не предоставляет его тело, это блокирующий unread.
+        if(isRedirect&&!row)return;
+        const bodyPromise=response.body();
+        pending.push(bodyPromise.then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');}).catch(error=>{
+            unreadBodies++;
+            if(row){protectedUnread++;row.error=error.name;protectedFailures.push(row);}
+        }).finally(()=>{
+            if(row){protectedSettled++;protectedOpen.delete(row.id);finishProtected(page,row);}
+        }));
     });
     page.on('websocket',ws=>{ws.on('framesent',frame=>inspectFrame(frame.payload));ws.on('framereceived',frame=>inspectFrame(frame.payload));});
     page.on('requestfailed',request=>{
-        if(request.url().includes('/messenger/e2ee/'))console.log('С10: сетевой отказ '+request.method()+' '+new URL(request.url()).pathname.replace(/\/media\/[^/]+$/,'/media/:uid')+' '+(request.failure()?.errorText||'unknown'));
+        if(!request.url().includes('/messenger/e2ee/'))return;
+        const rawFailure=request.failure()?.errorText||'unknown';
+        const failure=/^[A-Za-z0-9_: .-]{1,80}$/.test(rawFailure)?rawFailure:'other';
+        const row=protectedRecords.get(request);
+        if(row){
+            row.failed=failure;row.failedPhase=transitionByPage.get(page);
+            if(row.status===null){
+                // HTTP-заголовки не получены: отдельно учитываем транспортный
+                // отказ, а не утверждаем, что тело было проверено.
+                protectedWithoutHeaders.push(row);finishProtected(page,row);
+            }
+            console.log('С10 protected requestfailed '+JSON.stringify(metadata(row)));
+        }else console.log('С10: сетевой отказ '+request.method()+' '+safeRoute(request.url())+' '+failure);
     });
+}
+// Плановая навигация не должна уничтожать доступ к уже начатому HTTP-телу.
+// Не перехватываем/не отменяем новые фоновые запросы, не ждём весь networkidle;
+// только текущие protected операции должны успеть перед штатным переходом.
+async function drainProtected(page,phase){
+    const rows=protectedActive.get(page);
+    if(!rows?.size)return;
+    const deadline=Date.now()+15000;
+    let waited=0;
+    while(rows.size){
+        const current=[...rows.values()];
+        const remaining=deadline-Date.now();
+        if(remaining<=0)throw Error('С10: не завершены protected операции перед '+phase+' '+JSON.stringify(current.map(metadata)));
+        let timer;
+        try{
+            const complete=await Promise.race([
+                Promise.all(current.map(row=>row.done)).then(()=>true),
+                new Promise(resolve=>{timer=setTimeout(()=>resolve(false),remaining);})
+            ]);
+            if(!complete)throw Error('С10: прервано ожидание protected операций перед '+phase+' '+JSON.stringify([...rows.values()].map(metadata)));
+        }finally{clearTimeout(timer);}
+        waited+=current.length;
+    }
+    console.log('С10 protected drain '+JSON.stringify({page:observedPages.get(page),phase,waited}));
+}
+async function observedGoto(page,url,options){
+    await drainProtected(page,'navigation');
+    transitionByPage.set(page,'navigation');
+    try{return await page.goto(url,options);}finally{transitionByPage.set(page,'active');}
+}
+async function observedClose(page){
+    await drainProtected(page,'close');
+    transitionByPage.set(page,'close');
+    await page.close();
+}
+async function protectedApiGet(page,url,options){
+    const row={id:++protectedStarted,page:observedPages.get(page),route:safeRoute(url),method:'GET',status:null};
+    assert.ok(isProtected(url));
+    if(hasMarker(url))violations.push('api-request');
+    let response;
+    try{
+        response=await page.request.get(url,{...options,maxRedirects:0});
+        row.status=response.status();protectedBodies++;
+        const body=await response.body().catch(error=>{
+            protectedUnread++;unreadBodies++;apiUnread++;row.error=error.name;protectedFailures.push(row);
+            throw error;
+        }).finally(()=>{protectedSettled++;});
+        checkedBodies++;apiChecked++;
+        if(hasMarker(body))violations.push('api-response');
+        if(hasMarker(response.headers().location||''))violations.push('api-redirect');
+        return response.status();
+    }catch(error){
+        if(row.status===null){row.error=error.name;protectedWithoutHeaders.push(row);}
+        console.log('С10 protected API failure '+JSON.stringify(metadata(row)));
+        throw error;
+    }finally{await response?.dispose();}
+}
+async function login(username,{messenger=true}={}){
+    const context=await browser.newContext();
+    contexts.push(context);
+    context.on('page',observePage);
+    const page=await context.newPage();
+    observePage(page);
     await page.goto(base+'/auth/login/');
     await page.locator('#login').fill(username);
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
     await Promise.all([page.waitForURL(url=>!url.pathname.includes('/auth/login')),page.getByRole('button',{name:'Войти',exact:true}).click()]);
     if(messenger){
-        await page.goto(base+'/messenger/');
+        await observedGoto(page,base+'/messenger/');
         await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
     }
     return page;
@@ -102,10 +215,10 @@ try{
         const original=await readFile(license);const info=await stat(license);const corrupted=Buffer.from(original);corrupted[0]^=1;
         const headers={'X-Notes-E2EE-SDK':'19.3.1','Accept':'application/json'};
         async function endpoints(){return Promise.all([
-            a.request.get(base+'/messenger/e2ee/devices?user_uid='+aid.uid,{headers}),
-            b.request.get(base+'/messenger/e2ee/devices?user_uid='+bid.uid,{headers}),
-            a.request.get(base+'/messenger/e2ee/sdk/19.3.1/index.mjs')
-        ]).then(responses=>responses.map(r=>r.status()));}
+            protectedApiGet(a,base+'/messenger/e2ee/devices?user_uid='+aid.uid,{headers}),
+            protectedApiGet(b,base+'/messenger/e2ee/devices?user_uid='+bid.uid,{headers}),
+            a.request.get(base+'/messenger/e2ee/sdk/19.3.1/index.mjs').then(async response=>{const status=response.status();await response.dispose();return status;})
+        ]);}
         assert.deepEqual(await endpoints(),[200,200,200]);
         try{
             await writeFile(license,corrupted);await utimes(license,info.atime,info.mtime);
@@ -156,7 +269,7 @@ try{
     async function moduleState(enabled,change){
         // Готовность подтверждается реальной строкой и кнопками ниже,
         // а не загрузкой всех ресурсов страницы.
-        await operator.goto(base+'/admin/modules',{waitUntil:'domcontentloaded'});
+        await observedGoto(operator,base+'/admin/modules',{waitUntil:'domcontentloaded'});
         const row=operator.locator('.admin-users-table tbody tr').filter({has:operator.locator('td:first-child small',{hasText:'messenger'})});
         await row.waitFor({state:'visible'});
         if(change){
@@ -172,12 +285,12 @@ try{
     }
     async function disabledRoutes(){
         const oldAsset=await operator.request.get(base+'/messenger/e2ee/sdk/index.mjs',{maxRedirects:0});
-        const inbox=await operator.request.get(base+'/messenger/e2ee/inbox?device_id='+aid.id,{maxRedirects:0});
-        assert.notEqual(oldAsset.status(),200);assert.notEqual(inbox.status(),200);
+        const inbox=await protectedApiGet(operator,base+'/messenger/e2ee/inbox?device_id='+aid.id,{maxRedirects:0});
+        assert.notEqual(oldAsset.status(),200);await oldAsset.dispose();assert.notEqual(inbox,200);
         const freshTab=await operator.context().newPage();
         const nav=await freshTab.goto(base+'/messenger/',{waitUntil:'domcontentloaded'});
         assert.ok(nav.status()!==200 || !await freshTab.evaluate(()=>Boolean(window.wspace?.messenger?.userUid)));
-        await freshTab.close();
+        await observedClose(freshTab);
     }
     if(patch){
         console.log('HTTP SDK 18.9.0, пять полных GET: '+JSON.stringify(await profile(a)));
@@ -185,6 +298,8 @@ try{
         // Старую вкладку A оставляем открытой на неизменённом синтетическом профиле.
         await closeMachine(b);
         await moduleState(false,true);
+        await Promise.all([drainProtected(a,'offline'),drainProtected(b,'offline')]);
+        transitionByPage.set(a,'offline');transitionByPage.set(b,'offline');
         await a.context().setOffline(true);await b.context().setOffline(true);
         assert.equal(await a.evaluate(()=>navigator.onLine),false);assert.equal(await b.evaluate(()=>navigator.onLine),false);
         await disabledRoutes();
@@ -193,7 +308,7 @@ try{
             execFileSync(process.execPath,['tests/e2e/admin-update-interrupt.mjs'],{env,stdio:'inherit'});
             execFileSync(process.execPath,[process.env.E2E_OLD_SDK_INSTALLER,'--verify',process.env.E2E_APP_ROOT+'/modules/messenger/crypto/sdk'],{stdio:'inherit'});
             // Boot recovery мог завершить сессию; используем штатный вход оператора заново.
-            await operator.goto(base+'/auth/login/');
+            await observedGoto(operator,base+'/auth/login/');
             if(await operator.locator('#login').isVisible()){await operator.locator('#login').fill(process.env.E2E_USER);await operator.locator('#password').fill(process.env.E2E_PASSWORD);await Promise.all([operator.waitForURL(u=>!u.pathname.includes('/auth/login')),operator.getByRole('button',{name:'Войти',exact:true}).click()]);}
             await moduleState(false,false);await disabledRoutes();
         }
@@ -202,6 +317,7 @@ try{
         await moduleState(false,false);await disabledRoutes();
         await moduleState(true,true);
         await a.context().setOffline(false);await b.context().setOffline(false);
+        transitionByPage.set(a,'active');transitionByPage.set(b,'active');
         // Старый импортированный транспорт больше не может выполнять штатные операции.
         assert.equal(await a.evaluate(async dialog=>window.__e2eeSmoke.transport.participants(dialog).then(()=>false,()=>true),dialog),true);
         assert.equal(await a.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-stale').then(()=>false,()=>true),{dialog,marker}),true);
@@ -342,11 +458,11 @@ try{
     if(patch){await closeMachine(a);}
     else{await closeMachine(b);}
     async function reopen(page,username,identity){
-        await page.goto(base+'/messenger/');
+        await observedGoto(page,base+'/messenger/');
         if(await page.locator('#login').isVisible()){
             await page.locator('#login').fill(username); await page.locator('#password').fill(process.env.E2E_PASSWORD);
             await Promise.all([page.waitForURL(u=>!u.pathname.includes('/auth/login')),page.getByRole('button',{name:'Войти',exact:true}).click()]);
-            await page.goto(base+'/messenger/');
+            await observedGoto(page,base+'/messenger/');
         }
         await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
         return initialize(page,identity.id,false);
@@ -387,12 +503,13 @@ try{
         // обменялся сообщениями. Возврат старого кода — только offline.
         await closeMachine(a);await closeMachine(b);
         await moduleState(false,true);await disabledRoutes();
+        await Promise.all([drainProtected(a,'offline-restore'),drainProtected(b,'offline-restore'),drainProtected(operator,'offline-restore')]);
         execFileSync('bash',['tests/support/messenger-e2ee-signed-patch.sh','offline-old'],{stdio:'inherit'});
         const oldUrl=base+'/messenger/e2ee/sdk/index.mjs';
         assert.equal(await a.request.get(oldUrl,{timeout:3000}).then(()=>false,()=>true),true);
         const offlineTab=await a.context().newPage();
         assert.equal(await offlineTab.goto(base+'/messenger/',{timeout:3000}).then(()=>false,()=>true),true);
-        await offlineTab.close();
+        await observedClose(offlineTab);
         execFileSync('bash',['tests/support/messenger-e2ee-signed-patch.sh','offline-fixed'],{stdio:'inherit'});
         // Никакой браузерный профиль не открывался старым SDK после перехода.
         await moduleState(false,false);await disabledRoutes();await moduleState(true,true);
@@ -404,7 +521,7 @@ try{
             return {text:history.messages.map(m=>m.text),bytes:Array.from(await s.conversation.receiveFile(dialog,file.attachment))};
         },{dialog,uid:old.uid});
         assert.ok(persisted.text.includes(old.text));assert.ok(persisted.text.includes(marker+'-reply'));assert.deepEqual(persisted.bytes,bytes);
-        await operator.close();
+        await observedClose(operator);
     }
     const fresh=await login(process.env.E2E_TARGET_USER);
     const freshIdentity=await initialize(fresh,'SDK_C_'+nonce);await confirm(fresh,aid);await confirm(fresh,bid);
@@ -422,17 +539,22 @@ try{
         await b.evaluate(async id=>window.__e2eeSmoke.transport.revokeDevice(id),freshIdentity.id);
         const live=await b.evaluate(async()=>{const s=window.__e2eeSmoke;return (await s.transport.getDevices(s.uid)).devices.map(d=>d.device_id);});
         assert.ok(!live.includes(freshIdentity.id));
-        const revoked=await fresh.request.get(base+'/messenger/e2ee/inbox?device_id='+freshIdentity.id,{headers:{'X-Notes-E2EE-SDK':'19.3.1'},maxRedirects:0});
-        assert.notEqual(revoked.status(),200);
+        const revoked=await protectedApiGet(fresh,base+'/messenger/e2ee/inbox?device_id='+freshIdentity.id,{headers:{'X-Notes-E2EE-SDK':'19.3.1'},maxRedirects:0});
+        assert.notEqual(revoked,200);
     }
     await closeMachine(fresh); await closeMachine(a);await closeMachine(b);
+    await Promise.all([...protectedActive.keys()].map(page=>drainProtected(page,'final')));
     let timeout;try{await Promise.race([Promise.all([...pending]),new Promise(resolve=>{timeout=setTimeout(resolve,15000);})]);}finally{clearTimeout(timeout);}
-    if(protectedOpen.size)console.error('Незавершённые защищённые HTTP-тела: '+JSON.stringify([...protectedOpen.values()]));
+    if(protectedOpen.size)console.error('Незавершённые защищённые HTTP-тела: '+JSON.stringify([...protectedOpen.values()].map(metadata)));
+    if(protectedFailures.length)console.error('С10 unread protected bodies '+JSON.stringify(protectedFailures.map(metadata)));
+    console.log('С10 protected accounting '+JSON.stringify({started:protectedStarted,bodies:protectedBodies,settled:protectedSettled,unread:protectedUnread,withoutHeaders:protectedWithoutHeaders.map(metadata)}));
+    assert.equal(protectedStarted,protectedBodies+protectedWithoutHeaders.length,'Не учтены protected запросы');
+    const unexplained=protectedWithoutHeaders.filter(row=>!['navigation','offline','close'].includes(row.failedPhase));
+    assert.deepEqual(unexplained.map(metadata),[],'Необъяснимый protected сетевой отказ до HTTP-заголовков');
     assert.equal(protectedSettled,protectedBodies,'Не все реальные защищённые HTTP-ответы прочитаны');
     assert.equal(protectedUnread,0,'Часть защищённых HTTP-тел не доступна для проверки');
     assert.deepEqual(violations,[]);
-    console.log(JSON.stringify({messengerRequests,checkedBodies,unreadBodies,pendingBodies:pending.length-checkedBodies-unreadBodies,protectedBodies,wsFrames}));
-    if(process.env.E2E_LEAK_MARKER_FILE)await writeFile(process.env.E2E_LEAK_MARKER_FILE,marker+'\n');
+    console.log(JSON.stringify({messengerRequests,checkedBodies,unreadBodies,pendingBodies:pending.length-checkedBodies-unreadBodies+apiChecked+apiUnread,protectedBodies,wsFrames}));
     console.log('Реальный Notes HTTP: независимые сессии, сверка устройств, текст/вложение, повторное открытие, ответ, барьер 426, MIME/no-store; контрольный текст отсутствует в проверенных E2EE запросах/ответах.');
 }finally{
     await Promise.all(contexts.map(c=>c.close()));await browser.close();

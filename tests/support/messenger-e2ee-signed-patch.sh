@@ -155,15 +155,23 @@ printf '%s\n' '{"schema":1,"product":"workspace-organizer","channel":"alpha","ma
 jq -e '.version_code==13000 and .min_source_version_code==13000 and (.base_code_sha256|test("^[0-9a-f]{64}$"))' "$DRILL/e2ee-patch-13000.json" >/dev/null
 node "$OLD/tools/install-messenger-e2ee-sdk.mjs" --verify "$LIVE/modules/messenger/crypto/sdk"
 start_live
+browser_status=0
 E2E_E2EE_BROWSER="$([[ "$DBPREFIX" == nt13_ ]] && echo firefox || echo chromium)" E2E_SAME_VERSION_PATCH=1 E2E_OLD_SDK_INSTALLER="$OLD/tools/install-messenger-e2ee-sdk.mjs" \
   E2E_SOURCE_VERSION=1.3.0-alpha.1 E2E_SOURCE_VERSION_CODE=13000 E2E_TARGET_USER=s10-peer \
   E2E_STATE_ROOT="$DRILL/private/state" SSL_CERT_FILE="$DRILL/ca.crt" E2E_LEAK_MARKER_FILE="$DRILL/e2ee-marker" \
-  node tests/e2e/messenger-e2ee-installed-13.mjs
-node tools/install-messenger-e2ee-sdk.mjs --verify "$LIVE/modules/messenger/crypto/sdk"
+  node tests/e2e/messenger-e2ee-installed-13.mjs || browser_status=$?
+# Независимый поиск маркера выполняется и при неполном браузерном сценарии.
+# Нулевой результат относится только к выполненным операциям и не скрывает FAIL.
 marker="$(cat "$DRILL/e2ee-marker")"
 test -n "$marker"
 MYSQL_PWD="$DBPASS" mysqldump -h127.0.0.1 -u"$DBUSER" --single-transaction --skip-lock-tables --no-tablespaces "$DBNAME" > "$DRILL/e2ee-db.sql"
-if grep -Fq -- "$marker" "$DRILL/e2ee-db.sql"; then rm -f "$DRILL/e2ee-db.sql"; exit 1; fi
+db_scan=0
+grep -Fq -- "$marker" "$DRILL/e2ee-db.sql" || db_scan=$?
 rm -f "$DRILL/e2ee-db.sql"
-if grep -aRFq -- "$marker" "$PRIVATE_STORAGE_PATH" "$DRILL/app-http.log"; then exit 1; fi
-echo 'Синтетический контрольный текст отсутствует в проверенных серверных данных и журналах.'
+if [[ "$db_scan" != 1 ]]; then echo "С10: маркер найден или поиск в БД не завершён: $db_scan" >&2; exit 1; fi
+storage_scan=0
+grep -aRFq -- "$marker" "$PRIVATE_STORAGE_PATH" "$DRILL/app-http.log" || storage_scan=$?
+if [[ "$storage_scan" != 1 ]]; then echo "С10: маркер найден или поиск в файлах/журналах не завершён: $storage_scan" >&2; exit 1; fi
+echo "Синтетический контрольный текст отсутствует в проверенных серверных данных и журналах; browser_status=$browser_status (только выполненные операции)."
+if [[ "$browser_status" != 0 ]]; then exit "$browser_status"; fi
+node tools/install-messenger-e2ee-sdk.mjs --verify "$LIVE/modules/messenger/crypto/sdk"

@@ -4,6 +4,7 @@ import os
 import platform
 import subprocess
 import time
+import traceback
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlparse
@@ -338,7 +339,7 @@ def check_workspace(driver, base):
     return ["login", "module-navigation", "desktop-layout", "ajax-task-create", "note-save", "private-draft-storage"] + file_checks + messenger_checks + ["push-status"] + pwa_checks
 
 
-def main():
+def run_evidence():
     browser = os.environ["E2E_WEBDRIVER_BROWSER"]
     origin = os.environ["E2E_ORIGIN"].rstrip("/")
     base = origin + "/" + os.environ.get("E2E_BASE_PATH", "").strip("/")
@@ -362,6 +363,32 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
     finally:
         driver.quit()
+
+
+def main():
+    try:
+        run_evidence()
+    except Exception as error:
+        # Большие журналы CI могут быть недоступны. Сохраняем только
+        # обезличенное место отказа, не содержимое DOM, cookies, URL или текст
+        # исключения WebDriver. Исходный exception всё равно проваливает job.
+        frames = [
+            {"function": frame.name, "line": frame.lineno}
+            for frame in traceback.extract_tb(error.__traceback__)
+            if Path(frame.filename).name == Path(__file__).name
+        ]
+        result = {
+            "status": "error",
+            "phase": "webdriver",
+            "errorType": type(error).__name__,
+            "frames": frames,
+            "dbprefix": os.environ.get("DBPREFIX", ""),
+        }
+        Path(os.environ["E2E_BROWSER_RESULT_OUT"]).write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        raise
 
 
 if __name__ == "__main__":
