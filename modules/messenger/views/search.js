@@ -88,6 +88,7 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         let returnFocus = true;
 
         dialog.addEventListener('close', () => {
+            window.clearTimeout(debounceTimer);
             if (!returnFocus || !searchButton.isConnected) return;
             const active = document.activeElement;
             if (active && active !== document.body && !dialog.contains(active) && !active.closest('[inert]')) return;
@@ -116,6 +117,7 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         };
 
         const runSearch = () => {
+            if (!dialog.open) return;
             const query = input.value.trim();
             if (query.length < 2) {
                 showHint('Введите минимум 2 символа');
@@ -137,6 +139,9 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         };
 
         const queueSearch = () => {
+            // Ввод, Enter и переключение области используют один debounce.
+            // Последнее действие пользователя определяет запрос, без двух
+            // немедленных отправок в серверный лимит поисковых сообщений.
             window.clearTimeout(debounceTimer);
             debounceTimer = pageScope.setTimeout(runSearch, 280);
         };
@@ -145,20 +150,19 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
         input.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') {
                 event.preventDefault();
-                window.clearTimeout(debounceTimer);
-                runSearch();
+                queueSearch();
             }
         });
 
         currentTab.addEventListener('click', () => {
             mode = 'chat';
             updateTabs();
-            runSearch();
+            queueSearch();
         });
         globalTab.addEventListener('click', () => {
             mode = 'global';
             updateTabs();
-            runSearch();
+            queueSearch();
         });
 
         searchButton.addEventListener('click', () => {
@@ -166,6 +170,7 @@ window.wspace.page.register('modules/messenger/views/search.js', (pageScope) => 
                 app.showToast('Сначала выберите диалог');
                 return;
             }
+            window.clearTimeout(debounceTimer);
             returnFocus = true;
             mode = 'chat';
             input.value = '';

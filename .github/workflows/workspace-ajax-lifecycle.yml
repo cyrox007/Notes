@@ -841,20 +841,30 @@ jobs:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3'
     runs-on: ubuntu-22.04
     timeout-minutes: 12
+    name: Установленный E2EE / ${{ matrix.browser }} / ${{ matrix.database.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chromium
+            database: {name: 'MySQL 8.4', image: 'mysql:8.4', health: 'mysqladmin ping -h 127.0.0.1 -proot', dump: 'mysqldump'}
+          - browser: firefox
+            database: {name: 'MariaDB 10.11', image: 'mariadb:10.11', health: 'healthcheck.sh --connect --innodb_initialized', dump: 'mariadb-dump'}
     env:
       DBPREFIX: ''
+      E2E_E2EE_BROWSER: ${{ matrix.browser }}
       E2E_BACKUP_FOCUSED: '0'
       E2E_BACKUP_SESSION_PROBE: '0'
     services:
       mysql:
-        image: mysql:8.4
+        image: ${{ matrix.database.image }}
         env:
           MYSQL_ROOT_PASSWORD: root
           MYSQL_DATABASE: ajax_browser_lifecycle
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-cmd="${{ matrix.database.health }}"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
@@ -862,13 +872,13 @@ jobs:
       - *checkout
       - *php_runtime
       - *dependencies
-      - name: Установить Chromium для установленного E2EE
+      - name: Установить выбранный браузер для установленного E2EE
         run: |
           set -euo pipefail
           TOOLS="$RUNNER_TEMP/workspace-browser-tools"
           mkdir -p "$TOOLS"
           npm install --prefix "$TOOLS" --no-save playwright@1.55.0
-          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps "${{ matrix.browser }}"
           printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
       - name: Установить и проверить закреплённый SDK
         run: node tools/install-messenger-e2ee-sdk.mjs
@@ -890,6 +900,8 @@ jobs:
           DBUSER: root
           DBPASS: root
           DBNAME: ajax_browser_lifecycle
+          E2E_DB_CONTAINER: ${{ job.services.mysql.id }}
+          E2E_DB_DUMP_COMMAND: ${{ matrix.database.dump }}
         run: |
           set -euo pipefail
           node --check tests/e2e/messenger-e2ee-installed-13.mjs
@@ -900,7 +912,9 @@ jobs:
           node tests/e2e/messenger-e2ee-installed-13.mjs || browser_status=$?
           audit_status=0
           if [[ "$push_prepare_status" = '0' ]]; then
-            php tests/support/messenger-e2ee-notification-fixture.php verify || audit_status=1
+            if php tests/support/messenger-e2ee-notification-fixture.php verify; then
+              php tests/support/messenger-e2ee-notification-fixture.php positive || audit_status=1
+            else audit_status=1; fi
           else audit_status=1; fi
           # Серверная проверка не зависит от успешного окончания браузера,
           # но отсутствие артефакта/ошибка чтения никогда не считаются PASS.
@@ -914,7 +928,7 @@ jobs:
             marker="$(cat "$E2E_LEAK_MARKER_FILE")"
             if [[ -n "$marker" ]]; then
               # Только синтетическая БД тестового job; дамп не публикуется.
-              if mysqldump -h 127.0.0.1 -uroot -proot --single-transaction --skip-lock-tables --no-tablespaces ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"; then
+              if docker exec "$E2E_DB_CONTAINER" "$E2E_DB_DUMP_COMMAND" -uroot -proot --single-transaction --skip-lock-tables --no-tablespaces ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"; then
                 no_marker -Fq -- "$marker" "$RUNNER_TEMP/e2ee-http-db.sql" || audit_status=1
               else audit_status=1; fi
               no_marker -aRFq -- "$marker" /tmp/workspace-ajax-browser /tmp/workspace-ajax-browser-http.log || audit_status=1

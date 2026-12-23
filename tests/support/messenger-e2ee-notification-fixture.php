@@ -19,7 +19,7 @@ use App\Services\Notifications\PushSubscriptionService;
 use App\Services\Notifications\WebPushCrypto;
 
 $db = Core\DatabaseManager::getInstance();
-$users = $db->fetchAll("SELECT id,username FROM users
+$users = $db->fetchAll("SELECT id,uid,username FROM users
     WHERE username IN ('admin-lifecycle-user','admin-target-user') AND is_active=1 ORDER BY id");
 if (count($users) !== 2) throw new RuntimeException('Нет двух синтетических пользователей CI');
 
@@ -45,7 +45,7 @@ if ($phase === 'prepare') {
             VALUES (:uid,'messenger.messages',1,1,1)
             ON DUPLICATE KEY UPDATE browser_enabled=1,enabled=1,in_app_enabled=1", [':uid'=>$uid]);
     }
-} elseif ($phase !== 'verify') {
+} elseif (!in_array($phase, ['verify','positive'], true)) {
     throw new RuntimeException('Неизвестный этап фикстуры');
 }
 $snapshot = [
@@ -67,4 +67,36 @@ if ($snapshot !== [
     'ordinaryMessages'=>0,'ordinaryOutbox'=>0,'messengerNotificationEvents'=>0,'browserDeliveryJobs'=>0,'messengerDeliveryJobs'=>0,
 ]) {
     throw new RuntimeException('Изменился ожидаемый контракт отдельного защищённого потока; нужна сверка результата');
+}
+
+if ($phase === 'positive') {
+    // Только после проверки нулевой защищённой очереди: обычная отправка
+    // через настоящий сервис, а не искусственная запись в notification_jobs.
+    require_once $root . '/core/Uuid.php';
+    require_once $root . '/modules/messenger/handlers/MessengerCrypto.php';
+    require_once $root . '/modules/messenger/services/MessengerService.php';
+    $byName = array_column($users, null, 'username');
+    $sender = $byName['admin-lifecycle-user'];
+    $recipient = $byName['admin-target-user'];
+    $service = new \App\Services\MessengerService($db);
+    $dialog = $service->createDialog((string)$sender['uid'], 'group', [(string)$recipient['uid']], 'Обычная группа CI');
+    $ordinaryText = 'Синтетическое обычное сообщение CI';
+    $message = $service->sendMessage((string)$sender['uid'], (string)$dialog['uid'], $ordinaryText);
+    if (($message['message'] ?? null) !== $ordinaryText) {
+        throw new RuntimeException('Штатный сервис не подтвердил обычную отправку');
+    }
+    $events = $db->fetchAll("SELECT id,payload_json FROM notification_events
+        WHERE event_name='messenger.message_received' AND idempotency_key=:key",
+        [':key'=>'message:' . $message['uid'] . ':batch-0']);
+    if (count($events) !== 1) throw new RuntimeException('Нет ровно одного события обычного сообщения');
+    $created = $db->fetchAll("SELECT n.recipient_user_id,n.title,n.body,j.channel
+        FROM notifications n JOIN notification_delivery_jobs j ON j.notification_id=n.id
+        WHERE n.event_id=:event AND j.channel='browser'", [':event'=>(int)$events[0]['id']]);
+    if (count($created) !== 1 || (int)$created[0]['recipient_user_id'] !== (int)$recipient['id']
+        || str_contains(json_encode([$events,$created], JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE), $ordinaryText)
+        || (int)$db->fetchValue('SELECT COUNT(*) FROM messenger_notification_outbox WHERE message_id=:id',
+            [':id'=>(int)$message['id']]) !== 0) {
+        throw new RuntimeException('Не подтверждён нейтральный обычный browser job для адресата');
+    }
+    echo "С10 PUSH QUEUE positive: ordinaryMessage=1 event=1 browserJob=1 recipient=1 outbox=0\n";
 }
