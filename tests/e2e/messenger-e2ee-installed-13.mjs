@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { writeFile,readFile,stat,utimes } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 const patch=process.env.E2E_SAME_VERSION_PATCH==='1';
 const {chromium,firefox}=createRequire(import.meta.url)('playwright');
 const base=(process.env.E2E_ORIGIN||'http://127.0.0.1:18093')+(process.env.E2E_BASE_PATH||'/workspace');
@@ -226,16 +227,97 @@ try{
         },{base,dialog,uid:old.uid});
     }
     async function assets(page){
-        const result=await page.evaluate(async base=>{
-            const root=new URL(base).pathname+'/messenger/e2ee/';
-            const sdk=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm',{cache:'no-store'});
-            const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js',{cache:'no-store'});
-            const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual',cache:'no-store'});
-            await Promise.all([sdk.arrayBuffer(),js.arrayBuffer(),stale.arrayBuffer()]);
-            return {mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),stale:stale.status};
-        },base);
-        assert.match(result.mime,/application\/wasm/);assert.match(result.cache,/no-store/);
-        assert.match(result.jsMime,/javascript/);assert.match(result.jsCache,/no-store/);assert.notEqual(result.stale,200);
+        // Прямые проверки установленного SDK: не только MIME, но и все байты
+        // закреплённого WASM. При отказе диагностируем, не превращая повтор в PASS.
+        const pathname=new URL(base).pathname+'/messenger/e2ee/sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm';
+        const expectedWasm='b88c2f3fdc9476afa004735c06119075cced1a45f8d8ca7f64af3ee00b2db2c5';
+        const headersOnly=headers=>({
+            length:headers['content-length']??headers['Content-Length']??null,
+            encoding:headers['content-encoding']??headers['Content-Encoding']??null
+        });
+        const network=new Map();
+        const cdp=patch&&process.env.E2E_E2EE_BROWSER!=='firefox'?await page.context().newCDPSession(page):null;
+        if(cdp){
+            cdp.on('Network.requestWillBeSent',event=>{
+                if(new URL(event.request.url).pathname===pathname)network.set(event.requestId,{received:0,encoded:0});
+            });
+            cdp.on('Network.responseReceived',event=>{
+                const row=network.get(event.requestId);
+                if(row)Object.assign(row,{status:event.response.status,...headersOnly(event.response.headers)});
+            });
+            cdp.on('Network.dataReceived',event=>{
+                const row=network.get(event.requestId);
+                if(row){row.received+=event.dataLength;row.encoded+=event.encodedDataLength;}
+            });
+            cdp.on('Network.loadingFinished',event=>{
+                const row=network.get(event.requestId);
+                if(row)row.finished=event.encodedDataLength;
+            });
+            cdp.on('Network.loadingFailed',event=>{
+                const row=network.get(event.requestId);
+                if(row)row.failure=event.errorText;
+            });
+            await cdp.send('Network.enable');
+        }
+        try{
+            const result=await page.evaluate(async base=>{
+                const root=new URL(base).pathname+'/messenger/e2ee/';
+                const result={received:0};
+                try{
+                    const sdk=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm',{cache:'no-store',signal:AbortSignal.timeout(10000)});
+                    Object.assign(result,{status:sdk.status,mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),
+                        length:sdk.headers.get('content-length'),encoding:sdk.headers.get('content-encoding')});
+                    const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js',{cache:'no-store',signal:AbortSignal.timeout(10000)});
+                    const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual',cache:'no-store',signal:AbortSignal.timeout(10000)});
+                    Object.assign(result,{jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),stale:stale.status});
+                    const chunks=[];
+                    const reader=sdk.body.getReader();
+                    await Promise.all([(async()=>{
+                        for(;;){
+                            const {done,value}=await reader.read();
+                            if(done)break;
+                            chunks.push(value);result.received+=value.byteLength;
+                        }
+                    })(),js.arrayBuffer(),stale.arrayBuffer()]);
+                    const merged=new Uint8Array(result.received);
+                    let offset=0;
+                    for(const chunk of chunks){merged.set(chunk,offset);offset+=chunk.byteLength;}
+                    result.sha256=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',merged)),v=>v.toString(16).padStart(2,'0')).join('');
+                }catch(error){result.error=error.name;}
+                return result;
+            },base);
+            console.log('С10 WASM browser '+JSON.stringify(result));
+            if(result.error||result.sha256!==expectedWasm||result.status!==200){
+                if(patch){
+                    const file=process.env.E2E_APP_ROOT+'/modules/messenger/crypto/sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm';
+                    console.log('С10 WASM disk '+JSON.stringify({bytes:(await stat(file)).size,sha256:createHash('sha256').update(await readFile(file)).digest('hex')}));
+                    // Независимый HTTP-клиент в той же авторизованной сессии.
+                    // Три ограниченных GET диагностируют сетевой отказ; исходная
+                    // ошибка ниже остаётся блокирующей даже после успешного GET.
+                    for(let i=0;i<3;i++){
+                        let response;
+                        try{
+                            response=await page.request.get(new URL(pathname,base).href,{timeout:10000,maxRedirects:0});
+                            const body=await response.body();
+                            console.log('С10 WASM API '+JSON.stringify({attempt:i+1,status:response.status(),...headersOnly(response.headers()),
+                                bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}));
+                        }catch(error){
+                            console.log('С10 WASM API '+JSON.stringify({attempt:i+1,error:error.name,timeout:error.name==='TimeoutError'}));
+                        }finally{await response?.dispose();}
+                    }
+                }
+            }
+            assert.equal(result.error,undefined,'Первоначальный GET WASM/JS не завершился');
+            assert.equal(result.status,200);assert.equal(result.sha256,expectedWasm);
+            if(result.length!==null && !result.encoding)assert.equal(result.received,Number(result.length));
+            assert.match(result.mime,/application\/wasm/);assert.match(result.cache,/no-store/);
+            assert.match(result.jsMime,/javascript/);assert.match(result.jsCache,/no-store/);assert.notEqual(result.stale,200);
+        }finally{
+            if(cdp){
+                console.log('С10 WASM CDP '+JSON.stringify([...network.values()]));
+                await cdp.detach();
+            }
+        }
     }
     const rejected=await staleRequests(a);
     if(patch){assert.ok(rejected.every(status=>[401,403,419,426].includes(status)));console.log('С10: старый профиль, защищённые маршруты '+JSON.stringify(rejected));}
