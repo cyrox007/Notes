@@ -1180,18 +1180,39 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         },{passive:false});
 
         const cameraMenu = find('camera-menu');
-        function openCameraMenu(event, keyboard) {
-            if (!cameraMenu?.showPopover || presentation || gesture || event.target.closest('a')) return;
-            event.preventDefault();
-            const rect = surface.getBoundingClientRect();
+        let rightPress = false, pendingCameraMenu = null;
+        function showCameraMenu(x,y) {
+            if (!cameraMenu?.showPopover || presentation || gesture || !surface.isConnected || detail.hidden) return;
             surface.focus({preventScroll:true});
             cameraMenu.showPopover();
-            const x = keyboard ? rect.left : event.clientX;
-            const y = keyboard ? rect.top : event.clientY;
             cameraMenu.style.left = Math.max(0, Math.min(x, document.documentElement.clientWidth - cameraMenu.offsetWidth)) + 'px';
             cameraMenu.style.top = Math.max(0, Math.min(y, document.documentElement.clientHeight - cameraMenu.offsetHeight)) + 'px';
             cameraMenu.querySelector('button').focus();
         }
+        function openCameraMenu(event, keyboard) {
+            if (!cameraMenu?.showPopover || presentation || gesture || event.target.closest('a')) return;
+            event.preventDefault();
+            const rect = surface.getBoundingClientRect();
+            const point = [keyboard ? rect.left : event.clientX,keyboard ? rect.top : event.clientY];
+            // Contextmenu может прийти до pointerup. Не открываем auto-popover
+            // посреди этого же жеста: его штатный light-dismiss тут же закроет меню.
+            if (!keyboard && (rightPress || (event.buttons & 2))) {
+                pendingCameraMenu = point;
+                return;
+            }
+            pendingCameraMenu = null;
+            showCameraMenu(...point);
+        }
+        function cancelCameraPress() { rightPress = false; pendingCameraMenu = null; }
+        scope.listen(surface,'pointerdown',event=>{ if (event.button === 2) rightPress = true; });
+        scope.listen(window,'pointerup',event=>{
+            if (event.button !== 2) return;
+            const point = pendingCameraMenu;
+            cancelCameraPress();
+            if (point && event.target instanceof Node && surface.contains(event.target)) scope.setTimeout(()=>showCameraMenu(...point),0);
+        });
+        scope.listen(window,'pointercancel',cancelCameraPress);
+        scope.listen(window,'blur',cancelCameraPress);
         scope.listen(surface,'contextmenu',event => openCameraMenu(event, false));
         scope.listen(cameraMenu,'click',event => {
             const action = event.target.closest('[data-camera-action]');

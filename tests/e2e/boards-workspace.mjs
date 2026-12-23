@@ -79,6 +79,7 @@ try {
                     observer:(Observer,callback)=>new Observer(callback),
                     onDispose(){},
                     setInterval:(callback,delay)=>setInterval(callback,delay),
+                    setTimeout:(callback,delay)=>setTimeout(callback,delay),
                 })},
             };
         });
@@ -120,6 +121,10 @@ try {
         if (width <= 720) {
             const panel=name=>page.locator('[data-board-'+name+']');
             await toggles[1].click();
+            assert.ok(await toggles[0].evaluate(el=>{
+                const r=el.getBoundingClientRect();
+                return el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+            }),'Открытая панель управления не должна перекрывать переключатель инструментов');
             await toggles[0].click();
             assert.notEqual(await panel('tools').getAttribute('open'),null);
             assert.equal(await panel('settings').getAttribute('open'),null,'Инструменты доступны при открытом управлении');
@@ -187,6 +192,25 @@ try {
         const before=await world.getAttribute('transform');
         await surface.press('ArrowRight');
         await page.waitForFunction(previous=>document.querySelector('[data-board-world]').getAttribute('transform')!==previous,before);
+        const cameraMenu=page.locator('[data-board-camera-menu]');
+        await page.locator('[data-board-fit]').click();
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        const fittedZoom=await page.locator('[data-board-zoom-level]').inputValue();
+        await page.locator('[data-board-zoom-in]').click();
+        await surface.click({button:'right',position:{x:4,y:4}});
+        await cameraMenu.waitFor({timeout:5000});
+        await cameraMenu.locator('[data-camera-action="fit"]').click();
+        await page.waitForFunction(value=>document.querySelector('[data-board-zoom-level]').value===value,fittedZoom);
+        assert.equal(await surface.evaluate(el=>document.activeElement===el),true);
+        await surface.press('Shift+F10');
+        await cameraMenu.waitFor({timeout:5000});
+        await cameraMenu.locator('button').first().press('Escape');
+        await cameraMenu.waitFor({state:'hidden',timeout:5000});
+        assert.equal(await surface.evaluate(el=>document.activeElement===el),true);
+        await surface.click({button:'right',position:{x:4,y:4}});
+        await cameraMenu.waitFor({timeout:5000});
+        await surface.click({position:{x:Math.floor(box.width/2),y:Math.floor(box.height/2)}});
+        await cameraMenu.waitFor({state:'hidden',timeout:5000});
         if (process.env.E2E_SCREENSHOTS) await page.screenshot({path:join(process.env.E2E_SCREENSHOTS,'boards-'+engine+'-'+width+'x'+height+'.png')});
         await page.locator('[data-board-back]').press('Enter');
         await list.waitFor();

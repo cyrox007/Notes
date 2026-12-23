@@ -845,6 +845,14 @@ try {
         assert.equal(await boards.locator('[data-board-library]').isVisible(),false);
         for (const [width,height] of [[320,600],[390,844],[844,390],[768,1024],[1366,768],[1440,900]]) {
             await page.setViewportSize({width,height});
+            // На границе desktop меняется margin-left общей оболочки.
+            // Ждём фактическое завершение CSS transition, а не произвольную паузу.
+            await page.evaluate(async()=>{
+                const shell=document.querySelector('.wrapper__content');
+                shell.getBoundingClientRect();
+                await Promise.all(shell.getAnimations().map(animation=>animation.finished.catch(()=>{})));
+                await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+            });
             const main = page.locator('#main-content');
             const surface = boards.locator('[data-board-surface-home] [data-board-surface]');
             const surfaceBox = await surface.boundingBox();
@@ -1227,7 +1235,9 @@ try {
         const copied = await world.locator('[data-board-object-selected]').first().getAttribute('data-board-object-uid');
         const nonselected = await objects.evaluateAll(nodes=>nodes.filter(n=>!n.hasAttribute('data-board-object-selected')).map(n=>n.dataset.boardObjectUid));
         await edit('spreadX',[nonselected.find(id=>id!==ellipse && id!==stroke)]);
+        await boardLibrary(boards);
         await button.click();
+        await boardPanel(boards,'tools');
         await page.waitForFunction(()=>document.querySelector('[data-board-world]').childElementCount===6);
         assert.equal(await uidLocator(copied).count(),1);
         const regionNav = boards.locator('[data-board-region-nav]');
@@ -1830,7 +1840,7 @@ try {
                         window.boardsMenuTrace=[];
                         for (const type of ['pointerdown','pointerup','contextmenu']) {
                             el.addEventListener(type,event=>window.boardsMenuTrace.push({
-                                type,button:event.button,target:event.target.tagName
+                                type,button:event.button,buttons:event.buttons,target:event.target.tagName
                             }),{once:true,capture:true});
                         }
                         menu.addEventListener('beforetoggle',event=>window.boardsMenuTrace.push({

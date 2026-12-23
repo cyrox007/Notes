@@ -281,11 +281,24 @@
     inset-block-start: 3.75rem;
     inline-size: max-content;
     max-inline-size: calc(100% - 1.3rem);
+    /* Пустая область абсолютного details не является интерактивной. */
+    pointer-events: none;
+}
+.board-workspace :is(.board-workspace__tools,.board-workspace__settings) > :is(summary,.board-viewport__objects,.board-workspace__settings-body) {
+    pointer-events: auto;
 }
 .board-workspace__tools { inset-inline-start: .65rem; }
 .board-workspace__settings { inset-inline-end: .65rem; }
-.board-workspace__settings > summary { margin-inline-start: auto; }
-.board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary {
+.board-workspace .board-workspace__settings > summary.ui-button {
+    margin-inline-start: auto;
+    margin-inline-end: 0;
+}
+.board-workspace .board-workspace__tools > summary.ui-button {
+    margin-inline-start: 0;
+    margin-inline-end: auto;
+}
+.board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary.ui-button {
+    /* Блочный flex: общая inline-flex кнопка игнорирует автоматические отступы. */
     display: flex;
     width: max-content;
     list-style: none;
@@ -374,7 +387,7 @@
     pointer-events: none;
 }
 @media (max-width: 720px) {
-    .board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary {
+    .board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary.ui-button {
         box-sizing: border-box;
         min-inline-size: 0;
         max-inline-size: calc((100vw - 2.6rem) / 2);
