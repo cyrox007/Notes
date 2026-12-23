@@ -88,7 +88,7 @@ final class WorkPermitPdfRenderer
                 $live !== '' ? $live : 'Не указано в записи выдачи',
             ];
         }
-        $pdf->section('Мероприятия по подготовке рабочих мест');
+        $pdf->section('Мероприятия по подготовке рабочих мест', beforeTable: true);
         $pdf->table(['Электроустановка', 'Что должно быть отключено и заземлено',
             'Что должно быть изолировано (ограждено)'], $rows);
         $pdf->paragraph('Условия производства работ', $this->text($issue['work_conditions'] ?? null));
@@ -107,7 +107,16 @@ final class WorkPermitPdfRenderer
             ];
         }
         if ($extensions === []) {
-            $pdf->paragraph('', 'Продление не зарегистрировано.');
+            $pdf->table(
+                ['Наряд продлён по', 'Дата и время подписания', 'Фамилия и инициалы', 'Подпись на бумаге'],
+                [[
+                    "Дата __________________\nВремя ________________",
+                    "Дата __________________\nВремя ________________",
+                    '____________________',
+                    '________________',
+                ]],
+                [1.45, 1.45, 1.15, 0.9]
+            );
         } else {
             $pdf->table(
                 ['Наряд продлён по', 'Продление записано', 'Продлил', 'Подпись на бумаге'],
@@ -203,16 +212,24 @@ final class WorkPermitPdfRenderer
         }
         $pdf->section('Целевые инструктажи', beforeTable: true);
         $this->formBriefingTable($pdf, $briefings);
-        // У первичного допуска собственная запись участников, без отдельного времени инструктажа.
+        // Первичный допуск хранит только производителя, а не инструктаж всех получателей.
         $primaryBriefing = $lifecycle['first_admission'] ?? null;
         $hasPrimaryBriefing = is_array($primaryBriefing) && !empty($primaryBriefing['briefing_confirmed']);
+        $primaryInstructor = $hasPrimaryBriefing ? $this->text($primaryBriefing['briefed_by_name'] ?? null) : '';
+        $primaryRecipient = $hasPrimaryBriefing ? $this->text($primaryBriefing['briefing_recipient_name'] ?? null) : '';
+        $paperSignature = '__________';
         $pdf->section('Целевой инструктаж при первичном допуске', beforeTable: true);
-        $pdf->table(['Кто провёл', 'Подпись', 'Кто получил', 'Подпись'], [[
-            $hasPrimaryBriefing ? $this->text($primaryBriefing['briefed_by_name'] ?? null) : "\n",
-            '__________',
-            $hasPrimaryBriefing ? $this->text($primaryBriefing['briefing_recipient_name'] ?? null) : '',
-            '__________',
-        ]], [1.65, 0.85, 1.65, 0.85]);
+        $pdf->table(['Кто провёл', 'Подпись', 'Кто получил', 'Подпись'], [
+            [
+                $primaryInstructor !== '' ? $primaryInstructor : "Допускающий\n" . $paperSignature,
+                $paperSignature,
+                $primaryRecipient !== '' ? $primaryRecipient : "Производитель или наблюдающий\n" . $paperSignature,
+                $paperSignature,
+            ],
+            // Наличие участников в составе бригады не означает получения инструктажа.
+            ['', '', "Ответственный руководитель работ\n" . $paperSignature, $paperSignature],
+            ['', '', "Члены бригады\n" . $paperSignature, $paperSignature],
+        ], [1.65, 0.85, 1.65, 0.85]);
         $periods = [];
         foreach ($lifecycle['periods'] ?? [] as $period) {
             $kind = match ($period['start_kind'] ?? '') {
@@ -256,7 +273,7 @@ final class WorkPermitPdfRenderer
                 $removed,
                 $this->localTime($revision['changed_at'] ?? null, $zone),
                 $this->text($revision['reason'] ?? null),
-                '____________',
+                "__________\n\n__________",
             ];
             // Каждая запись хранит состав после изменения. Нельзя сравнивать через пробел в истории.
             $previousMembers = $members;
@@ -266,14 +283,14 @@ final class WorkPermitPdfRenderer
             // До электронной записи ни состав, ни время, ни разрешивший не считаются известными.
             $revisions[] = ['', '', '', '', "\n__________\n\n__________"];
         }
-        $pdf->section('Изменения состава бригады', beforeTable: $paperCrewChange);
+        $pdf->section('Изменения состава бригады', beforeTable: true);
         $pdf->table(
             ['Введены в состав', 'Выведены из состава', 'Дата и время', 'Основание', 'Разрешил: ФИО, подпись'],
             $revisions, [1.2, 1.2, 1.11, 1.4, 0.9]
         );
         $completion = $lifecycle['completion'] ?? null;
         $closure = $lifecycle['closure'] ?? null;
-        $pdf->section('Оформление полного окончания и закрытия');
+        $pdf->section('Оформление полного окончания и закрытия', beforeTable: true);
         $pdf->table(['Сведения об окончании', 'Учётная отметка'], [
             ['Работа закончена', $this->localTime($completion['completed_at'] ?? null, $zone)],
             ['Производитель работ', $this->text($completion['producer_name'] ?? null)],

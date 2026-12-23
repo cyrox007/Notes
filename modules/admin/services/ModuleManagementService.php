@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services;
 
 use Core\ModuleRegistry;
+use Core\ModuleRuntimeLoader;
 use DomainException;
 use InvalidArgumentException;
 
@@ -23,6 +24,8 @@ final class ModuleManagementService
         'profile' => 'Профиль',
         'tasks' => 'Задачи',
     ];
+
+    private const OPTIONAL_ACCESS_DIAGNOSTICS = ['boards' => 'Доски', 'auto' => 'Авто'];
 
     private PermissionService $permissions;
     private LicenseModuleEntitlementService $entitlements;
@@ -45,6 +48,7 @@ final class ModuleManagementService
         $this->requireManager($actorId);
 
         $rows = [];
+        $grants = $this->permissions->permissionsForUser($actorId);
         foreach ($this->registry->all() as $moduleId => $manifest) {
             $decision = $this->entitlements->decision($manifest);
             $lifecycle = $this->registry->lifecycleFor($moduleId);
@@ -60,7 +64,19 @@ final class ModuleManagementService
                 'effective_state' => (string) ($lifecycle['effective_state'] ?? ''),
                 'last_error' => trim((string) ($lifecycle['last_error'] ?? '')),
                 'dependencies' => $manifest->dependencies(),
+                'access_reason' => $this->accessReason($moduleId, (bool) $decision['entitled'], $lifecycle, $grants),
             ];
+        }
+        foreach (self::OPTIONAL_ACCESS_DIAGNOSTICS as $moduleId => $label) {
+            if (!$this->registry->has($moduleId)) {
+                $rows[] = [
+                    'id' => $moduleId,
+                    'name' => $label,
+                    'unregistered' => true,
+                    'access_reason' => $this->registry->hasPackagePath($moduleId)
+                        ? 'not_registered' : 'missing_package',
+                ];
+            }
         }
 
         return $rows;
@@ -93,6 +109,28 @@ final class ModuleManagementService
             $enabled ? 'enabled' : 'disabled',
             $enabled ? 'Включено администратором установки' : 'Отключено администратором установки',
         );
+    }
+
+    /** @param list<string> $grants */
+    private function accessReason(string $moduleId, bool $entitled, array $lifecycle, array $grants): ?string
+    {
+        if (!isset(self::OPTIONAL_ACCESS_DIAGNOSTICS[$moduleId])) {
+            return null;
+        }
+        if (!$entitled) {
+            return 'license_denied';
+        }
+        if (($lifecycle['configured_state'] ?? null) === 'disabled') {
+            return 'disabled';
+        }
+        if (($lifecycle['effective_state'] ?? null) !== 'enabled') {
+            return 'lifecycle_unavailable';
+        }
+        if (!ModuleRuntimeLoader::isBooted() || !ModuleRuntimeLoader::getInstance()->capabilities()->has('workspace.' . $moduleId)) {
+            return 'runtime_unavailable';
+        }
+
+        return in_array($moduleId . '.use', $grants, true) ? 'available' : 'permission_denied';
     }
 
     private function requireManager(int $actorId): void

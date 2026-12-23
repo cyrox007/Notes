@@ -170,6 +170,267 @@ async function verifyDayReadRecovery(page) {
   await waitForCalendarIdle(page);
 }
 
+async function verifyLatestDayReadMobile(storageState) {
+  const context = await browser.newContext({
+    storageState, locale: 'ru-RU', timezoneId: 'Europe/Stockholm',
+    viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true,
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false, latency: 180, downloadThroughput: 40000, uploadThroughput: 12000,
+  });
+  instrument(page);
+  const created = [];
+  try {
+    await openCalendar(page);
+    const markers = ['Устаревший период ' + Date.now(), 'Актуальный период ' + Date.now()];
+    for (let offset = 1; offset <= 2; offset++) {
+      const result = await page.evaluate(async ({offset, title}) => {
+        const day = new Date();
+        day.setDate(day.getDate() + offset);
+        const date = [day.getFullYear(), String(day.getMonth()+1).padStart(2,'0'), String(day.getDate()).padStart(2,'0')].join('-');
+        const response = await fetch(wspace.path('/api/calendar/events'), {
+          method:'POST', headers:{'Content-Type':'application/json','Accept':'application/json'},
+          body:JSON.stringify({title,starts_at:date+'T10:00',ends_at:date+'T11:00',
+            timezone:'Europe/Stockholm',all_day:false,recurrence:null,reminder_offsets:[]}),
+        });
+        return {status:response.status, uid:(await response.json()).event?.uid};
+      }, {offset,title:markers[offset-1]});
+      assert.equal(result.status, 200);
+      assert.ok(result.uid);
+      created.push(result.uid);
+    }
+    const day = page.locator('[data-calendar-view="day"]');
+    const next = page.locator('[data-calendar-next]');
+    const loading = page.locator('[data-calendar-loading]');
+    await day.press('Enter');
+    await waitForCalendarIdle(page);
+    const endpoint = url => url.origin === origin && url.pathname === basePath + '/api/calendar/events'
+      && url.searchParams.has('from') && url.searchParams.has('to');
+    let release, first;
+    const held = new Promise(resolve => { release = resolve; });
+    const pauseFirst = async route => {
+      first = route.request();
+      await held;
+      await route.continue().catch(() => {});
+    };
+    await page.route(endpoint, pauseFirst, {times: 1});
+    try {
+      await next.press('Enter');
+      await loading.waitFor({state: 'visible'});
+      const deadline = Date.now() + 10000;
+      while (!first && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.ok(first, 'Первый запрос периода не дошёл до сетевой фикстуры');
+      const started = Date.now();
+      let releaseLatest;
+      const latestHeld = new Promise(resolve => { releaseLatest = resolve; });
+      const pauseLatest = async route => {
+        await latestHeld;
+        await route.continue().catch(() => {});
+      };
+      await page.route(endpoint, pauseLatest, {times:1});
+      try {
+        const [aborted, currentRequest] = await Promise.all([
+          page.waitForEvent('requestfailed', {predicate: request => request === first, timeout: 10000}),
+          page.waitForRequest(request => endpoint(new URL(request.url())) && request.url() !== first.url()),
+          next.press('Enter'),
+        ]);
+        assert.match(aborted.failure()?.errorText || '', /ABORTED/i);
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await loading.isVisible(), true, 'Отмена старого запроса не должна скрывать текущий индикатор');
+        const latest = page.waitForResponse(response => response.request() === currentRequest, {timeout:10000});
+        releaseLatest();
+        const response = await latest;
+        assert.equal(response.status(), 200);
+        assert.match(response.headers()['cache-control'] || '', /no-store/i);
+        const payload = await response.json();
+        assert.ok(payload.events.some(event => event.uid === created[1] && event.title === markers[1]));
+        assert.ok(!payload.events.some(event => event.uid === created[0]));
+      } finally {
+        releaseLatest();
+        await page.unroute(endpoint, pauseLatest);
+      }
+      await waitForCalendarIdle(page);
+      await page.locator('[data-calendar-feedback]').waitFor({state: 'hidden'});
+      const latestCard = page.locator('.calendar-agenda-card').filter({hasText:markers[1]});
+      await latestCard.waitFor({state:'visible'});
+      assert.equal(await page.locator('.calendar-agenda-card').filter({hasText:markers[0]}).count(), 0);
+      release();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await latestCard.count(), 1);
+      assert.equal(await page.locator('.calendar-agenda-card').filter({hasText:markers[0]}).count(), 0);
+      stage(`390px/180ms: устаревший период не отображён, актуальное событие подтверждено, ${Date.now() - started} мс`);
+    } finally {
+      release();
+      await page.unroute(endpoint, pauseFirst);
+    }
+    await verifyDayReadRecovery(page);
+  } finally {
+    for (const uid of created) {
+      await page.evaluate(async uid => {
+        const response = await fetch(wspace.path('/api/calendar/events/' + encodeURIComponent(uid)), {method:'DELETE'});
+        if (!response.ok) throw new Error('Не удалось удалить тестовое событие: ' + response.status);
+      }, uid);
+    }
+    await context.close();
+  }
+}
+
+async function verifyEditorRacesMobile(storageState) {
+  const context = await browser.newContext({
+    storageState, locale: 'ru-RU', timezoneId: 'Europe/Stockholm',
+    viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, reducedMotion:'reduce',
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline:false, latency:180, downloadThroughput:40000, uploadThroughput:12000,
+  });
+  await page.addInitScript(() => localStorage.setItem('workspace.calendar.view','day'));
+  instrument(page);
+  const api = baseUrl + '/api/calendar/events';
+  const editor = page.locator('[data-calendar-editor]');
+  const fields = name => editor.locator('[data-field="' + name + '"]');
+  const save = editor.locator('[data-calendar-save]');
+  const remove = editor.locator('[data-calendar-delete]');
+  const form = editor.locator('[data-calendar-form]');
+  const modalFeedback = editor.locator('[data-calendar-form-feedback]');
+  const create = page.locator('[data-calendar-create]');
+  const card = title => page.locator('.calendar-agenda-card').filter({hasText:title});
+  const firstTitle = 'Мобильная гонка A ' + Date.now();
+  const secondTitle = 'Мобильная гонка B ' + Date.now();
+  let first, second;
+  const waitAbort = () => page.waitForEvent('requestfailed', {
+    predicate: request => request.method() === 'GET' && request.url() === api + '/' + first,
+    timeout:10000,
+  });
+  const readHold = async (trigger) => {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const pause = async route => {
+      await held;
+      await route.continue().catch(() => {});
+    };
+    await page.route(api + '/' + first, pause, {times:1});
+    try {
+      await Promise.all([
+        page.waitForRequest(request => request.method() === 'GET' && request.url() === api + '/' + first),
+        card(firstTitle).press('Enter'),
+      ]);
+      await editor.waitFor({state:'visible'});
+      assert.equal(await fields('uid').inputValue(), '');
+      assert.equal(await form.getAttribute('aria-busy'), 'true');
+      assert.equal(await save.isDisabled(), true);
+      assert.equal(await remove.isHidden(), true);
+      const [aborted] = await Promise.all([waitAbort(), trigger()]);
+      assert.match(aborted.failure()?.errorText || '', /ABORTED/i);
+    } finally {
+      release();
+      await page.unroute(api + '/' + first, pause);
+    }
+  };
+  const makeEvent = async title => page.evaluate(async ({api, title}) => {
+    const now = new Date();
+    const pad = val => String(val).padStart(2, '0');
+    const date = [now.getFullYear(),pad(now.getMonth()+1),pad(now.getDate())].join('-');
+    const response = await fetch(api, {
+      method:'POST', headers:{'Content-Type':'application/json','Accept':'application/json'},
+      body:JSON.stringify({title,starts_at:date+'T10:00',ends_at:date+'T11:00',
+        timezone:'Europe/Stockholm',all_day:false,recurrence:null,reminder_offsets:[]}),
+    });
+    return {status:response.status, uid:(await response.json()).event?.uid};
+  }, {api,title});
+  const currentEvent = async uid => {
+    const response = await context.request.get(api + '/' + uid);
+    assert.equal(response.status(), 200);
+    return (await response.json()).event;
+  };
+  try {
+    await openCalendar(page);
+    const createdA = await makeEvent(firstTitle);
+    const createdB = await makeEvent(secondTitle);
+    assert.equal(createdA.status, 200);
+    assert.equal(createdB.status, 200);
+    first = createdA.uid;
+    second = createdB.uid;
+    assert.ok(first && second && first !== second);
+    await openCalendar(page);
+    await readHold(() => page.keyboard.press('Escape'));
+    await editor.waitFor({state:'hidden'});
+    assert.equal(await fields('uid').inputValue(), '');
+    await modalFeedback.waitFor({state:'hidden'});
+
+    // Воспроизводим смену намерения раньше завершения запроса, даже если
+    // анимация модального окна уже закрывает кнопку от указателя.
+    await readHold(() => create.evaluate(button => button.click()));
+    assert.equal(await fields('uid').inputValue(), '');
+    assert.equal(await save.isEnabled(), true);
+    assert.equal(await remove.isHidden(), true);
+    await modalFeedback.waitFor({state:'hidden'});
+    await page.keyboard.press('Escape');
+    await editor.waitFor({state:'hidden'});
+
+    let updated = secondTitle;
+    for (const method of ['PUT','DELETE']) {
+      const intended = updated;
+      let releaseLatest;
+      const latestHeld = new Promise(resolve => { releaseLatest = resolve; });
+      const pauseLatest = async route => {
+        await latestHeld;
+        await route.continue().catch(() => {});
+      };
+      await page.route(api + '/' + second, pauseLatest, {times:1});
+      try {
+        const currentRequest = page.waitForRequest(request => request.method() === 'GET' && request.url() === api + '/' + second);
+        await readHold(() => card(intended).evaluate(button => button.click()));
+        await currentRequest;
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await form.getAttribute('aria-busy'), 'true');
+        assert.equal(await save.isDisabled(), true);
+        assert.equal(await remove.isHidden(), true);
+        releaseLatest();
+        await waitForEditorEvent(page, editor, second, intended);
+      } finally {
+        releaseLatest();
+        await page.unroute(api + '/' + second, pauseLatest);
+      }
+      assert.equal(await form.getAttribute('aria-busy'), null);
+      await modalFeedback.waitFor({state:'hidden'});
+      if (method === 'PUT') {
+        updated += ' обновлено';
+        await fields('title').fill(updated);
+      } else {
+        page.once('dialog', dialog => dialog.accept());
+      }
+      const [response] = await Promise.all([
+        page.waitForResponse(item => item.request().method() === method && item.url().startsWith(api + '/')),
+        (method === 'PUT' ? save : remove).click(),
+      ]);
+      assert.equal(response.url(), api + '/' + second);
+      assert.equal(response.status(), 200);
+      await editor.waitFor({state:'hidden'});
+      await waitForCalendarIdle(page);
+      assert.equal((await currentEvent(first)).title, firstTitle, 'Устаревший UID не должен становиться целью записи');
+      if (method === 'PUT') assert.equal((await currentEvent(second)).title, updated);
+      else assert.equal(await card(updated).count(), 0);
+    }
+
+    await readHold(() => page.evaluate(() => {
+      const link = document.querySelector('.sidebar__menu [data-nav-key="home"]');
+      return wspace.navigation.visit(link.href);
+    }));
+    await page.locator('[data-calendar-root]').waitFor({state:'detached'});
+    await page.goto(baseUrl + '/calendar/?event=' + first, {waitUntil:'domcontentloaded'});
+    await waitForEditorEvent(page, editor, first, firstTitle);
+    stage('390px/180ms: редактор отменяет старые GET; сохранение и удаление меняют только выбранный UID');
+  } finally {
+    await context.close();
+  }
+}
+
 async function waitForEditorEvent(page, editor, uid, expectedTitle = '') {
   await editor.waitFor({ state: 'visible', timeout: 10000 });
   await page.waitForFunction(
@@ -270,6 +531,8 @@ try {
 
   stage('локализованная ошибка чтения дня и клавиатурный повтор без перезагрузки');
   await verifyDayReadRecovery(alicePage);
+  await verifyLatestDayReadMobile(await aliceContext.storageState());
+  await verifyEditorRacesMobile(await aliceContext.storageState());
 
   stage('переключение месяц/неделя/день');
   for (const view of ['week', 'day', 'month']) {

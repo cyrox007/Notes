@@ -48,8 +48,9 @@ test('сервер отдаёт только локальные проверен
     assert.ok(assets.includes('application/wasm'));
     assert.ok(assets.includes('Cross-Origin-Resource-Policy: same-origin'));
     assert.ok(routes.includes("'/e2ee/client/{str:filename}.mjs'"));
-    assert.ok(routes.includes("'/e2ee/sdk/index.mjs'"));
-    assert.ok(routes.includes("'/e2ee/sdk/pkg/matrix_sdk_crypto_wasm_bg.{str:extension}'"));
+    assert.ok(routes.includes("'/e2ee/sdk/' . MessengerE2eeSdkPolicy::VERSION . '/index.mjs'"));
+    assert.ok(routes.includes("'/e2ee/sdk/' . MessengerE2eeSdkPolicy::VERSION . '/pkg/matrix_sdk_crypto_wasm_bg.{str:extension}'"));
+    assert.ok(logic.includes("'/messenger/e2ee/sdk/' + http.SDK_VERSION + '/index.mjs'"));
 });
 
 test('интерфейс не может переключать существующий обычный чат в защищённый',()=>{
@@ -138,4 +139,41 @@ test('архив недоступен, пока открытое E2EE-устро
     const ready = initialization.indexOf("status('Устройство подготовлено.");
     const enable = initialization.indexOf('setBusy(false);');
     assert.ok(refresh >= 0 && ready > refresh && enable > ready);
+});
+
+test('недоступная история не блокирует новый текст, поздний ключ замещает запись без дублей',async()=>{
+    const source=logic.slice(logic.indexOf('function appendMessage('),logic.indexOf('async function sendMessage('));
+    const nodes=[];
+    const document={createElement(tag){return {tag,dataset:{},children:[],
+        append(...items){this.children.push(...items);},
+        replaceWith(item){nodes.splice(nodes.indexOf(this),1,item);}
+    }}};
+    const messages={append(item){nodes.push(item);},scrollHeight:100};
+    const state={active:true,pending:false,generation:0,refreshing:null,cursor:new Map(),
+        rendered:new Set(),unavailable:new Map(),replayUntil:0,replayPending:false};
+    const app={userUid:'me',currentDialog:{uid:'dialog'}};
+    const missing=id=>({id,type:'unavailable',verified:false,restored:false});
+    const message=(id,text)=>({id,type:'text',text,sender_uid:'peer',verified:true});
+    const steps=[
+        [0,{messages:[missing(1),message(2,'новое')],next_cursor:2,new_keys:0}],
+        [2,{messages:[],next_cursor:2,new_keys:0}],
+        [2,{messages:[message(3,'следующее')],next_cursor:3,new_keys:1}],
+        [0,{messages:[message(1,'восстановлено'),message(2,'новое')],next_cursor:2,new_keys:0}],
+        [2,{messages:[message(3,'следующее')],next_cursor:3,new_keys:0}],
+        [3,{messages:[],next_cursor:3,new_keys:0}]
+    ];
+    state.conversation={receive:async(uid,cursor)=>{assert.equal(uid,'dialog');
+        const step=steps.shift();assert.equal(cursor,step[0]);return step[1];}};
+    const refresh=new Script(source+'\nrefreshMessages').runInNewContext({
+        document,ui:{messages},state,app,status:msg=>assert.fail(msg)
+    });
+    await refresh();
+    assert.equal(nodes[0].children[0].textContent,'Недоступное сообщение');
+    assert.equal(nodes[0].children[1].textContent,'На этом устройстве нет ключа истории.');
+    assert.equal(nodes[1].children[1].textContent,'новое');
+    await refresh(); await refresh(); await refresh(); await refresh(); await refresh();
+    assert.deepEqual(nodes.map(node=>node.children[1].textContent),['восстановлено','новое','следующее']);
+    assert.equal(state.unavailable.size,0);
+    assert.equal(state.cursor.get('dialog'),3);
+    assert.equal(steps.length,0);
 });

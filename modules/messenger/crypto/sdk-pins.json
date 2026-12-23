@@ -1,0 +1,12 @@
+{
+    "package": "@matrix-org/matrix-sdk-crypto-wasm",
+    "version": "19.3.1",
+    "registry": "https://registry.npmjs.org/",
+    "integrity": "sha512-642AbUqe8QNccsorXyrylCKIRKQaN70KTEO8Gtgs787Y4ESu40bYNwld6JwTy/yHXEO/b1ErFbziz7naoJ5d3g==",
+    "sha256": {
+        "index.mjs": "3fd47497d3cd98e9084474cc200917b0b3192376b80fef1f9338e4b194c17599",
+        "pkg/matrix_sdk_crypto_wasm_bg.js": "e69914a982f0b777ec0c086384b70b46ae8a04591208058b728d99b05099204e",
+        "pkg/matrix_sdk_crypto_wasm_bg.wasm": "b88c2f3fdc9476afa004735c06119075cced1a45f8d8ca7f64af3ee00b2db2c5",
+        "LICENSE": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+    }
+}

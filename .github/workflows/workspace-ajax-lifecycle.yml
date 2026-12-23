@@ -162,6 +162,11 @@ jobs:
           node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
           printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
 
+      - name: Проверить обезличенную HTTP-диагностику Календаря и Файлов в Chromium
+        if: matrix.prefix == 'test_'
+        shell: bash
+        run: NODE_PATH="$RUNNER_TEMP/workspace-browser-tools/node_modules" node tests/e2e/ajax-navigation.mjs
+
       - name: Установить Opera и Яндекс Браузер из подписанных репозиториев
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
@@ -365,7 +370,11 @@ jobs:
           E2E_ENABLE_WORKSPACE_SEARCH: '1'
         run: |
           set -euo pipefail
-          php tests/support/ci_license_fixture.php
+          if [[ "$E2E_BACKUP_FOCUSED" == '1' ]]; then
+            php tests/support/ci_license_fixture.php
+          else
+            php tests/support/ci_license_fixture.php --mobile-pair
+          fi
 
       - name: Проверить последнюю страницу и фильтры журнала действий
         if: env.E2E_BACKUP_FOCUSED != '1'
@@ -373,6 +382,7 @@ jobs:
 
       - &http_server
         name: Start subdirectory application
+        id: s08_http_server
         shell: bash
         run: |
           set -euo pipefail
@@ -391,6 +401,20 @@ jobs:
             cat /tmp/workspace-ajax-browser-http.log >&2
             exit 1
           fi
+
+      - name: Проверить обновление мобильного меню и PWA при изменении доступа
+        id: s08_mobile_menu
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.s08_http_server.outcome == 'success' && env.E2E_BACKUP_FOCUSED != '1' }}
+        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
+
+      - name: Сохранить доказательства обновления мобильного меню и PWA
+        if: ${{ !cancelled() && (steps.s08_mobile_menu.outcome == 'success' || steps.s08_mobile_menu.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
+          path: ${{ runner.temp }}/s08-menu-evidence.json
+          if-no-files-found: warn
 
       - name: Сквозной HTTP-поиск по семи поставщикам
         if: env.E2E_BACKUP_FOCUSED != '1'
@@ -681,7 +705,7 @@ jobs:
           DBNAME: ajax_browser_lifecycle
         run: |
           set -euo pipefail
-          E2E_NOTE_WRITE_PROBE=1 node tests/e2e/workspace-ajax-lifecycle.mjs
+          E2E_S08_MOBILE_FILE_PREVIEW=1 E2E_NOTE_WRITE_PROBE=1 node tests/e2e/workspace-ajax-lifecycle.mjs
           for channel in chrome msedge; do
             E2E_BROWSER_CHANNEL="$channel" node tests/e2e/workspace-ajax-lifecycle.mjs
           done
@@ -702,6 +726,7 @@ jobs:
         run: node tests/e2e/admin-backup-lifecycle.mjs
 
       - name: Испытать штатный Mozilla Firefox через WebDriver
+        id: firefox_webdriver
         if: env.E2E_BACKUP_FOCUSED != '1'
         shell: bash
         env:
@@ -711,10 +736,22 @@ jobs:
           E2E_BROWSER_RESULT_OUT: ${{ runner.temp }}/firefox-evidence.json
         run: |
           set -euo pipefail
+          phase=download
+          on_failure() {
+            status=$?
+            if [[ "$status" != 0 && ! -s "$E2E_BROWSER_RESULT_OUT" ]]; then
+              printf '{"status":"error","phase":"%s","exitCode":%d}\\n' "$phase" "$status" > "$E2E_BROWSER_RESULT_OUT"
+            fi
+          }
+          trap on_failure EXIT
           curl --fail --silent --show-error --location --max-time 180 'https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US' -o "$RUNNER_TEMP/firefox.tar.xz"
+          phase=extract
           tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          phase=venv
           python3 -m venv "$RUNNER_TEMP/notes-webdriver"
+          phase=dependencies
           "$RUNNER_TEMP/notes-webdriver/bin/pip" install 'selenium==4.38.0'
+          phase=webdriver
           E2E_FIREFOX_BINARY="$RUNNER_TEMP/firefox/firefox" "$RUNNER_TEMP/notes-webdriver/bin/python" tests/e2e/installed-browser-evidence.py
 
       - name: Сохранить результат Firefox
@@ -722,6 +759,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: firefox-evidence-${{ github.sha }}-${{ matrix.prefix }}
+          path: ${{ runner.temp }}/firefox-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Сохранить обезличенную диагностику отказа Firefox
+        if: ${{ failure() && steps.firefox_webdriver.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-failure-${{ github.sha }}-${{ matrix.prefix }}
           path: ${{ runner.temp }}/firefox-evidence.json
           if-no-files-found: error
           retention-days: 14
@@ -770,6 +816,10 @@ jobs:
           PHP
           node tests/e2e/workspace-ajax-lifecycle.mjs
 
+      - name: Проверить итог отдельного теста мобильного меню и PWA
+        if: ${{ !cancelled() && steps.s08_mobile_menu.outcome == 'failure' }}
+        run: exit 1
+
       - name: Logs on failure
         if: failure()
         shell: bash
@@ -791,3 +841,71 @@ jobs:
             pkill -TERM -P "$PID" >/dev/null 2>&1 || true
             kill "$PID" >/dev/null 2>&1 || true
           fi
+
+  # Независимый установленный профиль: не удлиняет штатную матрицу
+  # браузеров и её двадцатиминутный лимит.
+  messenger-e2ee-installed:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    env:
+      DBPREFIX: ''
+      E2E_BACKUP_FOCUSED: '0'
+      E2E_BACKUP_SESSION_PROBE: '0'
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ajax_browser_lifecycle
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *checkout
+      - *php_runtime
+      - *dependencies
+      - name: Установить Chromium для установленного E2EE
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          mkdir -p "$TOOLS"
+          npm install --prefix "$TOOLS" --no-save playwright@1.55.0
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps chromium
+          printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
+      - name: Установить и проверить закреплённый SDK
+        run: node tools/install-messenger-e2ee-sdk.mjs
+      - *schema
+      - *seed
+      - *license
+      - *http_server
+      - name: Проверить защищённые маршруты установленного Notes с настоящим SDK
+        timeout-minutes: 8
+        shell: bash
+        env:
+          E2E_ORIGIN: http://127.0.0.1:18093
+          E2E_BASE_PATH: /workspace
+          E2E_LEAK_MARKER_FILE: ${{ runner.temp }}/e2ee-http-marker
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/messenger-e2ee-installed-13.mjs
+          node tests/e2e/messenger-e2ee-installed-13.mjs
+          marker="$(cat "$E2E_LEAK_MARKER_FILE")"
+          test -n "$marker"
+          # Только синтетическая БД тестового job; дамп не публикуется.
+          mysqldump -h 127.0.0.1 -uroot -proot --single-transaction --skip-lock-tables --no-tablespaces ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"
+          if grep -Fq -- "$marker" "$RUNNER_TEMP/e2ee-http-db.sql"; then rm -f "$RUNNER_TEMP/e2ee-http-db.sql"; exit 1; fi
+          rm -f "$RUNNER_TEMP/e2ee-http-db.sql"
+          if grep -aRFq -- "$marker" /tmp/workspace-ajax-browser /tmp/workspace-ajax-browser-http.log; then exit 1; fi
+          echo 'Контрольный текст отсутствует в синтетической БД, приватном хранилище и доступном серверном журнале.'
+      - name: Диагностика изолированного профиля
+        if: failure()
+        run: |
+          tail -n 100 /tmp/workspace-ajax-browser-http.log || true
+          tail -n 50 /tmp/workspace-organizer-startup.log || true
+          tail -n 50 /tmp/workspace-ajax-browser/logs/app.log || true
+      - *stop_server

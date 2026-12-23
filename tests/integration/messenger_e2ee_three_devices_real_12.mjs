@@ -244,6 +244,29 @@ test('Matrix Rust Crypto: второй аппарат того же пользо
             new sdk.RoomId(notesMatrixRoomId(roomUid)),
             new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted)
         ),'отозванный телефон не должен расшифровать новый комнатный ключ');
+        // Отозванная идентичность не нужна новому устройству для новой переписки.
+        const replacement=await createDevice(first,'DEVICE_PHONE_REPLACEMENT');
+        const replacementRow=devices.get(first).find(row=>row.device_id===replacement.deviceId);
+        assert.notEqual(replacementRow.signing_key,serverRow.signing_key);
+        await pin(replacement,first,replacement.deviceId);
+        await pin(replacement,first,pcId);
+        await pin(replacement,second,peerId);
+        await assert.rejects(pc.conversation.send(roomUid,'До новой сверки'),/Отпечаток устройства не подтверждён/);
+        assert.equal(events.length,3);
+        await pin(pc,first,replacement.deviceId);
+        await pin(peer,first,replacement.deviceId);
+        const newText='Новое сообщение после замены телефона';
+        await pc.conversation.send(roomUid,newText);
+        const freshHistory=await replacement.conversation.receive(roomUid,0);
+        assert.equal(freshHistory.next_cursor,4);
+        assert.deepEqual(freshHistory.messages.slice(0,3),[1,2,3].map(id=>({id,type:'unavailable',verified:false,restored:false})));
+        assert.equal(freshHistory.messages[3].text,newText);
+        assert.equal(freshHistory.messages[3].verified,true);
+        assert.deepEqual((await replacement.conversation.receive(roomUid,4)).messages,[]);
+        assert.equal((mailboxes.get(first+':'+phoneId)||[]).length,0);
+        assert.equal(JSON.stringify(events).includes(newText),false);
+        await replacement.conversation.send(roomUid,'Ответ с нового телефона');
+        assert.deepEqual((await pc.conversation.receive(roomUid,4)).messages.map(row=>row.text),['Ответ с нового телефона']);
     }finally{
         for(const machine of opened)await machine.close();
     }

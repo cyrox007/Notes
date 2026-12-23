@@ -3,6 +3,10 @@
  * Передаёт серверу только открытые ключи и ЗАШИФРОВАННЫЕ пакеты.
  * Без защищённого сеанса и CSRF изменяющие запросы не отправляются.
  */
+export const SDK_VERSION = '19.3.1';
+const sdkHeaders = {'X-Notes-E2EE-SDK': SDK_VERSION};
+const reloadRequired = 'Обновите страницу приложения: защищённый режим требует актуального SDK.';
+
 export function createMessengerE2eeTransport({
     messengerPath = '/messenger', getCsrfToken, fetchRequest = globalThis.fetch,
 }) {
@@ -20,6 +24,7 @@ export function createMessengerE2eeTransport({
             for (const [name,value] of Object.entries(params)) url.searchParams.set(name,String(value));
         }
         const headers = {
+            ...sdkHeaders,
             Accept: 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
         };
@@ -38,6 +43,7 @@ export function createMessengerE2eeTransport({
         const response = await fetchRequest(url.pathname + url.search,{
             method,headers,body,credentials:'same-origin',cache:'no-store',redirect:'error',
         });
+        if (response?.status === 426) throw new Error(reloadRequired);
         if (!response?.ok) {
             throw new Error('Зашифрованный транспорт отклонён сервером: HTTP '+String(response?.status || ''));
         }
@@ -72,8 +78,9 @@ export function createMessengerE2eeTransport({
         const response=await fetchRequest(root+'/e2ee/upload',{
             method:'POST',body,
             credentials:'same-origin',cache:'no-store',redirect:'error',
-            headers:{'X-CSRF-Token':token,Accept:'application/json','X-Requested-With':'XMLHttpRequest'}
+            headers:{...sdkHeaders,'X-CSRF-Token':token,Accept:'application/json','X-Requested-With':'XMLHttpRequest'}
         });
+        if(response?.status===426)throw new Error(reloadRequired);
         if(!response?.ok)throw new Error('Сервер отклонил зашифрованный файл');
         const data=await response.json();
         if(data?.status!=='ok'||data?.attachment?.uid!==uid) {
@@ -84,8 +91,9 @@ export function createMessengerE2eeTransport({
     async function downloadCiphertext(uid) {
         attachmentUid(uid);
         const response=await fetchRequest(root+'/e2ee/media/'+uid,{
-            method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error'
+            method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',headers:sdkHeaders
         });
+        if(response?.status===426)throw new Error(reloadRequired);
         if(!response?.ok)throw new Error('Зашифрованный файл недоступен');
         const bytes=new Uint8Array(await response.arrayBuffer());
         if(bytes.byteLength<17||bytes.byteLength>10*1024*1024+16) {
