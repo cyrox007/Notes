@@ -902,3 +902,134 @@ jobs:
           tail -n 50 /tmp/workspace-organizer-startup.log || true
           tail -n 50 /tmp/workspace-ajax-browser/logs/app.log || true
       - *stop_server
+
+  boards-workspace-installed:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/1.3'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chromium
+            prefix: ''
+          - browser: firefox
+            prefix: 'test_'
+    env:
+      DBPREFIX: ${{ matrix.prefix }}
+      E2E_BACKUP_FOCUSED: '0'
+      E2E_BACKUP_SESSION_PROBE: '0'
+      E2E_BOARDS_BROWSER: ${{ matrix.browser }}
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ajax_browser_lifecycle
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *checkout
+      - *php_runtime
+      - *dependencies
+      - name: Проверить чистоту итогового diff визуальных досок
+        if: github.event_name == 'pull_request' && matrix.browser == 'chromium'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+          git diff --check FETCH_HEAD HEAD
+      - name: Подготовить браузер для визуальных досок
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/workspace-browser-tools"
+          mkdir -p "$TOOLS"
+          npm install --prefix "$TOOLS" --no-save playwright@1.55.0
+          node "$TOOLS/node_modules/playwright/cli.js" install --with-deps "$E2E_BOARDS_BROWSER"
+          printf 'NODE_PATH=%s\n' "$TOOLS/node_modules" >> "$GITHUB_ENV"
+      - name: Холст визуальных досок — управляемые ответы API и матрица размеров
+        id: boards_fixture
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          php -l modules/boards/views/index.php
+          php -l tests/e2e/fixtures/boards-workspace.php
+          node --check modules/boards/assets/boards.js
+          node --check tests/e2e/boards-workspace.mjs
+          mkdir -p "$RUNNER_TEMP/boards-evidence"
+          E2E_SCREENSHOTS="$RUNNER_TEMP/boards-evidence" node tests/e2e/boards-workspace.mjs
+      - name: Сохранить синтетические снимки холста
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: boards-viewport-${{ matrix.browser }}-${{ github.sha }}
+          path: ${{ runner.temp }}/boards-evidence
+          if-no-files-found: warn
+      - *schema
+      - *seed
+      - *license
+      - *http_server
+      - name: Активировать модуль и подготовить второго пользователя только в синтетической БД CI
+        env:
+          DBHOST: 127.0.0.1
+          DBUSER: root
+          DBPASS: root
+          DBNAME: ajax_browser_lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          php <<'PHP'
+          <?php
+          declare(strict_types=1);
+          if (getenv('CI') !== 'true' || getenv('DBNAME') !== 'ajax_browser_lifecycle'
+              || getenv('DBHOST') !== '127.0.0.1' || !in_array(getenv('DBPREFIX'), ['', 'test_'], true)) {
+              throw new RuntimeException('Профиль досок разрешён только на одноразовой БД CI');
+          }
+          require_once 'core/PrefixPDO.php';
+          $pdo = new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4',
+              getenv('DBUSER'), getenv('DBPASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+          $states = $pdo->query("SELECT module_id,configured_state FROM module_lifecycle WHERE module_id='boards'")
+              ->fetchAll(PDO::FETCH_KEY_PAIR);
+          if (count($states) !== 1) throw new RuntimeException('После штатной загрузки приложения строка жизненного цикла досок отсутствует');
+          $pdo->exec("UPDATE module_lifecycle SET configured_state='enabled' WHERE module_id='boards'");
+          if ($pdo->query("SELECT configured_state FROM module_lifecycle WHERE module_id='boards'")->fetchColumn() !== 'enabled') {
+              throw new RuntimeException('Доски не включены в синтетическом стенде');
+          }
+          echo 'BOARDS_LIFECYCLE enabled after HTTP bootstrap' . PHP_EOL;
+          $pdo->exec("UPDATE users SET role=1 WHERE username='admin-target-user'");
+          PHP
+          printf 'E2E_BOARDS_GUEST=admin-target-user\nE2E_BOARDS_GUEST_PASSWORD=%s\n' "$E2E_PASSWORD" >> "$GITHUB_ENV"
+      - name: Проверить настоящий PHP/MySQL и lifecycle визуальных досок
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/workspace-ajax-lifecycle.mjs
+          E2E_VISUAL_BOARDS_PREFLIGHT=1 node tests/e2e/workspace-ajax-lifecycle.mjs
+          FAILED=0
+          for PROFILE in UI SAVING DIAGRAMS OBJECTS METADATA ACCESS COLLAB DISCUSSIONS ROLES; do
+            echo "::group::Визуальные доски — $PROFILE ($E2E_BOARDS_BROWSER)"
+            if env "E2E_VISUAL_BOARDS_$PROFILE=1" node tests/e2e/workspace-ajax-lifecycle.mjs; then
+              echo "BOARDS_PROFILE $PROFILE SUCCESS"
+            else
+              echo "BOARDS_PROFILE $PROFILE FAILURE"
+              FAILED=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$FAILED"
+      - name: Проверить итог управляемой фикстуры
+        if: ${{ !cancelled() }}
+        run: test '${{ steps.boards_fixture.outcome }}' = success
+      - name: Диагностика профиля досок
+        if: failure()
+        run: |
+          tail -n 100 /tmp/workspace-ajax-browser-http.log || true
+          tail -n 50 /tmp/workspace-organizer-startup.log || true
+          tail -n 50 /tmp/workspace-ajax-browser/logs/app.log || true
+      - *stop_server

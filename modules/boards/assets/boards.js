@@ -8,6 +8,51 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const edit = find('edit');
     const detail = find('detail');
     const list = find('list');
+    const library = find('library');
+    const back = find('back');
+    const tools = find('tools');
+    const settings = find('settings');
+
+    // На узком экране открытая панель не должна перекрывать переключатель соседней.
+    // Состояние полей при закрытии details сохраняется.
+    const compactPanels = window.matchMedia('(max-width: 720px)');
+    function keepPanelAccessible(panel, other) {
+        if (compactPanels.matches && panel.open && other.open) other.open = false;
+    }
+    for (const [panel, other] of [[tools,settings],[settings,tools]]) {
+        scope.listen(panel.querySelector(':scope > summary'),'click',()=>{
+            if (compactPanels.matches && !panel.open) other.open = false;
+        });
+    }
+    scope.listen(tools,'toggle',()=>keepPanelAccessible(tools,settings));
+    scope.listen(settings,'toggle',()=>keepPanelAccessible(settings,tools));
+    scope.listen(compactPanels,'change',()=>{
+        if (settings.contains(document.activeElement)) keepPanelAccessible(settings,tools);
+        else keepPanelAccessible(tools,settings);
+    });
+
+    function setBoardWorkspace(open) {
+        detail.hidden = !open;
+        library.hidden = open;
+        root.toggleAttribute('data-workspace-viewport',open);
+        if (!open) {
+            tools.open = false;
+            settings.open = false;
+        }
+    }
+
+    function showLibrary(focusUid, clearDeepLink = false) {
+        setBoardWorkspace(false);
+        if (!clearDeepLink) return;
+        const url = new URL(location.href);
+        if (url.searchParams.has('board') || url.searchParams.has('thread')) {
+            url.searchParams.delete('board');
+            url.searchParams.delete('thread');
+            window.history.replaceState(window.history.state,'',url);
+        }
+        const previous = [...list.querySelectorAll('button[data-uid]')].find(button=>button.dataset.uid===focusUid);
+        (previous ?? find('library-heading')).focus({preventScroll:true});
+    }
     const inviteForm = find('invite');
     const inbox = find('inbox');
     const access = find('access');
@@ -55,12 +100,12 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         return data;
     }
 
-    async function run(operation) {
+    async function run(operation, progress = 'Загрузка…') {
         if (busy) return;
         busy = true;
         root.setAttribute('aria-busy','true');
         fieldsets.forEach((fieldset) => { fieldset.disabled = true; });
-        feedback.textContent = 'Загрузка…';
+        feedback.textContent = progress;
         try { feedback.textContent = await operation() || ''; }
         catch (error) {
             if (error.name !== 'AbortError') feedback.textContent = error.status ? error.message : 'Нет связи. Повторите действие.';
@@ -520,6 +565,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         function cancelPlacement() {
             placing = null;
             surface.removeAttribute('data-placing');
+            find('object-place').textContent = fields.kind.value === 'stroke' ? 'Рисовать на холсте' : 'Поставить на холсте';
             find('object-hint').textContent = '';
         }
 
@@ -571,6 +617,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             fields.shape_set.value = '';
             fields.file_choice.replaceChildren(option('Выберите файл',''));
             form.hidden = !editable;
+            tools.hidden = !editable;
             surface.toggleAttribute('data-editable',editable);
             updateEditorType();
             renderRegionNav(selectedObject?.uid);
@@ -995,7 +1042,10 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         scope.listen(find('object-place'),'click',() => {
             if (!editable || busy || canvasPending) return;
             if (canvasDraft) { flushDraft(); return; }
+            if (placing) { cancelPlacement(); return; }
             placing = {};
+            find('object-place').textContent = 'Отменить размещение';
+            tools.open = false;
             surface.toggleAttribute('data-placing',true);
             hint(fields.kind.value === 'stroke' ? 'Проведите по холсту, чтобы нарисовать штрих.' :
                 spanType(fields.kind.value) ? 'Укажите начало и конец линии.' : 'Укажите место на холсте.');
@@ -1130,18 +1180,39 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         },{passive:false});
 
         const cameraMenu = find('camera-menu');
-        function openCameraMenu(event, keyboard) {
-            if (!cameraMenu?.showPopover || presentation || gesture || event.target.closest('a')) return;
-            event.preventDefault();
-            const rect = surface.getBoundingClientRect();
+        let rightPress = false, pendingCameraMenu = null;
+        function showCameraMenu(x,y) {
+            if (!cameraMenu?.showPopover || presentation || gesture || !surface.isConnected || detail.hidden) return;
             surface.focus({preventScroll:true});
             cameraMenu.showPopover();
-            const x = keyboard ? rect.left : event.clientX;
-            const y = keyboard ? rect.top : event.clientY;
             cameraMenu.style.left = Math.max(0, Math.min(x, document.documentElement.clientWidth - cameraMenu.offsetWidth)) + 'px';
             cameraMenu.style.top = Math.max(0, Math.min(y, document.documentElement.clientHeight - cameraMenu.offsetHeight)) + 'px';
             cameraMenu.querySelector('button').focus();
         }
+        function openCameraMenu(event, keyboard) {
+            if (!cameraMenu?.showPopover || presentation || gesture || event.target.closest('a')) return;
+            event.preventDefault();
+            const rect = surface.getBoundingClientRect();
+            const point = [keyboard ? rect.left : event.clientX,keyboard ? rect.top : event.clientY];
+            // Contextmenu может прийти до pointerup. Не открываем auto-popover
+            // посреди этого же жеста: его штатный light-dismiss тут же закроет меню.
+            if (!keyboard && (rightPress || (event.buttons & 2))) {
+                pendingCameraMenu = point;
+                return;
+            }
+            pendingCameraMenu = null;
+            showCameraMenu(...point);
+        }
+        function cancelCameraPress() { rightPress = false; pendingCameraMenu = null; }
+        scope.listen(surface,'pointerdown',event=>{ if (event.button === 2) rightPress = true; });
+        scope.listen(window,'pointerup',event=>{
+            if (event.button !== 2) return;
+            const point = pendingCameraMenu;
+            cancelCameraPress();
+            if (point && event.target instanceof Node && surface.contains(event.target)) scope.setTimeout(()=>showCameraMenu(...point),0);
+        });
+        scope.listen(window,'pointercancel',cancelCameraPress);
+        scope.listen(window,'blur',cancelCameraPress);
         scope.listen(surface,'contextmenu',event => openCameraMenu(event, false));
         scope.listen(cameraMenu,'click',event => {
             const action = event.target.closest('[data-camera-action]');
@@ -1229,7 +1300,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         };
         view.presence = () => ({cursor:presentation ? null : cursor,selection:presentation ? [] : [...selection].slice(0,20)});
         view.selection = () => [...selection];
-        view.safeToRefresh = () => !presentation && !gesture && !placing && !pointers.size
+        // Незавершённое размещение и введённые данные нового объекта ещё не являются canvasPending.
+        // Не теряем их при выходе или фоновой замене проекции.
+        view.hasUnfinishedPlacement = () => Boolean(placing || gesture?.points || gesture?.changes);
+        view.hasNewObjectDraft = () => {
+            if (!editable || activeObject || form.hidden) return false;
+            const kind = fields.kind.value;
+            if (regionType(kind)) return Boolean(fields.region_name.value);
+            if (fileType(kind)) return Boolean(fields.file_reference.value);
+            if (kind === 'resource') return Boolean(fields.resource_choice.value);
+            if (kind === 'connector') return Boolean(fields.from.value || fields.to.value || fields.connector_caption.value);
+            return kind !== 'stroke' && !spanType(kind) && Boolean(fields.label.value);
+        };
+        view.safeToRefresh = () => !presentation && !gesture && !placing && !pointers.size && !view.hasNewObjectDraft()
             && !form.contains(document.activeElement) && !edit.contains(document.activeElement);
         view.exportSvg = async (objects,frameUid = '') => {
             const frame = frameUid && objects.find(o=>o.uid===frameUid && o.type==='frame');
@@ -1343,17 +1426,20 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     }
 
     async function show(uid, objectUid = null, keepCurrent = false) {
-        if (!keepCurrent) {
-            if (selected?.uid !== uid) {
-                clearConflict();
-                syncAt = 0;
-            }
-            detail.hidden = true;
-            viewBoard();
-            selected = null;
-        }
+        const changing = !keepCurrent && selected?.uid !== uid;
         const board = await request(root.dataset.showUrl.replace('BOARD_UID', uid));
-        return applyBoard(board,objectUid,keepCurrent);
+        if (changing) {
+            clearConflict();
+            syncAt = 0;
+            if (detail.hidden) {
+                tools.open = false;
+                settings.open = false;
+            }
+        }
+        const opening = detail.hidden;
+        applyBoard(board,objectUid,keepCurrent);
+        if (opening) find('title').focus({preventScroll:true});
+        return board;
     }
 
     function applyBoard(board, objectUid = null, keepCurrent = false) {
@@ -1375,7 +1461,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             renderRoster(find('members'), board.members, 'revoke_member', 'Отозвать доступ');
             renderRoster(find('outgoing'), board.invitations, 'revoke_invitation', 'Отозвать приглашение');
         }
-        detail.hidden = false;
+        setBoardWorkspace(true);
         viewBoard(board, objectUid);
         setDiscussionControls();
         setVersionControls();
@@ -1413,7 +1499,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         wipeDiscussions();
         wipeVersions();
         resetHistory(null);
-        detail.hidden = true;
+        showLibrary(null,true);
         viewBoard();
         feedback.textContent = error.message;
     }
@@ -1875,6 +1961,15 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     function canLeaveCanvas() {
         if (canvasPending) { setCanvasStatus('Сначала подтвердите сохранение изменений','unsaved'); return false; }
         if (canvasDraft) { canvasDraft.flush(); return false; }
+        if (viewBoard.hasUnfinishedPlacement()) {
+            feedback.textContent = 'Завершите размещение или отмените его в инструментах (Escape на холсте).';
+            return false;
+        }
+        if (viewBoard.hasNewObjectDraft()) {
+            tools.open = true;
+            feedback.textContent = 'Добавьте объект или очистите его введённые данные перед выходом.';
+            return false;
+        }
         return true;
     }
 
@@ -1883,7 +1978,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     scope.listen(find('save-retry'),'click',retryCanvas);
     scope.listen(window,'online',retryCanvas);
     scope.listen(window,'beforeunload',event=>{
-        if (!canvasPending && !canvasDraft && !conflict && !hasDiscussionDraft()) return;
+        if (!canvasPending && !canvasDraft && !conflict && !hasDiscussionDraft()
+            && !viewBoard.hasUnfinishedPlacement() && !viewBoard.hasNewObjectDraft()) return;
         event.preventDefault();
         event.returnValue = '';
     });
@@ -2139,7 +2235,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
                 pending = null;
                 if (error.status !== 422) {
                     selected = null;
-                    detail.hidden = true;
+                    showLibrary(null);
                     viewBoard();
                     await loadList();
                     await loadInbox();
@@ -2173,11 +2269,32 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         event.preventDefault();
         mutate('create',null,create.elements.title.value.trim());
     });
+    scope.listen(back,'click',() => {
+        if (busy || !canLeaveCanvas()) return;
+        if (hasDiscussionDraft()) {
+            settings.open = true;
+            discussions.open = true;
+            threadStatus.textContent = 'Отправьте или очистите черновик комментария перед выходом.';
+            return;
+        }
+        if (conflict) {
+            setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения перед выходом','unsaved');
+            return;
+        }
+        const uid = selected?.uid;
+        selected = null;
+        wipeDiscussions();
+        wipeVersions();
+        resetHistory(null);
+        showLibrary(uid,true);
+        viewBoard();
+        feedback.textContent = '';
+    });
     scope.listen(filter,'submit',(event) => {
         event.preventDefault();
         if (!canLeaveCanvas()) return;
         selected = null;
-        detail.hidden = true;
+        showLibrary(null);
         viewBoard();
         query = {state:filter.elements.state.value,q:filter.elements.q.value.trim()};
         run(async () => {
@@ -2196,7 +2313,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             setCanvasStatus('Скопируйте или уберите черновик конфликтующего изменения перед сменой доски','unsaved');
             return;
         }
-        run(() => show(button.dataset.uid));
+        run(() => show(button.dataset.uid), 'Открываем доску…');
     });
     scope.listen(edit,'submit',(event) => {
         event.preventDefault();
@@ -2216,8 +2333,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     scope.listen(find('inbox-next'),'click',() => run(() => loadInbox(inboxPage + 1)));
     scope.listen(find('inbox-retry'),'click',() => run(() => loadInbox(retryInboxPage)));
     run(async () => {
-        await loadList();
-        await loadInbox();
+        await Promise.all([loadList(),loadInbox()]);
         const params = new URLSearchParams(location.search);
         const board = params.get('board');
         const thread = params.get('thread');
@@ -2225,6 +2341,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
             await show(board);
             if (thread && boardUidPattern.test(thread) && !discussions.hidden) {
                 ignoreDiscussionToggle = true;
+                settings.open = true;
                 discussions.open = true;
                 await readDiscussions(1,thread,1);
                 if (!threadDetail.hidden) threadDetail.scrollIntoView({block:'nearest'});

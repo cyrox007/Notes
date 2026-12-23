@@ -4,12 +4,14 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-const { chromium } = createRequire(import.meta.url)('playwright');
+const { chromium, firefox } = createRequire(import.meta.url)('playwright');
+const boardEngine = process.env.E2E_BOARDS_BROWSER || 'chromium';
+assert.ok(['chromium','firefox'].includes(boardEngine));
 const base = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18093') + (process.env.E2E_BASE_PATH || '/workspace');
 const channel = process.env.E2E_BROWSER_CHANNEL;
 const executablePath = process.env.E2E_CHROMIUM_PATH;
 if (channel && executablePath) throw new Error('Укажите либо канал, либо исполняемый файл браузера');
-const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
+const browser = await (boardEngine === 'firefox' ? firefox : chromium).launch({ headless: true, ...(boardEngine === 'chromium' && channel ? { channel } : {}), ...(boardEngine === 'chromium' && executablePath ? { executablePath } : {}) });
 const stamp = Date.now();
 try {
     // Явный контекст нужен для проверки общего IndexedDB в нескольких вкладках.
@@ -50,6 +52,20 @@ try {
     }
     async function visit(key) {
         await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
+    }
+    async function boardLibrary(root) {
+        const back = root.locator('[data-board-back]');
+        if (await back.isVisible()) await back.click();
+        await root.locator('[data-board-library]').waitFor();
+    }
+    async function boardPanel(root, name) {
+        const panel = root.locator('[data-board-' + name + ']');
+        await panel.waitFor();
+        if (await panel.getAttribute('open') === null) await panel.locator(':scope > summary').click();
+    }
+    async function closeBoardPanel(root,name) {
+        const panel=root.locator('[data-board-'+name+'][open]');
+        if (await panel.count()) await panel.locator(':scope > summary').click();
     }
     // waitForFunction проверяет сам Promise на истинность, а не его результат.
     // Для асинхронных проверок IndexedDB явно ожидаем значение каждого чтения.
@@ -779,6 +795,17 @@ try {
         assert.equal(nativeDialogs,0,'Политика 2FA вызвала системный диалог вместо общего');
         assert.deepEqual(errors,[]);
         console.log('2FA policy: no POST on cancel, wrong password rejected, current password accepted for one confirmed AJAX POST.');
+    } else if (process.env.E2E_VISUAL_BOARDS_PREFLIGHT === '1') {
+        // Без этого условия ошибки фикстуры выглядят как тайм-ауты всех сценариев досок.
+        await page.locator('[data-home-boards]').waitFor({timeout:5000});
+        await page.locator('.sidebar__menu [data-nav-key="boards"]').waitFor({timeout:5000});
+        const list = await page.request.get(base+'/api/boards/');
+        assert.equal(list.status(),200,'Модуль недоступен при штатной аутентификации');
+        const result = await list.json();
+        assert.ok(Array.isArray(result.items),'Неверный контракт списка досок');
+        assert.equal(result.items.length,0,'Preflight должен использовать чистую базу');
+        assert.deepEqual(errors,[]);
+        console.log('BOARDS_PREFLIGHT SUCCESS '+boardEngine+' tile/sidebar/HTTP 200/empty');
     } else if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
         await page.setViewportSize({width:360,height:800});
         await page.emulateMedia({reducedMotion:'reduce'});
@@ -808,6 +835,7 @@ try {
         await ready();
         await boards.locator('[data-board-list-retry]').click();
         await list('empty').waitFor();
+        assert.equal(await inbox('error').isVisible(),true,'Успешная загрузка списка не скрывает независимую ошибку приглашений');
         await ready();
         await boards.locator('[data-board-inbox-retry]').click();
         await inbox('empty').waitFor();
@@ -818,6 +846,56 @@ try {
         await boards.locator('[data-board-canvas-empty]').waitFor();
         assert.equal(await boards.locator('[data-board-detail]').evaluate(el=>getComputedStyle(el).animationName),'none');
         assert.equal(await boards.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true,'Страница досок шире мобильного контейнера');
+        assert.equal(await boards.locator('[data-board-library]').isVisible(),false);
+        for (const [width,height] of [[320,600],[390,844],[844,390],[768,1024],[1366,768],[1440,900]]) {
+            await page.setViewportSize({width,height});
+            // На границе desktop меняется margin-left общей оболочки.
+            // Ждём фактическое завершение CSS transition, а не произвольную паузу.
+            await page.evaluate(async()=>{
+                const shell=document.querySelector('.wrapper__content');
+                shell.getBoundingClientRect();
+                await Promise.all(shell.getAnimations().map(animation=>animation.finished.catch(()=>{})));
+                await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+            });
+            const main = page.locator('#main-content');
+            const surface = boards.locator('[data-board-surface-home] [data-board-surface]');
+            const surfaceBox = await surface.boundingBox();
+            const mainBox = await main.boundingBox();
+            for (const key of ['x','y','width','height']) assert.ok(Math.abs(surfaceBox[key]-mainBox[key]) <= 2,key);
+            assert.ok(surfaceBox.height >= height-150);
+            assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth+1),true);
+            // ResizeObserver обновляет экранную матрицу камеры на следующем кадре.
+            // Для новой пустой доски ожидаем центр именно нового viewport.
+            await page.waitForFunction(()=>{
+                const canvas=document.querySelector('[data-board-surface-home] [data-board-surface]');
+                return document.querySelector('[data-board-world]').getAttribute('transform')
+                    === 'translate('+canvas.clientWidth/2+' '+canvas.clientHeight/2+') scale(1)';
+            });
+            const camera=await boards.locator('[data-board-world]').getAttribute('transform');
+            await boardPanel(boards,'tools');
+            await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+            assert.deepEqual(await surface.boundingBox(),surfaceBox,'Инструменты не двигают холст');
+            assert.equal(await boards.locator('[data-board-world]').getAttribute('transform'),camera);
+            await boards.locator('[data-board-tools] > summary').click();
+            await boardPanel(boards,'settings');
+            await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+            assert.deepEqual(await surface.boundingBox(),surfaceBox,'Управление не двигает холст');
+            assert.equal(await boards.locator('[data-board-world]').getAttribute('transform'),camera);
+            console.log('Доски, реальный PHP/MySQL: '+boardEngine+' '+width+'×'+height);
+            await boards.locator('[data-board-settings] > summary').click();
+        }
+        await page.setViewportSize({width:360,height:800});
+        await boardPanel(boards,'tools');
+        const newLabel=boards.locator('[data-board-object-form] textarea[name="label"]');
+        await newLabel.fill('Черновик нового объекта '+stamp);
+        const leaveAttempt=page.evaluate(href=>window.wspace.navigation.visit(href),base+'/');
+        await page.getByText('Несохранённые изменения',{exact:true}).waitFor();
+        await page.getByRole('button',{name:'Отмена',exact:true}).click();
+        await leaveAttempt;
+        assert.equal(await newLabel.inputValue(),'Черновик нового объекта '+stamp,'Отмена AJAX-перехода сохраняет черновик');
+        assert.equal(await boards.locator('[data-board-detail]').isVisible(),true);
+        await newLabel.fill('');
+        await boards.locator('[data-board-tools] > summary').click();
         await page.evaluate(href=>window.wspace.navigation.visit(href),base+'/');
         const recent = page.locator('[data-home-recent-board]');
         await recent.waitFor();
@@ -826,6 +904,23 @@ try {
         assert.match(href.searchParams.get('board'),/^[a-f0-9]{32}$/);
         await recent.click();
         await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
+        // Проверяем штатный page-runtime при последовательных переходах между модулями.
+        const goBoardModule = key => action(() => page.evaluate(key=> {
+            const link=document.querySelector('.sidebar__menu [data-nav-key="'+key+'"]');
+            return wspace.navigation.visit(link.href);
+        },key));
+        for (const key of ['notes','calendar','files','messenger']) {
+            await goBoardModule(key);
+            assert.equal(await page.locator('[data-visual-boards]').count(),0);
+            assert.equal(await page.locator('[data-visual-boards][data-workspace-viewport]').count(),0,'Атрибут холста досок не должен переживать переход');
+            await goBoardModule('boards');
+            await ready();
+            await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true}).click();
+            await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
+            assert.equal(await page.locator('[data-board-surface-home] [data-board-surface]').count(),1);
+        }
+        await boardLibrary(boards);
+        assert.equal(await page.evaluate(() => new URL(location.href).searchParams.has('board')),false);
         await ready();
         await boards.locator('[data-board-filter] [name="q"]').fill('нет такой доски');
         await boards.locator('[data-board-filter] button[type="submit"]').click();
@@ -855,9 +950,10 @@ try {
         await create.fill(title);
         await create.press('Enter');
         await feedback('Доска создана.');
-        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true});
         const uid = await button.getAttribute('data-uid');
         const api = base + '/api/boards/' + uid + '/';
+        await boardPanel(boards,'tools');
         const form = boards.locator('[data-board-object-form]');
         const text = form.locator('[name="label"]');
         const save = form.locator('[data-board-object-save]');
@@ -920,7 +1016,7 @@ try {
         assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards autosave, undo/redo and lost acknowledgement AJAX OK; Chromium '+browser.version());
+        console.log('Visual Boards autosave, undo/redo and lost acknowledgement AJAX OK; ' + boardEngine + ' '+browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_DIAGRAMS === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -932,6 +1028,7 @@ try {
         await create.fill(title);
         await create.press('Enter');
         await feedback('Доска создана.');
+        await boardPanel(boards,'tools');
         const form = boards.locator('[data-board-object-form]');
         const world = boards.locator('[data-board-world]');
         const objects = world.locator('[data-board-object-uid]');
@@ -981,7 +1078,8 @@ try {
         assert.equal(await objects.count(),32);
         const keys = await objects.evaluateAll(nodes=>nodes.map(node=>node.dataset.boardObjectUid));
         assert.equal(new Set(keys).size,keys.length,'Шаблон повторно использовал UID');
-        await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true}).click();
+        await boardLibrary(boards);
+        await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true}).click();
         await page.waitForFunction(()=>document.querySelector('[data-board-world]').childElementCount===32);
         assert.equal(await world.locator('.board-connector__caption').getByText('Да <1>',{exact:true}).count(),1);
         const board = boards.locator('[data-board-fit]');
@@ -989,7 +1087,7 @@ try {
         assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards diagram library and mind map AJAX OK; Chromium '+browser.version());
+        console.log('Visual Boards diagram library and mind map AJAX OK; ' + boardEngine + ' '+browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_OBJECTS === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -1001,6 +1099,7 @@ try {
         await create.fill(title);
         await create.press('Enter');
         await feedback('Доска создана.');
+        await boardPanel(boards,'tools');
         const form = boards.locator('[data-board-object-form]');
         const world = boards.locator('[data-board-world]');
         const canvas = boards.locator('[data-board-surface]');
@@ -1020,8 +1119,9 @@ try {
         await kind.selectOption('ellipse');
         await form.locator('[name="color"]').selectOption('blue');
         await form.locator('[data-board-object-place]').click();
-        await canvas.click({position:{x:235,y:55}});
+        await canvas.click({position:{x:235,y:175}});
         await feedback('Объект сохранён.');
+        await boardPanel(boards,'tools');
         const ellipse = await objectChoice.inputValue();
         assert.equal(await world.locator('ellipse').count(),1);
         await objectChoice.selectOption('');
@@ -1040,12 +1140,14 @@ try {
         await objectChoice.selectOption('');
         await kind.selectOption('line');
         await form.locator('[data-board-object-place]').click();
-        await canvas.click({position:{x:25,y:45}});
-        await canvas.click({position:{x:90,y:68}});
+        await canvas.click({position:{x:25,y:185}});
+        await canvas.click({position:{x:90,y:218}});
         await feedback('Объект сохранён.');
         assert.equal(await objects.count(),5);
-        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true});
+        await boardLibrary(boards);
         await button.click();
+        await boardPanel(boards,'tools');
         await page.waitForFunction(() => document.querySelector('[data-board-world]').childElementCount === 5);
         await objectChoice.selectOption(sticky);
         await form.locator('[name="label"]').fill('Текст сохранён');
@@ -1061,11 +1163,12 @@ try {
         await form.locator('[data-board-object-place]').click();
         await canvas.scrollIntoViewIfNeeded();
         const canvasBox = await canvas.boundingBox();
-        await page.mouse.move(canvasBox.x+48,canvasBox.y+70);
+        await page.mouse.move(canvasBox.x+48,canvasBox.y+170);
         await page.mouse.down();
         await page.mouse.move(canvasBox.x+113,canvasBox.y+91,{steps:10});
         await page.mouse.up();
         await feedback('Объект сохранён.');
+        await boardPanel(boards,'tools');
         assert.equal(await objects.count(),4);
         const stroke = await objectChoice.inputValue();
         assert.equal(await objects.filter({has:page.locator('polyline')}).count(),1);
@@ -1099,15 +1202,28 @@ try {
         assert.equal(await world.locator('[data-board-object-selected]').count(),2);
         await boards.locator('[data-board-fit]').click();
         const shape = uidLocator(ellipse).locator('ellipse');
+        // В новой компоновке инструменты поверх холста: закрываем штатной кнопкой,
+        // затем подтверждаем реальное попадание указателя, а не кликаем через панель.
+        await boards.locator('[data-board-tools] > summary').click();
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         await shape.scrollIntoViewIfNeeded();
-        const b = await shape.boundingBox();
-        await page.mouse.move(b.x+b.width/2,b.y+b.height/2);
+        const point = await shape.evaluate((el,uid)=>{
+            const r=el.getBoundingClientRect();
+            for (const fx of [.5,.3,.7]) for (const fy of [.5,.3,.7]) {
+                const x=r.left+r.width*fx,y=r.top+r.height*fy;
+                if (document.elementFromPoint(x,y)?.closest('[data-board-object-uid]')?.dataset.boardObjectUid === uid) return {x,y};
+            }
+            return null;
+        },ellipse);
+        assert.ok(point,'Выбранный объект должен быть доступен для перетаскивания после закрытия панели');
+        await page.mouse.move(point.x,point.y);
         await page.mouse.down();
-        await page.mouse.move(b.x+b.width/2+30,b.y+b.height/2+18,{steps:8});
+        await page.mouse.move(point.x+30,point.y+18,{steps:8});
         await page.mouse.up();
         await page.waitForFunction(({stroke,x})=>Number(document.querySelector(`[data-board-object-uid="${stroke}"] polyline`)
             ?.getAttribute('points')?.split(',')[0])>x,{stroke,x:xBeforeDrag});
         await feedback('Изменения холста сохранены.');
+        await boardPanel(boards,'tools');
         await edit('lock');
         assert.equal(await world.locator('[data-board-object-locked]').count(),2);
         assert.equal(await save.isDisabled(),true);
@@ -1123,7 +1239,9 @@ try {
         const copied = await world.locator('[data-board-object-selected]').first().getAttribute('data-board-object-uid');
         const nonselected = await objects.evaluateAll(nodes=>nodes.filter(n=>!n.hasAttribute('data-board-object-selected')).map(n=>n.dataset.boardObjectUid));
         await edit('spreadX',[nonselected.find(id=>id!==ellipse && id!==stroke)]);
+        await boardLibrary(boards);
         await button.click();
+        await boardPanel(boards,'tools');
         await page.waitForFunction(()=>document.querySelector('[data-board-world]').childElementCount===6);
         assert.equal(await uidLocator(copied).count(),1);
         const regionNav = boards.locator('[data-board-region-nav]');
@@ -1149,6 +1267,7 @@ try {
         await createRegion('frame','Кадр 2');
         const area = await createRegion('area','Рабочая область');
         assert.equal(await regionChoice.locator('option').count(),3);
+        await closeBoardPanel(boards,'tools');
         await regionChoice.selectOption(area);
         await boards.locator('[data-board-region-jump]').click();
         const canvasView = async () => {
@@ -1175,18 +1294,22 @@ try {
         assert.equal(await canvasView(),beforePresentation,'Выход не восстановил камеру редактора');
         assert.equal(await world.getAttribute('clip-path'),null);
         assert.equal(await world.locator('[data-board-region-kind]').count(),3);
+        await boardPanel(boards,'tools');
         await objectChoice.selectOption(firstFrame);
         await edit('front');
+        await closeBoardPanel(boards,'tools');
         await regionChoice.selectOption(firstFrame);
         await enter.click();
         assert.equal(await position.textContent(),'2 / 2: Кадр <1>');
         await boards.locator('[data-board-presentation-close]').click();
         await dialog.waitFor({state:'hidden'});
 
+        await boardPanel(boards,'settings');
         await boards.getByRole('button',{name:'Архивировать',exact:true}).click();
         await feedback('Доска в архиве.');
         assert.equal(await form.isVisible(),false);
         assert.equal(await objects.count(),9);
+        await closeBoardPanel(boards,'settings');
         await enter.click();
         assert.equal(await dialog.isVisible(),true,'Фреймы доступны на архивной доске без редактирования');
         await boards.locator('[data-board-presentation-close]').click();
@@ -1194,7 +1317,7 @@ try {
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Объекты перезагрузили документ');
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards objects AJAX OK; Chromium ' + browser.version());
+        console.log('Visual Boards objects AJAX OK; ' + boardEngine + ' ' + browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_METADATA === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -1243,7 +1366,8 @@ try {
         const beforeMap = await cameraTransform();
         await viewport.locator('[data-board-minimap] svg').click({position:{x:14,y:16}});
         await page.waitForFunction(previous => document.querySelector('[data-board-world]').getAttribute('transform') !== previous,beforeMap);
-        await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true}).click();
+        await boardLibrary(boards);
+        await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true}).click();
         await surface.waitFor();
         await page.waitForFunction(enlarged => document.querySelector('[data-board-zoom-level]').value === enlarged,enlarged);
         assert.equal(await viewport.locator('[data-board-grid]').isChecked(),false);
@@ -1253,6 +1377,7 @@ try {
         const touchArea = await surface.boundingBox();
         const tx = Math.floor(touchArea.x + touchArea.width / 2);
         const ty = Math.floor(touchArea.y + touchArea.height / 2);
+        if (boardEngine === 'chromium') {
         const cdp = await page.context().newCDPSession(page);
         await cdp.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:2});
         const point = (x,id) => ({x,y:ty,id});
@@ -1262,6 +1387,7 @@ try {
         await page.waitForFunction(() => parseInt(document.querySelector('[data-board-zoom-level]').value,10) > 100);
         await cdp.send('Emulation.setTouchEmulationEnabled',{enabled:false});
         await cdp.detach();
+        } else console.log('Pinch: CDP-профиль Chromium; Firefox проверяет остальные действия с камерой.');
         await surface.press('Home');
         await page.waitForFunction(() => document.querySelector('[data-board-zoom-level]').value === '100%');
         await viewport.locator('[data-board-world]').evaluate(world => {
@@ -1280,38 +1406,45 @@ try {
         await viewport.locator('[data-board-world] rect').evaluate(rect => rect.remove());
         await surface.press('Escape');
         assert.equal(await fit.evaluate(button => button === document.activeElement),true);
+        await boardPanel(boards,'settings');
         await detail.locator('[name="title"]').fill(renamed);
         await detail.getByRole('button',{name:'Переименовать'}).click();
         await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Название сохранено.');
+        await boardPanel(boards,'settings');
         await detail.getByRole('button',{name:'Дублировать'}).click();
         await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Копия создана.');
-        assert.equal(await list.getByRole('button',{name:renamed,exact:true}).count(),2);
+        assert.equal(await list.getByRole('button',{name:renamed,exact:true,includeHidden:true}).count(),2);
+        await boardPanel(boards,'settings');
         await detail.getByRole('button',{name:'Архивировать'}).click();
         await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска в архиве.');
         assert.equal(await detail.getByRole('button',{name:'Переименовать'}).count(),0);
         assert.equal(await viewport.isVisible(),true,'Холст архива доступен для просмотра');
+        await boardPanel(boards,'settings');
         await detail.getByRole('button',{name:'Переместить в корзину'}).click();
         await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска в корзине.');
         assert.equal(await viewport.isVisible(),false,'Холст доски в корзине скрыт');
+        await boardPanel(boards,'settings');
         await detail.getByRole('button',{name:'Восстановить'}).click();
         await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска восстановлена.');
         assert.equal(await boards.locator('[data-board-filter] [name="state"]').inputValue(),'archived');
+        await boardPanel(boards,'settings');
         await detail.getByRole('button',{name:'Восстановить'}).click();
         await page.waitForFunction(() => document.querySelector('[data-board-feedback]').textContent === 'Доска восстановлена.');
         assert.equal(await boards.locator('[data-board-filter] [name="state"]').inputValue(),'active');
+        await boardLibrary(boards);
         await boards.locator('[data-board-filter] [name="q"]').fill('ненайденное название');
         await boards.getByRole('button',{name:'Найти',exact:true}).click();
         await page.waitForFunction(() => document.querySelector('[data-board-list-status]').textContent === 'Досок не найдено.');
         await boards.locator('[data-board-filter] [name="q"]').fill(renamed);
         await boards.getByRole('button',{name:'Найти',exact:true}).click();
-        await list.getByRole('button',{name:renamed,exact:true}).first().waitFor();
-        assert.equal(await list.getByRole('button',{name:renamed,exact:true}).count(),2);
+        await list.getByRole('button',{name:renamed,exact:true,includeHidden:true}).first().waitFor({state:'attached'});
+        assert.equal(await list.getByRole('button',{name:renamed,exact:true,includeHidden:true}).count(),2);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
             'Мобильный список не должен выходить за ширину окна');
         assert.equal(writes,7,'Одно действие должно отправлять ровно одну команду');
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
+        console.log('Visual Boards metadata AJAX OK; ' + boardEngine + ' ' + browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1' || process.env.E2E_VISUAL_BOARDS_ROLES === '1' || process.env.E2E_VISUAL_BOARDS_EXPORT === '1' || process.env.E2E_VISUAL_BOARDS_RESOURCES === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -1336,7 +1469,7 @@ try {
         await boards.locator('[data-board-create] [name="title"]').fill(title);
         await boards.locator('[data-board-create] [name="title"]').press('Enter');
         await waitFeedback(page,'Доска создана.');
-        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+        const button = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true});
         const uid = await button.getAttribute('data-uid');
         const url = base + '/api/boards/' + uid;
         assert.equal((await guest.request.get(url)).status(),404);
@@ -1353,6 +1486,7 @@ try {
             'Синхронизация не должна обходить CSRF');
         let privateHref, sharedHref, textHref;
         if (testFiles) {
+            await boardPanel(boards,'tools');
             const editor = boards.locator('[data-board-object-form]');
             const kind = editor.locator('[name="kind"]');
             const ref = editor.locator('[name="file_reference"]');
@@ -1413,6 +1547,7 @@ try {
             assert.equal(await world.locator('.board-file-card__link').count(),4);
         }
         if (testDiscussions || testHistory || testRoles) {
+            await boardPanel(boards,'tools');
             const form = boards.locator('[data-board-object-form]');
             await form.locator('[name="kind"]').selectOption('area');
             await form.locator('[name="region_name"]').fill('Область ревью');
@@ -1421,6 +1556,7 @@ try {
             assert.equal((await guest.request.get(url+'/discussions/')).status(),404);
         }
         if (testResources) {
+            await boardPanel(boards,'tools');
             const form = boards.locator('[data-board-object-form]');
             for (const [source, query] of [['note','Заметка карточки'],['task','Задача карточки'],
                 ['file','Личное изображение'],['event','Событие карточки']]) {
@@ -1443,6 +1579,7 @@ try {
             }
         }
         if (testExport) {
+            await boardPanel(boards,'tools');
             const form = boards.locator('[data-board-object-form]');
             await form.locator('[name="existing"]').selectOption('');
             await form.locator('[name="kind"]').selectOption('frame');
@@ -1455,11 +1592,13 @@ try {
             await form.locator('[data-board-object-save]').click();
             await waitFeedback(page,'Объект сохранён.');
         }
+        await boardPanel(boards,'settings');
         const invite = boards.locator('[data-board-invite]');
         await invite.locator('[name="subject"]').fill(accountId);
         await invite.locator('[name="role"]').selectOption(testRoles ? 'viewer' : testDiscussions ? 'commenter' : 'editor');
         await invite.getByRole('button',{name:'Пригласить'}).click();
         await waitFeedback(page,'Приглашение создано.');
+        await boardLibrary(guestBoards);
         await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
         await guestBoards.getByRole('button',{name:'Принять приглашение',exact:true}).click();
         await waitFeedback(guest,'Приглашение принято.');
@@ -1490,7 +1629,9 @@ try {
             await page.setViewportSize({width:1280,height:800});
             await visit('boards');
             await boards.locator('[data-board-filter] fieldset:enabled').waitFor();
+            await boardLibrary(boards);
             await boards.locator('[data-board-list] button[data-uid="'+uid+'"]').click();
+            await boardPanel(boards,'settings');
             await boards.getByRole('button',{name:'Отозвать доступ'}).click();
             await waitFeedback(page,'Доступ отозван.');
             assert.equal((await guest.request.get(url)).status(),404);
@@ -1513,7 +1654,9 @@ try {
             assert.equal((await guest.request.get(textHref)).status(),200);
         }
         if (testCollab) {
+            await boardPanel(boards,'tools');
             const ownerForm = boards.locator('[data-board-object-form]');
+            await boardPanel(guestBoards,'tools');
             const guestForm = guestBoards.locator('[data-board-object-form]');
             const guestWorld = guestBoards.locator('[data-board-world]');
             const ownerWorld = boards.locator('[data-board-world]');
@@ -1530,10 +1673,22 @@ try {
             assert.equal(visible.version,before.version+1,'Присутствие не должно менять версию');
             const object = visible.objects[0].uid;
             await guestForm.locator('[name="existing"]').selectOption(object);
-            await guestBoards.locator('[data-board-surface]').hover({position:{x:140,y:85}});
+            await closeBoardPanel(guestBoards,'tools');
+            const guestCanvas=guestBoards.locator('[data-board-surface]');
+            const hoverPoint=await guestCanvas.evaluate(el=>{
+                const r=el.getBoundingClientRect();
+                for (const [x,y] of [[140,85],[r.width/2,r.height/2],[r.width*.7,r.height*.65]]) {
+                    if (el.contains(document.elementFromPoint(r.left+x,r.top+y))) return {x,y};
+                }
+                return null;
+            });
+            assert.ok(hoverPoint,'Живой указатель должен попадать в холст, а не в инструменты');
+            await guestCanvas.hover({position:hoverPoint});
             await boards.locator('[data-board-presence]').getByText('На доске сейчас: ID ' + accountId,{exact:true}).waitFor();
             await boards.locator('[data-board-peer-id="'+accountId+'"]').waitFor({state:'attached'});
             await ownerWorld.locator('[data-board-object-uid="'+object+'"][data-board-peer-selected]').waitFor({state:'attached'});
+            await boardPanel(guestBoards,'tools');
+            assert.equal(await guestForm.locator('[name="existing"]').inputValue(),object,'Закрытие инструментов не сбрасывает выбранный объект');
             // Keep the editor's stale command in flight while another real user commits a new revision.
             let started, permit;
             const held = new Promise(resolve => {started=resolve;});
@@ -1568,6 +1723,7 @@ try {
         if (testResources) {
             // Completed above using real source modules and two accounts.
         } else if (testExport) {
+            await boardPanel(boards,'settings');
             const section = boards.locator('[data-board-export]');
             const exportForm = section.locator('form');
             const exportFile = async (format,frame='') => {
@@ -1607,6 +1763,7 @@ try {
             assert.equal(archived.format,'notes.visual-board');
             assert.equal(archived.objects.length,drawing.objects.length);
             assert.equal((await guest.request.get(url+'/export/?format=backup')).status(),403);
+            await boardLibrary(boards);
             const form = boards.locator('[data-board-import]');
             await form.locator('xpath=..').locator('summary').click();
             await form.locator('input[type="file"]').setInputFiles({name:'notes-board.json',mimeType:'application/json',buffer:backup});
@@ -1614,31 +1771,36 @@ try {
             await waitFeedback(page,'Копия проверена. Исходная доска не изменится.');
             await form.getByRole('button',{name:'Создать личную доску из копии'}).click();
             await waitFeedback(page,'Личная доска создана из копии.');
-            const ids = await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true})
+            const ids = await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true})
                 .evaluateAll(rows=>rows.map(row=>row.dataset.uid));
             assert.equal(ids.length,2);
             const copyUrl = base + '/api/boards/' + ids.find(id=>id!==uid);
             const restored = await (await page.request.get(copyUrl)).json();
             assert.deepEqual(restored.objects,drawing.objects);
             assert.equal((await guest.request.get(copyUrl+'/export/?format=svg')).status(),404);
+            await boardLibrary(boards);
             await boards.locator('[data-board-list] button[data-uid="'+uid+'"]').click();
+            await boardPanel(boards,'settings');
             await boards.getByRole('button',{name:'Отозвать доступ'}).click();
             await waitFeedback(page,'Доступ отозван.');
             assert.equal((await guest.request.get(url+'/export/?format=svg')).status(),404);
             assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards export: real PNG/SVG/PDF downloads, frame, validated backup/import and revoke; Chromium '+browser.version());
+            console.log('Visual Boards export: real PNG/SVG/PDF downloads, frame, validated backup/import and revoke; ' + boardEngine + ' '+browser.version());
         } else if (testRoles) {
+            await boardPanel(guestBoards,'settings');
             const panel = guestBoards.locator('[data-board-discussions]');
             const creation = panel.locator('[data-board-thread-create]');
             const source = (await (await page.request.get(url)).json()).objects[0].uid;
+            await boardPanel(boards,'settings');
             const management = boards.locator('[data-board-access]');
             const revision = async () => (await (await page.request.get(url)).json()).version;
             const waitOwnerRevision = async () => page.waitForFunction(v =>
                 document.querySelector('[data-board-state]').textContent.includes('версия '+v+' ·'),await revision());
             const verifyGuest = async (label,canRename,canDiscuss) => {
                 await guest.waitForFunction(role => document.querySelector('[data-board-state]').textContent.endsWith(' · '+role),label);
+                await boardPanel(guestBoards,'settings');
                 assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
                 assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
                 assert.equal(await guestBoards.locator('[data-board-rename]').isVisible(),canRename);
@@ -1657,6 +1819,7 @@ try {
                 await invite.locator('[name="role"]').selectOption(role);
                 await invite.getByRole('button',{name:'Пригласить'}).click();
                 await waitFeedback(page,'Приглашение создано.');
+                await boardLibrary(guestBoards);
                 await guestBoards.getByRole('button',{name:'Найти',exact:true}).click();
                 await guestBoards.locator('[data-board-filter] fieldset:enabled').waitFor();
                 await guestBoards.getByRole('button',{name:'Принять приглашение',exact:true}).click();
@@ -1667,6 +1830,12 @@ try {
             await verifyGuest('Просмотр',false,false);
             const beforeCamera = await revision();
             for (const board of [boards, guestBoards]) {
+                // Действия с камерой проверяем на открытой рабочей области,
+                // без намеренного попадания в перекрывающие её панели.
+                for (const name of ['tools','settings']) {
+                    const open=board.locator('[data-board-'+name+'][open]');
+                    if (await open.count()) await open.locator(':scope > summary').click();
+                }
                 const canvas = board.locator('[data-board-surface]');
                 const menu = board.locator('[data-board-camera-menu]');
                 const zoom = board.locator('[data-board-zoom-level]');
@@ -1676,7 +1845,41 @@ try {
                     await board.locator('[data-board-'+action+']').click();
                     const expected = await renderedZoom();
                     await board.locator('[data-board-fit]').click();
-                    await canvas.click({button:'right',position:{x:4,y:4}});
+                    await renderedZoom();
+                    const point=await canvas.evaluate(el=>{
+                        const r=el.getBoundingClientRect();
+                        for (const [x,y] of [[4,4],[r.width/2,r.height/2],[r.width*.25,r.height*.65],[r.width*.75,r.height*.65]]) {
+                            const hit=document.elementFromPoint(r.left+x,r.top+y);
+                            if (el.contains(hit) && !hit.closest('a')) return {x,y};
+                        }
+                        return null;
+                    });
+                    assert.ok(point,'Не найден доступный участок холста для контекстного меню');
+                    // Диагностика только DOM-событий синтетического теста, без содержимого доски.
+                    await canvas.evaluate(el=>{
+                        const menu=document.querySelector('[data-board-camera-menu]');
+                        window.boardsMenuTrace=[];
+                        for (const type of ['pointerdown','pointerup','contextmenu']) {
+                            el.addEventListener(type,event=>window.boardsMenuTrace.push({
+                                type,button:event.button,buttons:event.buttons,target:event.target.tagName
+                            }),{once:true,capture:true});
+                        }
+                        menu.addEventListener('beforetoggle',event=>window.boardsMenuTrace.push({
+                            type:'beforetoggle',state:event.newState
+                        }),{once:true});
+                        menu.addEventListener('toggle',event=>window.boardsMenuTrace.push({
+                            type:'toggle',state:event.newState
+                        }),{once:true});
+                    });
+                    await canvas.click({button:'right',position:point});
+                    try { await menu.waitFor({timeout:5000}); }
+                    catch (error) {
+                        console.log('BOARDS_CAMERA_MENU_TRACE '+JSON.stringify(await canvas.evaluate(el=>({
+                            trace:window.boardsMenuTrace,open:document.querySelector('[data-board-camera-menu]').matches(':popover-open'),
+                            surface:el.getBoundingClientRect().toJSON()
+                        }))));
+                        throw error;
+                    }
                     await menu.locator('[data-camera-action="'+action+'"]').click();
                     assert.equal(await renderedZoom(),expected);
                     assert.equal(await canvas.evaluate(el=>el===document.activeElement),true);
@@ -1698,6 +1901,8 @@ try {
                 await menu.locator('button').first().press('Escape');
             }
             assert.equal(await revision(),beforeCamera);
+            await boardPanel(boards,'settings');
+            await boardPanel(guestBoards,'settings');
             await verifyGuest('Просмотр',false,false);
             await revoke();
             await assign('commenter');
@@ -1709,6 +1914,7 @@ try {
             await revoke();
             await assign('editor');
             await verifyGuest('Редактирование',true,true);
+            await boardPanel(guestBoards,'settings');
             await guestBoards.locator('[data-board-edit] [name="title"]').fill(title+' обновлена');
             await guestBoards.getByRole('button',{name:'Переименовать'}).click();
             await waitFeedback(guest,'Название сохранено.');
@@ -1720,9 +1926,11 @@ try {
             assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards roles: management vs viewer, commenter, editor with revoke/reinvite; Chromium '+browser.version());
+            console.log('Visual Boards roles: management vs viewer, commenter, editor with revoke/reinvite; ' + boardEngine + ' '+browser.version());
         } else if (testHistory) {
+            await boardPanel(boards,'settings');
             const ownerPanel = boards.locator('[data-board-versions]');
+            await boardPanel(guestBoards,'settings');
             const editorPanel = guestBoards.locator('[data-board-versions]');
             const readRevision = async () => (await (await page.request.get(url)).json()).version;
             const waitRevision = (session,v) => session.waitForFunction(version =>
@@ -1778,6 +1986,7 @@ try {
             await editorPanel.getByText('Создание доски',{exact:false}).waitFor();
             assert.equal(await editorPanel.locator('[data-board-checkpoints]').isVisible(),false);
             await waitRevision(guest,await readRevision());
+            await boardPanel(guestBoards,'tools');
             const guestEditor = guestBoards.locator('[data-board-object-form]');
             const source = (await (await page.request.get(url)).json()).objects[0];
             await guestEditor.locator('[name="existing"]').selectOption(source.uid);
@@ -1817,7 +2026,7 @@ try {
             assert.deepEqual(sent[1],sent[0],'Ручной повтор должен сохранить идентификаторы команды и копии');
             await page.unroute(predicate,loseCopyAck);
             console.log('Checkpoint copy: response lost after commit, explicit keyboard retry used identical payload');
-            const matching = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
+            const matching = boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true});
             const ids = await matching.evaluateAll(buttons=>buttons.map(node=>node.dataset.uid));
             assert.equal(ids.length,2);
             const copyUrl = base + '/api/boards/' + ids.find(id=>id!==uid);
@@ -1826,7 +2035,9 @@ try {
             const original = await (await page.request.get(url)).json();
             assert.equal(original.objects[0].text,'Более свежая область редактора','Восстановление затёрло правку другого человека');
             assert.equal((await guest.request.get(copyUrl)).status(),404);
+            await boardLibrary(boards);
             await boards.locator('[data-board-list] button[data-uid="'+uid+'"]').click();
+            await boardPanel(boards,'settings');
             await boards.getByRole('button',{name:'Отозвать доступ'}).click();
             await waitFeedback(page,'Доступ отозван.');
             await guestBoards.locator('[data-board-detail]').waitFor({state:'hidden'});
@@ -1835,8 +2046,9 @@ try {
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards history: owner/editor, attributed metadata, checkpoint and private copy without overwriting; Chromium '+browser.version());
+            console.log('Visual Boards history: owner/editor, attributed metadata, checkpoint and private copy without overwriting; ' + boardEngine + ' '+browser.version());
         } else if (testDiscussions) {
+            await boardPanel(guestBoards,'settings');
             const opened = guestBoards.locator('[data-board-discussions]');
             const summary = opened.locator('summary');
             const loadUrl = target => target.pathname.replace(/\/$/,'')===new URL(url).pathname+'/discussions'
@@ -1891,6 +2103,7 @@ try {
             await page.getByRole('button',{name:'Центр уведомлений',exact:true}).click();
             const item = page.locator('[data-notification-list] article').filter({hasText:'Новое обсуждение на доске'});
             await item.getByRole('button',{name:'Открыть связанный объект'}).click();
+            await boardPanel(boards,'settings');
             const ownerPanel = boards.locator('[data-board-thread-detail]');
             await ownerPanel.getByText(literal,{exact:true}).waitFor();
             assert.match(await ownerPanel.locator('[data-board-thread-anchor]').textContent(),/Область ревью/);
@@ -1928,6 +2141,7 @@ try {
             await ownerPanel.getByRole('button',{name:'Открыть обсуждение снова',exact:true}).click();
             await waitFeedback(page,'Обсуждение снова открыто.');
             await panel.locator('[data-board-thread-reply]').waitFor();
+            await boardPanel(boards,'settings');
             await boards.getByRole('button',{name:'Отозвать доступ'}).click();
             await waitFeedback(page,'Доступ отозван.');
             await guestBoards.locator('[data-board-detail]').waitFor({state:'hidden'});
@@ -1936,15 +2150,18 @@ try {
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards discussions: two sessions, area, literal text, in-app link, replies, resolve/reopen and revoke; Chromium '+browser.version());
+            console.log('Visual Boards discussions: two sessions, area, literal text, in-app link, replies, resolve/reopen and revoke; ' + boardEngine + ' '+browser.version());
         } else {
         assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
         assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
+        await boardPanel(guestBoards,'settings');
         await guestBoards.locator('[data-board-edit] [name="title"]').fill(title + ' обновлена');
         await guestBoards.getByRole('button',{name:'Переименовать'}).click();
         await waitFeedback(guest,'Название сохранено.');
         assert.equal((await page.request.get(url)).status(),200);
+        await boardLibrary(boards);
         await button.click();
+        await boardPanel(boards,'settings');
         await boards.getByRole('button',{name:'Отозвать доступ'}).click();
         await waitFeedback(page,'Доступ отозван.');
         assert.equal((await guest.request.get(url)).status(),404,'Старая живая сессия сохранила доступ');
@@ -1958,8 +2175,8 @@ try {
         assert.equal(await guest.evaluate(() => window.ajaxDocumentMarker),guestMarker);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
         assert.deepEqual(errors,[]);
-        console.log((testCollab ? 'Visual Boards collaboration: two sessions, presence, cursor, selection, stale command and revocation; Chromium '
-            : 'Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; Chromium ') + browser.version());
+        console.log((testCollab ? 'Visual Boards collaboration: two sessions, presence, cursor, selection, stale command and revocation; ' + boardEngine + ' '
+            : 'Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; ' + boardEngine + ' ') + browser.version());
         }
     } else if (process.env.E2E_WORKSPACE_VISUAL_BOARDS === '1') {
         await visit('boards');
@@ -1967,8 +2184,8 @@ try {
         const editor = page.locator('[data-visual-boards]');
         await editor.locator('[data-board-create] [name="title"]').fill(title);
         await editor.locator('[data-board-create] [name="title"]').press('Enter');
-        const source = editor.locator('[data-board-list]').getByRole('button',{name:title,exact:true});
-        await source.waitFor();
+        const source = editor.locator('[data-board-list]').getByRole('button',{name:title,exact:true,includeHidden:true});
+        await source.waitFor({state:'attached'});
         const boardUid = await source.getAttribute('data-uid');
         const boardApi = base+'/api/boards/'+boardUid;
         const focus = base+'/boards/?board='+boardUid;
