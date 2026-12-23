@@ -883,18 +883,50 @@ jobs:
           E2E_ORIGIN: http://127.0.0.1:18093
           E2E_BASE_PATH: /workspace
           E2E_LEAK_MARKER_FILE: ${{ runner.temp }}/e2ee-http-marker
+          E2E_REALTIME_COHOST: '1'
+          E2E_WS_LOG_FILE: ${{ runner.temp }}/e2ee-real-ws.log
+          DBHOST: 127.0.0.1
+          DBPORT: 3306
+          DBUSER: root
+          DBPASS: root
+          DBNAME: ajax_browser_lifecycle
         run: |
           set -euo pipefail
           node --check tests/e2e/messenger-e2ee-installed-13.mjs
-          node tests/e2e/messenger-e2ee-installed-13.mjs
-          marker="$(cat "$E2E_LEAK_MARKER_FILE")"
-          test -n "$marker"
-          # Только синтетическая БД тестового job; дамп не публикуется.
-          mysqldump -h 127.0.0.1 -uroot -proot --single-transaction --skip-lock-tables --no-tablespaces ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"
-          if grep -Fq -- "$marker" "$RUNNER_TEMP/e2ee-http-db.sql"; then rm -f "$RUNNER_TEMP/e2ee-http-db.sql"; exit 1; fi
-          rm -f "$RUNNER_TEMP/e2ee-http-db.sql"
-          if grep -aRFq -- "$marker" /tmp/workspace-ajax-browser /tmp/workspace-ajax-browser-http.log; then exit 1; fi
-          echo 'Контрольный текст отсутствует в синтетической БД, приватном хранилище и доступном серверном журнале.'
+          php -l tests/support/messenger-e2ee-notification-fixture.php
+          push_prepare_status=0
+          php tests/support/messenger-e2ee-notification-fixture.php prepare || push_prepare_status=$?
+          browser_status=0
+          node tests/e2e/messenger-e2ee-installed-13.mjs || browser_status=$?
+          audit_status=0
+          if [[ "$push_prepare_status" = '0' ]]; then
+            php tests/support/messenger-e2ee-notification-fixture.php verify || audit_status=1
+          else audit_status=1; fi
+          # Серверная проверка не зависит от успешного окончания браузера,
+          # но отсутствие артефакта/ошибка чтения никогда не считаются PASS.
+          trap 'rm -f "$RUNNER_TEMP/e2ee-http-db.sql"' EXIT
+          no_marker() {
+            local rc
+            if grep "$@"; then echo 'Контрольный маркер найден'; return 1
+            else rc=$?; test "$rc" = '1'; fi
+          }
+          if [[ -s "$E2E_LEAK_MARKER_FILE" ]]; then
+            marker="$(cat "$E2E_LEAK_MARKER_FILE")"
+            if [[ -n "$marker" ]]; then
+              # Только синтетическая БД тестового job; дамп не публикуется.
+              if mysqldump -h 127.0.0.1 -uroot -proot --single-transaction --skip-lock-tables --no-tablespaces ajax_browser_lifecycle > "$RUNNER_TEMP/e2ee-http-db.sql"; then
+                no_marker -Fq -- "$marker" "$RUNNER_TEMP/e2ee-http-db.sql" || audit_status=1
+              else audit_status=1; fi
+              no_marker -aRFq -- "$marker" /tmp/workspace-ajax-browser /tmp/workspace-ajax-browser-http.log || audit_status=1
+              if [[ -f "$E2E_WS_LOG_FILE" ]]; then
+                no_marker -aFq -- "$marker" "$E2E_WS_LOG_FILE" || audit_status=1
+              else echo 'Нет журнала штатного WS'; audit_status=1; fi
+            else audit_status=1; fi
+          else echo 'Нет контрольного артефакта'; audit_status=1; fi
+          echo "С10 browser_status=$browser_status push_prepare_status=$push_prepare_status audit_status=$audit_status"
+          test "$browser_status" = '0'
+          test "$audit_status" = '0'
+          echo 'Контрольный текст отсутствует в проверенных синтетической БД, приватном хранилище и журналах HTTP/WS.'
       - name: Диагностика изолированного профиля
         if: failure()
         run: |
