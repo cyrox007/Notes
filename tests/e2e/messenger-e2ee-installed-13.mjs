@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { writeFile,readFile,stat,utimes } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
+import { execFileSync,spawn } from 'node:child_process';
+import { openSync,closeSync } from 'node:fs';
+import { join } from 'node:path';
+import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 const patch=process.env.E2E_SAME_VERSION_PATCH==='1';
+const cohost=!patch&&process.env.E2E_REALTIME_COHOST==='1';
 const {chromium,firefox}=createRequire(import.meta.url)('playwright');
 const base=(process.env.E2E_ORIGIN||'http://127.0.0.1:18093')+(process.env.E2E_BASE_PATH||'/workspace');
 const nonce=Date.now().toString(36);
@@ -27,6 +31,42 @@ const protectedWithoutHeaders=[];
 let messengerRequests=0,checkedBodies=0,unreadBodies=0,wsFrames=0,protectedBodies=0,protectedSettled=0,protectedUnread=0,protectedStarted=0,pageSerial=0,apiChecked=0,apiUnread=0;
 const hasMarker=value=>[marker,markerFile].some(part=>Buffer.from(value||'').includes(Buffer.from(part)));
 const inspectFrame=payload=>{wsFrames++;if(hasMarker(payload))violations.push('websocket');};
+const nativeEvidence=new WeakMap();
+function nativeProof(page){
+    if(!nativeEvidence.has(page))nativeEvidence.set(page,{wsAuthorized:0,wsReceived:0,wsDialogs:new Set(),wsSearchMessages:0,wsSearchAll:0,lpResponses:0,lpDialogs:new Set()});
+    return nativeEvidence.get(page);
+}
+function nativeEvent(page,event,transport){
+    if(!event||typeof event!=='object')return;
+    const proof=nativeProof(page);
+    if(transport==='ws'){
+        if(event.action==='Authorized')proof.wsAuthorized++;
+        if(event.action==='search_messages')proof.wsSearchMessages++;
+        if(event.action==='search_all')proof.wsSearchAll++;
+    }
+    if(event.action==='get_dialogs'&&Array.isArray(event.dialogs)){
+        for(const row of event.dialogs){
+            if(row.encryption_mode==='e2ee'&&typeof row.uid==='string'){
+                (transport==='ws'?proof.wsDialogs:proof.lpDialogs).add(row.uid);
+            }
+        }
+    }
+}
+function inspectNativeFrame(page,payload){
+    if(!cohost)return;
+    const proof=nativeProof(page);proof.wsReceived++;
+    try{nativeEvent(page,JSON.parse(Buffer.from(payload).toString('utf8')),'ws');}catch(_){/* Обычные нетекстовые кадры учитываются только счётчиком. */}
+}
+function inspectPollBody(page,response,body){
+    if(!cohost||response.status()!==200||!new URL(response.url()).pathname.endsWith('/messenger/realtime/poll'))return;
+    try{
+        const data=JSON.parse(body.toString('utf8'));
+        if(data.status==='ok'&&data.transport==='long_poll'&&!data.suspended&&Array.isArray(data.events)){
+            nativeProof(page).lpResponses++;
+            for(const event of data.events)nativeEvent(page,event,'lp');
+        }
+    }catch(_){/* Некорректное тело не учитываем как доказательство Long Poll. */}
+}
 const isProtected=url=>url.includes('/messenger/e2ee/')&&!url.includes('/sdk/')&&!url.includes('/client/');
 const safeRoute=url=>new URL(url,base).pathname.replace(new RegExp('/media/[^/]+$'),'/media/:uid');
 function newProtectedRecord(page,request){
@@ -66,14 +106,17 @@ function observePage(page){
         // Если браузер не предоставляет его тело, это блокирующий unread.
         if(isRedirect&&!row)return;
         const bodyPromise=response.body();
-        pending.push(bodyPromise.then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');}).catch(error=>{
+        pending.push(bodyPromise.then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');inspectPollBody(page,response,body);}).catch(error=>{
             unreadBodies++;
             if(row){protectedUnread++;row.error=error.name;protectedFailures.push(row);}
         }).finally(()=>{
             if(row){protectedSettled++;protectedOpen.delete(row.id);finishProtected(page,row);}
         }));
     });
-    page.on('websocket',ws=>{ws.on('framesent',frame=>inspectFrame(frame.payload));ws.on('framereceived',frame=>inspectFrame(frame.payload));});
+    page.on('websocket',ws=>{
+        ws.on('framesent',frame=>inspectFrame(frame.payload));
+        ws.on('framereceived',frame=>{inspectFrame(frame.payload);inspectNativeFrame(page,frame.payload);});
+    });
     page.on('requestfailed',request=>{
         if(!request.url().includes('/messenger/e2ee/'))return;
         const rawFailure=request.failure()?.errorText||'unknown';
@@ -145,6 +188,89 @@ async function protectedApiGet(page,url,options){
         console.log('С10 protected API failure '+JSON.stringify(metadata(row)));
         throw error;
     }finally{await response?.dispose();}
+}
+// Воспроизводим только штатную потерю/возврат собственного loopback-WS
+// в одноразовом CI, не подменяем серверные события или транспорт шифрования.
+let wsServer=null;
+async function startCohost(){
+    assert.equal(process.env.CI,'true');
+    assert.equal(new URL(base).origin,'http://127.0.0.1:18093');
+    assert.equal(process.env.DBHOST,'127.0.0.1');
+    assert.equal(process.env.DBNAME,'ajax_browser_lifecycle');
+    const log=join(process.env.RUNNER_TEMP,'e2ee-real-ws.log');
+    assert.equal(process.env.E2E_WS_LOG_FILE,log);
+    const fd=openSync(log,'a',0o600);
+    let startupError=null;
+    try{wsServer=spawn('php',['ws_server/server.php','run'],{stdio:['ignore',fd,fd]});wsServer.once('error',error=>{startupError=error.name;});}finally{closeSync(fd);}
+    for(let i=0;i<80;i++){
+        if(startupError||wsServer.exitCode!==null||wsServer.signalCode!==null)throw Error('С10: штатный тестовый WS остановился при запуске');
+        try{execFileSync('php',['ws_server/server.php','status'],{stdio:'ignore'});return;}catch(_){}
+        await new Promise(resolve=>setTimeout(resolve,250));
+    }
+    throw Error('С10: не запущен штатный loopback WS');
+}
+async function stopCohost(){
+    const process=wsServer;wsServer=null;
+    if(!process||!process.pid||process.exitCode!==null||process.signalCode!==null)return;
+    const stopped=once(process,'exit');
+    process.kill('SIGTERM');
+    let timer;
+    try{
+        const done=await Promise.race([stopped.then(()=>true),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),5000);})]);
+        if(!done){process.kill('SIGKILL');await stopped;throw Error('С10: штатный loopback WS не завершился');}
+    }finally{clearTimeout(timer);}
+}
+async function waitNative(predicate,reason){
+    const deadline=Date.now()+30000;
+    while(Date.now()<deadline){
+        if(predicate())return;
+        await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    throw Error('С10: нет доказательства '+reason);
+}
+async function waitWebsocket(page){
+    await page.waitForFunction(()=>window.wspace?.messenger?.socketAuthorized===true
+        && window.wspace.messenger.longPollActive===false);
+}
+async function openNativeProtected(page,dialog){
+    await page.setViewportSize({width:1440,height:900});
+    const search=page.locator('#dialog-search');
+    await search.fill('CI-нет-диалога-'+nonce);
+    await page.locator('#dialog-list-empty').getByText('Чаты не найдены',{exact:true}).waitFor();
+    await search.fill('');
+    const card=page.locator('.messenger-dialog-item[data-dialog-uid="'+dialog+'"]');
+    await card.waitFor();
+    assert.equal(await card.locator('.messenger-dialog-item__preview').textContent(),'Только сквозное шифрование');
+    assert.equal(hasMarker(await card.textContent()),false);
+    await card.click();
+    await page.waitForFunction(()=>document.querySelector('#messenger-app')?.dataset.dialogMode==='e2ee');
+    await page.locator('#messenger-e2ee-panel').waitFor();
+    assert.equal(await page.locator('#message-input').isDisabled(),true);
+    assert.equal(await page.locator('#message-send-button').isDisabled(),true);
+}
+async function verifyNativeSearch(page){
+    const proof=nativeProof(page);
+    const menu=page.getByRole('button',{name:'Действия с чатом',exact:true});
+    const opener=page.getByRole('button',{name:'Поиск сообщений',exact:true});
+    if(await menu.isVisible())await menu.click();
+    await opener.click();
+    const modal=page.getByRole('dialog',{name:'Поиск сообщений',exact:true});
+    const input=modal.getByRole('searchbox',{name:'Поисковый запрос'});
+    // Пользовательская строка запроса не является автоматически раскрытым
+    // содержимым. Ищем уникальную часть синтетического маркера, не отправляя
+    // полный контрольный текст в обычный поиск.
+    const query=marker.slice(0,-2);
+    const beforeChat=proof.wsSearchMessages;
+    await input.fill(query);await input.press('Enter');
+    await waitNative(()=>proof.wsSearchMessages>beforeChat,'штатного ответа поиска в чате через WS');
+    await modal.getByText('Ничего не найдено',{exact:true}).waitFor();
+    const beforeAll=proof.wsSearchAll;
+    await modal.getByRole('button',{name:'Во всех чатах',exact:true}).click();
+    await waitNative(()=>proof.wsSearchAll>beforeAll,'штатного ответа поиска во всех чатах через WS');
+    await modal.getByText('Ничего не найдено',{exact:true}).waitFor();
+    assert.equal(hasMarker(await modal.textContent()),false);
+    await modal.getByRole('button',{name:'Закрыть поиск',exact:true}).click();
+    await modal.waitFor({state:'hidden'});
 }
 async function login(username,{messenger=true}={}){
     const context=await browser.newContext();
@@ -531,6 +657,43 @@ try{
     await b.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-reply'),{dialog,marker});
     const response=await a.evaluate(async({dialog,cursor})=>(await window.__e2eeSmoke.conversation.receive(dialog,cursor)).messages.map(m=>m.text),{dialog,cursor:old.cursor});
     assert.deepEqual(response,[marker+'-reply']);
+    if(cohost){
+        // Настоящие клиентские модули для защищённого обмена и обычный
+        // пользовательский интерфейс для preview/поиска/realtime.
+        await startCohost();
+        await Promise.all([waitWebsocket(a),waitWebsocket(b)]);
+        await openNativeProtected(b,dialog);
+        await waitNative(()=>nativeProof(b).wsDialogs.has(dialog),'снимка защищённого диалога в живом WS');
+        await verifyNativeSearch(b);
+        const wsBefore=nativeProof(b).wsAuthorized;
+        const lpBefore=nativeProof(b).lpResponses;
+        nativeProof(b).lpDialogs.clear();
+        await stopCohost();
+        for(const page of [a,b])await page.waitForFunction(()=>window.wspace?.messenger?.socketAuthorized===false
+            && window.wspace.messenger.longPollActive===true);
+        await a.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-cohost-lp'),{dialog,marker});
+        assert.ok((await b.evaluate(dialog=>window.__e2eeSmoke.conversation.receive(dialog,0),dialog))
+            .messages.some(message=>message.text===marker+'-cohost-lp'));
+        // Штатное повторное открытие того же браузерного профиля при
+        // недоступном WS даёт собственный первоначальный Long Poll-снимок.
+        await closeMachine(b);
+        assert.deepEqual(await reopen(b,process.env.E2E_TARGET_USER,bid),bid);
+        await waitNative(()=>nativeProof(b).lpResponses>lpBefore&&nativeProof(b).lpDialogs.has(dialog),'завершённого Long Poll-снимка защищённого диалога');
+        await openNativeProtected(b,dialog);
+        const offlineHistory=await b.evaluate(async dialog=>(await window.__e2eeSmoke.conversation.receive(dialog,0)).messages.map(message=>message.text),dialog);
+        assert.equal(offlineHistory.filter(text=>text===marker+'-cohost-lp').length,1);
+        await startCohost();
+        await Promise.all([waitWebsocket(a),waitWebsocket(b)]);
+        assert.ok(nativeProof(b).wsAuthorized>wsBefore,'Нет нового подтверждённого соединения WS');
+        await b.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-cohost-ws'),{dialog,marker});
+        const finalHistory=await a.evaluate(async dialog=>(await window.__e2eeSmoke.conversation.receive(dialog,0)).messages.map(message=>message.text),dialog);
+        assert.equal(finalHistory.filter(text=>text===marker+'-cohost-ws').length,1);
+        const proof=nativeProof(b);
+        console.log('С10 REALTIME '+JSON.stringify({wsFrames,wsAuthorizedA:nativeProof(a).wsAuthorized,wsAuthorizedB:proof.wsAuthorized,
+            wsReceivedB:proof.wsReceived,lpCompletedB:proof.lpResponses-lpBefore,protectedWsSnapshot:proof.wsDialogs.has(dialog),
+            protectedLpSnapshot:proof.lpDialogs.has(dialog),searchChat:proof.wsSearchMessages,searchAll:proof.wsSearchAll,
+            protectedDuringFallback:1,protectedAfterReconnect:1}));
+    }
     if(patch){
         // После успешного commit новый SDK уже открыл прежние IndexedDB и
         // обменялся сообщениями. Возврат старого кода — только offline.
@@ -590,5 +753,5 @@ try{
     console.log(JSON.stringify({messengerRequests,checkedBodies,unreadBodies,pendingBodies:pending.length-checkedBodies-unreadBodies+apiChecked+apiUnread,protectedBodies,wsFrames}));
     console.log('Реальный Notes HTTP: независимые сессии, сверка устройств, текст/вложение, повторное открытие, ответ, барьер 426, MIME/no-store; контрольный текст отсутствует в проверенных E2EE запросах/ответах.');
 }finally{
-    await Promise.all(contexts.map(c=>c.close()));await browser.close();
+    try{await Promise.all(contexts.map(c=>c.close()));await browser.close();}finally{if(cohost)await stopCohost();}
 }
