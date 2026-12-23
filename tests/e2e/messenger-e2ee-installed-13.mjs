@@ -33,7 +33,7 @@ const hasMarker=value=>[marker,markerFile].some(part=>Buffer.from(value||'').inc
 const inspectFrame=payload=>{wsFrames++;if(hasMarker(payload))violations.push('websocket');};
 const nativeEvidence=new WeakMap();
 function nativeProof(page){
-    if(!nativeEvidence.has(page))nativeEvidence.set(page,{wsAuthorized:0,wsReceived:0,wsDialogs:new Set(),wsSearchMessages:0,wsSearchAll:0,lpResponses:0,lpDialogs:new Set()});
+    if(!nativeEvidence.has(page))nativeEvidence.set(page,{wsAuthorized:0,wsReceived:0,wsDialogs:new Set(),wsSearchMessages:0,wsSearchAll:0,wsSearchMessagesSent:0,wsSearchAllSent:0,wsValidationErrors:0,lpStarted:0,lpResponses:0,lpDialogs:new Set()});
     return nativeEvidence.get(page);
 }
 function nativeEvent(page,event,transport){
@@ -43,6 +43,7 @@ function nativeEvent(page,event,transport){
         if(event.action==='Authorized')proof.wsAuthorized++;
         if(event.action==='search_messages')proof.wsSearchMessages++;
         if(event.action==='search_all')proof.wsSearchAll++;
+        if(event.action==='error'&&event.code==='validation_error')proof.wsValidationErrors++;
     }
     if(event.action==='get_dialogs'&&Array.isArray(event.dialogs)){
         for(const row of event.dialogs){
@@ -51,6 +52,14 @@ function nativeEvent(page,event,transport){
             }
         }
     }
+}
+function inspectNativeSent(page,payload){
+    if(!cohost)return;
+    try{
+        const event=JSON.parse(Buffer.from(payload).toString('utf8')),proof=nativeProof(page);
+        if(event.action==='SearchSocket:messages')proof.wsSearchMessagesSent++;
+        if(event.action==='SearchSocket:all')proof.wsSearchAllSent++;
+    }catch(_){}
 }
 function inspectNativeFrame(page,payload){
     if(!cohost)return;
@@ -87,6 +96,7 @@ function observePage(page){
     page.on('request',req=>{
         if(!req.url().includes('/messenger/'))return;
         messengerRequests++;
+        if(cohost&&new URL(req.url()).pathname.endsWith('/messenger/realtime/poll'))nativeProof(page).lpStarted++;
         if(hasMarker(req.url())||hasMarker(req.postData()||''))violations.push('request');
         if(isProtected(req.url()))newProtectedRecord(page,req);
     });
@@ -114,7 +124,7 @@ function observePage(page){
         }));
     });
     page.on('websocket',ws=>{
-        ws.on('framesent',frame=>inspectFrame(frame.payload));
+        ws.on('framesent',frame=>{inspectFrame(frame.payload);inspectNativeSent(page,frame.payload);});
         ws.on('framereceived',frame=>{inspectFrame(frame.payload);inspectNativeFrame(page,frame.payload);});
     });
     page.on('requestfailed',request=>{
@@ -249,7 +259,7 @@ async function openNativeProtected(page,dialog){
     assert.equal(await page.locator('#message-send-button').isDisabled(),true);
 }
 async function verifyNativeSearch(page){
-    const proof=nativeProof(page);
+    const proof=nativeProof(page),validationBefore=proof.wsValidationErrors;
     const menu=page.getByRole('button',{name:'Действия с чатом',exact:true});
     const opener=page.getByRole('button',{name:'Поиск сообщений',exact:true});
     if(await menu.isVisible())await menu.click();
@@ -260,17 +270,30 @@ async function verifyNativeSearch(page){
     // содержимым. Ищем уникальную часть синтетического маркера, не отправляя
     // полный контрольный текст в обычный поиск.
     const query=marker.slice(0,-2);
-    const beforeChat=proof.wsSearchMessages;
+    const beforeChat=proof.wsSearchMessages,beforeChatSent=proof.wsSearchMessagesSent;
     await input.fill(query);await input.press('Enter');
-    await waitNative(()=>proof.wsSearchMessages>beforeChat,'штатного ответа поиска в чате через WS');
+    await waitNative(()=>proof.wsSearchMessages>beforeChat&&proof.wsSearchMessagesSent>beforeChatSent,'штатного запроса и ответа поиска в чате через WS');
     await modal.getByText('Ничего не найдено',{exact:true}).waitFor();
-    const beforeAll=proof.wsSearchAll;
+    // Выбор области при непустом поиске немедленно отправляет новый запрос.
+    // Два запроса подряд могут попасть под штатный минимальный интервал.
+    // Очищаем поле, выбираем область без запроса и вводим строку с обычным debounce.
+    await input.fill('');
+    await modal.getByText('Введите минимум 2 символа',{exact:true}).waitFor();
     await modal.getByRole('button',{name:'Во всех чатах',exact:true}).click();
-    await waitNative(()=>proof.wsSearchAll>beforeAll,'штатного ответа поиска во всех чатах через WS');
+    const beforeAll=proof.wsSearchAll,beforeAllSent=proof.wsSearchAllSent;
+    await input.fill(query);
+    try{await waitNative(()=>proof.wsSearchAll>beforeAll&&proof.wsSearchAllSent>beforeAllSent,'штатного запроса и ответа поиска во всех чатах через WS');}
+    catch(error){
+        console.log('С10 NATIVE SEARCH '+JSON.stringify({chatRequests:proof.wsSearchMessagesSent,chatResponses:proof.wsSearchMessages,globalRequests:proof.wsSearchAllSent,globalResponses:proof.wsSearchAll,
+            validationErrors:proof.wsValidationErrors}));
+        throw error;
+    }
     await modal.getByText('Ничего не найдено',{exact:true}).waitFor();
     assert.equal(hasMarker(await modal.textContent()),false);
     await modal.getByRole('button',{name:'Закрыть поиск',exact:true}).click();
     await modal.waitFor({state:'hidden'});
+    assert.equal(proof.wsValidationErrors,validationBefore,'Штатный поиск получил ошибку валидации');
+    console.log('С10 NATIVE SEARCH '+JSON.stringify({chatRequests:proof.wsSearchMessagesSent,chatResponses:proof.wsSearchMessages,globalRequests:proof.wsSearchAllSent,globalResponses:proof.wsSearchAll,validationErrors:proof.wsValidationErrors}));
 }
 async function login(username,{messenger=true}={}){
     const context=await browser.newContext();
@@ -664,9 +687,10 @@ try{
         await Promise.all([waitWebsocket(a),waitWebsocket(b)]);
         await openNativeProtected(b,dialog);
         await waitNative(()=>nativeProof(b).wsDialogs.has(dialog),'снимка защищённого диалога в живом WS');
+        console.log('С10 NATIVE WS '+JSON.stringify({authorizedA:nativeProof(a).wsAuthorized,authorizedB:nativeProof(b).wsAuthorized,protectedSnapshot:true,wsFrames}));
         await verifyNativeSearch(b);
         const wsBefore=nativeProof(b).wsAuthorized;
-        const lpBefore=nativeProof(b).lpResponses;
+        const lpBefore=nativeProof(b).lpResponses,lpStartedBefore=nativeProof(b).lpStarted;
         nativeProof(b).lpDialogs.clear();
         await stopCohost();
         for(const page of [a,b])await page.waitForFunction(()=>window.wspace?.messenger?.socketAuthorized===false
@@ -674,11 +698,20 @@ try{
         await a.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-cohost-lp'),{dialog,marker});
         assert.ok((await b.evaluate(dialog=>window.__e2eeSmoke.conversation.receive(dialog,0),dialog))
             .messages.some(message=>message.text===marker+'-cohost-lp'));
+        console.log('С10: штатный защищённый обмен при недоступном собственном WS завершён.');
         // Штатное повторное открытие того же браузерного профиля при
         // недоступном WS даёт собственный первоначальный Long Poll-снимок.
         await closeMachine(b);
         assert.deepEqual(await reopen(b,process.env.E2E_TARGET_USER,bid),bid);
-        await waitNative(()=>nativeProof(b).lpResponses>lpBefore&&nativeProof(b).lpDialogs.has(dialog),'завершённого Long Poll-снимка защищённого диалога');
+        try{
+            await waitNative(()=>nativeProof(b).lpStarted>lpStartedBefore&&nativeProof(b).lpResponses>lpBefore&&nativeProof(b).lpDialogs.has(dialog),'завершённого Long Poll-снимка защищённого диалога');
+        }catch(error){
+            console.log('С10 NATIVE LP '+JSON.stringify({started:nativeProof(b).lpStarted-lpStartedBefore,
+                completed:nativeProof(b).lpResponses-lpBefore,protectedSnapshot:nativeProof(b).lpDialogs.has(dialog)}));
+            throw error;
+        }
+        console.log('С10 NATIVE LP '+JSON.stringify({started:nativeProof(b).lpStarted-lpStartedBefore,
+            completed:nativeProof(b).lpResponses-lpBefore,protectedSnapshot:true}));
         await openNativeProtected(b,dialog);
         const offlineHistory=await b.evaluate(async dialog=>(await window.__e2eeSmoke.conversation.receive(dialog,0)).messages.map(message=>message.text),dialog);
         assert.equal(offlineHistory.filter(text=>text===marker+'-cohost-lp').length,1);
