@@ -163,7 +163,7 @@ async function login(username,{messenger=true}={}){
     return page;
 }
 async function initialize(page,id,first=true,oldSdk=false){
-    return page.evaluate(async({id,first,base,oldSdk})=>{
+    return page.evaluate(async({id,first,base,oldSdk,marker})=>{
         const path=new URL(base).pathname+'/messenger/e2ee/';
         const client=name=>import(path+'client/'+name+'.mjs');
         const sdk=await import(path+(oldSdk?'sdk/index.mjs':'sdk/19.3.1/index.mjs'));
@@ -178,16 +178,32 @@ async function initialize(page,id,first=true,oldSdk=false){
         const {machine}=await bootstrap.openClientMachine(sdk,uid,id,passphrase);
         const db=await trustApi.openTrustDatabase(uid);
         const trust=trustApi.createLocalDeviceTrust(db);
-        const transport=http.createMessengerE2eeTransport({messengerPath:new URL(base).pathname+'/messenger',getCsrfToken:()=>window.wspace.security.getCSRFToken()});
+        const staleResponses=[];
+        // Старый транспорт на точном ec15ed7 отвергает !ok до чтения тела.
+        // В испытании двух прежних participants после обновления требуется
+        // фактическое содержимое HTTP426, а не только заголовки. Используем
+        // штатный fetchRequest, не подменяем URL/options/HTTP status/Response.
+        // Успешные ответы и все остальные запросы остаются неизменными.
+        const fetchRequest=async(url,options)=>{
+            const response=await globalThis.fetch(url,options);
+            if(oldSdk&&options?.method==='GET'&&new URL(url,location.origin).pathname.endsWith('/messenger/e2ee/participants')&&response.status===426){
+                const body=await response.arrayBuffer();
+                const text=new TextDecoder().decode(body);
+                staleResponses.push({status:response.status,bytes:body.byteLength,dataStatus:JSON.parse(text).status,
+                    cache:response.headers.get('cache-control'),markerPresent:text.includes(marker)});
+            }
+            return response;
+        };
+        const transport=http.createMessengerE2eeTransport({messengerPath:new URL(base).pathname+'/messenger',getCsrfToken:()=>window.wspace.security.getCSRFToken(),fetchRequest});
         const keys=machine.identityKeys;
         const signing=keys.ed25519.toBase64(),agreement=keys.curve25519.toBase64();
         const code=await pairing.deviceComparisonCode({userUid:uid,deviceId:id,signingKey:signing,agreementKey:agreement});
         if(first)await bootstrap.publishInitialKeys(machine,uid,id,(route,body)=>route==='/e2ee/devices'?transport.registerDevice(body.device_id,body.identity):transport.publishPrekeys(body.device_id,body.keys));
         await trust.pin(uid,id,signing,()=>true);
         const conversation=createE2eeConversation({sdk,machine,transport,trust,userUid:uid,deviceId:id});
-        window.__e2eeSmoke={uid,id,sdk,machine,db,trust,transport,conversation,pairing,archiveApi,passphrase};
+        window.__e2eeSmoke={uid,id,sdk,machine,db,trust,transport,conversation,pairing,archiveApi,passphrase,staleResponses};
         return {uid,id,signing,agreement,code};
-    },{id,first,base,oldSdk});
+    },{id,first,base,oldSdk,marker});
 }
 async function confirm(page,peer){
     await page.evaluate(async peer=>{
@@ -319,8 +335,25 @@ try{
         await a.context().setOffline(false);await b.context().setOffline(false);
         transitionByPage.set(a,'active');transitionByPage.set(b,'active');
         // Старый импортированный транспорт больше не может выполнять штатные операции.
-        assert.equal(await a.evaluate(async dialog=>window.__e2eeSmoke.transport.participants(dialog).then(()=>false,()=>true),dialog),true);
-        assert.equal(await a.evaluate(async({dialog,marker})=>window.__e2eeSmoke.conversation.send(dialog,marker+'-stale').then(()=>false,()=>true),{dialog,marker}),true);
+        const staleProof=await a.evaluate(async({dialog,marker})=>{
+            const state=window.__e2eeSmoke;
+            const expectOldRejection=async operation=>{
+                try{await operation();return false;}
+                catch(error){return error.message==='Зашифрованный транспорт отклонён сервером: HTTP 426';}
+            };
+            const rejected=[];
+            rejected.push(await expectOldRejection(()=>state.transport.participants(dialog)));
+            rejected.push(await expectOldRejection(()=>state.conversation.send(dialog,marker+'-stale')));
+            return {rejected,responses:state.staleResponses};
+        },{dialog,marker});
+        assert.deepEqual(staleProof.rejected,[true,true],'Прежние операции должны отклоняться старым transport после реального HTTP426');
+        assert.equal(staleProof.responses.length,2);
+        for(const response of staleProof.responses){
+            assert.equal(response.status,426);assert.ok(response.bytes>0);
+            assert.equal(response.dataStatus,'error');assert.match(response.cache,/no-store/);
+            assert.equal(response.markerPresent,false);
+        }
+        console.log('С10 old participants rejection '+JSON.stringify(staleProof));
     }
     // Старый клиент штатно пытается обратиться без маркера; все шесть
     // значимых операций проверяются отдельно, без искусственной конкуренции.
