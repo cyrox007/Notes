@@ -547,6 +547,7 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         function cancelPlacement() {
             placing = null;
             surface.removeAttribute('data-placing');
+            find('object-place').textContent = fields.kind.value === 'stroke' ? 'Рисовать на холсте' : 'Поставить на холсте';
             find('object-hint').textContent = '';
         }
 
@@ -1023,7 +1024,9 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         scope.listen(find('object-place'),'click',() => {
             if (!editable || busy || canvasPending) return;
             if (canvasDraft) { flushDraft(); return; }
+            if (placing) { cancelPlacement(); return; }
             placing = {};
+            find('object-place').textContent = 'Отменить размещение';
             tools.open = false;
             surface.toggleAttribute('data-placing',true);
             hint(fields.kind.value === 'stroke' ? 'Проведите по холсту, чтобы нарисовать штрих.' :
@@ -1258,7 +1261,19 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
         };
         view.presence = () => ({cursor:presentation ? null : cursor,selection:presentation ? [] : [...selection].slice(0,20)});
         view.selection = () => [...selection];
-        view.safeToRefresh = () => !presentation && !gesture && !placing && !pointers.size
+        // Незавершённое размещение и введённые данные нового объекта ещё не являются canvasPending.
+        // Не теряем их при выходе или фоновой замене проекции.
+        view.hasUnfinishedPlacement = () => Boolean(placing || gesture?.points || gesture?.changes);
+        view.hasNewObjectDraft = () => {
+            if (!editable || activeObject || form.hidden) return false;
+            const kind = fields.kind.value;
+            if (regionType(kind)) return Boolean(fields.region_name.value);
+            if (fileType(kind)) return Boolean(fields.file_reference.value);
+            if (kind === 'resource') return Boolean(fields.resource_choice.value);
+            if (kind === 'connector') return Boolean(fields.from.value || fields.to.value || fields.connector_caption.value);
+            return kind !== 'stroke' && !spanType(kind) && Boolean(fields.label.value);
+        };
+        view.safeToRefresh = () => !presentation && !gesture && !placing && !pointers.size && !view.hasNewObjectDraft()
             && !form.contains(document.activeElement) && !edit.contains(document.activeElement);
         view.exportSvg = async (objects,frameUid = '') => {
             const frame = frameUid && objects.find(o=>o.uid===frameUid && o.type==='frame');
@@ -1907,6 +1922,15 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     function canLeaveCanvas() {
         if (canvasPending) { setCanvasStatus('Сначала подтвердите сохранение изменений','unsaved'); return false; }
         if (canvasDraft) { canvasDraft.flush(); return false; }
+        if (viewBoard.hasUnfinishedPlacement()) {
+            feedback.textContent = 'Завершите размещение или отмените его в инструментах (Escape на холсте).';
+            return false;
+        }
+        if (viewBoard.hasNewObjectDraft()) {
+            tools.open = true;
+            feedback.textContent = 'Добавьте объект или очистите его введённые данные перед выходом.';
+            return false;
+        }
         return true;
     }
 
@@ -1915,7 +1939,8 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     scope.listen(find('save-retry'),'click',retryCanvas);
     scope.listen(window,'online',retryCanvas);
     scope.listen(window,'beforeunload',event=>{
-        if (!canvasPending && !canvasDraft && !conflict && !hasDiscussionDraft()) return;
+        if (!canvasPending && !canvasDraft && !conflict && !hasDiscussionDraft()
+            && !viewBoard.hasUnfinishedPlacement() && !viewBoard.hasNewObjectDraft()) return;
         event.preventDefault();
         event.returnValue = '';
     });

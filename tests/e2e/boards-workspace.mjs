@@ -6,7 +6,9 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const { chromium } = createRequire(import.meta.url)('playwright');
+const { chromium, firefox } = createRequire(import.meta.url)('playwright');
+const engine = process.env.E2E_BOARDS_BROWSER || 'chromium';
+assert.ok(['chromium','firefox'].includes(engine));
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const template = execFileSync(process.env.E2E_PHP || 'php', [join(root,'tests/e2e/fixtures/boards-workspace.php')]);
 const css = [
@@ -36,15 +38,15 @@ const objects = [{uid:'b'.repeat(32),type:'sticky',x:110,y:95,width:170,height:9
 const paletteFixture = {uid:boardId,title:'Тестовая доска',state:'active',version:1,access_role:'owner',objects,members:[],invitations:[]};
 let browser;
 try {
-    browser = await chromium.launch({executablePath:process.env.E2E_CHROMIUM_PATH});
-    for (const [width, height] of [[320,600],[390,844],[1440,900]]) {
+    browser = await (engine === 'firefox' ? firefox : chromium).launch(engine === 'firefox' ? {} : {executablePath:process.env.E2E_CHROMIUM_PATH});
+    for (const [width, height] of [[320,600],[390,844],[844,390],[768,1024],[1366,768],[1440,900]]) {
         const page = await browser.newPage({viewport:{width,height},reducedMotion:width===390?'reduce':'no-preference'});
         page.setDefaultTimeout(8000);
         const errors = [];
         page.on('pageerror',error=>errors.push(error.message));
         const board = structuredClone(paletteFixture);
         let release, releaseSave, rejectOpen = false, writes = 0;
-        const saveGate = new Promise(resolve=>{ releaseSave = resolve; });
+        let saveGate = new Promise(resolve=>{ releaseSave = resolve; });
         let gate = new Promise(resolve=>{ release = resolve; });
         await page.route('**/api/**',async route=>{
             const name = new URL(route.request().url()).pathname.split('/').at(-1);
@@ -106,38 +108,80 @@ try {
         assert.ok(box.height >= height-100,'Холст должен занимать доступную высоту');
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
         assert.equal(await page.evaluate(()=>document.documentElement.scrollHeight <= innerHeight+1),true);
+        const world=page.locator('[data-board-world]');
+        const initialCamera=await world.getAttribute('transform');
         const toggles=['tools','settings'].map(name=>page.locator('[data-board-'+name+'] > summary'));
         for (const toggle of toggles) {
             await toggle.press('Enter');
             assert.deepEqual(await surface.boundingBox(),box,'Панель не должна сдвигать холст');
+            assert.equal(await world.getAttribute('transform'),initialCamera,'Панель не перемещает камеру');
             await toggle.press('Enter');
         }
         await toggles[0].press('Enter');
-        await page.locator('[data-board-object-form] textarea[name="label"]').fill('Новый стикер');
+        const form=page.locator('[data-board-object-form]');
+        await form.locator('[name="kind"]').selectOption('line');
+        await page.locator('[data-board-object-place]').click();
+        await surface.click({position:{x:Math.floor(box.width/2),y:Math.floor(box.height/2)}});
+        await page.getByText('Укажите конец линии.',{exact:true}).waitFor({state:'attached'});
+        await page.locator('[data-board-back]').press('Enter');
+        assert.equal(await surface.isVisible(),true,'Незавершённая линия не должна теряться при возврате');
+        assert.equal(writes,0,'Незавершённая линия не отправляется');
+        if (width === 390) {
+            await toggles[0].press('Enter');
+            await page.getByRole('button',{name:'Отменить размещение',exact:true}).click();
+        } else {
+            await surface.press('Escape');
+            await toggles[0].press('Enter');
+        }
+        assert.equal(await surface.getAttribute('data-placing'),null);
+        await form.locator('[name="kind"]').selectOption('stroke');
+        await page.locator('[data-board-object-place]').click();
+        await page.mouse.move(box.x+box.width/2-20,box.y+box.height/2);
+        await page.mouse.down();
+        try {
+            await page.mouse.move(box.x+box.width/2+20,box.y+box.height/2+16,{steps:5});
+            await page.locator('[data-board-back]').press('Enter');
+            assert.equal(await surface.isVisible(),true,'Незавершённый штрих не должен теряться при возврате');
+            assert.equal(writes,0,'Штрих до отпускания указателя не отправляется');
+        } finally { await page.mouse.up(); }
+        await page.locator('[data-board-save-state][data-state="saving"]').waitFor();
+        releaseSave();
+        await page.locator('[data-board-save-state][data-state="saved"]').waitFor();
+        assert.equal(writes,1);
+        assert.equal(board.objects.at(-1).type,'stroke');
+        saveGate = new Promise(resolve=>{ releaseSave = resolve; });
+        await toggles[0].press('Enter');
+        await form.locator('[name="existing"]').selectOption('');
+        await form.locator('[name="kind"]').selectOption('sticky');
+        await form.locator('textarea[name="label"]').fill('Новый стикер');
+        await page.locator('[data-board-back]').press('Enter');
+        assert.equal(await surface.isVisible(),true,'Введённый новый объект не должен исчезать при возврате');
+        assert.equal(await form.locator('textarea[name="label"]').inputValue(),'Новый стикер');
+        assert.equal(writes,1);
         await page.locator('[data-board-object-save]').click();
         await page.locator('[data-board-save-state][data-state="saving"]').waitFor();
         assert.equal(await pending.isVisible(),width!==390);
+        await page.locator('[data-board-object-save]').evaluate(button=>button.click());
         releaseSave();
         await page.getByText('Новый стикер',{exact:true}).waitFor();
         await page.locator('[data-board-save-state][data-state="saved"]').waitFor();
         assert.equal(await pending.isVisible(),false);
-        assert.equal(writes,1);
+        assert.equal(writes,2);
         await toggles[0].press('Enter');
         await page.locator('[data-board-zoom-in]').click();
         await page.waitForFunction(()=>document.querySelector('[data-board-zoom-level]').value==='125%');
         await surface.focus();
-        const world=page.locator('[data-board-world]');
         const before=await world.getAttribute('transform');
         await surface.press('ArrowRight');
         await page.waitForFunction(previous=>document.querySelector('[data-board-world]').getAttribute('transform')!==previous,before);
-        if (process.env.E2E_SCREENSHOTS) await page.screenshot({path:join(process.env.E2E_SCREENSHOTS,'boards-'+width+'.png')});
+        if (process.env.E2E_SCREENSHOTS) await page.screenshot({path:join(process.env.E2E_SCREENSHOTS,'boards-'+engine+'-'+width+'x'+height+'.png')});
         await page.locator('[data-board-back]').press('Enter');
         await list.waitFor();
         assert.equal(await item.evaluate(node=>document.activeElement===node),true);
         assert.equal(await page.locator('.main-footer').isVisible(),true);
         assert.deepEqual(errors,[]);
         await page.close();
-        console.log('Доски: AJAX/полноэкранный холст/наложения/сохранение/клавиатура — '+width+'×'+height);
+        console.log('Доски: AJAX/полноэкранный холст/наложения/защита черновика/сохранение/клавиатура — '+engine+' '+width+'×'+height);
     }
 } finally {
     await browser?.close();

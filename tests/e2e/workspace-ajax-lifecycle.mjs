@@ -4,12 +4,14 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-const { chromium } = createRequire(import.meta.url)('playwright');
+const { chromium, firefox } = createRequire(import.meta.url)('playwright');
+const boardEngine = process.env.E2E_BOARDS_BROWSER || 'chromium';
+assert.ok(['chromium','firefox'].includes(boardEngine));
 const base = (process.env.E2E_ORIGIN || 'http://127.0.0.1:18093') + (process.env.E2E_BASE_PATH || '/workspace');
 const channel = process.env.E2E_BROWSER_CHANNEL;
 const executablePath = process.env.E2E_CHROMIUM_PATH;
 if (channel && executablePath) throw new Error('Укажите либо канал, либо исполняемый файл браузера');
-const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
+const browser = await (boardEngine === 'firefox' ? firefox : chromium).launch({ headless: true, ...(boardEngine === 'chromium' && channel ? { channel } : {}), ...(boardEngine === 'chromium' && executablePath ? { executablePath } : {}) });
 const stamp = Date.now();
 try {
     // Явный контекст нужен для проверки общего IndexedDB в нескольких вкладках.
@@ -818,6 +820,7 @@ try {
         await ready();
         await boards.locator('[data-board-list-retry]').click();
         await list('empty').waitFor();
+        assert.equal(await inbox('error').isVisible(),true,'Успешная загрузка списка не скрывает независимую ошибку приглашений');
         await ready();
         await boards.locator('[data-board-inbox-retry]').click();
         await inbox('empty').waitFor();
@@ -829,22 +832,38 @@ try {
         assert.equal(await boards.locator('[data-board-detail]').evaluate(el=>getComputedStyle(el).animationName),'none');
         assert.equal(await boards.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true,'Страница досок шире мобильного контейнера');
         assert.equal(await boards.locator('[data-board-library]').isVisible(),false);
-        for (const width of [360,1280]) {
-            await page.setViewportSize({width,height:800});
+        for (const [width,height] of [[320,600],[390,844],[844,390],[768,1024],[1366,768],[1440,900]]) {
+            await page.setViewportSize({width,height});
             const main = page.locator('#main-content');
             const surface = boards.locator('[data-board-surface-home] [data-board-surface]');
             const surfaceBox = await surface.boundingBox();
             const mainBox = await main.boundingBox();
             for (const key of ['x','y','width','height']) assert.ok(Math.abs(surfaceBox[key]-mainBox[key]) <= 2,key);
-            assert.ok(surfaceBox.height >= 650);
+            assert.ok(surfaceBox.height >= height-150);
+            assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth+1),true);
+            const camera=await boards.locator('[data-board-world]').getAttribute('transform');
             await boardPanel(boards,'tools');
             assert.deepEqual(await surface.boundingBox(),surfaceBox,'Инструменты не двигают холст');
+            assert.equal(await boards.locator('[data-board-world]').getAttribute('transform'),camera);
             await boards.locator('[data-board-tools] > summary').click();
             await boardPanel(boards,'settings');
             assert.deepEqual(await surface.boundingBox(),surfaceBox,'Управление не двигает холст');
+            assert.equal(await boards.locator('[data-board-world]').getAttribute('transform'),camera);
+            console.log('Доски, реальный PHP/MySQL: '+boardEngine+' '+width+'×'+height);
             await boards.locator('[data-board-settings] > summary').click();
         }
         await page.setViewportSize({width:360,height:800});
+        await boardPanel(boards,'tools');
+        const newLabel=boards.locator('[data-board-object-form] textarea[name="label"]');
+        await newLabel.fill('Черновик нового объекта '+stamp);
+        const leaveAttempt=page.evaluate(href=>window.wspace.navigation.visit(href),base+'/');
+        await page.getByText('Несохранённые изменения',{exact:true}).waitFor();
+        await page.getByRole('button',{name:'Отмена',exact:true}).click();
+        await leaveAttempt;
+        assert.equal(await newLabel.inputValue(),'Черновик нового объекта '+stamp,'Отмена AJAX-перехода сохраняет черновик');
+        assert.equal(await boards.locator('[data-board-detail]').isVisible(),true);
+        await newLabel.fill('');
+        await boards.locator('[data-board-tools] > summary').click();
         await page.evaluate(href=>window.wspace.navigation.visit(href),base+'/');
         const recent = page.locator('[data-home-recent-board]');
         await recent.waitFor();
@@ -853,6 +872,21 @@ try {
         assert.match(href.searchParams.get('board'),/^[a-f0-9]{32}$/);
         await recent.click();
         await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
+        // Проверяем штатный page-runtime при последовательных переходах между модулями.
+        const goBoardModule = key => action(() => page.evaluate(key=> {
+            const link=document.querySelector('.sidebar__menu [data-nav-key="'+key+'"]');
+            return wspace.navigation.visit(link.href);
+        },key));
+        for (const key of ['notes','calendar','files','messenger']) {
+            await goBoardModule(key);
+            assert.equal(await page.locator('[data-visual-boards]').count(),0);
+            assert.equal(await page.locator('[data-visual-boards][data-workspace-viewport]').count(),0,'Атрибут холста досок не должен переживать переход');
+            await goBoardModule('boards');
+            await ready();
+            await boards.locator('[data-board-list]').getByRole('button',{name:title,exact:true}).click();
+            await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
+            assert.equal(await page.locator('[data-board-surface-home] [data-board-surface]').count(),1);
+        }
         await boardLibrary(boards);
         assert.equal(await page.evaluate(() => new URL(location.href).searchParams.has('board')),false);
         await ready();
@@ -950,7 +984,7 @@ try {
         assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards autosave, undo/redo and lost acknowledgement AJAX OK; Chromium '+browser.version());
+        console.log('Visual Boards autosave, undo/redo and lost acknowledgement AJAX OK; ' + boardEngine + ' '+browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_DIAGRAMS === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -1021,7 +1055,7 @@ try {
         assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards diagram library and mind map AJAX OK; Chromium '+browser.version());
+        console.log('Visual Boards diagram library and mind map AJAX OK; ' + boardEngine + ' '+browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_OBJECTS === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -1232,7 +1266,7 @@ try {
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Объекты перезагрузили документ');
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards objects AJAX OK; Chromium ' + browser.version());
+        console.log('Visual Boards objects AJAX OK; ' + boardEngine + ' ' + browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_METADATA === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -1292,6 +1326,7 @@ try {
         const touchArea = await surface.boundingBox();
         const tx = Math.floor(touchArea.x + touchArea.width / 2);
         const ty = Math.floor(touchArea.y + touchArea.height / 2);
+        if (boardEngine === 'chromium') {
         const cdp = await page.context().newCDPSession(page);
         await cdp.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:2});
         const point = (x,id) => ({x,y:ty,id});
@@ -1301,6 +1336,7 @@ try {
         await page.waitForFunction(() => parseInt(document.querySelector('[data-board-zoom-level]').value,10) > 100);
         await cdp.send('Emulation.setTouchEmulationEnabled',{enabled:false});
         await cdp.detach();
+        } else console.log('Pinch: CDP-профиль Chromium; Firefox проверяет остальные действия с камерой.');
         await surface.press('Home');
         await page.waitForFunction(() => document.querySelector('[data-board-zoom-level]').value === '100%');
         await viewport.locator('[data-board-world]').evaluate(world => {
@@ -1357,7 +1393,7 @@ try {
         assert.equal(writes,7,'Одно действие должно отправлять ровно одну команду');
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker),marker,'Управление досками перезагрузило документ');
         assert.deepEqual(errors,[]);
-        console.log('Visual Boards metadata AJAX OK; Chromium ' + browser.version());
+        console.log('Visual Boards metadata AJAX OK; ' + boardEngine + ' ' + browser.version());
     } else if (process.env.E2E_VISUAL_BOARDS_ACCESS === '1' || process.env.E2E_VISUAL_BOARDS_FILES === '1' || process.env.E2E_VISUAL_BOARDS_COLLAB === '1' || process.env.E2E_VISUAL_BOARDS_DISCUSSIONS === '1' || process.env.E2E_VISUAL_BOARDS_HISTORY === '1' || process.env.E2E_VISUAL_BOARDS_ROLES === '1' || process.env.E2E_VISUAL_BOARDS_EXPORT === '1' || process.env.E2E_VISUAL_BOARDS_RESOURCES === '1') {
         await visit('boards');
         await page.setViewportSize({width:390,height:844});
@@ -1688,7 +1724,7 @@ try {
             assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards export: real PNG/SVG/PDF downloads, frame, validated backup/import and revoke; Chromium '+browser.version());
+            console.log('Visual Boards export: real PNG/SVG/PDF downloads, frame, validated backup/import and revoke; ' + boardEngine + ' '+browser.version());
         } else if (testRoles) {
             await boardPanel(guestBoards,'settings');
             const panel = guestBoards.locator('[data-board-discussions]');
@@ -1784,7 +1820,7 @@ try {
             assert.equal(await page.evaluate(()=>window.ajaxDocumentMarker),marker);
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards roles: management vs viewer, commenter, editor with revoke/reinvite; Chromium '+browser.version());
+            console.log('Visual Boards roles: management vs viewer, commenter, editor with revoke/reinvite; ' + boardEngine + ' '+browser.version());
         } else if (testHistory) {
             await boardPanel(boards,'settings');
             const ownerPanel = boards.locator('[data-board-versions]');
@@ -1904,7 +1940,7 @@ try {
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards history: owner/editor, attributed metadata, checkpoint and private copy without overwriting; Chromium '+browser.version());
+            console.log('Visual Boards history: owner/editor, attributed metadata, checkpoint and private copy without overwriting; ' + boardEngine + ' '+browser.version());
         } else if (testDiscussions) {
             await boardPanel(guestBoards,'settings');
             const opened = guestBoards.locator('[data-board-discussions]');
@@ -2008,7 +2044,7 @@ try {
             assert.equal(await guest.evaluate(()=>window.ajaxDocumentMarker),guestMarker);
             assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
             assert.deepEqual(errors,[]);
-            console.log('Visual Boards discussions: two sessions, area, literal text, in-app link, replies, resolve/reopen and revoke; Chromium '+browser.version());
+            console.log('Visual Boards discussions: two sessions, area, literal text, in-app link, replies, resolve/reopen and revoke; ' + boardEngine + ' '+browser.version());
         } else {
         assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
         assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
@@ -2033,8 +2069,8 @@ try {
         assert.equal(await guest.evaluate(() => window.ajaxDocumentMarker),guestMarker);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
         assert.deepEqual(errors,[]);
-        console.log((testCollab ? 'Visual Boards collaboration: two sessions, presence, cursor, selection, stale command and revocation; Chromium '
-            : 'Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; Chromium ') + browser.version());
+        console.log((testCollab ? 'Visual Boards collaboration: two sessions, presence, cursor, selection, stale command and revocation; ' + boardEngine + ' '
+            : 'Visual Boards access: two sessions, CSRF, invitation, editor and immediate revocation; ' + boardEngine + ' ') + browser.version());
         }
     } else if (process.env.E2E_WORKSPACE_VISUAL_BOARDS === '1') {
         await visit('boards');
