@@ -9,6 +9,7 @@ use App\Controllers\MessengerRealtimeController;
 use App\Controllers\MessengerE2eeRelayController;
 use App\Controllers\MessengerE2eeMediaController;
 use App\Controllers\MessengerE2eeAssetsController;
+use App\Services\MessengerE2eeSdkPolicy;
 use App\Controllers\MessengerGroupController;
 use App\Controllers\MessengerVoiceController;
 use App\Controllers\MessengerCallController;
@@ -83,8 +84,8 @@ final class MessengerRuntimeProvider implements ModuleRuntimeProvider
             ->add('POST', '/e2ee/groups', [MessengerE2eeRelayController::class, 'createGroup'], [LoginRequared::class, RequireMessengerUse::class, CSRFMiddleware::class], 'messenger_e2ee_create_group')
             ->add('GET', '/e2ee/participants', [MessengerE2eeRelayController::class, 'participants'], [LoginRequared::class, RequireMessengerUse::class], 'messenger_e2ee_participants')
             ->add('GET', '/e2ee/client/{str:filename}.mjs', [MessengerE2eeAssetsController::class, 'client'], [LoginRequared::class, RequireMessengerUse::class], 'messenger_e2ee_client_asset')
-            ->add('GET', '/e2ee/sdk/index.mjs', [MessengerE2eeAssetsController::class, 'sdk'], [LoginRequared::class, RequireMessengerUse::class], 'messenger_e2ee_sdk_asset')
-            ->add('GET', '/e2ee/sdk/pkg/matrix_sdk_crypto_wasm_bg.{str:extension}', [MessengerE2eeAssetsController::class, 'sdkPackage'], [LoginRequared::class, RequireMessengerUse::class], 'messenger_e2ee_sdk_package_asset')
+            ->add('GET', '/e2ee/sdk/' . MessengerE2eeSdkPolicy::VERSION . '/index.mjs', [MessengerE2eeAssetsController::class, 'sdk'], [LoginRequared::class, RequireMessengerUse::class], 'messenger_e2ee_sdk_asset')
+            ->add('GET', '/e2ee/sdk/' . MessengerE2eeSdkPolicy::VERSION . '/pkg/matrix_sdk_crypto_wasm_bg.{str:extension}', [MessengerE2eeAssetsController::class, 'sdkPackage'], [LoginRequared::class, RequireMessengerUse::class], 'messenger_e2ee_sdk_package_asset')
             ->add('GET', '/e2ee/devices', [MessengerE2eeRelayController::class, 'devices'], [LoginRequared::class, RequireMessengerUse::class], 'messenger_e2ee_devices')
             ->add('POST', '/e2ee/devices', [MessengerE2eeRelayController::class, 'register'], [LoginRequared::class, RequireMessengerUse::class, CSRFMiddleware::class], 'messenger_e2ee_register')
             ->add('POST', '/e2ee/prekeys', [MessengerE2eeRelayController::class, 'prekeys'], [LoginRequared::class, RequireMessengerUse::class, CSRFMiddleware::class], 'messenger_e2ee_prekeys')

@@ -198,6 +198,7 @@ try {
   // destructive boundary — тот же класс ситуации, что при обрыве клиента.
   await context.close();
 
+  const journalPath = `${stateRoot}/transactions/${transactionId}.json`;
   let recoveryResponse = await fetch(`${baseUrl}/`, {
     redirect: 'follow',
     signal: AbortSignal.timeout(120000),
@@ -217,7 +218,6 @@ try {
 
     // Проверяем не формулировку промежуточного ответа, а сам инвариант:
     // живой lease не должен запускать rollback и менять состояние транзакции.
-    const journalPath = `${stateRoot}/transactions/${transactionId}.json`;
     const journal = JSON.parse(await readFile(journalPath, 'utf8'));
     const expectedState = interruptPhase === 'migrations'
       ? 'code_switched'
@@ -262,11 +262,31 @@ try {
       );
     }
 
-    recoveryResponse = await fetch(`${baseUrl}/`, {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(120000),
-    });
-    recoveryBody = await recoveryResponse.text();
+    // У другого HTTP-запроса уже может быть захвачен барьер восстановления.
+    // 503 с документированной страницей в этом окне не означает, что rollback
+    // не начался: в реальном CI зафиксировано состояние code_restored.
+    // Используем прежний общий бюджет 120 s, не продлевая его при повторе.
+    const deadline = performance.now() + 120000;
+    const observed = new Set();
+    do {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw new Error('Восстановление не завершилось за 120 s');
+      recoveryResponse = await fetch(`${baseUrl}/`, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(remaining),
+      });
+      recoveryBody = await recoveryResponse.text();
+      if (recoveryResponse.status !== 503
+        || !recoveryBody.includes('Завершается безопасное восстановление')
+        || !recoveryBody.includes('Ручные команды не требуются.')) break;
+      const progress = JSON.parse(await readFile(journalPath, 'utf8'));
+      const stage = String(progress.state || '');
+      if (!observed.has(stage)) {
+        console.log('Промежуточный 503 восстановления после истечения lease: ' + stage);
+        observed.add(stage);
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, deadline - performance.now()))));
+    } while (true);
   }
 
   if (recoveryResponse.status !== 200) {
@@ -281,6 +301,11 @@ try {
       'После автоматического recovery не показан штатный экран входа: '
       + recoveryBody.slice(0, 1200)
     );
+  }
+
+  const finalJournal = JSON.parse(await readFile(journalPath, 'utf8'));
+  if (finalJournal.state !== 'rollback_verified') {
+    throw new Error('Восстановление не достигло rollback_verified: ' + String(finalJournal.state || ''));
   }
 
   console.log(`INTERRUPTED_TRANSACTION=${transactionId}`);

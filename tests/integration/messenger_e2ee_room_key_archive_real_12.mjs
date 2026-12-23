@@ -130,6 +130,12 @@ test('настоящий Matrix: новая независимая OlmMachine в
             sdk,newDevice,dialog,async()=>({events:rows}),0,verifier(newDevice)
         ),'Без архива история на новом устройстве не должна открываться');
 
+        const unavailable=await decryptRoomTimeline(
+            sdk,newDevice,dialog,async()=>({events:rows}),0,verifier(newDevice),
+            async()=>false,true
+        );
+        assert.deepEqual(unavailable.messages,[{id:1,type:'unavailable',verified:false,restored:false}]);
+        assert.equal(unavailable.next_cursor,1);
         const {archive,keyCount}=await createEncryptedRoomKeyArchive({
             sdk,machine:originalDevice,userUid:owner,passphrase
         });
@@ -156,7 +162,7 @@ test('настоящий Matrix: новая независимая OlmMachine в
             async()=>false
         ),/локальным архивом/);
         const newHistory=await decryptRoomTimeline(
-            sdk,newDevice,dialog,async()=>({events:rows}),0,verifier(newDevice),isRestored
+            sdk,newDevice,dialog,async()=>({events:rows}),0,verifier(newDevice),isRestored,true
         );
         assert.deepEqual(newHistory.messages.map(m=>m.text),[plaintext]);
         assert.equal(newHistory.messages[0].verified,false);

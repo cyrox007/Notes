@@ -103,7 +103,7 @@ export async function receiveDevicePackages(sdk, machine, deviceId, fetchInbox, 
  * Для показа текста требуется подтверждённая идентичность отправителя.
  * Отказ одного события не превращается в пустое сообщение.
  */
-export async function decryptRoomTimeline(sdk, machine, dialogUid, fetchEvents, after = 0, verifySender, verifyRestoredSender) {
+export async function decryptRoomTimeline(sdk, machine, dialogUid, fetchEvents, after = 0, verifySender, verifyRestoredSender, allowMissingRoomKeys = false) {
     if (!sdk?.RoomId || !sdk?.DecryptionSettings
         || sdk?.TrustRequirement?.Untrusted === undefined || !machine?.decryptRoomEvent
         || typeof verifySender !== 'function') {
@@ -121,7 +121,19 @@ export async function decryptRoomTimeline(sdk, machine, dialogUid, fetchEvents, 
     const settings = new sdk.DecryptionSettings(sdk.TrustRequirement.Untrusted);
     const messages = [];
     for (let index = 0; index < converted.length; index++) {
-        const result = await machine.decryptRoomEvent(JSON.stringify(converted[index]), room, settings);
+        let result;
+        try {
+            result = await machine.decryptRoomEvent(JSON.stringify(converted[index]), room, settings);
+        } catch (error) {
+            // Отсутствие старого ключа не подтверждает отправителя и не должно
+            // скрывать следующие события, полученные уже новым устройством.
+            if (!allowMissingRoomKeys || typeof sdk.MegolmDecryptionError !== 'function'
+                || !(error instanceof sdk.MegolmDecryptionError)
+                || sdk.DecryptionErrorCode?.MissingRoomKey === undefined
+                || error.code !== sdk.DecryptionErrorCode.MissingRoomKey) throw error;
+            messages.push({id:rows[index].id,type:'unavailable',verified:false,restored:false});
+            continue;
+        }
         const senderDeviceId = result?.senderDevice?.toString?.();
         const sender = result?.sender?.toString?.();
         let restored = false;

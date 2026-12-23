@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Services\MessengerE2eeRelayService;
+use App\Services\MessengerE2eeSdkPolicy;
 use Core\Controller;
 use Core\Request;
 use DomainException;
@@ -195,6 +196,10 @@ final class MessengerE2eeRelayController extends Controller
             return;
         }
         header('Cache-Control: no-store');
+        if (!MessengerE2eeSdkPolicy::acceptsClient($request)) {
+            $this->fail(MessengerE2eeSdkPolicy::RELOAD_MESSAGE, 426);
+            return;
+        }
         try {
             $this->responseJson(['status' => 'ok'] + $action(new MessengerE2eeRelayService(), $userId));
         } catch (InvalidArgumentException | JsonException $e) {

@@ -295,11 +295,12 @@ if ($composition === $expected) {
 
 if ($messengerActive) {
     $assets = array_column($routes, null, 'name');
+    $sdk = 'sdk/' . \App\Services\MessengerE2eeSdkPolicy::VERSION . '/';
     foreach ([
         'client/matrix-device-bootstrap.mjs' => 'messenger_e2ee_client_asset',
-        'sdk/index.mjs' => 'messenger_e2ee_sdk_asset',
-        'sdk/pkg/matrix_sdk_crypto_wasm_bg.js' => 'messenger_e2ee_sdk_package_asset',
-        'sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm' => 'messenger_e2ee_sdk_package_asset',
+        $sdk . 'index.mjs' => 'messenger_e2ee_sdk_asset',
+        $sdk . 'pkg/matrix_sdk_crypto_wasm_bg.js' => 'messenger_e2ee_sdk_package_asset',
+        $sdk . 'pkg/matrix_sdk_crypto_wasm_bg.wasm' => 'messenger_e2ee_sdk_package_asset',
     ] as $asset => $name) {
         $route = $assets[$name] ?? null;
         runtimeCompositionAssert($route !== null && $route['method'] === 'GET'
@@ -308,6 +309,15 @@ if ($messengerActive) {
         runtimeCompositionAssert(in_array(\App\Middlewares\LoginRequared::class, $route['middlewares'], true)
             && in_array(\App\Middlewares\RequireMessengerUse::class, $route['middlewares'], true),
             "browser asset lost Messenger ACL: {$asset}");
+    }
+    foreach (['sdk/index.mjs', 'sdk/18.9.0/index.mjs', 'sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm',
+              'sdk/18.9.0/pkg/matrix_sdk_crypto_wasm_bg.wasm'] as $oldAsset) {
+        foreach ($assets as $route) {
+            if ($route['method'] === 'GET' && str_starts_with((string) ($route['name'] ?? ''), 'messenger_e2ee_sdk_')) {
+                runtimeCompositionAssert(preg_match(\Core\RouteTemplate::compile($route['path']), "/messenger/e2ee/{$oldAsset}/") !== 1,
+                    "obsolete E2EE asset unexpectedly routable: {$oldAsset}");
+            }
+        }
     }
 }
 

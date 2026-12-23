@@ -40,7 +40,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
             pairing: null, archiveApi: null,
             session: null, lease: null, disposed: false,
             currentDevice: '', cursor: new Map(), rendered: new Set(), database: null,
-            generation: 0
+            generation: 0, refreshing: null, unavailable: new Map(), replayUntil: 0, replayPending: false
         };
 
         const status = (message, error = false) => {
@@ -83,6 +83,9 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
             ui.input.value = '';
             ui.file.value = '';
             state.rendered.clear();
+                state.unavailable.clear();
+                state.replayUntil = 0;
+                state.replayPending = false;
             if (state.active) {
                 // После повторного открытия перечитываем всю историю,
                 // иначе ранее сохранённый курсор скрывает сообщения.
@@ -120,17 +123,19 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 throw new Error('Защищённый режим требует HTTPS и доступного хранилища ключей.');
             }
             // Все модули загружаются только с сервера Notes: никаких внешних CDN.
+            // Версия в пути исключает смешивание модулей разных поставок в браузере.
+            const http = await import(clientModule('matrix-http-transport.mjs'))
+                .catch((cause) => { throw new Error(engineUnavailable, { cause }); });
             const modules = await Promise.all([
-                import(path('/messenger/e2ee/sdk/index.mjs')),
+                import(path('/messenger/e2ee/sdk/' + http.SDK_VERSION + '/index.mjs')),
                 import(clientModule('matrix-device-bootstrap.mjs')),
                 import(clientModule('matrix-device-session.mjs')),
                 import(clientModule('matrix-device-pairing.mjs')),
                 import(clientModule('matrix-room-key-archive.mjs')),
-                import(clientModule('matrix-http-transport.mjs')),
                 import(clientModule('matrix-device-trust.mjs')),
                 import(clientModule('matrix-conversation.mjs'))
             ]).catch((cause) => { throw new Error(engineUnavailable, { cause }); });
-            const [sdk, bootstrap, sessions, pairing, archiveApi, http, trust, conversations] = modules;
+            const [sdk, bootstrap, sessions, pairing, archiveApi, trust, conversations] = modules;
             if (!sdk.OlmMachine?.initialize) throw new Error('Локальный криптодвижок не установлен.');
             state.sdk = sdk;
             state.bootstrap = bootstrap;
@@ -454,18 +459,18 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
             }
         }
 
-        function appendMessage(message) {
+        function appendMessage(message, replace = null) {
             const item = document.createElement('article');
             item.className = 'messenger-e2ee-message';
             item.dataset.own = String(message.sender_uid === app.userUid);
             item.dataset.restored = String(message.restored === true);
             const header = document.createElement('strong');
-            header.textContent = (message.sender_uid === app.userUid ? 'Вы' : 'Участник')
+            header.textContent = message.type === 'unavailable' ? 'Недоступное сообщение' : (message.sender_uid === app.userUid ? 'Вы' : 'Участник')
                 + (message.restored
                     ? ' · из архива, подлинность не подтверждена'
                     : ' · шифрование');
             const body = document.createElement('span');
-            body.textContent = message.type === 'file' ? 'Зашифрованный файл: '
+            body.textContent = message.type === 'unavailable' ? 'На этом устройстве нет ключа истории.' : message.type === 'file' ? 'Зашифрованный файл: '
                 + message.attachment.name : message.text;
             item.append(header, body);
             if (message.type === 'file' && message.attachment) {
@@ -495,28 +500,62 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 })());
                 item.append(download);
             }
-            ui.messages.append(item);
+            if (replace) replace.replaceWith(item);
+            else ui.messages.append(item);
+            return item;
         }
 
         async function refreshMessages() {
-            if (!state.active || !state.conversation || state.pending || !app.currentDialog?.uid) return;
+            if (!state.active || !state.conversation || state.pending || !app.currentDialog?.uid
+                || state.refreshing === state.generation) return;
             const dialogUid = app.currentDialog.uid;
             const generation = state.generation;
+            state.refreshing = generation;
             try {
                 const cursor = state.cursor.get(dialogUid) || 0;
                 const result = await state.conversation.receive(dialogUid, cursor);
                 if (!state.active || generation !== state.generation
                     || app.currentDialog?.uid !== dialogUid) return;
+                // Новые ключи могут открыть ранее недоступные записи. Перечитываем
+                // только после получения ключевых пакетов, а не при каждом опросе.
+                if (result.new_keys > 0 && state.unavailable.size) state.replayPending = true;
                 for (const message of result.messages || []) {
                     const key = dialogUid + ':' + message.id;
-                    if (state.rendered.has(key)) continue;
+                    if (state.rendered.has(key)) {
+                        const previous = state.unavailable.get(message.id);
+                        if (previous && message.type !== 'unavailable') {
+                            appendMessage(message, previous);
+                            state.unavailable.delete(message.id);
+                        }
+                        continue;
+                    }
                     state.rendered.add(key);
-                    appendMessage(message);
+                    const item = appendMessage(message);
+                    if (message.type === 'unavailable') state.unavailable.set(message.id, item);
                 }
-                state.cursor.set(dialogUid, result.next_cursor || cursor);
+                let next = result.next_cursor || cursor;
+                // Не прерываем уже начатую перепроверку при поступлении новых
+                // ключей. На следующем круге учитываем их одним повтором.
+                if (state.replayUntil && (next >= state.replayUntil || !result.messages?.length)) {
+                    next = Math.max(next, state.replayUntil);
+                    state.replayUntil = 0;
+                }
+                if (!state.replayUntil && state.replayPending) {
+                    state.replayPending = false;
+                    if (state.unavailable.size) {
+                        const first = state.unavailable.keys().next().value;
+                        if (first <= next) {
+                            state.replayUntil = next;
+                            next = first - 1;
+                        }
+                    }
+                }
+                state.cursor.set(dialogUid, next);
                 if (result.messages?.length) ui.messages.scrollTop = ui.messages.scrollHeight;
             } catch (error) {
                 status(error?.message || 'Не удалось расшифровать входящие сообщения', true);
+            } finally {
+                if (state.refreshing === generation) state.refreshing = null;
             }
         }
 
@@ -625,8 +664,12 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 await state.trust.recordRestoredRoomKeys(result.sessions);
                 if (state.disposed || !state.active || state.generation !== generation
                     || app.currentDialog?.uid !== dialogUid) return;
+                state.generation += 1;
                 state.cursor.delete(dialogUid);
                 state.rendered.clear();
+                state.unavailable.clear();
+                state.replayUntil = 0;
+                state.replayPending = false;
                 ui.messages.replaceChildren();
                 status('Обработано '+result.totalCount+' комнатных ключей, новых: '
                     +result.importedCount+'. Восстановленные сообщения отмечены как '

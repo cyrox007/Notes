@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Services\MessengerE2eeMediaService;
+use App\Services\MessengerE2eeSdkPolicy;
 use Core\Controller;
 use Core\Request;
 use DomainException;
@@ -19,6 +20,10 @@ final class MessengerE2eeMediaController extends Controller
         $userId = (int)$request->session('user_id', 0);
         if ($userId <= 0) {
             $this->error('Требуется авторизация', 401);
+            return;
+        }
+        if (!MessengerE2eeSdkPolicy::acceptsClient($request)) {
+            $this->error(MessengerE2eeSdkPolicy::RELOAD_MESSAGE, 426);
             return;
         }
         try {
@@ -49,6 +54,10 @@ final class MessengerE2eeMediaController extends Controller
         $userId = (int)$request->session('user_id', 0);
         if ($userId <= 0) {
             http_response_code(401);
+            return;
+        }
+        if (!MessengerE2eeSdkPolicy::acceptsClient($request)) {
+            $this->error(MessengerE2eeSdkPolicy::RELOAD_MESSAGE, 426);
             return;
         }
         try {

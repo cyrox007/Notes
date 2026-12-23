@@ -146,7 +146,8 @@ export function createE2eeConversation({sdk,machine,transport,trust,userUid,devi
                 sdk,machine,localTrust:trust,
                 fetchDevices:uid=>transport.getDevices(uid),...details
             }),
-            details=>trust.isRestoredRoomKey?.(details) ?? false
+            details=>trust.isRestoredRoomKey?.(details) ?? false,
+            true
         );
         const current=validateParticipants(await transport.participants(dialogUid),userUid);
         if (current.fingerprint!==original.fingerprint

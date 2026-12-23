@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
+use App\Services\MessengerE2eeSdkPolicy;
 use Core\Controller;
 use Core\Request;
 
@@ -36,11 +37,19 @@ final class MessengerE2eeAssetsController extends Controller
 
     public function sdk(Request $request): void
     {
+        if (!MessengerE2eeSdkPolicy::assetMatches('index.mjs')) {
+            http_response_code(503);
+            return;
+        }
         $this->serve('index.mjs', ['index.mjs'], dirname(__DIR__) . '/crypto/sdk');
     }
 
     public function sdkPackage(Request $request, string $extension): void
     {
+        if (!MessengerE2eeSdkPolicy::assetMatches('pkg/matrix_sdk_crypto_wasm_bg.' . $extension)) {
+            http_response_code(503);
+            return;
+        }
         $this->serve(
             'matrix_sdk_crypto_wasm_bg.' . $extension,
             ['matrix_sdk_crypto_wasm_bg.js', 'matrix_sdk_crypto_wasm_bg.wasm'],

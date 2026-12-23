@@ -128,3 +128,18 @@ test('архивная история не выдаётся за провере�
         decryptRoomEvent:async()=>({...decrypted,senderDevice:{toString:()=> 'DEVICE_SUBSTITUTED'}})
     },dialogUid,fetch,0,disallowNormal,async()=>true),/не подтвердил/);
 });
+
+test('только отсутствие комнатного ключа допускает нейтральную запись, прочие ошибки не скрываются',async()=>{
+    class MegolmDecryptionError extends Error {constructor(code){super('decrypt');this.code=code;}}
+    const realShape={...sdk,MegolmDecryptionError,DecryptionErrorCode:{MissingRoomKey:0}};
+    const events=[{id:3,sender_uid:senderUid,sender_device_id:'DEVICE_001',
+        encrypted:{algorithm:'m.megolm.v1.aes-sha2',sender_key:'opaque-key',ciphertext:'base64-ciphertext'},
+        created_at:'2026-10-31 08:01:03'}];
+    const read=async(err,allowed=true)=>decryptRoomTimeline(realShape,
+        {decryptRoomEvent:async()=>{throw err;}},dialogUid,async()=>({events}),0,async()=>false,async()=>false,allowed);
+    const result=await read(new MegolmDecryptionError(0));
+    assert.deepEqual(result,{messages:[{id:3,type:'unavailable',verified:false,restored:false}],next_cursor:3});
+    await assert.rejects(read(new MegolmDecryptionError(0),false));
+    for(const code of [1,2,3,4,5,6,7]) await assert.rejects(read(new MegolmDecryptionError(code)));
+    await assert.rejects(read(Object.assign(new Error('поддельный код'),{code:0})));
+});

@@ -9,9 +9,9 @@ import {chromium} from 'playwright';
 const root=dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const base=join(root,'modules','messenger','crypto');
 const allowed=new Map([
-    ['/messenger/e2ee/sdk/index.mjs','sdk/index.mjs'],
-    ['/messenger/e2ee/sdk/pkg/matrix_sdk_crypto_wasm_bg.js','sdk/pkg/matrix_sdk_crypto_wasm_bg.js'],
-    ['/messenger/e2ee/sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm','sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm'],
+    ['/messenger/e2ee/sdk/19.3.1/index.mjs','sdk/index.mjs'],
+    ['/messenger/e2ee/sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js','sdk/pkg/matrix_sdk_crypto_wasm_bg.js'],
+    ['/messenger/e2ee/sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm','sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm'],
     ['/messenger/e2ee/client/matrix-device-bootstrap.mjs','matrix-device-bootstrap.mjs'],
     ['/messenger/e2ee/client/matrix-device-session.mjs','matrix-device-session.mjs'],
 ]);
@@ -60,7 +60,7 @@ test('Chromium: Matrix WASM загружается локально и ключ�
         page.on('pageerror',error=>pageErrors.push(error.message));
         await page.goto(origin,{waitUntil:'domcontentloaded'});
         const first=await page.evaluate(async(uid)=>{
-            const sdk=await import('/messenger/e2ee/sdk/index.mjs');
+            const sdk=await import('/messenger/e2ee/sdk/19.3.1/index.mjs');
             const bootstrap=await import('/messenger/e2ee/client/matrix-device-bootstrap.mjs');
             const opened=await bootstrap.openClientMachine(
                 sdk,uid,'DEVICE_BROWSER_001','независимый-пароль-криптографии-2026'
@@ -77,7 +77,7 @@ test('Chromium: Matrix WASM загружается локально и ключ�
 
         await page.reload({waitUntil:'domcontentloaded'});
         const second=await page.evaluate(async(uid)=>{
-            const sdk=await import('/messenger/e2ee/sdk/index.mjs');
+            const sdk=await import('/messenger/e2ee/sdk/19.3.1/index.mjs');
             const bootstrap=await import('/messenger/e2ee/client/matrix-device-bootstrap.mjs');
             const opened=await bootstrap.openClientMachine(
                 sdk,uid,'DEVICE_BROWSER_001','независимый-пароль-криптографии-2026'
@@ -128,8 +128,8 @@ test('Chromium: Matrix WASM загружается локально и ключ�
         await competing.close();
 
         assert.equal(pageErrors.length,0,pageErrors.join('; '));
-        assert.ok(requests.includes('/messenger/e2ee/sdk/index.mjs'));
-        assert.ok(requests.includes('/messenger/e2ee/sdk/pkg/matrix_sdk_crypto_wasm_bg.wasm'));
+        assert.ok(requests.includes('/messenger/e2ee/sdk/19.3.1/index.mjs'));
+        assert.ok(requests.includes('/messenger/e2ee/sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm'));
         assert.equal(requests.some(path=>path.startsWith('https://')),false);
     }finally{
         await context.close();

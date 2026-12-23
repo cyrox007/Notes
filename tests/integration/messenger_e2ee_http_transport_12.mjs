@@ -17,10 +17,12 @@ test('защищённые операции используют браузер�
     assert.equal(requests[0][1].credentials,'same-origin');
     assert.equal(requests[0][1].cache,'no-store');
     assert.equal(requests[0][1].headers['X-CSRF-Token'],'csrf_token_for_test_123456');
+    assert.equal(requests[0][1].headers['X-Notes-E2EE-SDK'],'19.3.1');
     assert.deepEqual(JSON.parse(new URLSearchParams(requests[0][1].body).get('payload')).envelope,{ciphertext:'cipher'});
     await client.participants('room-uid');
     assert.ok(requests[1][0].includes('/e2ee/participants?dialog_uid=room-uid'));
     assert.equal(requests[1][1].method,'GET');
+    assert.equal(requests[1][1].headers['X-Notes-E2EE-SDK'],'19.3.1');
 });
 
 test('отсутствующий CSRF и ошибочный ответ не подтверждаются',async()=>{
@@ -47,6 +49,7 @@ test('загрузка отправляет только бинарный шиф
     assert.equal(result.uid,uid);
     assert.equal(sent[0].path,'/messenger/e2ee/upload');
     assert.equal(sent[0].opts.headers['X-CSRF-Token'],'csrf_token_for_test_123456');
+    assert.equal(sent[0].opts.headers['X-Notes-E2EE-SDK'],'19.3.1');
     assert.equal(sent[0].opts.body.get('attachment_uid'),uid);
     assert.equal(sent[0].opts.body.get('file').name,'encrypted.bin');
     assert.equal(sent[0].opts.body.get('file').size,33);
@@ -118,4 +121,16 @@ test('отзыв своего другого устройства требует
     assert.equal(requests[0].options.headers['X-CSRF-Token'],'csrf_for_device_revoke_12345');
     assert.deepEqual(JSON.parse(new URLSearchParams(requests[0].options.body).get('payload')),
         {device_id:'DEVICE_STOLEN_1234'});
+});
+
+test('устаревшая версия защищённого клиента требует перезагрузки, без повторного запроса',async()=>{
+    const seen=[];
+    const client=createMessengerE2eeTransport({getCsrfToken:()=> '0123456789abcdef',
+        fetchRequest:async(url,options)=>{seen.push([url,options.headers]);return {ok:false,status:426};}});
+    const uid='11111111-1111-4111-8111-111111111111';
+    await assert.rejects(client.participants(uid),/Обновите страницу/);
+    await assert.rejects(client.sendDevicePacket({}),/Обновите страницу/);
+    await assert.rejects(client.downloadCiphertext(uid),/Обновите страницу/);
+    assert.equal(seen.length,3);
+    for(const [,headers] of seen)assert.equal(headers['X-Notes-E2EE-SDK'],'19.3.1');
 });
