@@ -33,7 +33,7 @@ const hasMarker=value=>[marker,markerFile].some(part=>Buffer.from(value||'').inc
 const inspectFrame=payload=>{wsFrames++;if(hasMarker(payload))violations.push('websocket');};
 const nativeEvidence=new WeakMap();
 function nativeProof(page){
-    if(!nativeEvidence.has(page))nativeEvidence.set(page,{wsAuthorized:0,wsReceived:0,wsDialogs:new Set(),wsSearchMessages:0,wsSearchAll:0,wsSearchMessagesSent:0,wsSearchAllSent:0,wsValidationErrors:0,lpStarted:0,lpResponses:0,lpDialogs:new Set()});
+    if(!nativeEvidence.has(page))nativeEvidence.set(page,{wsAuthorized:0,wsReceived:0,wsDialogs:new Set(),wsSearchMessages:0,wsSearchAll:0,wsSearchMessagesSent:0,wsSearchAllSent:0,wsValidationErrors:0,lpStarted:0,lpResponses:0,lpDialogs:new Set(),lpActive:new Set(),lpOutcome:new WeakMap(),lpStatusCounts:{}});
     return nativeEvidence.get(page);
 }
 function nativeEvent(page,event,transport){
@@ -67,10 +67,14 @@ function inspectNativeFrame(page,payload){
     try{nativeEvent(page,JSON.parse(Buffer.from(payload).toString('utf8')),'ws');}catch(_){/* Обычные нетекстовые кадры учитываются только счётчиком. */}
 }
 function inspectPollBody(page,response,body){
-    if(!cohost||response.status()!==200||!new URL(response.url()).pathname.endsWith('/messenger/realtime/poll'))return;
+    if(!cohost||!new URL(response.url()).pathname.endsWith('/messenger/realtime/poll'))return;
+    const proof=nativeProof(page),outcome=proof.lpOutcome.get(response.request());
+    if(outcome)outcome.bodyRead=true;
+    if(response.status()!==200)return;
     try{
         const data=JSON.parse(body.toString('utf8'));
         if(data.status==='ok'&&data.transport==='long_poll'&&!data.suspended&&Array.isArray(data.events)){
+            if(outcome)outcome.events=data.events.length;
             nativeProof(page).lpResponses++;
             for(const event of data.events)nativeEvent(page,event,'lp');
         }
@@ -96,13 +100,28 @@ function observePage(page){
     page.on('request',req=>{
         if(!req.url().includes('/messenger/'))return;
         messengerRequests++;
-        if(cohost&&new URL(req.url()).pathname.endsWith('/messenger/realtime/poll'))nativeProof(page).lpStarted++;
+        if(cohost&&new URL(req.url()).pathname.endsWith('/messenger/realtime/poll')){
+            const proof=nativeProof(page);proof.lpStarted++;proof.lpActive.add(req);
+            proof.lpOutcome.set(req,{status:null,headersAt:null,bodyRead:false,events:null,finished:false});
+        }
         if(hasMarker(req.url())||hasMarker(req.postData()||''))violations.push('request');
         if(isProtected(req.url()))newProtectedRecord(page,req);
     });
+    if(cohost){
+        const finishPoll=request=>{
+            const proof=nativeProof(page),outcome=proof.lpOutcome.get(request);
+            if(outcome)outcome.finished=true;
+            proof.lpActive.delete(request);
+        };
+        page.on('requestfinished',finishPoll);page.on('requestfailed',finishPoll);
+    }
     page.on('response',response=>{
         if(!response.url().includes('/messenger/')||response.url().includes('/sdk/')||response.url().includes('/client/'))return;
         const request=response.request();
+        if(cohost){
+            const outcome=nativeProof(page).lpOutcome.get(request);
+            if(outcome){outcome.status=response.status();outcome.headersAt=Date.now();const counts=nativeProof(page).lpStatusCounts;counts[outcome.status]=(counts[outcome.status]||0)+1;}
+        }
         const protectedRoute=isProtected(response.url());
         let row=protectedRoute?protectedRecords.get(request):null;
         if(protectedRoute&&!row){violations.push('missing-protected-request');row=newProtectedRecord(page,request);}
@@ -116,12 +135,14 @@ function observePage(page){
         // Если браузер не предоставляет его тело, это блокирующий unread.
         if(isRedirect&&!row)return;
         const bodyPromise=response.body();
-        pending.push(bodyPromise.then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');inspectPollBody(page,response,body);}).catch(error=>{
+        const reading=bodyPromise.then(body=>{checkedBodies++;if(hasMarker(body))violations.push('response');inspectPollBody(page,response,body);}).catch(error=>{
             unreadBodies++;
             if(row){protectedUnread++;row.error=error.name;protectedFailures.push(row);}
         }).finally(()=>{
             if(row){protectedSettled++;protectedOpen.delete(row.id);finishProtected(page,row);}
-        }));
+        });
+        if(cohost){const outcome=nativeProof(page).lpOutcome.get(request);if(outcome)outcome.bodyDone=reading;}
+        pending.push(reading);
     });
     page.on('websocket',ws=>{
         ws.on('framesent',frame=>{inspectFrame(frame.payload);inspectNativeSent(page,frame.payload);});
@@ -239,8 +260,19 @@ async function waitNative(predicate,reason){
     throw Error('С10: нет доказательства '+reason);
 }
 async function waitWebsocket(page){
-    await page.waitForFunction(()=>window.wspace?.messenger?.socketAuthorized===true
-        && window.wspace.messenger.longPollActive===false);
+    try{
+        await page.waitForFunction(()=>window.wspace?.messenger?.socketAuthorized===true
+            && window.wspace.messenger.longPollActive===false);
+    }catch(error){
+        const proof=nativeProof(page);
+        const state=await page.evaluate(()=>{
+            const app=window.wspace?.messenger;
+            return {socketAuthorized:app?.socketAuthorized??null,longPollActive:app?.longPollActive??null,
+                readyState:app?.socket?.readyState??null,reconnectAttempt:app?.reconnectAttempt??null};
+        }).catch(()=>null);
+        console.log('С10 WS STARTUP '+JSON.stringify({browser:process.env.E2E_E2EE_BROWSER,authorized:proof.wsAuthorized,received:proof.wsReceived,state}));
+        throw error;
+    }
 }
 async function openNativeProtected(page,dialog){
     await page.setViewportSize({width:1440,height:900});
@@ -274,14 +306,15 @@ async function verifyNativeSearch(page){
     await input.fill(query);await input.press('Enter');
     await waitNative(()=>proof.wsSearchMessages>beforeChat&&proof.wsSearchMessagesSent>beforeChatSent,'штатного запроса и ответа поиска в чате через WS');
     await modal.getByText('Ничего не найдено',{exact:true}).waitFor();
-    // Выбор области при непустом поиске немедленно отправляет новый запрос.
-    // Два запроса подряд могут попасть под штатный минимальный интервал.
-    // Очищаем поле, выбираем область без запроса и вводим строку с обычным debounce.
-    await input.fill('');
-    await modal.getByText('Введите минимум 2 символа',{exact:true}).waitFor();
-    await modal.getByRole('button',{name:'Во всех чатах',exact:true}).click();
+    // Быстрая смена области при непустом запросе: обычные события кнопок
+    // в одном пользовательском цикле, без сетевой имитации.
     const beforeAll=proof.wsSearchAll,beforeAllSent=proof.wsSearchAllSent;
-    await input.fill(query);
+    const chatSent=proof.wsSearchMessagesSent;
+    await modal.getByRole('group',{name:'Область поиска'}).evaluate(tabs=>{
+        const buttons=Array.from(tabs.querySelectorAll('button'));
+        buttons[1].click();buttons[0].click();buttons[1].click();
+    });
+    assert.equal(await modal.getByRole('button',{name:'Во всех чатах',exact:true}).getAttribute('aria-pressed'),'true');
     try{await waitNative(()=>proof.wsSearchAll>beforeAll&&proof.wsSearchAllSent>beforeAllSent,'штатного запроса и ответа поиска во всех чатах через WS');}
     catch(error){
         console.log('С10 NATIVE SEARCH '+JSON.stringify({chatRequests:proof.wsSearchMessagesSent,chatResponses:proof.wsSearchMessages,globalRequests:proof.wsSearchAllSent,globalResponses:proof.wsSearchAll,
@@ -289,6 +322,9 @@ async function verifyNativeSearch(page){
         throw error;
     }
     await modal.getByText('Ничего не найдено',{exact:true}).waitFor();
+    assert.equal(proof.wsSearchMessagesSent,chatSent,'Быстрая смена области отправила промежуточный запрос');
+    assert.equal(proof.wsSearchAllSent,beforeAllSent+1,'Не сохранён один итоговый запрос');
+    assert.equal(proof.wsSearchAll,beforeAll+1,'Не подтверждён ответ итоговой области');
     assert.equal(hasMarker(await modal.textContent()),false);
     await modal.getByRole('button',{name:'Закрыть поиск',exact:true}).click();
     await modal.waitFor({state:'hidden'});
@@ -366,6 +402,9 @@ async function closeMachine(page){
     await page.evaluate(async()=>{const s=window.__e2eeSmoke;await s.machine.close();s.db.close();delete window.__e2eeSmoke;});
 }
 try{
+    // Начальная авторизация в обычном доступном WS, затем реальный
+    // останов/резервный канал и восстановление ниже.
+    if(cohost)await startCohost();
     const a=await login(process.env.E2E_USER);
     const b=await login(process.env.E2E_TARGET_USER);
     console.log('С10: штатный вход двух независимых браузеров завершён.');
@@ -683,7 +722,6 @@ try{
     if(cohost){
         // Настоящие клиентские модули для защищённого обмена и обычный
         // пользовательский интерфейс для preview/поиска/realtime.
-        await startCohost();
         await Promise.all([waitWebsocket(a),waitWebsocket(b)]);
         await openNativeProtected(b,dialog);
         await waitNative(()=>nativeProof(b).wsDialogs.has(dialog),'снимка защищённого диалога в живом WS');
@@ -764,6 +802,44 @@ try{
     },{dialog,archive:archive.archive,uid:old.uid});
     assert.ok(restored.count>0); assert.equal(restored.text,old.text);assert.deepEqual(restored.bytes,bytes);
     console.log('С10: архив прочитан настоящим SDK на отдельном профиле.');
+    if(cohost){
+        // Штатное удаление дополнительного устройства из уже проверенного
+        // браузерного профиля владельца, при активном резервном транспорте.
+        await stopCohost();
+        await fresh.waitForFunction(()=>window.wspace?.messenger?.socketAuthorized===false
+            && window.wspace.messenger.longPollActive===true);
+        const proof=nativeProof(fresh);
+        await waitNative(()=>proof.lpResponses>0&&proof.lpActive.size>0,'штатного активного Long Poll дополнительного устройства');
+        const priorPolls=[...proof.lpActive];
+        await b.evaluate(async id=>window.__e2eeSmoke.transport.revokeDevice(id),freshIdentity.id);
+        const revokeReturnedAt=Date.now();
+        const live=await b.evaluate(async()=>{const s=window.__e2eeSmoke;return (await s.transport.getDevices(s.uid)).devices.map(d=>d.device_id);});
+        assert.ok(!live.includes(freshIdentity.id),'Устройство осталось в списке после отзыва');
+        const outcomes=priorPolls.map(request=>proof.lpOutcome.get(request));
+        let lifecycleError=null;
+        try{
+            await fresh.waitForFunction(()=>location.pathname.includes('/auth/login')
+                ||(window.wspace?.messenger?.sessionUnavailable===true&&window.wspace.messenger.longPollActive===false),
+                {},{timeout:45000});
+            await waitNative(()=>priorPolls.every(request=>!proof.lpActive.has(request)),'завершения ранее активных запросов Long Poll');
+            await Promise.all(outcomes.map(row=>row.bodyDone).filter(Boolean));
+        }catch(error){lifecycleError=error;}
+        // Учитываем только полученные телом ответы, не засчитываем отмену
+        // браузером как HTTP-отказ. Момент получения HTTP-заголовков в
+        // браузере не равен моменту создания снимка на сервере.
+        const afterReturn=outcomes.filter(row=>row.headersAt!==null&&row.headersAt>=revokeReturnedAt);
+        const state=await fresh.evaluate(()=>{
+            const app=window.wspace?.messenger;
+            return {loginPage:location.pathname.includes('/auth/login'),sessionUnavailable:app?.sessionUnavailable??null,
+                longPollActive:app?.longPollActive??null,transportSuspended:app?.transportSuspended??null};
+        }).catch(()=>null);
+        console.log('С10 DEVICE LIFECYCLE '+JSON.stringify({activeAtRevokeStart:priorPolls.length,settledPrior:outcomes.filter(row=>row.finished).length,
+            priorOutcomes:outcomes.map(row=>({status:row.status,bodyRead:row.bodyRead,events:row.events,
+                headersAfterRevokeReturn:row.headersAt!==null&&row.headersAt>=revokeReturnedAt})),
+            completedWithHeadersAfterReturn:afterReturn.length,pollStatuses:proof.lpStatusCounts,state,deviceRemoved:true,
+            lifecyclePassed:lifecycleError===null}));
+        if(lifecycleError)throw lifecycleError;
+    }
     if(patch){
         await b.evaluate(async id=>window.__e2eeSmoke.transport.revokeDevice(id),freshIdentity.id);
         const live=await b.evaluate(async()=>{const s=window.__e2eeSmoke;return (await s.transport.getDevices(s.uid)).devices.map(d=>d.device_id);});
@@ -771,7 +847,8 @@ try{
         const revoked=await protectedApiGet(fresh,base+'/messenger/e2ee/inbox?device_id='+freshIdentity.id,{headers:{'X-Notes-E2EE-SDK':'19.3.1'},maxRedirects:0});
         assert.notEqual(revoked,200);
     }
-    await closeMachine(fresh); await closeMachine(a);await closeMachine(b);
+    if(!cohost||!new URL(fresh.url()).pathname.includes('/auth/login'))await closeMachine(fresh);
+    await closeMachine(a);await closeMachine(b);
     await Promise.all([...protectedActive.keys()].map(page=>drainProtected(page,'final')));
     let timeout;try{await Promise.race([Promise.all([...pending]),new Promise(resolve=>{timeout=setTimeout(resolve,15000);})]);}finally{clearTimeout(timeout);}
     if(protectedOpen.size)console.error('Незавершённые защищённые HTTP-тела: '+JSON.stringify([...protectedOpen.values()].map(metadata)));
