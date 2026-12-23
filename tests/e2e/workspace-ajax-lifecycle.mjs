@@ -791,6 +791,17 @@ try {
         assert.equal(nativeDialogs,0,'Политика 2FA вызвала системный диалог вместо общего');
         assert.deepEqual(errors,[]);
         console.log('2FA policy: no POST on cancel, wrong password rejected, current password accepted for one confirmed AJAX POST.');
+    } else if (process.env.E2E_VISUAL_BOARDS_PREFLIGHT === '1') {
+        // Без этого условия ошибки фикстуры выглядят как тайм-ауты всех сценариев досок.
+        await page.locator('[data-home-boards]').waitFor({timeout:5000});
+        await page.locator('.sidebar__menu [data-nav-key="boards"]').waitFor({timeout:5000});
+        const list = await page.request.get(base+'/api/boards/');
+        assert.equal(list.status(),200,'Модуль недоступен при штатной аутентификации');
+        const result = await list.json();
+        assert.ok(Array.isArray(result.items),'Неверный контракт списка досок');
+        assert.equal(result.items.length,0,'Preflight должен использовать чистую базу');
+        assert.deepEqual(errors,[]);
+        console.log('BOARDS_PREFLIGHT SUCCESS '+boardEngine+' tile/sidebar/HTTP 200/empty');
     } else if (process.env.E2E_VISUAL_BOARDS_UI === '1') {
         await page.setViewportSize({width:360,height:800});
         await page.emulateMedia({reducedMotion:'reduce'});

@@ -963,6 +963,8 @@ jobs:
           if-no-files-found: warn
       - *schema
       - *seed
+      - *license
+      - *http_server
       - name: Активировать модуль и подготовить второго пользователя только в синтетической БД CI
         env:
           DBHOST: 127.0.0.1
@@ -982,17 +984,23 @@ jobs:
           require_once 'core/PrefixPDO.php';
           $pdo = new Core\PrefixPDO('mysql:host=127.0.0.1;port=3306;dbname=ajax_browser_lifecycle;charset=utf8mb4',
               getenv('DBUSER'), getenv('DBPASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+          $states = $pdo->query("SELECT module_id,configured_state FROM module_lifecycle WHERE module_id='boards'")
+              ->fetchAll(PDO::FETCH_KEY_PAIR);
+          if (count($states) !== 1) throw new RuntimeException('После штатной загрузки приложения строка жизненного цикла досок отсутствует');
           $pdo->exec("UPDATE module_lifecycle SET configured_state='enabled' WHERE module_id='boards'");
+          if ($pdo->query("SELECT configured_state FROM module_lifecycle WHERE module_id='boards'")->fetchColumn() !== 'enabled') {
+              throw new RuntimeException('Доски не включены в синтетическом стенде');
+          }
+          echo 'BOARDS_LIFECYCLE enabled after HTTP bootstrap' . PHP_EOL;
           $pdo->exec("UPDATE users SET role=1 WHERE username='admin-target-user'");
           PHP
           printf 'E2E_BOARDS_GUEST=admin-target-user\nE2E_BOARDS_GUEST_PASSWORD=%s\n' "$E2E_PASSWORD" >> "$GITHUB_ENV"
-      - *license
-      - *http_server
       - name: Проверить настоящий PHP/MySQL и lifecycle визуальных досок
         shell: bash
         run: |
           set -euo pipefail
           node --check tests/e2e/workspace-ajax-lifecycle.mjs
+          E2E_VISUAL_BOARDS_PREFLIGHT=1 node tests/e2e/workspace-ajax-lifecycle.mjs
           FAILED=0
           for PROFILE in UI SAVING DIAGRAMS OBJECTS METADATA ACCESS COLLAB DISCUSSIONS ROLES; do
             echo "::group::Визуальные доски — $PROFILE ($E2E_BOARDS_BROWSER)"
