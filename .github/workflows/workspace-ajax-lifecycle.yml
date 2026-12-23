@@ -937,6 +937,14 @@ jobs:
       - *checkout
       - *php_runtime
       - *dependencies
+      - name: Проверить чистоту итогового diff визуальных досок
+        if: github.event_name == 'pull_request' && matrix.browser == 'chromium'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+          git diff --check FETCH_HEAD HEAD
       - name: Подготовить браузер для визуальных досок
         run: |
           set -euo pipefail
@@ -950,6 +958,8 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
+          php -l modules/boards/views/index.php
+          php -l tests/e2e/fixtures/boards-workspace.php
           node --check modules/boards/assets/boards.js
           node --check tests/e2e/boards-workspace.mjs
           mkdir -p "$RUNNER_TEMP/boards-evidence"

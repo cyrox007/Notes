@@ -374,6 +374,12 @@
     pointer-events: none;
 }
 @media (max-width: 720px) {
+    .board-workspace :is(.board-workspace__tools,.board-workspace__settings) > summary {
+        box-sizing: border-box;
+        min-inline-size: 0;
+        max-inline-size: calc((100vw - 2.6rem) / 2);
+    }
+    .board-workspace__tools > summary { margin-inline-end: auto; }
     .board-workspace__heading p { display: none; }
     .board-workspace__heading h1 { max-inline-size: 100%; }
     .board-workspace .board-viewport__map { inset-block: 9.3rem auto; inline-size: 5rem; }

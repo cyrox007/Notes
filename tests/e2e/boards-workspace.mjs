@@ -117,6 +117,19 @@ try {
             assert.equal(await world.getAttribute('transform'),initialCamera,'Панель не перемещает камеру');
             await toggle.press('Enter');
         }
+        if (width <= 720) {
+            const panel=name=>page.locator('[data-board-'+name+']');
+            await toggles[1].click();
+            await toggles[0].click();
+            assert.notEqual(await panel('tools').getAttribute('open'),null);
+            assert.equal(await panel('settings').getAttribute('open'),null,'Инструменты доступны при открытом управлении');
+            await toggles[1].click();
+            assert.notEqual(await panel('settings').getAttribute('open'),null);
+            assert.equal(await panel('tools').getAttribute('open'),null,'Управление доступно при открытых инструментах');
+            assert.deepEqual(await surface.boundingBox(),box);
+            assert.equal(await world.getAttribute('transform'),initialCamera);
+            await toggles[1].click();
+        }
         await toggles[0].press('Enter');
         const form=page.locator('[data-board-object-form]');
         await form.locator('[name="kind"]').selectOption('line');

@@ -13,6 +13,24 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const tools = find('tools');
     const settings = find('settings');
 
+    // На узком экране открытая панель не должна перекрывать переключатель соседней.
+    // Состояние полей при закрытии details сохраняется.
+    const compactPanels = window.matchMedia('(max-width: 720px)');
+    function keepPanelAccessible(panel, other) {
+        if (compactPanels.matches && panel.open && other.open) other.open = false;
+    }
+    for (const [panel, other] of [[tools,settings],[settings,tools]]) {
+        scope.listen(panel.querySelector(':scope > summary'),'click',()=>{
+            if (compactPanels.matches && !panel.open) other.open = false;
+        });
+    }
+    scope.listen(tools,'toggle',()=>keepPanelAccessible(tools,settings));
+    scope.listen(settings,'toggle',()=>keepPanelAccessible(settings,tools));
+    scope.listen(compactPanels,'change',()=>{
+        if (settings.contains(document.activeElement)) keepPanelAccessible(settings,tools);
+        else keepPanelAccessible(tools,settings);
+    });
+
     function setBoardWorkspace(open) {
         detail.hidden = !open;
         library.hidden = open;

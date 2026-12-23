@@ -852,12 +852,21 @@ try {
             for (const key of ['x','y','width','height']) assert.ok(Math.abs(surfaceBox[key]-mainBox[key]) <= 2,key);
             assert.ok(surfaceBox.height >= height-150);
             assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth+1),true);
+            // ResizeObserver обновляет экранную матрицу камеры на следующем кадре.
+            // Для новой пустой доски ожидаем центр именно нового viewport.
+            await page.waitForFunction(()=>{
+                const canvas=document.querySelector('[data-board-surface-home] [data-board-surface]');
+                return document.querySelector('[data-board-world]').getAttribute('transform')
+                    === 'translate('+canvas.clientWidth/2+' '+canvas.clientHeight/2+') scale(1)';
+            });
             const camera=await boards.locator('[data-board-world]').getAttribute('transform');
             await boardPanel(boards,'tools');
+            await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
             assert.deepEqual(await surface.boundingBox(),surfaceBox,'Инструменты не двигают холст');
             assert.equal(await boards.locator('[data-board-world]').getAttribute('transform'),camera);
             await boards.locator('[data-board-tools] > summary').click();
             await boardPanel(boards,'settings');
+            await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
             assert.deepEqual(await surface.boundingBox(),surfaceBox,'Управление не двигает холст');
             assert.equal(await boards.locator('[data-board-world]').getAttribute('transform'),camera);
             console.log('Доски, реальный PHP/MySQL: '+boardEngine+' '+width+'×'+height);
@@ -1181,15 +1190,28 @@ try {
         assert.equal(await world.locator('[data-board-object-selected]').count(),2);
         await boards.locator('[data-board-fit]').click();
         const shape = uidLocator(ellipse).locator('ellipse');
+        // В новой компоновке инструменты поверх холста: закрываем штатной кнопкой,
+        // затем подтверждаем реальное попадание указателя, а не кликаем через панель.
+        await boards.locator('[data-board-tools] > summary').click();
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         await shape.scrollIntoViewIfNeeded();
-        const b = await shape.boundingBox();
-        await page.mouse.move(b.x+b.width/2,b.y+b.height/2);
+        const point = await shape.evaluate((el,uid)=>{
+            const r=el.getBoundingClientRect();
+            for (const fx of [.5,.3,.7]) for (const fy of [.5,.3,.7]) {
+                const x=r.left+r.width*fx,y=r.top+r.height*fy;
+                if (document.elementFromPoint(x,y)?.closest('[data-board-object-uid]')?.dataset.boardObjectUid === uid) return {x,y};
+            }
+            return null;
+        },ellipse);
+        assert.ok(point,'Выбранный объект должен быть доступен для перетаскивания после закрытия панели');
+        await page.mouse.move(point.x,point.y);
         await page.mouse.down();
-        await page.mouse.move(b.x+b.width/2+30,b.y+b.height/2+18,{steps:8});
+        await page.mouse.move(point.x+30,point.y+18,{steps:8});
         await page.mouse.up();
         await page.waitForFunction(({stroke,x})=>Number(document.querySelector(`[data-board-object-uid="${stroke}"] polyline`)
             ?.getAttribute('points')?.split(',')[0])>x,{stroke,x:xBeforeDrag});
         await feedback('Изменения холста сохранены.');
+        await boardPanel(boards,'tools');
         await edit('lock');
         assert.equal(await world.locator('[data-board-object-locked]').count(),2);
         assert.equal(await save.isDisabled(),true);
@@ -1777,6 +1799,12 @@ try {
             await verifyGuest('Просмотр',false,false);
             const beforeCamera = await revision();
             for (const board of [boards, guestBoards]) {
+                // Действия с камерой проверяем на открытой рабочей области,
+                // без намеренного попадания в перекрывающие её панели.
+                for (const name of ['tools','settings']) {
+                    const open=board.locator('[data-board-'+name+'][open]');
+                    if (await open.count()) await open.locator(':scope > summary').click();
+                }
                 const canvas = board.locator('[data-board-surface]');
                 const menu = board.locator('[data-board-camera-menu]');
                 const zoom = board.locator('[data-board-zoom-level]');
@@ -1786,7 +1814,41 @@ try {
                     await board.locator('[data-board-'+action+']').click();
                     const expected = await renderedZoom();
                     await board.locator('[data-board-fit]').click();
-                    await canvas.click({button:'right',position:{x:4,y:4}});
+                    await renderedZoom();
+                    const point=await canvas.evaluate(el=>{
+                        const r=el.getBoundingClientRect();
+                        for (const [x,y] of [[4,4],[r.width/2,r.height/2],[r.width*.25,r.height*.65],[r.width*.75,r.height*.65]]) {
+                            const hit=document.elementFromPoint(r.left+x,r.top+y);
+                            if (el.contains(hit) && !hit.closest('a')) return {x,y};
+                        }
+                        return null;
+                    });
+                    assert.ok(point,'Не найден доступный участок холста для контекстного меню');
+                    // Диагностика только DOM-событий синтетического теста, без содержимого доски.
+                    await canvas.evaluate(el=>{
+                        const menu=document.querySelector('[data-board-camera-menu]');
+                        window.boardsMenuTrace=[];
+                        for (const type of ['pointerdown','pointerup','contextmenu']) {
+                            el.addEventListener(type,event=>window.boardsMenuTrace.push({
+                                type,button:event.button,target:event.target.tagName
+                            }),{once:true,capture:true});
+                        }
+                        menu.addEventListener('beforetoggle',event=>window.boardsMenuTrace.push({
+                            type:'beforetoggle',state:event.newState
+                        }),{once:true});
+                        menu.addEventListener('toggle',event=>window.boardsMenuTrace.push({
+                            type:'toggle',state:event.newState
+                        }),{once:true});
+                    });
+                    await canvas.click({button:'right',position:point});
+                    try { await menu.waitFor({timeout:5000}); }
+                    catch (error) {
+                        console.log('BOARDS_CAMERA_MENU_TRACE '+JSON.stringify(await canvas.evaluate(el=>({
+                            trace:window.boardsMenuTrace,open:document.querySelector('[data-board-camera-menu]').matches(':popover-open'),
+                            surface:el.getBoundingClientRect().toJSON()
+                        }))));
+                        throw error;
+                    }
                     await menu.locator('[data-camera-action="'+action+'"]').click();
                     assert.equal(await renderedZoom(),expected);
                     assert.equal(await canvas.evaluate(el=>el===document.activeElement),true);
@@ -1808,6 +1870,8 @@ try {
                 await menu.locator('button').first().press('Escape');
             }
             assert.equal(await revision(),beforeCamera);
+            await boardPanel(boards,'settings');
+            await boardPanel(guestBoards,'settings');
             await verifyGuest('Просмотр',false,false);
             await revoke();
             await assign('commenter');
