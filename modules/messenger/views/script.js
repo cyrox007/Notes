@@ -455,6 +455,23 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
             return this.sendHttpEventConfirmed(action, data);
         }
 
+        isSessionLoginRedirect(response) {
+            if (!response.redirected || !response.url) return false;
+            try {
+                const loginPath = typeof window.wspace?.path === 'function'
+                    ? window.wspace.path('/auth/login/')
+                    : '/auth/login/';
+                const login = new URL(loginPath, window.location.href);
+                const target = new URL(response.url, window.location.href);
+                const normalize = path => path.replace(/\/+$/, '');
+                return login.origin === window.location.origin
+                    && target.origin === login.origin
+                    && normalize(target.pathname) === normalize(login.pathname);
+            } catch (_) {
+                return false;
+            }
+        }
+
         markSessionUnavailable() {
             if (this.sessionUnavailable) return;
             this.sessionUnavailable = true;
@@ -697,7 +714,10 @@ window.wspace.page.register('modules/messenger/views/script.js', (pageScope) => 
                         signal: controller.signal
                     });
                     if (!this.longPollActive || generation !== this.longPollGeneration) return;
-                    if (response.status === 401 || response.status === 403) {
+                    // Истёкшая сессия может вернуть штатный redirect на форму
+                    // входа. fetch следует за ним и получает HTML вместо JSON.
+                    // Это завершение сессии, а не временная ошибка Long Poll.
+                    if (response.status === 401 || response.status === 403 || this.isSessionLoginRedirect(response)) {
                         this.markSessionUnavailable();
                         return;
                     }
