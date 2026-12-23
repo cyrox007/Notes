@@ -11,6 +11,9 @@ if (PHP_SAPI !== 'cli' || getenv('CI') !== 'true'
 }
 $root = dirname(__DIR__, 2);
 putenv('DBDRIVER=mysql');
+// Тот же одноразовый .env, который использовал установленный HTTP-сервис CI.
+require_once $root . '/core/Environment.php';
+\Core\Environment::load($root . '/.env');
 require_once $root . '/core/Config.php';
 require_once $root . '/core/DatabaseManager.php';
 require_once $root . '/app/services/notifications/PushSubscriptionService.php';
