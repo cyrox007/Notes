@@ -273,22 +273,30 @@ try{
                     const sdk=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.wasm',{cache:'no-store',signal:AbortSignal.timeout(10000)});
                     Object.assign(result,{status:sdk.status,mime:sdk.headers.get('content-type'),cache:sdk.headers.get('cache-control'),
                         length:sdk.headers.get('content-length'),encoding:sdk.headers.get('content-encoding')});
-                    const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js',{cache:'no-store',signal:AbortSignal.timeout(10000)});
-                    const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual',cache:'no-store',signal:AbortSignal.timeout(10000)});
-                    Object.assign(result,{jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),stale:stale.status});
+                    // Реальный SDK сначала импортирует JS bindings, а затем
+                    // initAsync сразу потребляет поток WASM (instantiateStreaming).
+                    // Проверочный GET уже после initAsync также немедленно читаем,
+                    // не удерживая тело до дополнительных JS/stale заголовков.
                     const chunks=[];
                     const reader=sdk.body.getReader();
-                    await Promise.all([(async()=>{
-                        for(;;){
-                            const {done,value}=await reader.read();
-                            if(done)break;
-                            chunks.push(value);result.received+=value.byteLength;
-                        }
-                    })(),js.arrayBuffer(),stale.arrayBuffer()]);
+                    for(;;){
+                        const {done,value}=await reader.read();
+                        if(done)break;
+                        chunks.push(value);result.received+=value.byteLength;
+                    }
                     const merged=new Uint8Array(result.received);
                     let offset=0;
                     for(const chunk of chunks){merged.set(chunk,offset);offset+=chunk.byteLength;}
-                    result.sha256=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',merged)),v=>v.toString(16).padStart(2,'0')).join('');
+                    const digest=async data=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),v=>v.toString(16).padStart(2,'0')).join('');
+                    result.sha256=await digest(merged);
+                    const js=await fetch(root+'sdk/19.3.1/pkg/matrix_sdk_crypto_wasm_bg.js',{cache:'no-store',signal:AbortSignal.timeout(10000)});
+                    const jsBody=await js.arrayBuffer();
+                    Object.assign(result,{jsStatus:js.status,jsMime:js.headers.get('content-type'),jsCache:js.headers.get('cache-control'),
+                        jsLength:js.headers.get('content-length'),jsEncoding:js.headers.get('content-encoding'),
+                        jsReceived:jsBody.byteLength,jsSha256:await digest(jsBody)});
+                    const stale=await fetch(root+'sdk/index.mjs',{redirect:'manual',cache:'no-store',signal:AbortSignal.timeout(10000)});
+                    await stale.arrayBuffer();
+                    result.stale=stale.status;
                 }catch(error){result.error=error.name;}
                 return result;
             },base);
@@ -317,6 +325,9 @@ try{
             assert.equal(result.status,200);assert.equal(result.sha256,expectedWasm);
             if(result.length!==null && !result.encoding)assert.equal(result.received,Number(result.length));
             assert.match(result.mime,/application\/wasm/);assert.match(result.cache,/no-store/);
+            assert.equal(result.jsStatus,200);
+            assert.equal(result.jsSha256,'e69914a982f0b777ec0c086384b70b46ae8a04591208058b728d99b05099204e');
+            if(result.jsLength!==null && !result.jsEncoding)assert.equal(result.jsReceived,Number(result.jsLength));
             assert.match(result.jsMime,/javascript/);assert.match(result.jsCache,/no-store/);assert.notEqual(result.stale,200);
         }finally{
             if(cdp){
