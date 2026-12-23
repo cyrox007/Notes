@@ -63,6 +63,10 @@ try {
         await panel.waitFor();
         if (await panel.getAttribute('open') === null) await panel.locator(':scope > summary').click();
     }
+    async function closeBoardPanel(root,name) {
+        const panel=root.locator('[data-board-'+name+'][open]');
+        if (await panel.count()) await panel.locator(':scope > summary').click();
+    }
     // waitForFunction проверяет сам Promise на истинность, а не его результат.
     // Для асинхронных проверок IndexedDB явно ожидаем значение каждого чтения.
     async function waitForOfflineState(browserPage, predicate, arg) {
@@ -1263,6 +1267,7 @@ try {
         await createRegion('frame','Кадр 2');
         const area = await createRegion('area','Рабочая область');
         assert.equal(await regionChoice.locator('option').count(),3);
+        await closeBoardPanel(boards,'tools');
         await regionChoice.selectOption(area);
         await boards.locator('[data-board-region-jump]').click();
         const canvasView = async () => {
@@ -1289,8 +1294,10 @@ try {
         assert.equal(await canvasView(),beforePresentation,'Выход не восстановил камеру редактора');
         assert.equal(await world.getAttribute('clip-path'),null);
         assert.equal(await world.locator('[data-board-region-kind]').count(),3);
+        await boardPanel(boards,'tools');
         await objectChoice.selectOption(firstFrame);
         await edit('front');
+        await closeBoardPanel(boards,'tools');
         await regionChoice.selectOption(firstFrame);
         await enter.click();
         assert.equal(await position.textContent(),'2 / 2: Кадр <1>');
@@ -1302,6 +1309,7 @@ try {
         await feedback('Доска в архиве.');
         assert.equal(await form.isVisible(),false);
         assert.equal(await objects.count(),9);
+        await closeBoardPanel(boards,'settings');
         await enter.click();
         assert.equal(await dialog.isVisible(),true,'Фреймы доступны на архивной доске без редактирования');
         await boards.locator('[data-board-presentation-close]').click();
@@ -1665,10 +1673,22 @@ try {
             assert.equal(visible.version,before.version+1,'Присутствие не должно менять версию');
             const object = visible.objects[0].uid;
             await guestForm.locator('[name="existing"]').selectOption(object);
-            await guestBoards.locator('[data-board-surface]').hover({position:{x:140,y:85}});
+            await closeBoardPanel(guestBoards,'tools');
+            const guestCanvas=guestBoards.locator('[data-board-surface]');
+            const hoverPoint=await guestCanvas.evaluate(el=>{
+                const r=el.getBoundingClientRect();
+                for (const [x,y] of [[140,85],[r.width/2,r.height/2],[r.width*.7,r.height*.65]]) {
+                    if (el.contains(document.elementFromPoint(r.left+x,r.top+y))) return {x,y};
+                }
+                return null;
+            });
+            assert.ok(hoverPoint,'Живой указатель должен попадать в холст, а не в инструменты');
+            await guestCanvas.hover({position:hoverPoint});
             await boards.locator('[data-board-presence]').getByText('На доске сейчас: ID ' + accountId,{exact:true}).waitFor();
             await boards.locator('[data-board-peer-id="'+accountId+'"]').waitFor({state:'attached'});
             await ownerWorld.locator('[data-board-object-uid="'+object+'"][data-board-peer-selected]').waitFor({state:'attached'});
+            await boardPanel(guestBoards,'tools');
+            assert.equal(await guestForm.locator('[name="existing"]').inputValue(),object,'Закрытие инструментов не сбрасывает выбранный объект');
             // Keep the editor's stale command in flight while another real user commits a new revision.
             let started, permit;
             const held = new Promise(resolve => {started=resolve;});
@@ -1780,6 +1800,7 @@ try {
                 document.querySelector('[data-board-state]').textContent.includes('версия '+v+' ·'),await revision());
             const verifyGuest = async (label,canRename,canDiscuss) => {
                 await guest.waitForFunction(role => document.querySelector('[data-board-state]').textContent.endsWith(' · '+role),label);
+                await boardPanel(guestBoards,'settings');
                 assert.equal(await guestBoards.locator('[data-board-access]').isVisible(),false);
                 assert.equal(await guestBoards.getByRole('button',{name:'Архивировать'}).count(),0);
                 assert.equal(await guestBoards.locator('[data-board-rename]').isVisible(),canRename);

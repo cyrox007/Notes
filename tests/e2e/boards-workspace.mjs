@@ -195,8 +195,9 @@ try {
         const cameraMenu=page.locator('[data-board-camera-menu]');
         await page.locator('[data-board-fit]').click();
         await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-        const fittedZoom=await page.locator('[data-board-zoom-level]').inputValue();
+        const fittedZoom=await page.locator('[data-board-zoom-level]').evaluate(el=>el.value);
         await page.locator('[data-board-zoom-in]').click();
+        await page.waitForFunction(value=>document.querySelector('[data-board-zoom-level]').value!==value,fittedZoom);
         await surface.click({button:'right',position:{x:4,y:4}});
         await cameraMenu.waitFor({timeout:5000});
         await cameraMenu.locator('[data-camera-action="fit"]').click();
@@ -209,7 +210,16 @@ try {
         assert.equal(await surface.evaluate(el=>document.activeElement===el),true);
         await surface.click({button:'right',position:{x:4,y:4}});
         await cameraMenu.waitFor({timeout:5000});
-        await surface.click({position:{x:Math.floor(box.width/2),y:Math.floor(box.height/2)}});
+        const outside=await surface.evaluate(el=>{
+            const r=el.getBoundingClientRect();
+            for (const [fx,fy] of [[.5,.5],[.75,.65],[.25,.75],[.7,.3]]) {
+                const x=r.width*fx,y=r.height*fy;
+                if (el.contains(document.elementFromPoint(r.left+x,r.top+y))) return {x,y};
+            }
+            return null;
+        });
+        assert.ok(outside,'Для штатного light-dismiss нужен доступный участок холста вне popover');
+        await surface.click({position:outside});
         await cameraMenu.waitFor({state:'hidden',timeout:5000});
         if (process.env.E2E_SCREENSHOTS) await page.screenshot({path:join(process.env.E2E_SCREENSHOTS,'boards-'+engine+'-'+width+'x'+height+'.png')});
         await page.locator('[data-board-back]').press('Enter');
