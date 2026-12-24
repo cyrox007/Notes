@@ -86,3 +86,19 @@
 .messenger-e2ee-archive label { font-size:12px; }
 .messenger-e2ee-archive input { font:inherit;min-width:0;max-width:100%;padding:8px;border:1px solid var(--msg-border,#ddd);border-radius:7px; }
 .messenger-e2ee-archive__actions { display:flex;flex-wrap:wrap;gap:8px; }
+
+/* Нативное раскрытие сохраняет клавиатурное управление и семантику.
+   Анимируем только область содержимого, не вмешиваемся в проверку ключей. */
+@supports selector(details::details-content) and (interpolate-size: allow-keywords) {
+    .messenger-e2ee-panel details {interpolate-size:allow-keywords;}
+    .messenger-e2ee-panel details::details-content {
+        block-size:0;overflow:clip;content-visibility:hidden;
+        transition:block-size 180ms ease,content-visibility 180ms allow-discrete;
+    }
+    .messenger-e2ee-panel details[open]::details-content {
+        block-size:auto;content-visibility:visible;
+    }
+    @media(prefers-reduced-motion:reduce) {
+        .messenger-e2ee-panel details::details-content {transition:none;}
+    }
+}

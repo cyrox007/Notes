@@ -866,12 +866,19 @@ try{
     if(!cohost||!new URL(fresh.url()).pathname.includes('/auth/login'))await closeMachine(fresh);
     await closeMachine(a);await closeMachine(b);
     if(cohost){
+        // Сценарий отзыва при остановленном WS уже завершён и проверен.
+        // Отдельная проверка повседневного UI выполняется при штатном канале,
+        // без фоновых Long Poll от неиспользуемого первого профиля.
+        await observedClose(a);
+        await startCohost();
+        await waitWebsocket(b);
         // Тот же синтетический профиль и реальные ранее сверенные локальные
         // ключи, созданные штатным SDK. Передаём интерфейсу его идентификатор,
         // после чего открываем машину и историю через обычную форму.
         await b.evaluate(({uid,id})=>localStorage.setItem('notes:e2ee:device:v1:'+uid,id),bid);
         await observedGoto(b,base+'/messenger/');
         await b.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
+        await waitWebsocket(b);
         await openNativeProtected(b,dialog);
         await b.setViewportSize({width:390,height:844});
         await b.locator('#messenger-e2ee-passphrase').fill('Синтетическая-парольная-фраза-С10');
@@ -887,7 +894,9 @@ try{
                 const categories=['Браузер не поддерживает безопасную межвкладочную блокировку E2EE',
                     'Криптодвижок недоступен. Отправка заблокирована.',
                     'Устройство подготовлено. Требуется сверка ключей участников.',
-                    'Устройство подготовлено. Ключи сверены локально.'];
+                    'Устройство подготовлено. Ключи сверены локально.',
+                    'Загружается локальный криптографический движок…',
+                    'Загружается список устройств участников…'];
                 return {verification:keys?.dataset.verification,keysHidden:keys?.hidden,setupHidden:setup?.hidden,
                     secureContext:isSecureContext,locks:typeof navigator.locks?.request==='function',
                     error:status?.classList.contains('messenger-e2ee-status--error'),
