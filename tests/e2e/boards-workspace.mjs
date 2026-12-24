@@ -15,16 +15,27 @@ const css = [
     '/assets/css/workspace.css',
     '/app/views/core/common.css',
     '/app/views/footer.css',
+    '/app/views/sidebar.css',
+    '/app/views/core/controls.css',
     '/modules/boards/assets/viewport.css',
 ];
 const assets = new Map(await Promise.all(css.map(async path => [
-    path, await readFile(join(root,path === '/app/views/footer.css' ? 'app/views/^shared/footer/style.css' : path.slice(1))),
+    path, await readFile(join(root,path === '/app/views/footer.css' ? 'app/views/^shared/footer/style.css' : path === '/app/views/sidebar.css' ? 'app/views/^shared/sidebar/style.css' : path.slice(1))),
 ])));
 const program = await readFile(join(root,'modules/boards/assets/boards.js'), 'utf8');
 const server = createServer((request,response) => {
-    const path = new URL(request.url,'http://127.0.0.1').pathname;
+    const url = new URL(request.url,'http://127.0.0.1');
+    const path = url.pathname;
     if (path === '/boards/') {
-        response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(template);
+        let body=template.toString('utf8');
+        if (url.searchParams.has('dock')) {
+            // Резерв точной CSS-оболочки до первого layout настоящего
+            // mobile viewport; интерфейс и JS досок остаются реальными.
+            body=body.replace('<html lang="ru">','<html lang="ru" class="workspace-mobile-nav-ready">')
+                .replace('</head>','<link rel="stylesheet" href="/app/views/sidebar.css"><link rel="stylesheet" href="/app/views/core/controls.css"><link rel="stylesheet" href="/assets/css/workspace.css"></head>')
+                .replace('<div class="wrapper">','<div class="wrapper"><nav class="workspace-mobile-nav" data-mobile-bottom-nav aria-label="Тестовый резерв нижнего меню"></nav>');
+        }
+        response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(body);
     } else if (assets.has(path)) {
         response.writeHead(200,{'Content-Type':'text/css'}).end(assets.get(path));
     } else {
@@ -38,9 +49,11 @@ const objects = [{uid:'b'.repeat(32),type:'sticky',x:110,y:95,width:170,height:9
 const paletteFixture = {uid:boardId,title:'Тестовая доска',state:'active',version:1,access_role:'owner',objects,members:[],invitations:[]};
 let browser;
 try {
-    browser = await (engine === 'firefox' ? firefox : chromium).launch(engine === 'firefox' ? {} : {executablePath:process.env.E2E_CHROMIUM_PATH});
-    for (const [width, height] of [[320,600],[390,844],[844,390],[768,1024],[1366,768],[1440,900]]) {
-        const page = await browser.newPage({viewport:{width,height},reducedMotion:width===390?'reduce':'no-preference'});
+    browser = await (engine === 'firefox' ? firefox : chromium).launch(engine === 'firefox'
+        ? {executablePath:process.env.E2E_FIREFOX_PATH} : {executablePath:process.env.E2E_CHROMIUM_PATH});
+    for (const [width, height, dock] of [[320,600],[390,844],[844,390],[768,1024],[1366,768],[1440,900],[390,844,true],[320,600,true],[360,800,true],[844,390,true]]) {
+        const page = await browser.newPage({viewport:{width,height},reducedMotion:width===390?'reduce':'no-preference',
+            ...(dock&&engine==='chromium'?{isMobile:true,hasTouch:true}:{})});
         page.setDefaultTimeout(8000);
         const errors = [];
         page.on('pageerror',error=>errors.push(error.message));
@@ -62,13 +75,23 @@ try {
                 writes++;
                 await saveGate;
                 const payload=route.request().postDataJSON();
-                assert.equal(payload.action,'object_save');
-                board.objects.push({...payload.object,type:payload.object.type ?? 'sticky'});
-                result={uid:boardId,version:++board.version,object_uid:payload.object.uid};
+                if (dock && payload.action==='object_patch') {
+                    assert.equal(payload.expected_version,board.version);
+                    const records=new Map(board.objects.map(object=>[object.uid,object]));
+                    for(const uid of payload.remove_uids) records.delete(uid);
+                    for(const object of payload.objects) records.set(object.uid,object);
+                    board.objects=[...records.values()];
+                    result={uid:boardId,version:++board.version};
+                } else {
+                    assert.equal(payload.action,'object_save');
+                    board.objects.push({...payload.object,type:payload.object.type ?? 'sticky'});
+                    result={uid:boardId,version:++board.version,object_uid:payload.object.uid};
+                }
             } else throw Error('Unexpected request: '+name);
             await route.fulfill({json:result});
         });
-        await page.goto(origin+'/boards/');
+        await page.goto(origin+'/boards/'+(dock?'?dock=1':''));
+        if(dock) assert.deepEqual(await page.evaluate(()=>[innerWidth,document.documentElement.scrollWidth]),[width,width]);
         await page.evaluate(() => {
             window.wspace = {
                 path: value=>value,
@@ -106,7 +129,12 @@ try {
         const box=await surface.boundingBox();
         const mainBox=await page.locator('#main-content').boundingBox();
         for (const key of ['x','y','width','height']) assert.ok(Math.abs(box[key]-mainBox[key]) <= 2,key);
-        assert.ok(box.height >= height-100,'Холст должен занимать доступную высоту');
+        if (dock) {
+            const bar=await page.locator('[data-mobile-bottom-nav]').boundingBox();
+            assert.ok(bar&&bar.height===60,'Резерв реальной нижней панели');
+            assert.ok(Math.abs(box.y+box.height-bar.y)<=2,'Холст должен заканчиваться над панелью');
+            assert.ok(box.height>=height-100-bar.height);
+        } else assert.ok(box.height >= height-100,'Холст должен занимать доступную высоту');
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
         assert.equal(await page.evaluate(()=>document.documentElement.scrollHeight <= innerHeight+1),true);
         const world=page.locator('[data-board-world]');
@@ -185,6 +213,72 @@ try {
         await page.locator('[data-board-save-state][data-state="saved"]').waitFor();
         assert.equal(await pending.isVisible(),false);
         assert.equal(writes,2);
+        if (dock) {
+            // Reproduce the installed SAVING case without closing/reordering
+            // tools or weakening the actual Undo/Redo acceptance test.
+            const undo=page.locator('[data-board-undo]');
+            const hit=await undo.evaluate(el=>{
+                const r=el.getBoundingClientRect(),over=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+                return {reachable:el.contains(over),over:over?.outerHTML.slice(0,180),
+                    undoY:r.top,toolsBottom:document.querySelector('[data-board-object-form]').getBoundingClientRect().bottom};
+            });
+            console.log('BOARDS_DOCK_UNDO',JSON.stringify(hit));
+            assert.equal(hit.reachable,true,'Открытые инструменты перекрывают Undo при нижней панели');
+            assert.ok(hit.toolsBottom<=hit.undoY+1,'Панель инструментов не должна перекрывать даже край Undo');
+            await undo.click();
+            await page.waitForFunction(()=>document.querySelector('[data-board-feedback]').textContent==='Действие отменено.');
+            assert.equal(board.objects.length,2);
+            assert.notEqual(await page.locator('[data-board-tools]').getAttribute('open'),null);
+            const redo=page.locator('[data-board-redo]');
+            assert.equal(await redo.isEnabled(),true);
+            assert.ok(await redo.evaluate(el=>{
+                const r=el.getBoundingClientRect();
+                return el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+            }), 'Открытые инструменты не должны перекрывать Redo');
+            await redo.click();
+            await page.waitForFunction(()=>document.querySelector('[data-board-feedback]').textContent==='Действие повторено.');
+            assert.equal(board.objects.length,3);
+            assert.equal(board.objects.at(-1).text,'Новый стикер');
+            assert.equal(writes,4);
+            assert.notEqual(await page.locator('[data-board-tools]').getAttribute('open'),null);
+            // Увеличенная нижняя строка при ошибке также должна пересчитать
+            // доступное место, даже если высота самого холста не меняется.
+            const savedToolbar=await page.evaluate(()=>{
+                const retry=document.querySelector('[data-board-save-retry]'),state=document.querySelector('[data-board-save-state]');
+                const previous={hidden:retry.hidden,state:state.dataset.state,text:state.textContent};
+                retry.hidden=false;
+                state.dataset.state='error';
+                state.textContent='Не удалось сохранить изменение. Повторите действие.';
+                return previous;
+            });
+            await page.waitForFunction(()=>{
+                const form=document.querySelector('[data-board-object-form]').getBoundingClientRect();
+                const bottom=document.querySelector('.board-workspace__bottom').getBoundingClientRect();
+                return form.bottom<=bottom.top-1;
+            });
+            await page.evaluate(previous=>{
+                const retry=document.querySelector('[data-board-save-retry]'),state=document.querySelector('[data-board-save-state]');
+                retry.hidden=previous.hidden;
+                state.dataset.state=previous.state;
+                state.textContent=previous.text;
+            },savedToolbar);
+            // Панель управления (settings) ограничена той же фактической
+            // границей и не перехватывает Undo при открытом details.
+            await toggles[1].click();
+            await page.waitForFunction(()=>{
+                const panel=document.querySelector('[data-board-settings]');
+                return panel.open && panel.querySelector('.board-workspace__settings-body').getBoundingClientRect().bottom
+                    <= document.querySelector('.board-workspace__bottom').getBoundingClientRect().top-1;
+            });
+            await undo.click({trial:true});
+            if (width<=720) {
+                assert.equal(await page.locator('[data-board-tools]').getAttribute('open'),null);
+                await toggles[0].click(); // прежнее правило взаимоисключения панелей
+                assert.equal(await page.locator('[data-board-settings]').getAttribute('open'),null);
+            } else await toggles[1].click();
+            assert.notEqual(await page.locator('[data-board-tools]').getAttribute('open'),null);
+            assert.deepEqual(await surface.boundingBox(),box,'Панели и toolbar не сдвигают холст');
+        }
         await toggles[0].press('Enter');
         await page.locator('[data-board-zoom-in]').click();
         await page.waitForFunction(()=>document.querySelector('[data-board-zoom-level]').value==='125%');
@@ -221,14 +315,14 @@ try {
         assert.ok(outside,'Для штатного light-dismiss нужен доступный участок холста вне popover');
         await surface.click({position:outside});
         await cameraMenu.waitFor({state:'hidden',timeout:5000});
-        if (process.env.E2E_SCREENSHOTS) await page.screenshot({path:join(process.env.E2E_SCREENSHOTS,'boards-'+engine+'-'+width+'x'+height+'.png')});
+        if (process.env.E2E_SCREENSHOTS) await page.screenshot({path:join(process.env.E2E_SCREENSHOTS,'boards-'+engine+'-'+width+'x'+height+(dock?'-dock':'')+'.png')});
         await page.locator('[data-board-back]').press('Enter');
         await list.waitFor();
         assert.equal(await item.evaluate(node=>document.activeElement===node),true);
         assert.equal(await page.locator('.main-footer').isVisible(),true);
         assert.deepEqual(errors,[]);
         await page.close();
-        console.log('Доски: AJAX/полноэкранный холст/наложения/защита черновика/сохранение/клавиатура — '+engine+' '+width+'×'+height);
+        console.log('Доски: AJAX/полноэкранный холст/наложения/защита черновика/сохранение/клавиатура — '+engine+' '+width+'×'+height+(dock?' + dock':''));
     }
 } finally {
     await browser?.close();
