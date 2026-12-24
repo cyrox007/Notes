@@ -159,6 +159,7 @@ jobs:
         if: matrix.prefix == 'test_'
         shell: bash
         run: |
+          export NODE_PATH="$RUNNER_TEMP/workspace-browser-tools/node_modules"
           node tests/e2e/ajax-navigation.mjs
           node tests/e2e/messenger-e2ee-mobile-layout.mjs
 

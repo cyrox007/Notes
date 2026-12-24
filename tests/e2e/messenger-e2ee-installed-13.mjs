@@ -876,7 +876,28 @@ try{
         await b.setViewportSize({width:390,height:844});
         await b.locator('#messenger-e2ee-passphrase').fill('Синтетическая-парольная-фраза-С10');
         await b.locator('#messenger-e2ee-activate').click();
-        await b.waitForFunction(()=>document.querySelector('#messenger-e2ee-keys')?.dataset.verification==='confirmed');
+        try{
+            await b.waitForFunction(()=>document.querySelector('#messenger-e2ee-keys')?.dataset.verification==='confirmed');
+        }catch(error){
+            // Только обезличенная категория состояния; без текста ошибок,
+            // идентификаторов, кодов, отпечатков, паролей и сообщений.
+            const diagnostic=await b.evaluate(()=>{
+                const keys=document.querySelector('#messenger-e2ee-keys'), setup=document.querySelector('#messenger-e2ee-setup');
+                const status=document.querySelector('#messenger-e2ee-status');
+                const categories=['Браузер не поддерживает безопасную межвкладочную блокировку E2EE',
+                    'Криптодвижок недоступен. Отправка заблокирована.',
+                    'Устройство подготовлено. Требуется сверка ключей участников.',
+                    'Устройство подготовлено. Ключи сверены локально.'];
+                return {verification:keys?.dataset.verification,keysHidden:keys?.hidden,setupHidden:setup?.hidden,
+                    secureContext:isSecureContext,locks:typeof navigator.locks?.request==='function',
+                    error:status?.classList.contains('messenger-e2ee-status--error'),
+                    statusCategory:categories.indexOf(status?.textContent),
+                    pending:document.querySelector('#messenger-e2ee-activate')?.disabled,
+                    unconfirmed:document.querySelectorAll('.messenger-e2ee-device .messenger-e2ee-pairing-form').length};
+            }).catch(()=>null);
+            console.log('С10 MOBILE UI DIAGNOSTIC '+JSON.stringify(diagnostic));
+            throw error;
+        }
         await b.waitForFunction(()=>document.querySelectorAll('#messenger-e2ee-messages .messenger-e2ee-message').length>=3);
         assert.equal(await b.locator('#messenger-e2ee-keys').getAttribute('open'),null);
         assert.equal(await b.locator('#messenger-e2ee-info').getAttribute('open'),null);
