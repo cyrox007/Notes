@@ -13,6 +13,37 @@ window.wspace.page.register('modules/boards/assets/boards.js', (scope) => {
     const tools = find('tools');
     const settings = find('settings');
 
+    // В мобильной оболочке нижняя навигация резервирует высоту холста.
+    // Сам toolbar доски может переноситься на несколько строк. Ограничиваем
+    // прокручиваемое содержимое details по действительной границе toolbar,
+    // не меняя размеры холста, камеру, состояние полей или порядок действий.
+    const mobileShell = window.matchMedia('(max-width: 900px)');
+    const bottomControls = detail.querySelector('.board-workspace__bottom');
+    const overlayPanels = [
+        [tools, tools.querySelector('.board-viewport__objects')],
+        [settings, settings.querySelector('.board-workspace__settings-body')],
+    ];
+    function syncOverlayRoom() {
+        const mobile = mobileShell.matches && document.documentElement.classList.contains('workspace-mobile-nav-ready');
+        const bottom = bottomControls.getBoundingClientRect();
+        for (const [panel, content] of overlayPanels) {
+            if (!mobile || detail.hidden || !panel.open || content.hidden || !bottom.height) {
+                content.style.removeProperty('--board-panel-available-height');
+                continue;
+            }
+            const room = Math.max(0, Math.floor(bottom.top - content.getBoundingClientRect().top - 8));
+            content.style.setProperty('--board-panel-available-height',room + 'px');
+        }
+    }
+    const overlayResize = scope.observer(ResizeObserver,syncOverlayRoom);
+    overlayResize.observe(detail);
+    overlayResize.observe(bottomControls);
+    for (const [panel] of overlayPanels) {
+        overlayResize.observe(panel.querySelector(':scope > summary'));
+        scope.listen(panel,'toggle',syncOverlayRoom);
+    }
+    scope.listen(mobileShell,'change',syncOverlayRoom);
+
     // На узком экране открытая панель не должна перекрывать переключатель соседней.
     // Состояние полей при закрытии details сохраняется.
     const compactPanels = window.matchMedia('(max-width: 720px)');

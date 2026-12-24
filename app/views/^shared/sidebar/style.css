@@ -39,3 +39,43 @@
 @media(min-width:901px){
   .sidebar.sidebar--collapsed .sidebar__menu{flex:0 1 auto}
 }
+
+/* Мобильная проекция существующей навигации. Сайдбар остаётся источником
+   разрешённых разделов, а «Ещё» открывает ту же панель. */
+:root{--workspace-mobile-nav-height:60px;--workspace-mobile-nav-inset:0px}
+.workspace-mobile-nav{display:none}
+@media(max-width:900px){
+  /* В мобильном Chromium исходный min-width:320px у body расширял
+     layout viewport до 331px даже до JS. Ограничиваем только оболочку
+     с нижним меню; реальный overflow не скрывается. */
+  body:has([data-mobile-bottom-nav]){min-width:0}
+  html.workspace-mobile-nav-ready:not(.workspace-mobile-keyboard){--workspace-mobile-nav-inset:calc(var(--workspace-mobile-nav-height) + env(safe-area-inset-bottom,0px))}
+  html.workspace-mobile-nav-ready:not(.workspace-mobile-keyboard) .workspace-mobile-nav{
+    position:fixed;inset:auto 0 0;z-index:980;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);
+    height:var(--workspace-mobile-nav-inset);padding:3px max(3px,env(safe-area-inset-right,0px)) calc(3px + env(safe-area-inset-bottom,0px)) max(3px,env(safe-area-inset-left,0px));
+    border-top:1px solid var(--ui-border);background:var(--ui-surface);box-shadow:0 -4px 18px color-mix(in srgb,var(--ui-text) 7%,transparent)
+  }
+  .workspace-mobile-nav__item{
+    position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-width:0;min-height:44px;
+    margin:0 1px;padding:2px;border:0;border-radius:10px;background:transparent;color:var(--ui-muted);
+    font:600 11px/1.15 var(--ui-font);text-decoration:none;cursor:pointer;transition:background-color .18s ease,color .18s ease
+  }
+  .workspace-mobile-nav__item:is(:hover,:focus-visible){color:var(--ui-text);background:var(--ui-surface-soft)}
+  .workspace-mobile-nav__item:is([aria-current="page"],[aria-current="true"],[aria-expanded="true"]){background:var(--ui-primary-soft);color:var(--ui-primary-hover)}
+  .workspace-mobile-nav__icon{display:grid;place-items:center;width:26px;height:25px;font-size:19px}
+  .workspace-mobile-nav__label{max-width:100%;white-space:nowrap;font-size:clamp(10px,2.8vw,11px)}
+  .workspace-mobile-nav__badge{position:absolute;top:3px;left:calc(50% + 7px);min-width:17px;height:17px;padding:0 3px;display:inline-grid;place-items:center;border:1px solid var(--ui-surface);border-radius:999px;background:var(--ui-danger);color:#fff;font-size:9px;line-height:1}
+  .workspace-mobile-nav__badge[hidden]{display:none}
+  html.workspace-mobile-nav-ready:not(.workspace-mobile-keyboard) .navbar__menu-button,
+  html.workspace-mobile-nav-ready:not(.workspace-mobile-keyboard) .sidebar__menu :is([data-nav-key="home"],[data-nav-key="notes"],[data-nav-key="tasks"],[data-nav-key="calendar"]){display:none}
+  html.workspace-mobile-nav-ready .wrapper__content{padding-bottom:var(--workspace-mobile-nav-inset)}
+  html.workspace-mobile-nav-ready .sidebar__bottom{padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+  html.workspace-mobile-nav-ready:not(.workspace-mobile-keyboard){scroll-padding-bottom:var(--workspace-mobile-nav-inset)}
+  /* С клавиатурой резерв исчезает; viewport-модули (включая composer
+     Messenger и защищённый диалог) используют видимую высоту. */
+  html.workspace-mobile-keyboard body:is(.workspace-viewport,:has([data-workspace-viewport])),
+  html.workspace-mobile-keyboard body:is(.workspace-viewport,:has([data-workspace-viewport])) :is(.wrapper,.wrapper__content){
+    height:var(--workspace-mobile-viewport-height,100dvh);min-height:0
+  }
+}
+@media(prefers-reduced-motion:reduce){.workspace-mobile-nav__item,.sidebar,.sidebar-backdrop{transition:none!important}}

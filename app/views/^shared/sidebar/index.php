@@ -148,3 +148,13 @@ $baseUrl = isset($base_url) ? rtrim((string) $base_url, '/') : '';
         </button>
     </div>
 </aside>
+<!-- Контролы разделов добавляются из уже разрешённых ссылок сайдбара.
+     Без JS сохраняется штатное меню в шапке. -->
+<nav class="workspace-mobile-nav" data-mobile-bottom-nav aria-label="Основные разделы">
+    <button type="button" class="workspace-mobile-nav__item workspace-mobile-nav__more" data-sidebar-toggle
+            aria-controls="workspaceSidebar" aria-expanded="false" aria-label="Ещё" title="Ещё">
+        <span class="workspace-mobile-nav__icon"><i class="fa fa-ellipsis-h" aria-hidden="true"></i></span>
+        <span class="workspace-mobile-nav__label">Ещё</span>
+        <span class="workspace-mobile-nav__badge" data-mobile-nav-unread hidden aria-hidden="true"></span>
+    </button>
+</nav>

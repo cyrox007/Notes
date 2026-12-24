@@ -73,7 +73,18 @@ try {
         await action(callback);
     }
     async function visit(key) {
-        await navigateModule(key,()=>page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
+        await navigateModule(key,async()=>{
+            const primary = page.locator(`[data-mobile-nav-key="${key}"]`);
+            if (await primary.count() && await primary.isVisible()) {
+                const more = page.locator('.workspace-mobile-nav__more');
+                if (await more.count() && await more.getAttribute('aria-expanded') === 'true') await page.keyboard.press('Escape');
+                await primary.click();
+                return;
+            }
+            const menu = page.locator(':is(.workspace-mobile-nav__more,.navbar__menu-button):visible');
+            if (await menu.count() && await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
+            await page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click();
+        });
     }
     async function boardLibrary(root) {
         const back = root.locator('[data-board-back]');
@@ -2329,8 +2340,8 @@ try {
         const searchSelector = '[data-workspace-search]';
         const guestMarker = await guest.evaluate(() => (window.ajaxDocumentMarker = crypto.randomUUID()));
         const searchForBoard = async (browserPage, visible) => {
-            const menu = browserPage.locator('.navbar__menu-button');
-            if (await menu.isVisible() && (await menu.getAttribute('aria-expanded')) !== 'true') await menu.click();
+            const menu = browserPage.locator(':is(.workspace-mobile-nav__more,.navbar__menu-button):visible');
+            if (await menu.count() && (await menu.getAttribute('aria-expanded')) !== 'true') await menu.click();
             await browserPage.locator('.sidebar__menu [data-nav-key="search"]').click();
             const search = browserPage.locator(searchSelector);
             await search.waitFor();
@@ -2387,7 +2398,7 @@ try {
             await invalidSearch.dispose();
         }
         await page.setViewportSize({width:390,height:844});
-        await page.waitForFunction(() => document.querySelector('.navbar__menu-button')?.getAttribute('aria-expanded') === 'false');
+        await page.waitForFunction(() => document.querySelector('.workspace-mobile-nav__more')?.getAttribute('aria-expanded') === 'false');
         await searchForBoard(page,true);
 
         await searchWorkspace(page,true);

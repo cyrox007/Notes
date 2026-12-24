@@ -220,7 +220,7 @@ html[data-theme="dark"] .workspace-viewport--messenger{
   .messenger-primary-button,
   .messenger-secondary-button{width:100%}
 }
-.messenger-toast{position:fixed;right:18px;bottom:18px;z-index:2600;max-width:min(360px,calc(100vw - 24px));padding:9px 11px;border:1px solid var(--msg-border);border-radius:9px;background:var(--msg-surface);color:var(--msg-text);box-shadow:var(--ui-shadow);font-size:12px;opacity:0;transform:translateY(8px);pointer-events:none;transition:.18s}.messenger-toast--visible{opacity:1;transform:none}
+.messenger-toast{position:fixed;right:18px;bottom:calc(18px + var(--workspace-mobile-nav-inset,0px));z-index:2600;max-width:min(360px,calc(100vw - 24px));padding:9px 11px;border:1px solid var(--msg-border);border-radius:9px;background:var(--msg-surface);color:var(--msg-text);box-shadow:var(--ui-shadow);font-size:12px;opacity:0;transform:translateY(8px);pointer-events:none;transition:.18s}.messenger-toast--visible{opacity:1;transform:none}
 @media(max-width:900px){.messenger-app{grid-template-columns:270px minmax(0,1fr)}}
 @media(max-width:700px){.messenger-app{display:block}.messenger-list,.messenger-chat{height:100%}.messenger-chat{display:none}.messenger-app--chat-open .messenger-list{display:none}.messenger-app--chat-open .messenger-chat{display:flex}.messenger-chat__back{display:grid}.messenger-message{max-width:88%}.messenger-message__actions{position:absolute;top:0;right:0;z-index:5;opacity:1;transform:none;margin:0!important;align-self:flex-end}}
 

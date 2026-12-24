@@ -317,7 +317,11 @@
 .board-workspace :is(.board-viewport__objects,.board-workspace__settings-body) {
     box-sizing: border-box;
     inline-size: min(19rem,100%);
-    max-block-size: max(4rem, calc(100dvh - var(--ui-header, 4rem) - 13rem));
+    /* Холст уже резервирует место нижней панели. На мобильной оболочке
+       фактическая высота нижнего toolbar дополнительно ограничивает
+       скролл инструментов, включая перенос строки и Retry. */
+    max-block-size: min(max(4rem, calc(var(--workspace-mobile-viewport-height, 100dvh) - var(--ui-header, 4rem)
+        - 13rem - var(--workspace-mobile-nav-inset, 0px))), var(--board-panel-available-height, 100dvh));
     overflow: auto;
     overscroll-behavior: contain;
     margin-block-start: .4rem;

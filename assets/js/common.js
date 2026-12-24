@@ -322,6 +322,7 @@
             });
 
             if (best) {
+                links.forEach(link => link.removeAttribute('aria-current'));
                 best.setAttribute('aria-current', 'page');
                 document.body.dataset.workspaceSection = best.dataset.navKey || '';
             }
@@ -330,9 +331,7 @@
         function setupSidebar() {
             const controls = [...document.querySelectorAll('[data-sidebar-toggle]')];
             const sidebar = document.getElementById('workspaceSidebar') || document.querySelector('.sidebar');
-            if (!controls.length || !sidebar) {
-                return;
-            }
+            if (!controls.length || !sidebar) return;
 
             let backdrop = document.querySelector('.sidebar-backdrop');
             if (!backdrop) {
@@ -342,11 +341,90 @@
                 backdrop.setAttribute('aria-label', 'Закрыть меню');
                 document.body.appendChild(backdrop);
             }
+            // Закрытая панель за пределами viewport не должна получать Tab.
+            backdrop.tabIndex = -1;
+            const html = document.documentElement;
+            const media = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT}px)`);
+            const isMobile = () => media.matches;
+            const mobileNav = document.querySelector('[data-mobile-bottom-nav]');
+            const more = mobileNav?.querySelector('[data-sidebar-toggle]');
+            const mobileItems = new Map();
+            const primaryKeys = ['home', 'notes', 'tasks', 'calendar'];
+            const content = document.querySelector('.wrapper__content');
+            const closeControl = sidebar.querySelector('.sidebar__collapse');
+            let opener = null;
+            let unreadLabel = '';
 
-            const isMobile = () => window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT}px)`).matches;
+            // ACL и URL принадлежат серверному сайдбару. Копируем только
+            // представление каждой существующей ссылки; data-nav-key остаётся
+            // уникальным для AJAX-сверки прав и канонического маршрута.
+            if (more) {
+                primaryKeys.forEach(key => {
+                    const source = sidebar.querySelector(`.sidebar__menu-link[data-nav-key="${key}"]`);
+                    if (!source) return;
+                    const link = document.createElement('a');
+                    link.className = 'workspace-mobile-nav__item';
+                    link.href = source.href;
+                    link.dataset.mobileNavKey = key;
+                    const icon = source.querySelector('.sidebar__menu-icon')?.cloneNode(true);
+                    const label = source.querySelector('.sidebar__menu-label')?.cloneNode(true);
+                    if (icon) {
+                        icon.className = 'workspace-mobile-nav__icon';
+                        link.append(icon);
+                    }
+                    if (label) {
+                        label.className = 'workspace-mobile-nav__label';
+                        link.append(label);
+                    }
+                    mobileNav.insertBefore(link, more);
+                    mobileItems.set(key, {source, link});
+                });
+                html.classList.add('workspace-mobile-nav-ready');
+            }
+
+            function syncMobileNavigation() {
+                if (!more) return;
+                let mainCurrent = false;
+                mobileItems.forEach(({source, link}) => {
+                    link.href = source.href;
+                    if (source.getAttribute('aria-current') === 'page') {
+                        link.setAttribute('aria-current', 'page');
+                        mainCurrent = true;
+                    } else link.removeAttribute('aria-current');
+                });
+                const current = sidebar.querySelector('[data-nav-key][aria-current="page"]');
+                const label = current?.querySelector('.sidebar__menu-label')?.textContent?.trim() || '';
+                const otherCurrent = !!current && !mainCurrent;
+                if (otherCurrent) more.setAttribute('aria-current', 'true');
+                else more.removeAttribute('aria-current');
+                more.setAttribute('aria-label', ['Ещё', otherCurrent && label ? 'Текущий раздел: ' + label : '', unreadLabel]
+                    .filter(Boolean).join('. '));
+            }
+            if (more) {
+                // Единый источник — уже обновляемый Messenger badge. Центр
+                // уведомлений остаётся в шапке; не суммируем пересекающиеся
+                // события и не запускаем новые сетевые запросы.
+                const badge = sidebar.querySelector('#messenger-unread-badge');
+                const mobileBadge = mobileNav.querySelector('[data-mobile-nav-unread]');
+                const syncUnread = () => {
+                    if (!mobileBadge) return;
+                    mobileBadge.hidden = !badge || badge.hidden;
+                    mobileBadge.textContent = mobileBadge.hidden ? '' : badge.textContent;
+                    unreadLabel = mobileBadge.hidden ? '' : badge.getAttribute('aria-label') || '';
+                    syncMobileNavigation();
+                };
+                if (badge && typeof MutationObserver !== 'undefined') {
+                    new MutationObserver(syncUnread).observe(badge, {
+                        attributes: true, attributeFilter: ['hidden', 'aria-label'], childList: true, characterData: true, subtree: true
+                    });
+                }
+                syncUnread();
+                document.addEventListener('wspace:page-loaded', syncMobileNavigation);
+                window.addEventListener('pageshow', syncMobileNavigation);
+            }
 
             function setExpanded(expanded) {
-                controls.forEach((control) => {
+                controls.forEach(control => {
                     control.setAttribute('aria-expanded', expanded ? 'true' : 'false');
                     const icon = control.querySelector('.fa-angle-double-left, .fa-angle-double-right');
                     if (icon && !isMobile()) {
@@ -356,106 +434,149 @@
                 });
             }
 
-            function closeMobile() {
+            function restoreBackground() {
+                if (content) content.inert = false;
+                if (mobileNav) mobileNav.inert = false;
+                sidebar.removeAttribute('role');
+                sidebar.removeAttribute('aria-modal');
+            }
+
+            function closeMobile(restoreFocus = false) {
+                const wasOpen = sidebar.classList.contains('sidebar--open');
+                const sidebarHadFocus = sidebar.contains(document.activeElement);
                 sidebar.classList.remove('sidebar--open');
                 backdrop.classList.remove('is-visible');
                 document.body.classList.remove('sidebar-mobile-open');
                 document.body.classList.remove('sidebar-is-collapsed');
+                restoreBackground();
+                sidebar.inert = true;
                 setExpanded(false);
+                if (restoreFocus && (wasOpen || sidebarHadFocus)) {
+                    const fallback = more && more.getClientRects().length ? more : controls[0];
+                    const target = opener?.isConnected && opener.getClientRects().length ? opener : fallback;
+                    target?.focus({preventScroll:true});
+                }
+                opener = null;
             }
 
-            function openMobile() {
+            function focusableItems() {
+                return [...sidebar.querySelectorAll('a[href],button:not([disabled]),[tabindex]:not([tabindex="-1"])')]
+                    .filter(element => !!element.getClientRects().length);
+            }
+
+            function openMobile(control) {
+                opener = control;
+                sidebar.inert = false;
                 sidebar.classList.remove('sidebar--collapsed');
                 sidebar.classList.add('sidebar--open');
                 backdrop.classList.add('is-visible');
                 document.body.classList.add('sidebar-mobile-open');
                 document.body.classList.remove('sidebar-is-collapsed');
+                sidebar.setAttribute('role', 'dialog');
+                sidebar.setAttribute('aria-modal', 'true');
                 setExpanded(true);
+                const focusable = focusableItems();
+                (focusable.find(element => element.getAttribute('aria-current') === 'page') || focusable[0])?.focus({preventScroll:true});
+                if (content) content.inert = true;
+                if (mobileNav) mobileNav.inert = true;
             }
 
             function readCollapsed() {
-                try {
-                    return window.localStorage.getItem(STORAGE_KEY) === '1';
-                } catch (e) {
-                    return false;
-                }
+                try { return window.localStorage.getItem(STORAGE_KEY) === '1'; }
+                catch (e) { return false; }
             }
 
             function applyDesktopState() {
+                sidebar.inert = false;
                 sidebar.classList.remove('sidebar--open');
                 backdrop.classList.remove('is-visible');
                 document.body.classList.remove('sidebar-mobile-open');
+                restoreBackground();
+                opener = null;
                 const collapsed = readCollapsed();
                 sidebar.classList.toggle('sidebar--collapsed', collapsed);
                 document.body.classList.toggle('sidebar-is-collapsed', collapsed);
                 setExpanded(!collapsed);
             }
 
-            controls.forEach((control) => {
-                control.addEventListener('click', (event) => {
-                    event.preventDefault();
-
-                    if (isMobile()) {
-                        if (sidebar.classList.contains('sidebar--open')) {
-                            closeMobile();
-                        } else {
-                            openMobile();
-                        }
-                        return;
-                    }
-
-                    const collapsed = sidebar.classList.toggle('sidebar--collapsed');
-                    document.body.classList.toggle('sidebar-is-collapsed', collapsed);
-                    setExpanded(!collapsed);
-                    try {
-                        window.localStorage.setItem(STORAGE_KEY, collapsed ? '1' : '0');
-                    } catch (e) {
-                        // Storage may be unavailable in privacy-restricted contexts.
-                    }
-                });
-            });
-
-            backdrop.addEventListener('click', closeMobile);
-
-            sidebar.addEventListener('click', (event) => {
-                if (isMobile() && event.target.closest('a')) {
-                    closeMobile();
+            controls.forEach(control => control.addEventListener('click', event => {
+                event.preventDefault();
+                if (isMobile()) {
+                    if (sidebar.classList.contains('sidebar--open')) closeMobile(true);
+                    else openMobile(control);
+                    return;
                 }
+                const collapsed = sidebar.classList.toggle('sidebar--collapsed');
+                document.body.classList.toggle('sidebar-is-collapsed', collapsed);
+                setExpanded(!collapsed);
+                try { window.localStorage.setItem(STORAGE_KEY, collapsed ? '1' : '0'); }
+                catch (e) { /* Storage may be unavailable. */ }
+            }));
+
+            backdrop.addEventListener('click', () => closeMobile(true));
+            sidebar.addEventListener('click', event => {
+                if (isMobile() && event.target.closest('a')) closeMobile(true);
             });
 
-            const media = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT}px)`);
-            const syncLayout = () => {
+            const syncLayout = (event) => {
+                const label = closeControl?.querySelector('.sidebar__menu-label');
+                if (label) label.textContent = isMobile() ? 'Закрыть' : 'Свернуть';
+                if (closeControl) closeControl.title = isMobile() ? 'Закрыть меню' : 'Свернуть меню';
                 if (media.matches) {
                     sidebar.classList.remove('sidebar--collapsed');
                     document.body.classList.remove('sidebar-is-collapsed');
-                    closeMobile();
-                } else {
-                    applyDesktopState();
-                }
+                    closeMobile(event?.type === 'change');
+                } else applyDesktopState();
             };
-
-            // The sidebar survives AJAX renders; restore its body layout state
-            // before the incoming module is painted.
             document.addEventListener('wspace:sidebar-sync', syncLayout);
+            if (typeof media.addEventListener === 'function') media.addEventListener('change', syncLayout);
+            else if (typeof media.addListener === 'function') media.addListener(syncLayout);
+            syncLayout();
 
-            if (typeof media.addEventListener === 'function') {
-                media.addEventListener('change', syncLayout);
-            } else if (typeof media.addListener === 'function') {
-                media.addListener(syncLayout);
-            }
-
-            if (isMobile()) {
-                closeMobile();
-            } else {
-                applyDesktopState();
-            }
-
-            document.addEventListener('keydown', (event) => {
-                if (event.key === 'Escape' && sidebar.classList.contains('sidebar--open')) {
-                    closeMobile();
-                    controls[0]?.focus();
+            document.addEventListener('keydown', event => {
+                if (!isMobile() || !sidebar.classList.contains('sidebar--open')) return;
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    closeMobile(true);
+                } else if (event.key === 'Tab') {
+                    const items = focusableItems();
+                    const first = items[0], last = items[items.length - 1];
+                    if (event.shiftKey && (document.activeElement === first || !sidebar.contains(document.activeElement))) {
+                        event.preventDefault(); last?.focus();
+                    } else if (!event.shiftKey && (document.activeElement === last || !sidebar.contains(document.activeElement))) {
+                        event.preventDefault(); first?.focus();
+                    }
                 }
             });
+
+            if (more) {
+                // visualViewport отслеживает экранную клавиатуру, в том числе
+                // Android/PWA, где layout viewport может не изменить размер.
+                // Обычный focus и масштабирование не скрывают панель.
+                let width = window.innerWidth, referenceHeight = window.innerHeight;
+                const syncKeyboard = () => {
+                    if (width !== window.innerWidth) {
+                        width = window.innerWidth;
+                        referenceHeight = window.innerHeight;
+                    }
+                    const viewport = window.visualViewport;
+                    const height = viewport?.height ?? window.innerHeight;
+                    const focus = document.activeElement;
+                    const editable = focus?.matches('textarea:not([readonly]),input:not([readonly]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="file"]),[contenteditable]:not([contenteditable="false"])');
+                    if (!editable) referenceHeight = Math.max(referenceHeight, window.innerHeight);
+                    const keyboard = !!(isMobile() && editable && (!viewport || viewport.scale === 1)
+                        && Math.max(referenceHeight, window.innerHeight) - height > 120);
+                    html.classList.toggle('workspace-mobile-keyboard', keyboard);
+                    if (keyboard) html.style.setProperty('--workspace-mobile-viewport-height', Math.floor(height) + 'px');
+                    else html.style.removeProperty('--workspace-mobile-viewport-height');
+                };
+                window.addEventListener('resize', syncKeyboard);
+                window.visualViewport?.addEventListener('resize', syncKeyboard);
+                document.addEventListener('focusin', syncKeyboard);
+                document.addEventListener('focusout', () => requestAnimationFrame(syncKeyboard));
+                document.addEventListener('wspace:page-loaded', syncKeyboard);
+                syncKeyboard();
+            }
         }
 
         function setupCommandPalette() {
