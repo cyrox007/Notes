@@ -452,7 +452,7 @@ async function waitForEditorEvent(page, editor, uid, expectedTitle = '') {
 async function searchCalendar(page, term) {
   const search = page.locator('[data-workspace-search]');
   if (!(await search.isVisible())) {
-    const menu = page.locator('.navbar__menu-button');
+    const menu = page.locator(':is(.workspace-mobile-nav__more,.navbar__menu-button):visible');
     if (await menu.isVisible() && await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
     await page.locator('.sidebar__menu [data-nav-key="search"]').click();
     await search.waitFor({ state: 'visible' });

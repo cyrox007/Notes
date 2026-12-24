@@ -31,10 +31,10 @@
 .messenger-workspace-form[data-kind="note"] .messenger-workspace-task-fields{display:none!important}
 .messenger-workspace-submit{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin:2px -18px 0;padding:12px 18px;border-top:1px solid var(--msg-border);background:var(--msg-soft)}
 .messenger-workspace-submit button{min-height:38px;min-width:110px}
-.messenger-workspace-result{position:fixed;right:18px;bottom:18px;z-index:1200;display:flex;align-items:center;gap:10px;max-width:min(420px,calc(100vw - 36px));padding:11px 12px;border:1px solid var(--msg-border);border-radius:11px;background:var(--msg-surface);box-shadow:var(--ui-shadow-lg,0 16px 36px rgba(20,34,61,.18));color:var(--msg-text);font-size:12px}
+.messenger-workspace-result{position:fixed;right:18px;bottom:calc(18px + var(--workspace-mobile-nav-inset,0px));z-index:1200;display:flex;align-items:center;gap:10px;max-width:min(420px,calc(100vw - 36px));padding:11px 12px;border:1px solid var(--msg-border);border-radius:11px;background:var(--msg-surface);box-shadow:var(--ui-shadow-lg,0 16px 36px rgba(20,34,61,.18));color:var(--msg-text);font-size:12px}
 .messenger-workspace-result a{margin-left:auto;color:var(--msg-accent);font-weight:800;white-space:nowrap}
 @media(max-width:700px){
-  .messenger-workspace-menu{position:fixed;left:12px;right:12px;bottom:76px;width:auto;max-width:none}
+  .messenger-workspace-menu{position:fixed;left:12px;right:12px;bottom:calc(76px + var(--workspace-mobile-nav-inset,0px));width:auto;max-width:none}
   .messenger-workspace-dialog__surface{width:100%}
   .messenger-workspace-kind{padding:10px 14px}
   .messenger-workspace-form{padding:14px 14px 0}

@@ -4,7 +4,8 @@ on:
   push:
     branches: ['1.3', 'diagnostic/backup/**']
   pull_request:
-    branches: ['1.3']
+    # Отдельный зависимый PR #864 должен получить installed CI до слияния #863.
+    branches: ['1.3', 'fix/e2ee-mobile-messenger-navigation']
 
 permissions:
   contents: read
@@ -162,6 +163,7 @@ jobs:
           export NODE_PATH="$RUNNER_TEMP/workspace-browser-tools/node_modules"
           node tests/e2e/ajax-navigation.mjs
           node tests/e2e/messenger-e2ee-mobile-layout.mjs
+          E2E_LAYOUT_ARTIFACTS="$RUNNER_TEMP/mobile-bottom-nav" node tests/e2e/mobile-bottom-navigation.mjs
 
       - name: Установить Opera и Яндекс Браузер из подписанных репозиториев
         if: env.E2E_BACKUP_FOCUSED != '1'
@@ -402,14 +404,17 @@ jobs:
         id: s08_mobile_menu
         continue-on-error: true
         if: ${{ !cancelled() && steps.s08_http_server.outcome == 'success' && env.E2E_BACKUP_FOCUSED != '1' }}
-        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" node tests/e2e/mobile-module-availability.mjs
+        run: E2E_S08_MODULE_RESULT="$RUNNER_TEMP/s08-menu-evidence.json" E2E_S08_BOTTOM_ARTIFACTS="$RUNNER_TEMP/s08-bottom-nav" node tests/e2e/mobile-module-availability.mjs
 
       - name: Сохранить доказательства обновления мобильного меню и PWA
         if: ${{ !cancelled() && (steps.s08_mobile_menu.outcome == 'success' || steps.s08_mobile_menu.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: s08-menu-evidence-${{ matrix.prefix == '' && 'default' || 'prefixed' }}
-          path: ${{ runner.temp }}/s08-menu-evidence.json
+          path: |
+            ${{ runner.temp }}/s08-menu-evidence.json
+            ${{ runner.temp }}/s08-bottom-nav
+            ${{ runner.temp }}/mobile-bottom-nav
           if-no-files-found: warn
 
       - name: Сквозной HTTP-поиск по семи поставщикам

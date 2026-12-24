@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { writeFile } from 'node:fs/promises';
+import { writeFile, mkdir } from 'node:fs/promises';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const origin = process.env.E2E_ORIGIN || 'http://127.0.0.1:18093';
@@ -54,7 +54,8 @@ try {
     ]);
 
     const sidebar = page.locator('#workspaceSidebar');
-    const toggle = page.locator('.navbar__menu-button[data-sidebar-toggle]');
+    const toggle = page.locator('.workspace-mobile-nav__more');
+    const mobilePrimary = key => page.locator(`[data-mobile-nav-key="${key}"]`);
     const link = key => sidebar.locator(`[data-nav-key="${key}"]`);
     const notesHref = await link('notes').getAttribute('href');
     assert.ok(notesHref, 'На исходной странице нет ссылки Заметок');
@@ -131,8 +132,13 @@ try {
         phase('ajax-bootstrap');
         await page.waitForFunction(() => typeof window.wspace?.navigation?.visit === 'function'
             && typeof window.wspace?.page?.mayLeave === 'function', null, {timeout: 15000});
-        await openSidebar();
-        const href = await link(key).getAttribute('href');
+        const primary = mobilePrimary(key);
+        const target = await primary.count() ? primary : link(key);
+        if (await primary.count()) {
+            if (await toggle.getAttribute('aria-expanded') === 'true') await page.keyboard.press('Escape');
+            await primary.waitFor({state: 'visible'});
+        } else await openSidebar();
+        const href = await target.getAttribute('href');
         const url = new URL(href, page.url());
         const received = [];
         phase('ajax-response');
@@ -148,7 +154,7 @@ try {
                 ['xhr', 'fetch'].includes(item.request().resourceType())
                 && new URL(item.url()).pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, ''),
             {timeout: 15000});
-            const [ajax] = await Promise.all([response, link(key).click()]);
+            const [ajax] = await Promise.all([response, target.click()]);
             assert.equal(ajax.status(), 200, label + ': AJAX HTTP');
         } catch (error) {
             throw new Error(label + ': мобильный переход ' + key + ', ответы ' + JSON.stringify(received), {cause: error});
@@ -163,6 +169,30 @@ try {
     const none = [false, false];
     phase('initial-menu');
     await assertLiveMenu('исходное состояние', both);
+    phase('bottom-nav-permissions');
+    const dock = page.locator('[data-mobile-bottom-nav]');
+    assert.deepEqual(await dock.locator('[data-mobile-nav-key]').evaluateAll(links => links.map(link => link.dataset.mobileNavKey)),
+        ['home','notes','tasks'], 'Нижнее меню использует разрешения ограниченной роли; календарь скрыт');
+    assert.equal(await dock.locator('[data-mobile-nav-unread]').isVisible(), false);
+    const marker = await page.evaluate(() => window.__s08BottomNavDocument = crypto.randomUUID());
+    const active = async key => page.waitForFunction(key =>
+        document.querySelector('[data-mobile-bottom-nav] [aria-current="page"]')?.dataset.mobileNavKey === key, key);
+    await navigate('notes','bottom-nav-notes');await active('notes');
+    await navigate('tasks','bottom-nav-tasks');await active('tasks');
+    await page.goBack();await active('notes');
+    await page.goForward();await active('tasks');
+    assert.equal(await page.evaluate(() => window.__s08BottomNavDocument), marker);
+    await navigate('home','bottom-nav-home');await active('home');
+    const geometry = await dock.boundingBox();
+    assert.ok(geometry && geometry.x>=0 && geometry.x+geometry.width<=391 && geometry.y+geometry.height<=845);
+    if (process.env.E2E_S08_BOTTOM_ARTIFACTS) {
+        await mkdir(process.env.E2E_S08_BOTTOM_ARTIFACTS, {recursive:true});
+        await page.screenshot({path: process.env.E2E_S08_BOTTOM_ARTIFACTS+'/installed-bottom-nav-390.png'});
+        await openSidebar();
+        await page.screenshot({path: process.env.E2E_S08_BOTTOM_ARTIFACTS+'/installed-more-390.png'});
+        await page.keyboard.press('Escape');
+    }
+    console.log('S08_BOTTOM_NAV installed 390px role hidden modules, AJAX/back/forward PASS');
 
     await reportNotesRoute('before-revoke');
 

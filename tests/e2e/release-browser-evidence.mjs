@@ -251,18 +251,18 @@ async function assertMessengerDialogGeometry(page, scenarioName) {
 }
 
 async function assertMobileShell(page, scenarioName) {
-  const control = page.locator('.navbar__menu-button[data-sidebar-toggle]');
+  const control = page.locator(':is(.workspace-mobile-nav__more,.navbar__menu-button[data-sidebar-toggle]):visible');
   const sidebar = page.locator('#workspaceSidebar');
   await control.waitFor({ state: 'visible', timeout: 10000 });
   await sidebar.waitFor({ state: 'attached', timeout: 10000 });
 
   await page.waitForFunction(() => (
-    document.querySelector('.navbar__menu-button[data-sidebar-toggle]')?.getAttribute('aria-expanded') === 'false'
+    (document.querySelector('.workspace-mobile-nav__more') || document.querySelector('.navbar__menu-button[data-sidebar-toggle]'))?.getAttribute('aria-expanded') === 'false'
   ));
   await control.click();
   await page.waitForFunction(() => (
     document.getElementById('workspaceSidebar')?.classList.contains('sidebar--open')
-    && document.querySelector('.navbar__menu-button[data-sidebar-toggle]')?.getAttribute('aria-expanded') === 'true'
+    && (document.querySelector('.workspace-mobile-nav__more') || document.querySelector('.navbar__menu-button[data-sidebar-toggle]'))?.getAttribute('aria-expanded') === 'true'
   ));
 
   const backdropVisible = await page.locator('.sidebar-backdrop').evaluate(el => el.classList.contains('is-visible'));
@@ -273,7 +273,7 @@ async function assertMobileShell(page, scenarioName) {
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => (
     !document.getElementById('workspaceSidebar')?.classList.contains('sidebar--open')
-    && document.querySelector('.navbar__menu-button[data-sidebar-toggle]')?.getAttribute('aria-expanded') === 'false'
+    && (document.querySelector('.workspace-mobile-nav__more') || document.querySelector('.navbar__menu-button[data-sidebar-toggle]'))?.getAttribute('aria-expanded') === 'false'
   ));
 }
 

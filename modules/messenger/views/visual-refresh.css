@@ -80,7 +80,7 @@
 #workspace-create-menu>.messenger-workspace-menu__item>span{min-width:0;display:grid!important;gap:2px!important}
 #workspace-create-menu>.messenger-workspace-menu__item strong{display:block!important;font-size:12px!important;line-height:1.2!important}
 #workspace-create-menu>.messenger-workspace-menu__item small{display:block!important;color:var(--msg-muted)!important;font-size:10px!important;line-height:1.25!important;white-space:normal!important}
-@media(max-width:760px){#workspace-create-menu{position:fixed!important;left:12px!important;right:12px!important;bottom:76px!important;width:auto!important}}
+@media(max-width:760px){#workspace-create-menu{position:fixed!important;left:12px!important;right:12px!important;bottom:calc(76px + var(--workspace-mobile-nav-inset,0px))!important;width:auto!important}}
 
 /* Messenger 1.0.10: единый светлый/тёмный визуальный контракт окна. */
 .workspace-viewport--messenger{
