@@ -13,9 +13,11 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
         const ui = {
             status: document.getElementById('messenger-e2ee-status'),
             setup: document.getElementById('messenger-e2ee-setup'),
+            info: document.getElementById('messenger-e2ee-info'),
             passphrase: document.getElementById('messenger-e2ee-passphrase'),
             activate: document.getElementById('messenger-e2ee-activate'),
             keys: document.getElementById('messenger-e2ee-keys'),
+            keysState: document.getElementById('messenger-e2ee-keys-state'),
             refresh: document.getElementById('messenger-e2ee-refresh-devices'),
             devices: document.getElementById('messenger-e2ee-device-list'),
             own: document.getElementById('messenger-e2ee-own-device'),
@@ -24,6 +26,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
             messages: document.getElementById('messenger-e2ee-messages'),
             input: document.getElementById('messenger-e2ee-input'),
             file: document.getElementById('messenger-e2ee-file'),
+            fileButton: document.getElementById('messenger-e2ee-file-button'),
             send: document.getElementById('messenger-e2ee-send'),
             archivePassword: document.getElementById('messenger-e2ee-archive-password'),
             archiveRepeat: document.getElementById('messenger-e2ee-archive-repeat'),
@@ -39,7 +42,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
             machine: null, transport: null, trust: null, conversation: null,
             pairing: null, archiveApi: null,
             session: null, lease: null, disposed: false,
-            currentDevice: '', cursor: new Map(), rendered: new Set(), database: null,
+            currentDevice: '', cursor: new Map(), rendered: new Set(), database: null, devicesConfirmed: false,
             generation: 0, refreshing: null, unavailable: new Map(), replayUntil: 0, replayPending: false
         };
 
@@ -55,7 +58,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
             ui.input.disabled = !allow;
             ui.send.disabled = !allow;
             ui.file.disabled = !allow;
-            panel.querySelector('label[for="messenger-e2ee-file"]')?.setAttribute('aria-disabled', String(!allow));
+            ui.fileButton.disabled = !allow;
         };
 
         const setBusy = (busy) => {
@@ -87,6 +90,10 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 state.replayUntil = 0;
                 state.replayPending = false;
             if (state.active) {
+                state.devicesConfirmed = false;
+                ui.keysState.textContent = 'Требуется сверка';
+                ui.keys.dataset.verification = 'required';
+                ui.keys.open = true;
                 // После повторного открытия перечитываем всю историю,
                 // иначе ранее сохранённый курсор скрывает сообщения.
                 state.cursor.delete(app.currentDialog.uid);
@@ -94,7 +101,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                     ? 'Отдельная зашифрованная история. Проверяйте ключи при каждом изменении участников.'
                     : 'Настройте ключи устройства. Никакое сообщение не будет отправлено открытым текстом.');
                 if (state.conversation) {
-                    void refreshDevices();
+                    void refreshDevices().catch(() => status('Не удалось проверить устройства. Обновите ключи.', true));
                     void refreshMessages();
                 }
             }
@@ -221,11 +228,14 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                     userUid, deviceId
                 });
                 ui.setup.hidden = true;
+                ui.info.open = false;
                 ui.keys.hidden = false;
+                ui.keys.open = true;
                 status('Загружается список устройств участников…');
                 await refreshDevices();
                 if (!state.disposed && state.active) {
-                    status('Устройство подготовлено. Сверьте отпечатки участников перед отправкой.');
+                    status(state.devicesConfirmed ? 'Устройство подготовлено. Ключи сверены локально.'
+                        : 'Устройство подготовлено. Требуется сверка ключей участников.');
                 }
             } catch (error) {
                 // Не оставляем заблокированное устройство при ошибке инициализации.
@@ -289,7 +299,8 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 localTrust: state.trust
             });
             await refreshDevices();
-            status('Ключ устройства подтверждён по независимому коду.');
+            status(state.devicesConfirmed ? 'Ключи участников сверены локально.'
+                : 'Ключ устройства подтверждён. Сверьте остальные устройства.');
         }
 
         async function submitPairing(row, entry, verify, submit) {
@@ -406,19 +417,47 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
         async function refreshDevices() {
             if (!state.conversation || !app.currentDialog?.uid || !state.active) return;
             const generation = state.generation;
-            const participants = await state.transport.participants(app.currentDialog.uid);
-            const users = Array.isArray(participants?.members) ? participants.members : [];
+            ui.keysState.textContent = 'Проверяем устройства…';
             const deviceRows = [];
-            for (const uid of users) {
-                const response = await state.transport.getDevices(uid);
-                for (const device of response?.devices || []) {
-                    if (!device.signing_key || !device.device_id) continue;
-                    const fingerprint = await state.trust.fingerprint(device.signing_key);
-                    const confirmed = await state.trust.isTrusted(uid, device.device_id, device.signing_key);
-                    deviceRows.push({ uid, device, fingerprint, confirmed });
+            let users = [];
+            try {
+                const participants = await state.transport.participants(app.currentDialog.uid);
+                users = Array.isArray(participants?.members) ? participants.members : [];
+                for (const uid of users) {
+                    const response = await state.transport.getDevices(uid);
+                    for (const device of response?.devices || []) {
+                        if (!device.signing_key || !device.device_id) continue;
+                        const fingerprint = await state.trust.fingerprint(device.signing_key);
+                        const confirmed = await state.trust.isTrusted(uid, device.device_id, device.signing_key);
+                        deviceRows.push({ uid, device, fingerprint, confirmed });
+                    }
                 }
+            } catch (error) {
+                if (generation === state.generation && state.active) {
+                    state.devicesConfirmed = false;
+                    ui.keysState.textContent = 'Не удалось проверить';
+                    ui.keys.dataset.verification = 'required';
+                    ui.keys.open = true;
+                }
+                throw error;
             }
             if (generation !== state.generation || !state.active) return;
+            // Это только состояние представления по уже проверенным данным.
+            // Требования к отправке и фактическая проверка ключей не меняются.
+            const allConfirmed = users.length > 0 && users.every(uid => deviceRows.some(row => row.uid === uid))
+                && deviceRows.every(row => row.confirmed);
+            const wasConfirmed = state.devicesConfirmed;
+            state.devicesConfirmed = allConfirmed;
+            ui.keysState.textContent = allConfirmed ? 'Сверено локально' : 'Требуется сверка';
+            ui.keys.dataset.verification = allConfirmed ? 'confirmed' : 'required';
+            if (!allConfirmed) ui.keys.open = true;
+            else if (!wasConfirmed) {
+                // Сверку завершили: освобождаем место сообщениям, не теряем
+                // клавиатурный фокус и оставляем раскрытие доступным.
+                const hadFocus = ui.keys.contains(document.activeElement);
+                ui.keys.open = false;
+                if (hadFocus) ui.keys.querySelector('summary')?.focus();
+            }
             ui.devices.replaceChildren();
             if (deviceRows.length === 0) {
                 const empty = document.createElement('p');
@@ -765,6 +804,9 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
                 void sendMessage();
             }
         });
+        ui.fileButton.addEventListener('click', () => {
+            if (!ui.fileButton.disabled && !ui.file.disabled) ui.file.click();
+        });
         ui.file.addEventListener('change', () => void sendFile());
 
         // Даже если старый обработчик загрузок активен, никакие файлы из
@@ -821,6 +863,7 @@ window.wspace.page.register('modules/messenger/views/e2ee.js', (pageScope) => {
         }
         pageScope.listen(document, 'wspace:messenger-session-unavailable', disposeDevice);
         pageScope.onDispose(disposeDevice);
+        pageScope.listen(window, 'pagehide', disposeDevice);
         setReady(false);
         if (app.currentDialog?.encryption_mode === 'e2ee') togglePanel(true);
     });

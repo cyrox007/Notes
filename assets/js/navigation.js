@@ -11,6 +11,23 @@
     const nativePath = /\/(?:auth|logout|update-continuations)(?:\/|$)|\/admin\/updates(?:\/|$)|\/files\/(?:get|download)(?:\/|$)/;
     const mediaPath = /\/notes\/(?:attachment\/[^/]+|(?:published|shared)\/[^/]+\/attachment\/[^/]+)\/?$|\/files\/(?:published\/[^/]+|shared\/[^/]+\/file\/[^/]+)\/?$|\/messenger\/media\/[^/]+\/?$/;
     const inlineNonce = document.querySelector('script[nonce]')?.nonce || '';
+    // Messenger получает отдельную политику документа на сервере. Граница
+    // должна пересекаться только обычной навигацией, в обе стороны.
+    const messengerDocumentPath = new URL(wspace.path('/messenger/'), location.href).pathname.replace(/\/+$/, '');
+    const isMessengerDocument = url => url.pathname.replace(/\/+$/, '') === messengerDocumentPath;
+    function crossesDocumentBoundary(url) {
+        return isMessengerDocument(new URL(renderedUrl)) !== isMessengerDocument(url);
+    }
+    function navigateDocument(url, options = {}) {
+        request?.abort();
+        revision++;
+        document.documentElement.classList.remove('workspace-navigating');
+        document.querySelector('#main-content')?.removeAttribute('aria-busy');
+        if (options.popstate || options.replace || options.submission) location.replace(url.href);
+        else location.assign(url.href);
+        return false;
+    }
+
 
     function eligible(url) {
         return url.origin === location.origin && ['http:', 'https:'].includes(url.protocol) && !nativePath.test(url.pathname) && !mediaPath.test(url.pathname);
@@ -181,6 +198,7 @@
             if (options.popstate) history.pushState({}, '', renderedUrl);
             return false;
         }
+        if (!options.submission && crossesDocumentBoundary(url)) return navigateDocument(url, options);
         request?.abort();
         request = new AbortController();
         const ticket = ++revision;
@@ -197,6 +215,8 @@
                 location.assign(response.url); return false;
             }
             if (!response.ok && response.status >= 500) throw new Error(`Сервер временно недоступен (HTTP ${response.status}).`);
+            const finalUrl = new URL(response.url);
+            if (crossesDocumentBoundary(finalUrl)) return navigateDocument(finalUrl, options);
             return await render(await response.text().catch(rethrowConnectionError), response, options, ticket);
         } catch (error) {
             if (error.name !== 'AbortError') {

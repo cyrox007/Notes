@@ -122,8 +122,11 @@ ob_start();
             <section class="messenger-e2ee-panel" id="messenger-e2ee-panel" hidden aria-label="Защищённая переписка — пилотный режим">
                 <div class="messenger-e2ee-banner">
                     <strong><i class="fa fa-lock" aria-hidden="true"></i> Сквозное шифрование — испытательный режим</strong>
-                    <p>Эта переписка отделена от обычной. Старые сообщения не становятся защищёнными. Для работы требуется настроить устройство и подтвердить ключи участников.</p>
                     <span id="messenger-e2ee-status" role="status" aria-live="polite">Для начала настройте защищённое устройство.</span>
+                    <details id="messenger-e2ee-info" class="messenger-e2ee-info" open>
+                        <summary>О защищённом режиме</summary>
+                        <p>Эта переписка отделена от обычной. Старые сообщения не становятся защищёнными. Для работы требуется настроить устройство и подтвердить ключи участников.</p>
+                    </details>
                 </div>
                 <div class="messenger-e2ee-setup" id="messenger-e2ee-setup">
                     <label for="messenger-e2ee-passphrase">Парольная фраза для локальных ключей (не передаётся серверу)</label>
@@ -131,11 +134,13 @@ ob_start();
                     <button id="messenger-e2ee-activate" type="button" class="messenger-primary-button">Открыть ключи устройства</button>
                     <p>При потере парольной фразы или данных браузера доступ к старым защищённым сообщениям может быть утрачен.</p>
                 </div>
-                <section class="messenger-e2ee-keys" id="messenger-e2ee-keys" hidden aria-label="Доверенные устройства">
-                    <div class="messenger-e2ee-keys__header">
+                <details class="messenger-e2ee-keys" id="messenger-e2ee-keys" hidden open aria-label="Доверенные устройства">
+                    <summary class="messenger-e2ee-keys__header">
                         <strong>Устройства участников</strong>
-                        <button id="messenger-e2ee-refresh-devices" class="messenger-secondary-button" type="button">Обновить ключи</button>
-                    </div>
+                        <span id="messenger-e2ee-keys-state" aria-live="polite">Требуется сверка</span>
+                    </summary>
+                    <div class="messenger-e2ee-keys__body">
+                    <button id="messenger-e2ee-refresh-devices" class="messenger-secondary-button" type="button">Обновить ключи</button>
                     <div class="messenger-e2ee-own-device" id="messenger-e2ee-own-device" hidden>
                         <strong>Код этого устройства</strong>
                         <p>Для подключения второго устройства откройте Notes на нём и покажите этот код на первом устройстве. Сверяйте код непосредственно между устройствами, не по сообщению из чата.</p>
@@ -143,8 +148,9 @@ ob_start();
                         <span id="messenger-e2ee-own-id"></span>
                     </div>
                     <div id="messenger-e2ee-device-list" class="messenger-e2ee-device-list"></div>
-                    <section class="messenger-e2ee-archive" aria-label="Перенос зашифрованной истории">
-                        <strong>Перенести старую историю</strong>
+                    <details class="messenger-e2ee-archive" aria-label="Перенос зашифрованной истории">
+                        <summary>Перенести старую историю</summary>
+                        <div class="messenger-e2ee-archive__body">
                         <p>Сохраните зашифрованный файл на старом устройстве и откройте его на новом. Файл и пароль не отправляются серверу. Для восстановления ключей нужен доступ к этому файлу и отдельная парольная фраза.</p>
                         <label for="messenger-e2ee-archive-password">Парольная фраза для архива (не менее 16 символов, отличается от пароля устройства)</label>
                         <input id="messenger-e2ee-archive-password" type="password" autocomplete="off" minlength="16" maxlength="1024">
@@ -159,13 +165,15 @@ ob_start();
                             <button id="messenger-e2ee-archive-restore" class="messenger-secondary-button" type="button" disabled>Восстановить ключи и историю</button>
                         </div>
                         <p>Важно: потеря файла и пароля означает потерю возможности восстановить старую историю. Не храните пароль рядом с файлом.</p>
-                    </section>
-                </section>
+                        </div>
+                    </details>
+                    </div>
+                </details>
                 <div class="messenger-e2ee-messages" id="messenger-e2ee-messages" aria-live="polite"></div>
                 <div class="messenger-e2ee-composer">
                     <textarea id="messenger-e2ee-input" rows="2" maxlength="4096" aria-label="Сквозно зашифрованное сообщение" placeholder="Сообщение будет шифроваться на этом устройстве" disabled></textarea>
                     <div class="messenger-e2ee-composer__actions">
-                        <label class="messenger-secondary-button" for="messenger-e2ee-file">Зашифровать файл</label>
+                        <button id="messenger-e2ee-file-button" class="messenger-secondary-button" type="button" disabled>Зашифровать файл</button>
                         <input id="messenger-e2ee-file" type="file" hidden disabled>
                         <button id="messenger-e2ee-send" type="button" class="messenger-primary-button" disabled>Отправить защищённо</button>
                     </div>

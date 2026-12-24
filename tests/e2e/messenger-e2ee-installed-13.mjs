@@ -342,7 +342,23 @@ async function login(username,{messenger=true}={}){
     await page.locator('#password').fill(process.env.E2E_PASSWORD);
     await Promise.all([page.waitForURL(url=>!url.pathname.includes('/auth/login')),page.getByRole('button',{name:'Войти',exact:true}).click()]);
     if(messenger){
-        await observedGoto(page,base+'/messenger/');
+        if(patch){
+            // Старый установленный код до подписанного обновления ещё не
+            // содержит границы документной навигации.
+            await observedGoto(page,base+'/messenger/');
+        }else{
+            await page.waitForFunction(()=>Boolean(window.wspace?.navigation));
+            await page.evaluate(()=>{window.__dashboardDocumentProbe=true;});
+            const [response]=await Promise.all([
+                page.waitForNavigation({waitUntil:'domcontentloaded'}),
+                page.locator('.sidebar__menu [data-nav-key="messenger"]').click()
+            ]);
+            assert.ok(response);
+            const csp=response.headers()['content-security-policy']||'';
+            assert.ok(csp.includes("'wasm-unsafe-eval'"));
+            assert.ok(!csp.includes("'unsafe-eval'"));
+            assert.equal(await page.evaluate(()=>window.__dashboardDocumentProbe),undefined);
+        }
         await page.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
     }
     return page;
@@ -849,6 +865,68 @@ try{
     }
     if(!cohost||!new URL(fresh.url()).pathname.includes('/auth/login'))await closeMachine(fresh);
     await closeMachine(a);await closeMachine(b);
+    if(cohost){
+        // Сценарий отзыва при остановленном WS уже завершён и проверен.
+        // Отдельная проверка повседневного UI выполняется при штатном канале,
+        // без фоновых Long Poll от неиспользуемого первого профиля.
+        await observedClose(a);
+        await startCohost();
+        await waitWebsocket(b);
+        // Тот же синтетический профиль и реальные ранее сверенные локальные
+        // ключи, созданные штатным SDK. Передаём интерфейсу его идентификатор,
+        // после чего открываем машину и историю через обычную форму.
+        await b.evaluate(({uid,id})=>localStorage.setItem('notes:e2ee:device:v1:'+uid,id),bid);
+        await observedGoto(b,base+'/messenger/');
+        await b.waitForFunction(()=>Boolean(window.wspace?.messenger?.userUid));
+        await waitWebsocket(b);
+        await openNativeProtected(b,dialog);
+        await b.setViewportSize({width:390,height:844});
+        await b.locator('#messenger-e2ee-passphrase').fill('Синтетическая-парольная-фраза-С10');
+        await b.locator('#messenger-e2ee-activate').click();
+        try{
+            await b.waitForFunction(()=>document.querySelector('#messenger-e2ee-keys')?.dataset.verification==='confirmed');
+        }catch(error){
+            // Только обезличенная категория состояния; без текста ошибок,
+            // идентификаторов, кодов, отпечатков, паролей и сообщений.
+            const diagnostic=await b.evaluate(()=>{
+                const keys=document.querySelector('#messenger-e2ee-keys'), setup=document.querySelector('#messenger-e2ee-setup');
+                const status=document.querySelector('#messenger-e2ee-status');
+                const categories=['Браузер не поддерживает безопасную межвкладочную блокировку E2EE',
+                    'Криптодвижок недоступен. Отправка заблокирована.',
+                    'Устройство подготовлено. Требуется сверка ключей участников.',
+                    'Устройство подготовлено. Ключи сверены локально.',
+                    'Загружается локальный криптографический движок…',
+                    'Загружается список устройств участников…'];
+                return {verification:keys?.dataset.verification,keysHidden:keys?.hidden,setupHidden:setup?.hidden,
+                    secureContext:isSecureContext,locks:typeof navigator.locks?.request==='function',
+                    error:status?.classList.contains('messenger-e2ee-status--error'),
+                    statusCategory:categories.indexOf(status?.textContent),
+                    pending:document.querySelector('#messenger-e2ee-activate')?.disabled,
+                    unconfirmed:document.querySelectorAll('.messenger-e2ee-device .messenger-e2ee-pairing-form').length};
+            }).catch(()=>null);
+            console.log('С10 MOBILE UI DIAGNOSTIC '+JSON.stringify(diagnostic));
+            throw error;
+        }
+        await b.waitForFunction(()=>document.querySelectorAll('#messenger-e2ee-messages .messenger-e2ee-message').length>=3);
+        assert.equal(await b.locator('#messenger-e2ee-keys').getAttribute('open'),null);
+        assert.equal(await b.locator('#messenger-e2ee-info').getAttribute('open'),null);
+        const metrics=await b.evaluate(()=>{
+            const panel=document.querySelector('#messenger-e2ee-panel'), messages=document.querySelector('#messenger-e2ee-messages');
+            return {viewport:innerWidth,document:document.documentElement.scrollWidth,
+                dialogue:messages.clientHeight,panelScroll:panel.scrollWidth,panelWidth:panel.clientWidth};
+        });
+        assert.ok(metrics.document<=metrics.viewport&&metrics.panelScroll<=metrics.panelWidth+1);
+        assert.ok(metrics.dialogue>=180);
+        const summary=b.locator('#messenger-e2ee-keys > summary');
+        await summary.focus();await b.keyboard.press('Enter');
+        assert.equal(await b.locator('#messenger-e2ee-keys').getAttribute('open'),'');
+        const archive=b.locator('.messenger-e2ee-archive > summary');
+        await archive.scrollIntoViewIfNeeded();await archive.click();
+        await b.locator('#messenger-e2ee-archive-restore').scrollIntoViewIfNeeded();
+        await summary.scrollIntoViewIfNeeded();await summary.click();
+        console.log('С10 MOBILE UI '+JSON.stringify(metrics));
+        await observedClose(b);
+    }
     await Promise.all([...protectedActive.keys()].map(page=>drainProtected(page,'final')));
     let timeout;try{await Promise.race([Promise.all([...pending]),new Promise(resolve=>{timeout=setTimeout(resolve,15000);})]);}finally{clearTimeout(timeout);}
     if(protectedOpen.size)console.error('Незавершённые защищённые HTTP-тела: '+JSON.stringify([...protectedOpen.values()].map(metadata)));

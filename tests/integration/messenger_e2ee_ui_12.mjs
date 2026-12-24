@@ -13,12 +13,16 @@ const css = readFileSync('modules/messenger/views/e2ee.css','utf8');
 test('главный Messenger действительно подключает отдельную защищённую вкладку', () => {
     for (const name of ['chat-e2ee-button','messenger-e2ee-panel','messenger-e2ee-status',
         'messenger-e2ee-activate','messenger-e2ee-device-list','messenger-e2ee-input',
-        'messenger-e2ee-send','messenger-e2ee-file']) {
+        'messenger-e2ee-send','messenger-e2ee-file','messenger-e2ee-file-button']) {
         assert.ok(view.includes('id="'+name+'"'), 'Нет элемента '+name);
     }
     assert.ok(view.includes("'e2ee.css'"));
     assert.ok(view.includes("'e2ee.js'"));
     assert.ok(css.includes('[data-e2ee-active="true"] .messenger-composer'));
+    assert.match(view,/<button id="messenger-e2ee-file-button"[^>]*type="button" disabled>/);
+    assert.ok(logic.includes('ui.fileButton.disabled = !allow'));
+    assert.ok(logic.includes('!ui.fileButton.disabled && !ui.file.disabled'));
+    assert.ok(css.includes('.messenger-e2ee-panel .messenger-secondary-button'));
 });
 
 test('клиентская интеграция корректна синтаксически и не отправляет сообщения старым маршрутом',()=>{
@@ -136,7 +140,7 @@ test('архив недоступен, пока открытое E2EE-устро
         assert.equal(initialization.includes('ui.'+control+'.disabled'),false);
     }
     const refresh = initialization.indexOf('await refreshDevices();');
-    const ready = initialization.indexOf("status('Устройство подготовлено.");
+    const ready = initialization.indexOf("status(state.devicesConfirmed ?");
     const enable = initialization.indexOf('setBusy(false);');
     assert.ok(refresh >= 0 && ready > refresh && enable > ready);
 });
