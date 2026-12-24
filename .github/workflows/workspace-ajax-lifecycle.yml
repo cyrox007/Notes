@@ -158,7 +158,9 @@ jobs:
       - name: Проверить обезличенную HTTP-диагностику Календаря и Файлов в Chromium
         if: matrix.prefix == 'test_'
         shell: bash
-        run: NODE_PATH="$RUNNER_TEMP/workspace-browser-tools/node_modules" node tests/e2e/ajax-navigation.mjs
+        run: |
+          node tests/e2e/ajax-navigation.mjs
+          node tests/e2e/messenger-e2ee-mobile-layout.mjs
 
       - name: Установить Opera и Яндекс Браузер из подписанных репозиториев
         if: env.E2E_BACKUP_FOCUSED != '1'

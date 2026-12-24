@@ -70,11 +70,12 @@ const server = createServer(async (request, response) => {
         if (!body.includes(csrf) || request.headers['x-csrf-token'] !== csrf) { console.error('Fixture CSRF mismatch', csrf, request.headers['x-csrf-token'], body.slice(0, 400)); response.writeHead(403); response.end('CSRF failed'); return; }
         mutations++; response.writeHead(303, { Location: '/tasks/' }); response.end(); return;
     }
+    if (url.pathname === '/redirect-messenger/') { response.writeHead(302,{Location:'/messenger/'}); response.end(); return; }
     const section = url.pathname.split('/')[1] || 'home';
     const nonce = 'server-nonce-' + (++version);
     csrf = 'csrf-' + version;
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    response.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}'; connect-src 'self'`);
+    response.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self' 'nonce-${nonce}'${section==='messenger'?" 'wasm-unsafe-eval'":''}; style-src 'self' 'nonce-${nonce}'; connect-src 'self'`);
     response.end(`<!doctype html><title>${section}</title>
       <link rel="stylesheet" data-workspace-module-style href="/module.css?section=${section}">
       <template id="csrf-token-template"><input name="csrf_token" value="${csrf}"></template>
@@ -113,7 +114,7 @@ try {
         window.layoutFrame = requestAnimationFrame(measure);
     });
     let visits = 1;
-    for (const section of [...sections.slice(1), 'tasks', 'notes', 'tasks']) {
+    for (const section of [...sections.slice(1).filter(section => section !== 'messenger'), 'tasks', 'notes', 'tasks']) {
         await page.locator(`a[data-nav-key="${section}"]`).click();
         if (section === 'notes') {
             await page.waitForURL(url => url.pathname === '/notes/');
@@ -183,6 +184,33 @@ try {
     await page.waitForURL('**/tasks/');
     assert.equal(await page.evaluate(() => window.instance), instance);
     assert.deepEqual(errors, []);
+
+    // Отдельная политика документа Messenger: проверяем новый document в обе
+    // стороны, обычный AJAX остаётся обязательным для прочих разделов.
+    async function crossBoundary(action, section, previous) {
+        const [response] = await Promise.all([
+            page.waitForResponse(r => r.request().isNavigationRequest() && new URL(r.url()).pathname === `/${section}/`),
+            action(),
+        ]);
+        assert.equal(response.status(),200);
+        await page.waitForFunction(section => document.body?.dataset.workspaceSection===section && Boolean(window.wspace?.navigation),section);
+        const current = await page.evaluate(() => window.instance);
+        assert.notEqual(current,previous,'Messenger boundary retained the previous document');
+        const policy = response.headers()['content-security-policy'] || '';
+        assert.equal(policy.includes(" 'wasm-unsafe-eval'"),section==='messenger');
+        assert.equal(policy.includes(" 'unsafe-eval'"),false);
+        return current;
+    }
+    let documentInstance=await crossBoundary(()=>page.locator('a[data-nav-key="messenger"]').click(),'messenger',instance);
+    documentInstance=await crossBoundary(()=>page.locator('a[data-nav-key="tasks"]').click(),'tasks',documentInstance);
+    await page.locator('a[data-nav-key="calendar"]').click();
+    await page.waitForURL('**/calendar/');
+    assert.equal(await page.evaluate(()=>window.instance),documentInstance,'Other module lost AJAX after leaving Messenger');
+    // Серверный редирект также не должен подменять политику текущего документа.
+    await page.evaluate(()=>{const link=document.createElement('a');link.id='fixture-messenger-redirect';link.href='/redirect-messenger/';link.textContent='Messenger';document.querySelector('main').append(link);});
+    documentInstance=await crossBoundary(()=>page.locator('#fixture-messenger-redirect').click(),'messenger',documentInstance);
+    documentInstance=await crossBoundary(()=>page.locator('a[data-nav-key="home"]').click(),'home',documentInstance);
+    assert.deepEqual(errors,[]);
 
     // Тот же транспорт работает без наблюдения по умолчанию.
     await page.evaluate(() => fetch('/api/calendar/events'));

@@ -36,8 +36,10 @@ try {
         page.waitForURL(url => !url.pathname.includes('/auth/login')),
         page.getByRole('button', { name: 'Войти', exact: true }).click(),
     ]);
-    await page.evaluate(() => { window.ajaxDocumentMarker = crypto.randomUUID(); window.ajaxLoads = 0; document.addEventListener('wspace:page-loaded', () => window.ajaxLoads++); });
-    const marker = await page.evaluate(() => window.ajaxDocumentMarker);
+    async function markDocument() {
+        return page.evaluate(() => { window.ajaxDocumentMarker = crypto.randomUUID(); window.ajaxLoads = 0; document.addEventListener('wspace:page-loaded', () => window.ajaxLoads++); return window.ajaxDocumentMarker; });
+    }
+    let marker = await markDocument();
     assert.deepEqual(await page.evaluate(path => [
         localStorage.getItem('workspace.note.draft:' + path),
         sessionStorage.getItem('wspace:messenger-dialogs:v1:legacy'),
@@ -50,8 +52,28 @@ try {
         await page.waitForFunction(before => window.ajaxLoads > before, before);
         assert.equal(await page.evaluate(() => window.ajaxDocumentMarker), marker, 'Action reloaded the browser document');
     }
+    async function navigateModule(key, callback) {
+        const current = await page.locator('body').getAttribute('data-workspace-section');
+        if ((current==='messenger') !== (key==='messenger')) {
+            // Messenger имеет отдельный документ с серверной scoped policy.
+            // Не ослабляем AJAX-контракт остальных модулей.
+            const previous=marker;
+            const [response] = await Promise.all([
+                page.waitForResponse(r=>r.request().isNavigationRequest() && r.request().resourceType()==='document' && r.status()===200),
+                callback(),
+            ]);
+            await page.waitForFunction(key=>document.body?.dataset.workspaceSection===key&&Boolean(window.wspace?.navigation),key);
+            assert.notEqual(await page.evaluate(()=>window.ajaxDocumentMarker),previous);
+            const policy=response.headers()['content-security-policy']||'';
+            assert.equal(policy.includes(" 'wasm-unsafe-eval'"),key==='messenger');
+            assert.equal(policy.includes(" 'unsafe-eval'"),false);
+            marker=await markDocument();
+            return;
+        }
+        await action(callback);
+    }
     async function visit(key) {
-        await action(() => page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
+        await navigateModule(key,()=>page.locator(`.sidebar__menu [data-nav-key="${key}"]`).click());
     }
     async function boardLibrary(root) {
         const back = root.locator('[data-board-back]');
@@ -905,7 +927,7 @@ try {
         await recent.click();
         await page.waitForFunction(title=>document.querySelector('[data-board-title]')?.textContent===title,title);
         // Проверяем штатный page-runtime при последовательных переходах между модулями.
-        const goBoardModule = key => action(() => page.evaluate(key=> {
+        const goBoardModule = key => navigateModule(key, () => page.evaluate(key=> {
             const link=document.querySelector('.sidebar__menu [data-nav-key="'+key+'"]');
             return wspace.navigation.visit(link.href);
         },key));
