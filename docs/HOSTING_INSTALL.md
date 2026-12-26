@@ -1,8 +1,8 @@
 # Установка Workspace Organizer на обычный хостинг
 
-Цель 1.0 fresh-install сценария: **не требовать SSH, Composer, ручного импорта SQL или ручного создания `.env` на сервере**.
+Цель fresh-install сценария (сохранена в 1.3): **не требовать SSH, Composer, ручного импорта SQL или ручного создания `.env` на сервере**.
 
-Рекомендуемый способ — использовать готовый hosting bundle из GitHub Release. ZIP содержит весь внутренний runtime приложения и web-installer; каталога `vendor/` в 1.0 bundle нет и он не нужен.
+Рекомендуемый способ — использовать готовый hosting bundle опубликованной версии из GitHub Release. ZIP содержит внутренний runtime и web-installer; каталог `vendor/` не нужен. 1.3.0-alpha.1 не опубликована, её пакеты проверяются только на изолированных стендах. [Текущий статус](RELEASE_STATUS_1.3.md).
 
 Подробная матрица ограничений дешёвого virtual/shared hosting и граница обязательных PHP-возможностей: [SHARED_HOSTING_COMPATIBILITY.md](SHARED_HOSTING_COMPATIBILITY.md).
 
@@ -10,7 +10,7 @@
 
 Минимум:
 
-- PHP 8.4+ для линии разработки 1.3; при сопровождении 1.2 сохраняется минимум PHP 8.3;
+- PHP 8.4+ для линии разработки 1.3; для опубликованной r2 сохраняется минимум PHP 8.3;
 - MySQL 8.0+ или MariaDB 10.5+;
 - extensions `mysqli`, `pdo_mysql`, `mbstring`, `sodium`, `openssl`, `zlib`, `fileinfo`, `gd`;
 - доступные `getenv` и `putenv` для загрузки `.env`;
@@ -27,7 +27,7 @@ Composer, Smarty и Workerman для runtime не требуются.
 
 Если тариф не позволяет long-running process/WebSocket proxy, ничего дополнительно включать не требуется: Messenger штатно и полностью работает через authenticated HTTP Long Poll. WebSocket можно добавить позже как необязательное ускорение — он уменьшает задержку и нагрузку на PHP workers, но не открывает отдельные функции.
 
-> Старый тариф с PHP 7.4 и MySQL 5.7 не соответствует минимальному окружению линии 1.0: установщик остановится до изменения БД и покажет несовместимые требования.
+> Старый тариф с PHP 7.4 и MySQL 5.7 не соответствует минимальному окружению 1.3: установщик остановится до изменения БД и покажет несовместимые требования.
 
 ## Fresh install без CLI
 
@@ -48,7 +48,7 @@ https://example.com/workspace/install.php
 ## Что installer делает автоматически
 
 - при наличии MySQL privilege создаёт отсутствующую БД;
-- импортирует canonical schemas и проверяет текущий contract из **35 обязательных таблиц**;
+- импортирует canonical schemas и проверяет обязательные таблицы фактической композиции через `DatabaseOwnership`; полная и сокращённая поставки различаются, число из старой версии не является универсальным;
 - создаёт RBAC + `role_module_policies`, shared task boards, settings/quota и module lifecycle schema;
 - создаёт private storage вне document root и проверяет на нём реальный `flock` и атомарный `rename`;
 - создаёт пространства `file_manager`, `messenger`, `notes`, `users`, `rate-limit`, `logs`, `legacy`;
@@ -85,7 +85,7 @@ Private storage должен находиться выше web-root, напри�
 
 ## Realtime Messenger: основной Long Poll + необязательный WebSocket
 
-Installer записывает примерно:
+Если оператор явно включил WebSocket-ускорение, installer записывает примерно (по умолчанию Long Poll, `WS_ENABLED=0`):
 
 ```env
 WS_ENABLED=1

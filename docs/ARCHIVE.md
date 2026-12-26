@@ -22,6 +22,11 @@
 - `SYSTEM_REQUIREMENTS_0.14.md` → [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md);
 - `RBAC_0.14.md` → [RBAC.md](RBAC.md).
 
+## Снятый устаревший каталог документации
+
+- `TASKS_MODULE_README.md` удалён из текущего дерева: он описывал только личные задачи, пять таблиц, ручной импорт SQL, Smarty/Composer и отсутствие совместной работы/уведомлений. Эти сведения противоречат текущему изолированному Tasks и web-installer. Внутренних входящих Markdown-ссылок не было; правило запрета прямой HTTP-выдачи старого пути в тестовом маршрутизаторе сохраняется. Полный исходный текст неизменно доступен [на коммите 8e3b7ea1](https://github.com/cyrox007/Notes/blob/8e3b7ea16fc5bd8f0cb11ce24994d56fe6af406d/TASKS_MODULE_README.md). Текущий пользовательский контракт — [USER_GUIDE.md](USER_GUIDE.md#3-задачи), API — [api/tasks-v1-read.md](api/tasks-v1-read.md), развитие предметной модели — [plans/tasks-evolution.md](plans/tasks-evolution.md).
+- [Старые тела координаторов](plans/1.3-queue-history-20261203.md), [сводный объём 1.3](plans/1.3-release-scope.md) и [план реализации](plans/1.3-implementation-plan.md) хранят уникальные требования и историю решений. Их прежние незакрытые флажки не являются текущей очередью. При расхождении используйте [состояние 1.3](RELEASE_STATUS_1.3.md) и живые Issues.
+
 ## Правило
 
 При изменении продукта:
