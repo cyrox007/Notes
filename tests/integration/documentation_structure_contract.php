@@ -30,7 +30,9 @@ foreach ([
     'RBAC.md',
     'plans/1.1-calendar.md',
     'plans/1.2-defects.md',
-    'plans/1.3-work-permits.md',
+    'plans/1.2-work-permits.md',
+    'RELEASE_STATUS_1.3.md',
+    'plans/1.3-parallel-queues.md',
     'plans/1.4-media.md',
     'plans/1.5-code-explorer.md',
     'plans/1.6-office.md',
@@ -40,20 +42,20 @@ foreach ([
 }
 
 $roadmap = documentationText($root, 'docs/ROADMAP.md');
-documentationAssert(str_contains($roadmap, 'v1.0.16'), 'ROADMAP must identify published stable v1.0.16');
+documentationAssert(str_contains($roadmap, 'v1.0.16'), 'ROADMAP must preserve historical v1.0.16');
 documentationAssert(str_contains($roadmap, '1.1.0 — Календарь и ежедневник'), 'ROADMAP не содержит следующую продуктовую линию 1.1.0');
 documentationAssert(!str_contains($roadmap, '### 1.0.12'), 'ROADMAP снова содержит исторический релиз 1.0.12 как активный раздел');
 documentationAssert(!str_contains($roadmap, '### 1.0.2'), 'ROADMAP снова содержит исторический релиз 1.0.2 как активный раздел');
 documentationAssert(!str_contains($roadmap, '### 2FA/TOTP'), 'ROADMAP снова содержит закрытый 2FA как будущую задачу');
 
 $core = documentationText($root, 'docs/CORE.md');
-documentationAssert(str_contains($core, '1.0.15'), 'CORE.md не привязан к текущей стабильной линии');
+documentationAssert(str_contains($core, '1.0.15'), 'CORE.md не сохраняет происхождение архитектурных контрактов');
 documentationAssert(str_contains($core, 'RuntimeAutoloader'), 'CORE.md не описывает текущий внутренний autoload');
 documentationAssert(!str_contains($core, '0.11.0-alpha'), 'CORE.md снова описывает 0.11 alpha');
 documentationAssert(!str_contains($core, 'подключает Composer autoload'), 'CORE.md снова описывает старый Composer bootstrap');
 
 $requirements = documentationText($root, 'docs/SYSTEM_REQUIREMENTS.md');
-foreach (['PHP 8.1+', 'MySQL 8.0+', 'MariaDB 10.5+', 'не зависит от Composer'] as $marker) {
+foreach (['PHP 8.1+', 'PHP 8.2+', 'PHP 8.3.x', 'PHP 8.4.x', 'MySQL 8.0+', 'MariaDB 10.5+', 'не зависит от Composer'] as $marker) {
     documentationAssert(str_contains($requirements, $marker), "SYSTEM_REQUIREMENTS.md не содержит {$marker}");
 }
 
@@ -89,5 +91,13 @@ foreach ([
 $readme = documentationText($root, 'README.md');
 documentationAssert(str_contains($readme, 'docs/README.md'), 'корневой README не ведёт в индекс документации');
 documentationAssert(!str_contains($readme, 'Для `v1.0.7`'), 'README снова содержит старый релизный план 1.0.7');
+
+$status = documentationText($root, 'docs/RELEASE_STATUS_1.3.md');
+foreach (['1.3.0-alpha.1', 'С08', 'С09', 'С10', 'С11', 'С12', '#577', 'standalone'] as $marker) {
+    documentationAssert(str_contains($status, $marker), "статус 1.3 не содержит {$marker}");
+}
+foreach (['1.3.0-alpha.1', 'PHP 8.4+', 'docs/RELEASE_STATUS_1.3.md', 'compatibility upgrade SQL'] as $marker) {
+    documentationAssert(str_contains($readme, $marker), "README 1.3 не содержит {$marker}");
+}
 
 fwrite(STDOUT, "[OK] структура актуальной и исторической документации согласована\n");

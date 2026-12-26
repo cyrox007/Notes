@@ -1,10 +1,10 @@
 # Ядро Workspace Organizer
 
-Актуально для стабильной линии **1.0.15**.
+Актуально для разрабатываемой линии **1.3 (PHP 8.4+)**. Базовые архитектурные контракты унаследованы из 1.0.15; [состояние 1.3](RELEASE_STATUS_1.3.md).
 
 ## Назначение Core
 
-Core содержит только общие платформенные механизмы. Notes, Tasks, File Manager, Messenger, Profile и Admin являются изолированными модулями и подключаются через общий runtime.
+Core содержит общие платформенные механизмы. Notes, Tasks, Files, Messenger, Profile, Admin, Calendar, Defects, Наряды, Workspaces, Boards и Auto объявляют изолированный runtime в `module.json`. Установленный, активный и лицензированный составы не тождественны.
 
 ## Bootstrap
 
@@ -20,7 +20,7 @@ HTTP entry point — `index.php`. Базовая загрузка выполня
 6. `ModuleRuntimeLoader` загружает provider только фактически активных модулей;
 7. Router получает core-маршруты и маршруты активных providers.
 
-Runtime 1.0.15 не требует Composer, `vendor/`, Smarty или Workerman.
+Runtime 1.3 не требует Composer, `vendor/`, Smarty или Workerman. Composer используется для разработки.
 
 ## Маршрутизация
 

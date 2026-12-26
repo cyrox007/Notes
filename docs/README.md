@@ -1,79 +1,59 @@
 # Документация Workspace Organizer
 
-**Актуальная линия 03.12.2026 — 1.3.** Порядок работ: [две параллельные очереди кода и стендов](plans/1.3-parallel-queues.md), координаторы #575/#577. Сведения о 1.2 ниже — история; отдельный выпуск stable 1.2 не планируется.
+**Актуальная линия разработки:** 1.3.0-alpha.1, PHP 8.4+, не опубликована. Сверено 26.12.2026. **[Состояние версии 1.3 и доказательства приёмки](RELEASE_STATUS_1.3.md)** — первая ссылка для оценки готовности. В [#577](https://github.com/cyrox007/Notes/issues/577) закрыто 7/12 стендов (С01–С07); С08–С12 открыты. Код, стенды и выпуск не смешиваются.
 
-Последняя опубликованная стабильная версия: **1.1.0**. Ветка **1.2** находится в разработке, использует PHP 8.3+ и **ещё не принята к выпуску**. Актуальные блокеры и доказательства: [итоговый аудит 1.2 от 20 октября 2026](audits/2026-10-20-release-readiness-12.md).
-
-Этот файл — точка входа в документацию. Если сведения в старом аудите или релизном плане расходятся с документами из раздела «Актуальные», приоритет имеют актуальные документы и фактический код соответствующей релизной ветки.
+Последняя опубликованная стабильная версия — [1.1.0](releases/v1.1.0.md); опубликованный кандидат 1.2.0-rc.1 и накопительный r2 остаются источником обновления. Отдельный stable 1.2 не планируется ([решение 30.11.2026](releases/1.2-maintenance-baseline-20261130.md)). Ветка 1.3 — активная разработка. Эту страницу, текущие руководства и фактический код используйте вместо старых планов как источник актуального состояния.
 
 ## Пользователю и администратору
 
-- [Инструкция пользователя](USER_GUIDE.md)
-- [Установка на обычный хостинг](HOSTING_INSTALL.md)
-- [Совместимость окружений](DEPLOYMENT_COMPATIBILITY.md)
-- [Совместимость с виртуальным хостингом](SHARED_HOSTING_COMPATIBILITY.md)
-- [Open Server / OSPanel и WebSocket](OPEN_SERVER_WEBSOCKET.md)
-- [Двухфакторная аутентификация](TWO_FACTOR_AUTH.md)
+- [Инструкция пользователя](USER_GUIDE.md): модули, навигация, права, рабочие сценарии и ограничения.
+- [Общие UI-компоненты](UI_COMPONENTS.md), [AJAX-навигация](architecture/workspace-ajax-navigation.md).
+- [Наряды и распоряжения](modules/WORK_PERMITS_AND_ORDERS.md): техническая форма и граница нормативной приёмки.
+- [Двухфакторная аутентификация](TWO_FACTOR_AUTH.md).
+- [Резервная копия и восстановление из Admin](ADMIN_BACKUP_RESTORE.md).
 
-## Эксплуатация
+## Подготовка окружения и эксплуатация
 
-- [Production-развёртывание](PRODUCTION.md)
-- [Эксплуатация, резервное копирование и восстановление](OPERATIONS.md)
-- [Messenger: Long Poll и WebSocket](MESSENGER_SERVER.md)
-- [Лицензирование](LICENSING.md)
-- [Выпуск лицензии](LICENSE_ISSUANCE.md)
-- [Доступ к обновлениям через реестр](ONLINE_UPDATE_ACCESS.md)
-- [Подписанные обновления](UPDATES.md)
-- [Резервная копия и восстановление базы данных](DATABASE_BACKUP_RESTORE.md)
-- [Сервисная диагностика и отправка отчётов](SUPPORT_DIAGNOSTICS.md)
-- [Удалённая доставка обновлений](UPDATE_REMOTE_DELIVERY.md)
-- [Транзакционное применение и откат обновления](UPDATER_LIVE_APPLY.md)
-- [Церемония production trust](PRODUCTION_TRUST_CEREMONY.md)
+- [Системные требования](SYSTEM_REQUIREMENTS.md), [совместимость окружений](DEPLOYMENT_COMPATIBILITY.md), [совместимость shared hosting](SHARED_HOSTING_COMPATIBILITY.md).
+- [Установка на обычный хостинг](HOSTING_INSTALL.md), [production-развёртывание](PRODUCTION.md), [операционные процедуры](OPERATIONS.md).
+- [Messenger: Long Poll и WebSocket](MESSENGER_SERVER.md), [Open Server / OSPanel](OPEN_SERVER_WEBSOCKET.md).
+- [Лицензирование](LICENSING.md), [выпуск лицензии](LICENSE_ISSUANCE.md), [доступ к обновлениям](ONLINE_UPDATE_ACCESS.md).
+- [Подписанные обновления](UPDATES.md), [проверенный кандидат](UPDATE_RELEASE_CANDIDATES.md), [удалённая доставка](UPDATE_REMOTE_DELIVERY.md), [применение и откат](UPDATER_LIVE_APPLY.md), [production trust](PRODUCTION_TRUST_CEREMONY.md).
+- [Резервная копия и восстановление базы данных](DATABASE_BACKUP_RESTORE.md), [изоляция DBPREFIX](database-prefix.md), [сервисная диагностика](SUPPORT_DIAGNOSTICS.md).
 
 ## Архитектура и разработка
 
-- [Ядро](CORE.md)
-- [Архитектура БД](DB_ARCHITECTURE.md)
-- [Модульная платформа](MODULE_PLATFORM.md)
-- [Разработка модулей](MODULE_DEVELOPMENT.md)
-- [Изоляция runtime модулей](MODULE_RUNTIME_ISOLATION_1.0.md)
-- [RBAC и границы доступа](RBAC.md)
-- [Системные требования](SYSTEM_REQUIREMENTS.md)
-- [Контракт производительности на 1000 активных пользователей](PERFORMANCE_1000_USERS.md)
+- [Ядро](CORE.md), [архитектура БД](DB_ARCHITECTURE.md).
+- [Модульная платформа](MODULE_PLATFORM.md), [разработка модулей](MODULE_DEVELOPMENT.md), [изоляция runtime](MODULE_RUNTIME_ISOLATION_1.0.md).
+- [RBAC и границы доступа](RBAC.md).
+- [Платформенный API](api/tasks-v1-read.md) и [OpenAPI](api/openapi-v1.json).
+- [Контракт 1000 активных пользователей](PERFORMANCE_1000_USERS.md) и [воспроизводимый запуск](../tools/performance/README.md).
+- [Техническое досье E2EE для независимого обзора](testing/1.3-messenger-e2ee-review.md) — не независимое заключение о безопасности.
 
-## План развития
+## Текущая очередь и требования
 
-- [Дорожная карта](ROADMAP.md)
-- [Банк идей и отложенных направлений](PRODUCT_BACKLOG.md)
-- [1.1 — Полный рефакторинг под PHP 8.2](plans/1.1-php82-refactor.md)
-- [1.1 — Календарь и ежедневник](plans/1.1-calendar.md)
-- [1.1 — Общая система уведомлений](plans/1.1-notifications.md)
-- [1.2 — Единый расширенный цикл](plans/1.2-unified-cycle.md)
-- [1.2 — Дефекты](plans/1.2-defects.md)
-- [1.2 — Наряды и допуски](plans/1.2-work-permits.md)
-- [1.2 — Messenger E2EE](plans/1.2-messenger-e2ee.md)
-- [1.2 — Файловые пространства](plans/1.2-filespaces.md)
-- [План Нарядов и допусков: исторический объём 1.2, остаток в 1.3](plans/1.2-work-permits.md)
-- [1.4 — Общий медиаслой](plans/1.4-media.md)
-- [1.5 — CodeExplorer / Workspace IDE](plans/1.5-code-explorer.md)
-- [1.6 — Офисный контур](plans/1.6-office.md)
+- [Статус версии и остатки С08–С12](RELEASE_STATUS_1.3.md).
+- [Два потока К/С и критерии](plans/1.3-parallel-queues.md), [дорожная карта](ROADMAP.md), [банк идей](PRODUCT_BACKLOG.md).
+- [Полный план реализации 1.3](plans/1.3-implementation-plan.md) и [зафиксированный объём](plans/1.3-release-scope.md): спецификации и история решений, не живой дублирующий список задач.
+- [Визуальные доски](plans/1.3-visual-boards.md), [Авто](plans/1.3-auto-fuel-gbo.md), [развитие Tasks](plans/tasks-evolution.md).
 
-## Релизы и приёмка
+### Сохраняемые спецификации 1.1–1.2
 
-- [Проверка готовности 1.2.0: блокеры и доказательства](audits/2026-10-20-release-readiness-12.md)
-- [Единый обязательный объём 1.2](plans/1.2-unified-cycle.md)
-- [Последний опубликованный релиз 1.1.0](releases/v1.1.0.md)
+Остатки 1.2 переданы в 1.3, первоначальные требования и доказательства не удаляются.
 
-- [Workspace Organizer 1.0.16](releases/v1.0.16.md)
-- [Статус линии 1.0.x](RELEASE_STATUS_1.0.md)
-- [Исторический контракт приёмки 1.0.x](RELEASE_ACCEPTANCE.md)
-- [Исторические доказательства приёмки 1.0.x](RELEASE_EVIDENCE.md)
-- [Исторические правила релизных веток 1.0.x](RELEASE_GOVERNANCE.md)
-- [Windows / OSPanel: эксплуатационная проверка 1.0.16](WINDOWS_OSPANEL_ACCEPTANCE_1.0.16.md)
-- [История выпусков](releases/)
+- [1.1 — календарь](plans/1.1-calendar.md), [общие уведомления](plans/1.1-notifications.md), [переход PHP 8.2](plans/1.1-php82-refactor.md).
+- [1.2 — единый цикл](plans/1.2-unified-cycle.md), [Дефекты](plans/1.2-defects.md), [Наряды](plans/1.2-work-permits.md), [E2EE](plans/1.2-messenger-e2ee.md), [файловые пространства](plans/1.2-filespaces.md).
+- [Исходная среда 1.3](plans/1.3-platform-baseline.md), [миграционная основа](plans/1.3-migration-baseline.md).
 
-## Исторические документы
+### Будущие направления (не готовые функции 1.3)
 
-Старые планы 0.12–0.14, промежуточные аудиты, beta-hardening и планы отдельных переработок сохранены как свидетельства развития, но не являются текущим списком задач.
+- [1.4 — общий медиаслой](plans/1.4-media.md).
+- [1.5 — CodeExplorer / Workspace IDE](plans/1.5-code-explorer.md).
+- [1.6 — офисный контур](plans/1.6-office.md), [AI-оркестрация](plans/ai-orchestration-roadmap.md), [управление данными и аудит](plans/platform-governance.md).
 
-Полный перечень и правила чтения: [ARCHIVE.md](ARCHIVE.md). История специальных переходов старого updater: [UPDATER_HISTORY.md](UPDATER_HISTORY.md).
+## Исторические материалы и релизы
+
+- [История публикаций](releases/) и [CHANGELOG](../CHANGELOG.md). [Версия 1.1.0](releases/v1.1.0.md), [1.2.0-rc.1](releases/v1.2.0-rc.1.md), [исходная r2](releases/1.2-maintenance-baseline-20261130.md).
+- [Аудиты](audits/) и [результаты испытаний](testing/): фиксируют точные исторические версии и не являются автоматической приёмкой 1.3.
+- [Статус 1.0](RELEASE_STATUS_1.0.md), [контракт приёмки](RELEASE_ACCEPTANCE.md), [доказательства](RELEASE_EVIDENCE.md) и [правила выпуска 1.0.x](RELEASE_GOVERNANCE.md).
+- [История updater](UPDATER_HISTORY.md), [архив и правила чтения](ARCHIVE.md).

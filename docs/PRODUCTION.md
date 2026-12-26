@@ -1,6 +1,6 @@
 # Production deployment — Workspace Organizer
 
-Этот документ дополняет `README.md` и описывает production-путь для стабильной линии `1.0.x`. Текущий стабильный baseline — `1.0.14`. Перед критичным развёртыванием обязательны staging, backup и restore test.
+Этот документ описывает эксплуатационный контракт и подготовку production. Текущая ветка разработки 1.3.0-alpha.1 не опубликована; исходная опубликованная база для перехода — 1.2 RC+r2. Исторический production-путь 1.0.x сохранён в релизных материалах. Перед любым критичным развёртыванием обязательны staging, backup, restore test и разрешение выпуска; [остатки 1.3](RELEASE_STATUS_1.3.md).
 
 ## 1. Рекомендуемая схема
 
@@ -205,7 +205,7 @@ php bin/healthcheck.php --json
 
 Проверяются:
 
-- PHP >= 8.4 для 1.3; линия сопровождения 1.2 сохраняет PHP >= 8.3;
+- PHP >= 8.4 для 1.3; опубликованная исходная r2 сохраняет PHP >= 8.3;
 - required extensions;
 - crypto/WebSocket secrets;
 - writable private storage;

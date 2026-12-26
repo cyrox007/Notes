@@ -1,6 +1,8 @@
 # Notes module runtime ownership
 
-This directory is being migrated from the shared legacy `app/*` runtime into the isolated module contract. Until the migration PR is complete, `module.json` must not be changed to `runtime.mode = isolated`.
+Этот каталог использует изолированный runtime; `module.json` объявляет `runtime.mode = isolated`, provider, views/assets и владение данными. Указание о незавершённой миграции из `app/*` относится к историческому этапу, а не к текущему коду 1.3.
+
+[Модульная платформа](../../docs/MODULE_PLATFORM.md) · [Руководство пользователя](../../docs/USER_GUIDE.md) · [Границы БД](../../docs/DB_ARCHITECTURE.md).
 
 Owned runtime surfaces:
 

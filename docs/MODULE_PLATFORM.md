@@ -1,6 +1,6 @@
 # Модульная платформа Workspace Organizer
 
-Актуально для линии **1.0.14**.
+Актуально для линии разработки **1.3**; базовый механизм унаследован от 1.0.14. В полном пакете 12 встроенных isolated-модулей, в том числе Calendar, Defects, work-permits, Workspaces, Boards и Auto. Декларации и зависимости определяются `module.json`, актуальное состояние — [статус 1.3](RELEASE_STATUS_1.3.md).
 
 Практическая инструкция: [MODULE_DEVELOPMENT.md](MODULE_DEVELOPMENT.md). Изоляция runtime: [MODULE_RUNTIME_ISOLATION_1.0.md](MODULE_RUNTIME_ISOLATION_1.0.md).
 
